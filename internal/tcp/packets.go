@@ -1,0 +1,189 @@
+// Copyright 2016-2023 ClickHouse, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified from github.com/ClickHouse/ch-go at d9ee203084e4e630b10e8fc2af1a6203e7be69ab,
+// proto/progress.go, proto/profile.go and proto/table_columns.go. Decodes
+// the fields with bounded wire I/O and dispatches through the lease owner.
+// Full license: ../../LICENSES/ch-go-Apache-2.0.txt.
+
+package tcp
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/MunMunMiao/go-ckom/internal/errcodes"
+	"github.com/MunMunMiao/go-ckom/internal/nativeblock"
+	"github.com/MunMunMiao/go-ckom/internal/wire"
+)
+
+type Progress struct {
+	Rows, Bytes, TotalRows, WroteRows, WroteBytes, ElapsedNs uint64
+}
+
+type ProfileInfo struct {
+	Rows, Blocks, Bytes       uint64
+	AppliedLimit              bool
+	RowsBeforeLimit           uint64
+	CalculatedRowsBeforeLimit bool
+}
+
+type TableColumns struct {
+	First, Second string
+}
+
+// Handlers run synchronously during the exchange. Profile events and logs
+// expose the server's named columns and preserve their original wire types.
+type Handlers struct {
+	OnProgress      func(Progress)
+	OnProfileInfo   func(ProfileInfo)
+	OnTotals        func(*nativeblock.Block)
+	OnExtremes      func(*nativeblock.Block)
+	OnProfileEvents func(*nativeblock.Block)
+	OnLogs          func(*nativeblock.Block)
+	OnTableColumns  func(TableColumns)
+}
+
+type Exception struct {
+	Code                 int32
+	Name, Message, Stack string
+	Nested               []*Exception
+}
+
+func (e *Exception) Error() string {
+	name := e.Name
+	if name == "" {
+		name, _ = errcodes.LookupClickHouseError(int(e.Code))
+	}
+	return fmt.Sprintf("tcp: ClickHouse exception %d (%s): %s", e.Code, name, e.Message)
+}
+
+func readException(r *wire.Reader) error {
+	var root, parent *Exception
+	for range 64 {
+		var err error
+		e := &Exception{
+			Code:    readField(&err, r.ReadInt32),
+			Name:    readField(&err, r.ReadString),
+			Message: readField(&err, r.ReadString),
+			Stack:   readField(&err, r.ReadString),
+		}
+		nested := readField(&err, r.ReadBool)
+		if err != nil {
+			return fmt.Errorf("tcp: malformed server exception: %w", err)
+		}
+		if parent == nil {
+			root = e
+		} else {
+			parent.Nested = []*Exception{e}
+		}
+		if !nested {
+			return root
+		}
+		parent = e
+	}
+	return errors.New("tcp: server exception nesting exceeds 64")
+}
+
+func (c *Conn) readBlock(compressible bool) (*nativeblock.Block, error) {
+	if _, err := c.r.ReadString(); err != nil {
+		return nil, err
+	}
+	r := c.r
+	if compressible && c.frWire != nil {
+		r = c.frWire
+	}
+	var block nativeblock.Block
+	if err := block.Decode(r, nativeblock.RevisionTCP); err != nil {
+		return nil, err
+	}
+	return &block, nil
+}
+
+// next reads auxiliary packets until a Data block or EndOfStream is reached.
+func (x *exchange) next(ctx context.Context) (*nativeblock.Block, error) {
+	r := x.conn.r
+	for {
+		if done, err := x.status(); done {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		code, err := r.ReadUVarInt()
+		if err != nil {
+			return nil, fmt.Errorf("tcp: read query packet: %w", err)
+		}
+		switch code {
+		case ServerCodeEndOfStream:
+			if x.conn.fr != nil && x.conn.fr.Buffered() != 0 {
+				return nil, fmt.Errorf("tcp: %d decompressed bytes remain at EndOfStream", x.conn.fr.Buffered())
+			}
+			return nil, nil
+		case ServerCodeException:
+			return nil, readException(r)
+		case ServerCodeData, ServerCodeTotals, ServerCodeExtremes, ServerCodeLog, ServerCodeProfileEvents:
+			block, err := x.conn.readBlock(code != ServerCodeLog && code != ServerCodeProfileEvents)
+			if err != nil {
+				return nil, fmt.Errorf("tcp: decode server block (packet %d): %w", code, err)
+			}
+			var handler func(*nativeblock.Block)
+			switch code {
+			case ServerCodeData:
+				// A schema-less empty block can precede EndOfStream.
+				if len(block.Columns) == 0 && block.Rows == 0 {
+					continue
+				}
+				return block, nil
+			case ServerCodeTotals:
+				x.totals, handler = block, x.handlers.OnTotals
+			case ServerCodeExtremes:
+				x.extremes, handler = block, x.handlers.OnExtremes
+			case ServerCodeLog:
+				handler = x.handlers.OnLogs
+			case ServerCodeProfileEvents:
+				handler = x.handlers.OnProfileEvents
+			}
+			if handler != nil {
+				handler(block)
+			}
+		case ServerCodeProgress:
+			p := Progress{
+				Rows:       readField(&err, r.ReadUVarInt),
+				Bytes:      readField(&err, r.ReadUVarInt),
+				TotalRows:  readField(&err, r.ReadUVarInt),
+				WroteRows:  readField(&err, r.ReadUVarInt),
+				WroteBytes: readField(&err, r.ReadUVarInt),
+			}
+			if x.conn.server.EffectiveRevision >= FeatureServerQueryTimeInProgress {
+				p.ElapsedNs = readField(&err, r.ReadUVarInt)
+			}
+			if err == nil && x.handlers.OnProgress != nil {
+				x.handlers.OnProgress(p)
+			}
+		case ServerCodeProfileInfo:
+			p := ProfileInfo{
+				Rows:                      readField(&err, r.ReadUVarInt),
+				Blocks:                    readField(&err, r.ReadUVarInt),
+				Bytes:                     readField(&err, r.ReadUVarInt),
+				AppliedLimit:              readField(&err, r.ReadBool),
+				RowsBeforeLimit:           readField(&err, r.ReadUVarInt),
+				CalculatedRowsBeforeLimit: readField(&err, r.ReadBool),
+			}
+			if err == nil && x.handlers.OnProfileInfo != nil {
+				x.handlers.OnProfileInfo(p)
+			}
+		case ServerCodeTableColumns:
+			p := TableColumns{First: readField(&err, r.ReadString), Second: readField(&err, r.ReadString)}
+			if err == nil && x.handlers.OnTableColumns != nil {
+				x.handlers.OnTableColumns(p)
+			}
+		default:
+			return nil, unexpectedPacket("query response", code)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("tcp: decode server packet %d: %w", code, err)
+		}
+	}
+}

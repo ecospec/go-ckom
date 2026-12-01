@@ -1,0 +1,193 @@
+// Copyright 2016-2023 ClickHouse, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified from github.com/ClickHouse/ch-go at d9ee203084e4e630b10e8fc2af1a6203e7be69ab,
+// proto/client_info.go and proto/query.go. Uses bounded wire I/O, stdlib trace
+// IDs, and validated, typed parameters.
+// Full license: ../../LICENSES/ch-go-Apache-2.0.txt.
+
+package tcp
+
+import (
+	"cmp"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+	"uuid"
+
+	"github.com/MunMunMiao/go-ckom/internal/chtype"
+	"github.com/MunMunMiao/go-ckom/internal/nativeblock"
+	"github.com/MunMunMiao/go-ckom/internal/sqllex"
+	"github.com/MunMunMiao/go-ckom/internal/wire"
+)
+
+type ClientInfo struct {
+	InitialUser, InitialQueryID, InitialAddress string
+	InitialTime                                 int64 // Unix microseconds.
+	OSUser, ClientHostname, ClientName          string
+	Major, Minor, Patch                         uint64
+	QuotaKey                                    string
+	DistributedDepth                            uint64
+	Trace                                       TraceContext
+	CollaborateWithInitiator                    bool
+	CountParticipatingReplicas                  uint64
+	NumberOfCurrentReplica                      uint64
+}
+
+func (c ClientInfo) encode(w *wire.Writer, revision uint64) {
+	w.WriteUInt8(1) // Initial query.
+	w.WriteString(c.InitialUser)
+	w.WriteString(c.InitialQueryID)
+	w.WriteString(c.InitialAddress)
+	if revision >= FeatureQueryStartTime {
+		w.WriteInt64(c.InitialTime)
+	}
+	w.WriteUInt8(1) // TCP interface.
+	w.WriteString(c.OSUser)
+	w.WriteString(c.ClientHostname)
+	w.WriteString(c.ClientName)
+	w.WriteUVarInt(c.Major)
+	w.WriteUVarInt(c.Minor)
+	w.WriteUVarInt(revision)
+
+	if revision >= FeatureQuotaKeyInClientInfo {
+		w.WriteString(c.QuotaKey)
+	}
+	if revision >= FeatureDistributedDepth {
+		w.WriteUVarInt(c.DistributedDepth)
+	}
+	if revision >= FeatureVersionPatch {
+		w.WriteUVarInt(c.Patch)
+	}
+	if revision >= FeatureOpenTelemetry {
+		hasTrace := c.Trace.validIDs()
+		w.WriteBool(hasTrace)
+		if hasTrace {
+			slices.Reverse(c.Trace.TraceID[:8])
+			slices.Reverse(c.Trace.TraceID[8:])
+			slices.Reverse(c.Trace.SpanID[:])
+			w.WriteRaw(c.Trace.TraceID[:])
+			w.WriteRaw(c.Trace.SpanID[:])
+			w.WriteString(c.Trace.TraceState)
+			w.WriteUInt8(c.Trace.TraceFlags)
+		}
+	}
+	if revision >= FeatureParallelReplicas {
+		var collaborate uint64
+		if c.CollaborateWithInitiator {
+			collaborate = 1
+		}
+		w.WriteUVarInt(collaborate)
+		w.WriteUVarInt(c.CountParticipatingReplicas)
+		w.WriteUVarInt(c.NumberOfCurrentReplica)
+	}
+}
+
+const (
+	SettingImportant = 0x01
+	SettingCustom    = 0x02
+	SettingObsolete  = 0x04
+)
+
+type Setting struct {
+	Name, Value string
+	Flags       uint64
+}
+
+type Param struct {
+	Type  chtype.TypeDesc
+	Value any
+}
+
+type ExternalTable struct {
+	Name  string
+	Block *nativeblock.Block
+}
+
+type QueryRequest struct {
+	SQL, QueryID, InterserverSecret string
+	Info                            ClientInfo
+	Settings                        []Setting
+	Params                          map[string]Param
+	ExternalTables                  []ExternalTable
+	Handlers
+}
+
+func (c *Client) encodeQuery(conn *Conn, req QueryRequest) ([]byte, error) {
+	if strings.TrimSpace(req.SQL) == "" {
+		return nil, errors.New("tcp: empty query")
+	}
+	id := req.QueryID
+	if id == "" {
+		id = uuid.NewV4().String()
+	} else if err := sqllex.ValidateQueryID(id); err != nil {
+		return nil, err
+	}
+	info := req.Info
+	if info.Trace != (TraceContext{}) {
+		if !info.Trace.validIDs() {
+			return nil, errors.New("tcp: invalid trace or span ID")
+		}
+		if err := validateTraceState(info.Trace.TraceState); err != nil {
+			return nil, err
+		}
+	}
+	info.InitialQueryID = cmp.Or(info.InitialQueryID, id)
+	if info.InitialAddress == "" && conn.raw.LocalAddr() != nil {
+		info.InitialAddress = conn.raw.LocalAddr().String()
+	}
+	info.InitialTime = cmp.Or(info.InitialTime, time.Now().UnixMicro())
+	info.OSUser = cmp.Or(info.OSUser, c.cfg.OSUser)
+	info.ClientHostname = cmp.Or(info.ClientHostname, c.cfg.ClientHostname)
+	info.ClientName = c.cfg.ClientName
+	info.Major, info.Minor, info.Patch = c.cfg.Major, c.cfg.Minor, c.cfg.Patch
+	info.QuotaKey = cmp.Or(info.QuotaKey, c.cfg.QuotaKey)
+	v := conn.server.EffectiveRevision
+
+	w := wire.NewWriter(nil)
+	w.WriteUVarInt(ClientCodeQuery)
+	w.WriteString(id)
+	info.encode(w, v)
+	for _, s := range req.Settings {
+		if s.Name == "" || s.Flags & ^uint64(SettingImportant|SettingCustom|SettingObsolete) != 0 {
+			return nil, errors.New("tcp: invalid setting name or flags")
+		}
+		w.WriteString(s.Name)
+		w.WriteUVarInt(s.Flags)
+		w.WriteString(s.Value)
+	}
+	w.WriteString("")
+	w.WriteString(req.InterserverSecret)
+	w.WriteUVarInt(StageComplete)
+	if conn.fw == nil {
+		w.WriteUVarInt(0)
+	} else {
+		w.WriteUVarInt(1)
+	}
+	w.WriteString(req.SQL)
+	if v >= FeatureParameters {
+		for _, name := range slices.Sorted(maps.Keys(req.Params)) {
+			if err := sqllex.ValidateQueryParamKey(name); err != nil {
+				return nil, err
+			}
+			p := req.Params[name]
+			value, err := chtype.FormatNativeParam(p.Type, p.Value)
+			if err != nil {
+				return nil, fmt.Errorf("tcp: parameter %q: %w", name, err)
+			}
+			w.WriteString(name)
+			w.WriteUVarInt(SettingCustom)
+			w.WriteString(value)
+		}
+		w.WriteString("")
+	}
+	for _, table := range req.ExternalTables {
+		if table.Name == "" || table.Block == nil || len(table.Block.Columns) == 0 {
+			return nil, errors.New("tcp: external table requires a name and schema")
+		}
+	}
+	return w.Bytes(), w.Err()
+}
