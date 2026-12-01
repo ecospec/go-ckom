@@ -1,0 +1,626 @@
+package chtype
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"math"
+	"net/netip"
+	"slices"
+	"time"
+
+	"github.com/MunMunMiao/go-ckom/cktype"
+	"github.com/MunMunMiao/go-ckom/internal/wire"
+)
+
+const maxHeaderColumns = 1 << 16
+
+type ColumnSchema struct {
+	Name string
+	Type TypeDesc
+}
+
+func WriteRowBinaryHeader(w *wire.Writer, cols []ColumnSchema) error {
+	if len(cols) > maxHeaderColumns {
+		return wire.ErrSizeLimitExceeded
+	}
+	for _, col := range cols {
+		if col.Type.Kind() == Invalid {
+			return fmt.Errorf("chtype: invalid type for column %q", col.Name)
+		}
+	}
+	if err := w.WriteLen(len(cols)); err != nil {
+		return err
+	}
+	for _, col := range cols {
+		if err := w.WriteString(col.Name); err != nil {
+			return err
+		}
+	}
+	for _, col := range cols {
+		if err := w.WriteString(col.Type.Format()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ReadRowBinaryHeader(r *wire.Reader) ([]ColumnSchema, error) {
+	n, err := r.ReadLen()
+	if err != nil {
+		return nil, err
+	}
+	if n > maxHeaderColumns {
+		return nil, wire.ErrSizeLimitExceeded
+	}
+	cols := make([]ColumnSchema, 0, min(n, 64))
+	remaining := wire.DefaultMaxBufferLen
+	for range n {
+		name, err := readBoundedString(r, &remaining)
+		if err != nil {
+			return nil, err
+		}
+		cols = append(cols, ColumnSchema{Name: name})
+	}
+	for i := range cols {
+		typ, err := readBoundedString(r, &remaining)
+		if err != nil {
+			return nil, err
+		}
+		cols[i].Type, err = Parse(typ)
+		if err != nil {
+			return nil, fmt.Errorf("chtype: type for column %q: %w", cols[i].Name, err)
+		}
+	}
+	return cols, nil
+}
+
+// AppendRowBinaryValue appends one field, returning dst unchanged in length on
+// validation failure.
+func AppendRowBinaryValue(dst []byte, desc TypeDesc, val any) ([]byte, error) {
+	b := rowBuffer{data: dst, limit: wire.DefaultMaxBufferLen, base: len(dst)}
+	budget := maxCollectionItems
+	if err := b.encode(desc, val, &budget); err != nil {
+		return dst, err
+	}
+	return b.data, nil
+}
+
+// WriteRowBinaryValue validates the entire field before writing to w.
+func WriteRowBinaryValue(w *wire.Writer, desc TypeDesc, val any) error {
+	if err := w.Err(); err != nil {
+		return err
+	}
+	b := rowBuffer{limit: wire.DefaultMaxBufferLen, trackStrings: true}
+	budget := maxCollectionItems
+	if err := b.encode(desc, val, &budget); err != nil {
+		return err
+	}
+	start := 0
+	for _, field := range b.strings {
+		if start < field.start {
+			if err := w.WriteRaw(b.data[start:field.start]); err != nil {
+				return err
+			}
+		}
+		if err := w.WriteString(field.text); err != nil {
+			return err
+		}
+		start = field.end
+	}
+	return w.WriteRaw(b.data[start:])
+}
+
+type stringField struct {
+	start, end int
+	text       string
+}
+
+type rowBuffer struct {
+	data         []byte
+	strings      []stringField
+	limit, base  int
+	trackStrings bool
+}
+
+func (b *rowBuffer) remaining() int { return b.limit - (len(b.data) - b.base) }
+
+func (b *rowBuffer) raw(p []byte) error {
+	if len(p) > b.remaining() {
+		return wire.ErrBufferLimitExceeded
+	}
+	b.data = append(b.data, p...)
+	return nil
+}
+
+func (b *rowBuffer) length(n int) error {
+	var scratch [binary.MaxVarintLen64]byte
+	return b.raw(wire.AppendUVarInt(scratch[:0], uint64(n)))
+}
+
+func (b *rowBuffer) text(d TypeDesc, s string) error {
+	if d.Kind() == FixedString {
+		n := d.FixedLen()
+		if n > wire.DefaultMaxStringLen {
+			return wire.ErrSizeLimitExceeded
+		}
+		if n > b.remaining() {
+			return wire.ErrBufferLimitExceeded
+		}
+		b.data = slices.Grow(b.data, n)
+		b.data = append(b.data, s...)
+		oldLen := len(b.data)
+		b.data = b.data[:oldLen+n-len(s)]
+		clear(b.data[oldLen:])
+		return nil
+	}
+	if len(s) > wire.DefaultMaxStringLen {
+		return wire.ErrSizeLimitExceeded
+	}
+	start := len(b.data)
+	if err := b.length(len(s)); err != nil {
+		return err
+	}
+	if len(s) > b.remaining() {
+		return wire.ErrBufferLimitExceeded
+	}
+	b.data = append(b.data, s...)
+	if b.trackStrings {
+		b.strings = append(b.strings, stringField{start: start, end: len(b.data), text: s})
+	}
+	return nil
+}
+
+func spend(budget *int, n int) error {
+	if n > *budget {
+		return wire.ErrSizeLimitExceeded
+	}
+	*budget -= n
+	return nil
+}
+
+func (b *rowBuffer) encode(d TypeDesc, val any, budget *int) error {
+	v, err := unwrapValue(val)
+	if err != nil {
+		return err
+	}
+	for {
+		d = storageCore(d)
+		if d.Kind() != Nullable {
+			break
+		}
+		if v == nil {
+			return b.raw([]byte{1})
+		}
+		if err := b.raw([]byte{0}); err != nil {
+			return err
+		}
+		d = d.Elem()
+	}
+	if d.Kind() == Nothing || d.Kind() == Null {
+		// A synthetic Nothing/Null value carries no payload. In particular,
+		// Nullable(Nothing) emits only the null marker.
+		if v != nil {
+			return valueError(d, v)
+		}
+		return nil
+	}
+	if v == nil {
+		return valueError(d, v)
+	}
+	switch d.Kind() {
+	case Array, Tuple, QBit:
+		items, err := sequence(d, v)
+		if err != nil {
+			return err
+		}
+		if err := spend(budget, items.Len()); err != nil {
+			return err
+		}
+		if d.Kind() != Tuple {
+			if err := b.length(items.Len()); err != nil {
+				return err
+			}
+		}
+		for i := range items.Len() {
+			elem := d.Elem()
+			if d.Kind() == Tuple {
+				elem = d.fields[i].Type
+			}
+			if err := b.encode(elem, items.Index(i).Interface(), budget); err != nil {
+				return fmt.Errorf("chtype: %s item %d: %w", d.Kind(), i, err)
+			}
+		}
+		return nil
+	case Map:
+		return b.encodeMap(d, v, budget)
+	default:
+		return b.scalar(d, v)
+	}
+}
+
+func (b *rowBuffer) encodeMap(d TypeDesc, v any, budget *int) error {
+	entries, unordered, err := mapEntries(d, v)
+	if err != nil {
+		return err
+	}
+	if err := spend(budget, len(entries)); err != nil {
+		return err
+	}
+	if err := b.length(len(entries)); err != nil {
+		return err
+	}
+	if !unordered {
+		for _, entry := range entries {
+			if err := b.encodeEntry(d, entry, budget); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	// Sorting the complete wire pair also orders colliding converted keys
+	// and non-reflexive Go keys such as NaN without losing any entries.
+	pairs := make([]rowBuffer, 0, len(entries))
+	remaining := b.remaining()
+	for _, entry := range entries {
+		pair := rowBuffer{limit: remaining, trackStrings: b.trackStrings}
+		if err := pair.encodeEntry(d, entry, budget); err != nil {
+			return err
+		}
+		remaining -= len(pair.data)
+		pairs = append(pairs, pair)
+	}
+	slices.SortFunc(pairs, func(a, b rowBuffer) int { return bytes.Compare(a.data, b.data) })
+	for _, pair := range pairs {
+		start := len(b.data)
+		b.data = append(b.data, pair.data...)
+		for _, field := range pair.strings {
+			field.start += start
+			field.end += start
+			b.strings = append(b.strings, field)
+		}
+	}
+	return nil
+}
+
+func (b *rowBuffer) encodeEntry(d TypeDesc, e cktype.MapEntry[any, any], budget *int) error {
+	if err := b.encode(d.Key(), e.Key, budget); err != nil {
+		return fmt.Errorf("chtype: Map key: %w", err)
+	}
+	if err := b.encode(d.Value(), e.Value, budget); err != nil {
+		return fmt.Errorf("chtype: Map value: %w", err)
+	}
+	return nil
+}
+
+func (b *rowBuffer) scalar(d TypeDesc, v any) error {
+	var scratch [32]byte
+	buf := scratch[:0]
+	if d.Kind() == DateTime || d.Kind() == DateTime64 {
+		data, err := appendDatetime(buf, d, v)
+		if err != nil {
+			return err
+		}
+		return b.raw(data)
+	}
+	x, err := scalarValue(d, v)
+	if err != nil {
+		return err
+	}
+	switch v := x.(type) {
+	case string:
+		return b.text(d, v)
+	case bool:
+		buf = wire.AppendBool(buf, v)
+	case int64:
+		buf = appendUInt(buf, uint64(v), signedBits(d.Kind()))
+	case uint64:
+		buf = appendUInt(buf, v, unsignedBits(d.Kind()))
+	case float32:
+		buf = wire.AppendFloat32(buf, v)
+	case float64:
+		buf = wire.AppendFloat64(buf, v)
+	case cktype.BFloat16:
+		buf = wire.AppendUInt16(buf, v.Bits())
+	case cktype.Decimal:
+		buf, err = d.DecimalSpec().AppendBinary(buf, v)
+	case cktype.UUID:
+		buf = v.AppendClickHouseBinary(buf)
+	case netip.Addr:
+		if d.Kind() == IPv4 {
+			ip := v.As4()
+			buf = wire.AppendUInt32(buf, binary.BigEndian.Uint32(ip[:]))
+		} else {
+			ip := v.As16()
+			buf = append(buf, ip[:]...)
+		}
+	case cktype.Time64:
+		buf = wire.AppendInt64(buf, v.Ticks())
+	case EnumMember:
+		if d.Kind() == Enum8 {
+			buf = wire.AppendInt8(buf, int8(v.Value))
+		} else {
+			buf = wire.AppendInt16(buf, v.Value)
+		}
+	case interface{ AppendBinary([]byte) ([]byte, error) }:
+		buf, err = v.AppendBinary(buf)
+	default:
+		return fmt.Errorf("chtype: unsupported RowBinary type %s", d.Kind())
+	}
+	if err != nil {
+		return err
+	}
+	return b.raw(buf)
+}
+
+func appendUInt(dst []byte, n uint64, bits int) []byte {
+	switch bits {
+	case 8:
+		return wire.AppendUInt8(dst, uint8(n))
+	case 16:
+		return wire.AppendUInt16(dst, uint16(n))
+	case 32:
+		return wire.AppendUInt32(dst, uint32(n))
+	default:
+		return wire.AppendUInt64(dst, n)
+	}
+}
+
+func appendDatetime(dst []byte, d TypeDesc, val any) ([]byte, error) {
+	spec, err := d.DateTime64Spec()
+	if err != nil {
+		return dst, err
+	}
+	var dt cktype.DateTime64
+	switch v := val.(type) {
+	case cktype.DateTime64:
+		dt = v
+	case time.Time:
+		if d.Kind() == DateTime {
+			return appendUnixSeconds(dst, v.Unix())
+		}
+		dt, err = cktype.NewDateTime64(v, spec.Precision, cktype.WithExactSubseconds())
+	case string:
+		opts := []cktype.DateTime64Option{cktype.WithLocation(spec.Location)}
+		if d.Kind() == DateTime64 {
+			opts = append(opts, cktype.WithExactSubseconds())
+		}
+		dt, err = cktype.ParseDateTime64(v, spec.Precision, opts...)
+	default:
+		return dst, valueError(d, val)
+	}
+	if err != nil {
+		return dst, err
+	}
+	if d.Kind() == DateTime {
+		return appendUnixSeconds(dst, dt.Time().Unix())
+	}
+	return spec.AppendBinary(dst, dt)
+}
+
+func appendUnixSeconds(dst []byte, n int64) ([]byte, error) {
+	if n < 0 || n > math.MaxUint32 {
+		return dst, fmt.Errorf("chtype: DateTime Unix seconds out of range: %d", n)
+	}
+	return wire.AppendUInt32(dst, uint32(n)), nil
+}
+
+// ReadRowBinaryValue decodes one field. Arrays, tuples and QBit return []any, maps
+// return ordered []cktype.MapEntry[any, any], and enums return their labels.
+func ReadRowBinaryValue(r *wire.Reader, desc TypeDesc) (any, error) {
+	budget := rowReadBudget{items: maxCollectionItems, bytes: wire.DefaultMaxBufferLen}
+	v, err := readValue(r, desc, &budget)
+	if err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+type rowReadBudget struct {
+	items, bytes int
+}
+
+func readValue(r *wire.Reader, d TypeDesc, budget *rowReadBudget) (any, error) {
+	for {
+		d = storageCore(d)
+		if d.Kind() != Nullable {
+			break
+		}
+		null, err := r.ReadBool()
+		if err != nil || null {
+			return nil, err
+		}
+		d = d.Elem()
+		switch storageCore(d).Kind() {
+		case Nothing, Null:
+			return nil, fmt.Errorf("chtype: present Nullable(%s) has no value", d.Kind())
+		}
+	}
+	switch d.Kind() {
+	case Nothing, Null:
+		return nil, nil
+	case Array, Tuple, QBit:
+		n := len(d.fields)
+		if d.Kind() != Tuple {
+			var err error
+			n, err = r.ReadLen()
+			if err != nil {
+				return nil, err
+			}
+			if d.Kind() == QBit && n != d.QBitDim() {
+				return nil, fmt.Errorf("chtype: QBit expects %d items, got %d", d.QBitDim(), n)
+			}
+		}
+		if err := spend(&budget.items, n); err != nil {
+			return nil, err
+		}
+		out := make([]any, 0, min(n, 64))
+		for i := range n {
+			elem := d.Elem()
+			if d.Kind() == Tuple {
+				elem = d.fields[i].Type
+			}
+			v, err := readValue(r, elem, budget)
+			if err != nil {
+				return nil, fmt.Errorf("chtype: %s item %d: %w", d.Kind(), i, err)
+			}
+			out = append(out, v)
+		}
+		return out, nil
+	case Map:
+		n, err := r.ReadLen()
+		if err != nil {
+			return nil, err
+		}
+		if err := spend(&budget.items, n); err != nil {
+			return nil, err
+		}
+		out := make([]cktype.MapEntry[any, any], 0, min(n, 64))
+		for range n {
+			key, err := readValue(r, d.Key(), budget)
+			if err != nil {
+				return nil, fmt.Errorf("chtype: Map key: %w", err)
+			}
+			v, err := readValue(r, d.Value(), budget)
+			if err != nil {
+				return nil, fmt.Errorf("chtype: Map value: %w", err)
+			}
+			out = append(out, cktype.MapEntry[any, any]{Key: key, Value: v})
+		}
+		return out, nil
+	default:
+		return readScalar(r, d, &budget.bytes)
+	}
+}
+
+func readBoundedString(r *wire.Reader, remaining *int) (string, error) {
+	s, err := r.ReadString()
+	if err != nil {
+		return "", err
+	}
+	if err := spend(remaining, len(s)); err != nil {
+		return "", err
+	}
+	return s, nil
+}
+
+func readScalar(r *wire.Reader, d TypeDesc, remaining *int) (any, error) {
+	switch d.Kind() {
+	case Bool:
+		return r.ReadBool()
+	case Int8:
+		return r.ReadInt8()
+	case Int16:
+		return r.ReadInt16()
+	case Int32:
+		return r.ReadInt32()
+	case Int64:
+		return r.ReadInt64()
+	case UInt8:
+		return r.ReadUInt8()
+	case UInt16:
+		return r.ReadUInt16()
+	case UInt32:
+		return r.ReadUInt32()
+	case UInt64:
+		return r.ReadUInt64()
+	case Float32:
+		return r.ReadFloat32()
+	case Float64:
+		return r.ReadFloat64()
+	case BFloat16:
+		b, err := r.ReadUInt16()
+		return cktype.BFloat16FromBits(b), err
+	case String:
+		return readBoundedString(r, remaining)
+	case FixedString:
+		if d.FixedLen() > wire.DefaultMaxStringLen {
+			return nil, wire.ErrSizeLimitExceeded
+		}
+		if err := spend(remaining, d.FixedLen()); err != nil {
+			return nil, err
+		}
+		b, err := r.ReadRaw(d.FixedLen())
+		return string(b), err
+	case Enum8, Enum16:
+		var code int16
+		var err error
+		if d.Kind() == Enum8 {
+			var small int8
+			small, err = r.ReadInt8()
+			code = int16(small)
+		} else {
+			code, err = r.ReadInt16()
+		}
+		if err != nil {
+			return nil, err
+		}
+		m, err := enumValue(d, code)
+		return m.Name, err
+	case Int128:
+		return readBinary(r, 16, cktype.ReadInt128Binary)
+	case UInt128:
+		return readBinary(r, 16, cktype.ReadUInt128Binary)
+	case Int256:
+		return readBinary(r, 32, cktype.ReadInt256Binary)
+	case UInt256:
+		return readBinary(r, 32, cktype.ReadUInt256Binary)
+	case Decimal:
+		spec := d.DecimalSpec()
+		n, err := spec.ByteWidth()
+		if err != nil {
+			return nil, err
+		}
+		return readBinary(r, n, spec.ReadBinary)
+	case UUID:
+		return readBinary(r, 16, cktype.ReadUUIDClickHouseBinary)
+	case IPv4:
+		ip, err := r.ReadUInt32()
+		var b [4]byte
+		binary.BigEndian.PutUint32(b[:], ip)
+		return netip.AddrFrom4(b), err
+	case IPv6:
+		b, err := r.ReadRaw(16)
+		if err != nil {
+			return nil, err
+		}
+		return netip.AddrFrom16([16]byte(b)), nil
+	case Date:
+		days, err := r.ReadUInt16()
+		return cktype.Date(days), err
+	case Date32:
+		return readBinary(r, 4, func(b []byte) (cktype.Date32, int, error) { return cktype.ReadDate32Binary(b) })
+	case DateTime:
+		loc, err := d.Location()
+		if err != nil {
+			return nil, err
+		}
+		secs, err := r.ReadUInt32()
+		return time.Unix(int64(secs), 0).In(loc), err
+	case DateTime64:
+		spec, err := d.DateTime64Spec()
+		if err != nil {
+			return nil, err
+		}
+		return readBinary(r, 8, spec.ReadBinary)
+	case Time:
+		secs, err := r.ReadInt32()
+		if err != nil {
+			return nil, err
+		}
+		return cktype.NewTime(secs)
+	case Time64:
+		spec := cktype.Time64Spec{Precision: d.precision}
+		return readBinary(r, 8, spec.ReadBinary)
+	}
+	return nil, fmt.Errorf("chtype: unsupported RowBinary type %s", d.Kind())
+}
+
+func readBinary[T any](r *wire.Reader, n int, decode func([]byte) (T, int, error)) (any, error) {
+	b, err := r.ReadRaw(n)
+	if err != nil {
+		return nil, err
+	}
+	v, _, err := decode(b)
+	return v, err
+}

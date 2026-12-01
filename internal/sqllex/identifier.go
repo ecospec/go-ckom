@@ -1,0 +1,132 @@
+// Package sqllex provides lexical utilities for ClickHouse SQL and parameter text.
+package sqllex
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
+func isDigit(c byte) bool {
+	return '0' <= c && c <= '9'
+}
+
+func isIdentifierStart(c byte) bool {
+	return c == '_' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
+}
+
+func isWordByte(c byte) bool {
+	return isIdentifierStart(c) || isDigit(c)
+}
+
+func isIdentifier(name string) bool {
+	if name == "" || !isIdentifierStart(name[0]) {
+		return false
+	}
+	for i := range len(name) {
+		if !isWordByte(name[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateIdentifier checks the ASCII identifier grammar.
+func ValidateIdentifier(name string) error {
+	return ValidateIdentifierRole(name, "identifier")
+}
+
+// ValidateIdentifierRole checks the ASCII identifier grammar and labels errors
+// with the role the identifier plays.
+func ValidateIdentifierRole(name, role string) error {
+	if isIdentifier(name) {
+		return nil
+	}
+	switch role {
+	case "", "identifier":
+		return fmt.Errorf("invalid SQL identifier %q", name)
+	case "nested column", "function", "aggregate function", "simple aggregate function":
+		return fmt.Errorf("invalid %s name %q", role, name)
+	default:
+		return fmt.Errorf("invalid %s identifier %q", role, name)
+	}
+}
+
+// QuoteIdentifier strictly validates name and quotes it as a SQL identifier.
+func QuoteIdentifier(name string) (string, error) {
+	if err := ValidateIdentifier(name); err != nil {
+		return "", err
+	}
+	return QuoteBacktick(name)
+}
+
+var backtickEscaper = strings.NewReplacer(`\`, `\\`, "`", "``")
+
+// QuoteBacktick quotes a nonempty identifier that contains no NUL byte.
+func QuoteBacktick(name string) (string, error) {
+	if name == "" || strings.ContainsRune(name, 0) {
+		return "", errors.New("backtick identifier must be nonempty and contain no NUL bytes")
+	}
+	return "`" + backtickEscaper.Replace(name) + "`", nil
+}
+
+// QuoteQualified strictly validates and quotes each component of a name.
+func QuoteQualified(parts ...string) (string, error) {
+	if len(parts) == 0 {
+		return "", errors.New("qualified name requires at least one identifier")
+	}
+	quoted := make([]string, len(parts))
+	for i, part := range parts {
+		var err error
+		quoted[i], err = QuoteIdentifier(part)
+		if err != nil {
+			return "", err
+		}
+	}
+	return strings.Join(quoted, "."), nil
+}
+
+// QuoteQualifiedName splits a dotted name into strictly validated components.
+func QuoteQualifiedName(dotted string) (string, error) {
+	return QuoteQualified(strings.Split(dotted, ".")...)
+}
+
+// ValidateJoinSeparator accepts a nonempty mix of whitespace, commas and parentheses.
+func ValidateJoinSeparator(sep string) error {
+	if sep != "" && strings.IndexFunc(sep, func(r rune) bool {
+		return !isSpace(r) && r != ',' && r != '(' && r != ')'
+	}) < 0 {
+		return nil
+	}
+	return fmt.Errorf("invalid SQL join separator %q", sep)
+}
+
+// ValidateQueryID checks the shared ClickHouse query/session ID grammar.
+func ValidateQueryID(id string) error {
+	return validateID(id, "query_id")
+}
+
+// ValidateSessionID checks the shared ClickHouse query/session ID grammar.
+func ValidateSessionID(id string) error {
+	return validateID(id, "session_id")
+}
+
+func validateID(id, label string) error {
+	if len(id) >= 1 && len(id) <= 100 {
+		for i := range len(id) {
+			if !isWordByte(id[i]) && id[i] != '-' {
+				return fmt.Errorf("invalid %s %q", label, id)
+			}
+		}
+		return nil
+	}
+	return fmt.Errorf("invalid %s length %d: want 1 to 100 bytes", label, len(id))
+}
+
+// ValidateQueryParamKey checks the parameter key grammar and length.
+func ValidateQueryParamKey(key string) error {
+	if len(key) > 100 || !isIdentifier(key) {
+		return fmt.Errorf("invalid query parameter key %q", key)
+	}
+	return nil
+}

@@ -1,0 +1,76 @@
+package sqllex
+
+import (
+	"bytes"
+	"math"
+	"strconv"
+	"strings"
+)
+
+var (
+	singleQuotedEscaper = strings.NewReplacer(`\`, `\\`, `'`, `\'`)
+	sqlStringEscaper    = strings.NewReplacer(
+		`\`, `\\`, `'`, `\'`, "\x00", `\0`, "\b", `\b`, "\f", `\f`,
+		"\n", `\n`, "\r", `\r`, "\t", `\t`, "\v", `\v`,
+	)
+	likeEscaper      = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	httpEscaper      = strings.NewReplacer(`\`, `\\`, "\t", `\t`, "\n", `\n`, "\r", `\r`, "\x00", `\0`)
+	fieldDumpEscaper = strings.NewReplacer(`\`, `\\`, `'`, `\'`, "\n", `\n`, "\r", `\r`, "\t", `\t`, "\x00", `\0`)
+)
+
+// EscapeSQLSingleQuoted escapes apostrophes and backslashes in a literal body.
+func EscapeSQLSingleQuoted(s string) string { return singleQuotedEscaper.Replace(s) }
+
+// QuoteSQLSingleQuoted escapes and wraps a literal in single quotes.
+func QuoteSQLSingleQuoted(s string) string { return "'" + EscapeSQLSingleQuoted(s) + "'" }
+
+// EscapeSQLString escapes a SQL string body, including control characters.
+func EscapeSQLString(s string) string { return sqlStringEscaper.Replace(s) }
+
+// QuoteSQLString returns a complete SQL string literal.
+func QuoteSQLString(s string) string { return "'" + EscapeSQLString(s) + "'" }
+
+// EscapeLike escapes the SQL LIKE wildcards and the escape character.
+func EscapeLike(s string) string { return likeEscaper.Replace(s) }
+
+// LikeContainsPattern matches values containing the literal text s.
+func LikeContainsPattern(s string) string { return "%" + EscapeLike(s) + "%" }
+
+// LikeStartsWithPattern matches values starting with the literal text s.
+func LikeStartsWithPattern(s string) string { return EscapeLike(s) + "%" }
+
+// LikeEndsWithPattern matches values ending with the literal text s.
+func LikeEndsWithPattern(s string) string { return "%" + EscapeLike(s) }
+
+// HTTPEscapedTextNull is the whole-field NULL sentinel for parameter text.
+const HTTPEscapedTextNull = `\N`
+
+// EscapeHTTPEscapedText encodes a non-null string parameter as escaped text.
+func EscapeHTTPEscapedText(s string) string { return httpEscaper.Replace(s) }
+
+// EscapeNativeFieldDump adds the outer Field dump escapes to parameter text.
+func EscapeNativeFieldDump(s string) string { return fieldDumpEscaper.Replace(s) }
+
+// QuoteNativeFieldDump wraps parameter text in a quoted Field dump.
+func QuoteNativeFieldDump(s string) string { return "'" + EscapeNativeFieldDump(s) + "'" }
+
+// AppendFloat64SQL appends a ClickHouse floating-point literal to dst.
+func AppendFloat64SQL(dst []byte, x float64) []byte {
+	switch {
+	case math.IsNaN(x):
+		return append(dst, "nan"...)
+	case math.IsInf(x, 1):
+		return append(dst, "inf"...)
+	case math.IsInf(x, -1):
+		return append(dst, "-inf"...)
+	}
+	start := len(dst)
+	dst = strconv.AppendFloat(dst, x, 'g', -1, 64)
+	if bytes.IndexAny(dst[start:], ".eE") < 0 {
+		dst = append(dst, ".0"...)
+	}
+	return dst
+}
+
+// FormatFloat64SQL returns a ClickHouse floating-point literal.
+func FormatFloat64SQL(x float64) string { return string(AppendFloat64SQL(nil, x)) }
