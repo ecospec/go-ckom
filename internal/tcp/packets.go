@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Modified from github.com/ClickHouse/ch-go at d9ee203084e4e630b10e8fc2af1a6203e7be69ab,
-// proto/progress.go, proto/profile.go and proto/table_columns.go. Decodes
-// the fields with bounded wire I/O and dispatches through the lease owner.
-// Full license: ../../LICENSES/ch-go-Apache-2.0.txt.
+// proto/progress.go, proto/profile.go, proto/table_columns.go, and proto/exception.go.
+// Nested exception handling also draws on github.com/ClickHouse/clickhouse-go at
+// 8d1e509ce57219472232d909ea16176470ea36b1, lib/proto/exception.go:10-68.
+// Uses bounded wire reads, caps exception depth, and dispatches through the lease owner.
+// Full licenses: ../../LICENSES/ch-go-Apache-2.0.txt and ../../LICENSES/clickhouse-go-Apache-2.0.txt.
 
 package tcp
 

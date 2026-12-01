@@ -1,3 +1,9 @@
+// TestGoldenAndCompressorReuse includes fixture data from ClickHouse/ch-go
+// at d9ee203084e4e630b10e8fc2af1a6203e7be69ab.
+// Fixture copyright 2016-2023 ClickHouse, Inc. Licensed under Apache-2.0.
+// The payload from compress/_golden/data_compressed_lz4.raw is embedded as
+// hexadecimal text. Full license: ../../LICENSES/ch-go-Apache-2.0.txt.
+
 package lz4block
 
 import (

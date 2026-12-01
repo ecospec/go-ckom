@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Modified from github.com/ClickHouse/clickhouse-go at
-// 8d1e509ce57219472232d909ea16176470ea36b1, lib/column/variant.go:232-324,
-// lib/column/dynamic.go:292-481, lib/column/dynamic_deprecated.go:15-182.
+// 8d1e509ce57219472232d909ea16176470ea36b1, lib/column/variant.go:13-14,232-316,
+// lib/column/dynamic.go:16-19,292-480, lib/column/dynamic_deprecated.go:15-183.
 // Share bounded dense streams, use explicit typed tags and reject shared data
 // before decoding unsupported legacy members.
 // Full license: ../../LICENSES/clickhouse-go-Apache-2.0.txt.

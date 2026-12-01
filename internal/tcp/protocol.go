@@ -4,7 +4,10 @@
 // Modified from github.com/ClickHouse/ch-go at d9ee203084e4e630b10e8fc2af1a6203e7be69ab,
 // proto/client_hello.go and proto/server_hello.go. Uses bounded wire I/O and
 // negotiates the revision before decoding optional fields.
-// Full license: ../../LICENSES/ch-go-Apache-2.0.txt.
+// JWT handling also draws on github.com/ClickHouse/clickhouse-go at
+// 8d1e509ce57219472232d909ea16176470ea36b1, jwt.go:7-16 and conn.go:88-97,
+// adding static tokens and rejecting empty tokens.
+// Full licenses: ../../LICENSES/ch-go-Apache-2.0.txt and ../../LICENSES/clickhouse-go-Apache-2.0.txt.
 
 // Package tcp implements the ClickHouse Native TCP transport.
 package tcp

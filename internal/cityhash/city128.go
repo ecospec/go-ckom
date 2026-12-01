@@ -26,7 +26,7 @@ SOFTWARE.
 // as distributed in ClickHouse/ClickHouse's contrib/cityhash102 at
 // 73303f6ec5c3d10cea4b4b758a7309f65b5e2a77.
 // Origins: ch_128.go:5-158, ch_64.go:8-12,53-72, 64.go:16-37,99-122,
-// 32.go:5-10,25-27, and 128.go:7-11. Extracted the ClickHouse 128-bit path,
+// 32.go:5-10,25-27, and 128.go:7-11,35-47. Extracted the ClickHouse 128-bit path,
 // renamed CH128Seed to CH128WithSeed, consolidated the Murmur loop, used
 // math/bits for rotation, and added little-endian U128 formatting.
 

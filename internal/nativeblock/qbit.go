@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Modified from github.com/ClickHouse/ch-go at d9ee203084e4e630b10e8fc2af1a6203e7be69ab,
-// proto/col_qbit.go:12-24,83-95,144-251. Preserve full Float64 and BFloat16
+// proto/col_qbit.go:12-47,56-95,129-252. Preserve full Float64 and BFloat16
 // precision, enforce shape limits and use bounded Native readers and writers.
 // Full license: ../../LICENSES/ch-go-Apache-2.0.txt.
 

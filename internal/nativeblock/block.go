@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Modified from github.com/ClickHouse/ch-go at d9ee203084e4e630b10e8fc2af1a6203e7be69ab,
-// proto/block.go:21-65,129-183,248-317. Added revision checks, bounded type
+// proto/block.go:11-15,21-65,129-216,244-318. Added revision checks, bounded type
 // inference, preflight validation and streaming frame integration.
 // Full license: ../../LICENSES/ch-go-Apache-2.0.txt.
 

@@ -4,6 +4,8 @@
 // Modified from github.com/ClickHouse/ch-go at d9ee203084e4e630b10e8fc2af1a6203e7be69ab,
 // compress/compress.go:24-31,43-72. Exposed wire method bytes and frame sizes,
 // separated size and integrity errors, and added opt-in per-direction codecs.
+// The configurable chunk limit defaults to 1 MiB, as in ch-go PR #1259,
+// 48d67fac213676e22336274759429711d51c6a9e, compress/compress.go:55-58.
 // Full license: ../../LICENSES/ch-go-Apache-2.0.txt.
 
 // Package chframe implements ClickHouse's checksummed compression frames.

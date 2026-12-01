@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Modified from github.com/ClickHouse/ch-go at d9ee203084e4e630b10e8fc2af1a6203e7be69ab,
-// proto/col_low_cardinality.go:21-47,94-180,202-228, and github.com/ClickHouse/clickhouse-go
-// at 8d1e509ce57219472232d909ea16176470ea36b1, lib/column/lowcardinality.go:15-33,71-80,128-269.
+// proto/col_low_cardinality.go:21-55,94-196,202-231,322-372, and github.com/ClickHouse/clickhouse-go
+// at 8d1e509ce57219472232d909ea16176470ea36b1, lib/column/lowcardinality.go:15-33,71-81,128-270.
 // Reworked for bounded local dictionaries, checked index widths and nullable index zero.
 // Full licenses: ../../LICENSES/ch-go-Apache-2.0.txt and ../../LICENSES/clickhouse-go-Apache-2.0.txt.
 

@@ -5,7 +5,9 @@
 // testdata/city128.json retains all ClickHouse128 and ClickHouse128Seed vectors
 // from go-faster/city at 558942b0ebab5336bf2c81345d08de71d0d1a656,
 // _testdata/data.json, and a length-selected subset of _testdata/ch128.csv.
-// Fields were reduced and the vectors consolidated. See city128.go for MIT terms.
+// Fields were reduced and the vectors consolidated. TestLittleEndian also
+// uses the Moscow vector from _testdata/data.json. See city128.go and
+// ../../LICENSES/go-faster-city-MIT.txt for MIT terms.
 
 package cityhash
 

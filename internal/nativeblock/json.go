@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Modified from github.com/ClickHouse/clickhouse-go at
-// 8d1e509ce57219472232d909ea16176470ea36b1, lib/column/json.go:826-912,953-1075
+// 8d1e509ce57219472232d909ea16176470ea36b1, lib/column/json.go:19-23,830-915,953-1081
 // and lib/column/json_deprecated.go:10-148. Use bounded paths and JSONDoc rows,
 // with checked legacy shared offsets and explicit writer modes.
 // Full license: ../../LICENSES/clickhouse-go-Apache-2.0.txt.

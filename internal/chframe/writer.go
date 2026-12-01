@@ -3,7 +3,9 @@
 //
 // Modified from github.com/ClickHouse/ch-go at d9ee203084e4e630b10e8fc2af1a6203e7be69ab,
 // compress/writer.go:19-72. Extracted the frame layout, removed direct external
-// dependencies, added size validation, chunking, and streaming output.
+// dependencies, and added size validation and streaming output. Adapted the
+// chunk loop from ch-go PR #1259, 48d67fac213676e22336274759429711d51c6a9e,
+// compress/writer.go:34-46, to use a configurable limit and per-frame output.
 // Full license: ../../LICENSES/ch-go-Apache-2.0.txt.
 
 package chframe
