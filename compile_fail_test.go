@@ -67,6 +67,8 @@ BODY
 		{"computed_write", "write(computed)", "irWriteColumn"},
 		{"ephemeral_read", "read(ephemeral)", "Expr[int32]"},
 		{"comparison_type", `_ = c.Eq(col, "wrong")`, "int32"},
+		{"row_binder_type", `_ = c.From(mt).SelectRow(func(b *c.RowBinder, row *struct{ Field string }) { b.Bind(col, &row.Field) })`, "int32"},
+		{"append_computed_column", `var b *c.BatchWriter; _ = c.AppendColumn(b, computed, []int32{1})`, "WritableCol"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
