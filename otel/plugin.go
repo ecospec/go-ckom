@@ -11,7 +11,6 @@ import (
 	"time"
 
 	ckom "github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/internal/sqllex"
 )
 
 type plugin struct {
@@ -148,7 +147,7 @@ func commonAttributes(s ckom.QueryStart) []Attribute {
 func spanAttributes(s ckom.QueryStart, includeStatement bool, common []Attribute) ([]Attribute, string) {
 	hash := s.FingerprintHash
 	if sql := cmp.Or(s.UnsafeStatement, s.Fingerprint); hash == "" && sql != "" {
-		hash = sqllex.StructuralFingerprintHash(sql)
+		hash = ckom.StatementFingerprintHash(sql)
 	}
 	summary := s.Operation
 	if s.Table != "" {
@@ -167,7 +166,7 @@ func spanAttributes(s ckom.QueryStart, includeStatement bool, common []Attribute
 		attrs = append(attrs, Float64Attr("ckom.request_timeout_ms", milliseconds(s.RequestTimeout)))
 	}
 	if includeStatement && s.UnsafeStatement != "" {
-		statement := sqllex.CompactStatement(s.UnsafeStatement)
+		statement := ckom.CompactStatement(s.UnsafeStatement)
 		attrs = append(attrs, StringAttr("db.statement", statement), StringAttr("db.query.text", statement))
 	}
 	return attrs, hash

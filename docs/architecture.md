@@ -49,7 +49,7 @@ The table lists direct project imports in topological order for the core and too
 | Root `ckom` | `cktype`, `internal/chframe`, `internal/chtype`, `internal/errcodes`, `internal/httpch`, `internal/ir`, `internal/nativeblock`, `internal/pool`, `internal/sqllex`, `internal/tcp` | Public client, schema, queries, binding, batches, sessions, and plugin contracts |
 | `cksql/` | Root `ckom`, `cktype` | Composable SQL fragments with typed holes and identifiers |
 | `fn/` | Root `ckom`, `cktype` | Typed ClickHouse functions, aggregate descriptors, and result inference |
-| `otel/` | Root `ckom`, `internal/sqllex` | Dependency-free tracer interface and W3C trace propagation through the public plugin contract |
+| `otel/` | Root `ckom` | Dependency-free tracer interface and W3C trace propagation through the public plugin contract |
 | `sqlcompat/` | Root `ckom`, `cktype` | Stdlib `database/sql` compatibility over the primary client |
 | `cmd/ckgen` | — | Optional Go schema generator using standard tooling and the Go command. Generated files use public APIs. |
 | `cmd/docgen` | — | Standard library reference generation, example capture, and translation checks |

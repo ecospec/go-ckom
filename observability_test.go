@@ -16,6 +16,17 @@ type runtimePlugin func(context.Context, QueryStart) QueryScope
 
 func (p runtimePlugin) Start(ctx context.Context, start QueryStart) QueryScope { return p(ctx, start) }
 
+func TestStatementHelpers(t *testing.T) {
+	const sql = " \t/* lead */\nSELECT  'one',\t42 FROM t -- tail\n "
+	runtimeWant(t, CompactStatement(sql), "/* lead */ SELECT 'one', 42 FROM t -- tail")
+	runtimeWant(t, CompactStatement(" \t\n"), "")
+	runtimeWant(t, CompactStatement(""), "")
+	runtimeWant(t, StatementFingerprintHash(sql), "7cc527db")
+	runtimeWant(t, StatementFingerprintHash("SELECT 'two', 99 FROM t"), "7cc527db")
+	runtimeWant(t, StatementFingerprintHash(" -- comment only\n"), "811c9dc5")
+	runtimeWant(t, StatementFingerprintHash(""), "811c9dc5")
+}
+
 func TestRuntimeTrace(t *testing.T) {
 	for _, parent := range []string{runtimeTraceparent, "01" + runtimeTraceparent[2:] + "-future"} {
 		trace, err := ParseTraceContext(parent, "vendor=value, 7tenant@system=a b")
@@ -56,6 +67,7 @@ func TestRuntimeObserverOrderAndPrivacy(t *testing.T) {
 		runtimeWant(t, start.QueryID, "public_id")
 		runtimeWant(t, start.UnsafeStatement, "")
 		runtimeWant(t, start.ServerAddress, "localhost")
+		runtimeWant(t, start.FingerprintHash, StatementFingerprintHash("/* ignored */ SELECT 42"))
 		if start.ExecutionID == "" || start.FingerprintHash == "" || strings.Contains(start.Fingerprint, "hidden") {
 			t.Fatal(start)
 		}

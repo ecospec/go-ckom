@@ -232,8 +232,8 @@ type WindowSpec struct {
 type WindowFrameMode uint8
 
 const (
-	WindowRows  WindowFrameMode = WindowFrameMode(ir.FrameRows)
-	WindowRange WindowFrameMode = WindowFrameMode(ir.FrameRange)
+	WindowRows WindowFrameMode = iota + 1
+	WindowRange
 )
 
 type WindowFrame struct {
@@ -244,11 +244,11 @@ type WindowFrame struct {
 type WindowBoundKind uint8
 
 const (
-	WindowUnboundedPreceding WindowBoundKind = WindowBoundKind(ir.BoundUnboundedPreceding)
-	WindowPreceding          WindowBoundKind = WindowBoundKind(ir.BoundPreceding)
-	WindowCurrentRow         WindowBoundKind = WindowBoundKind(ir.BoundCurrentRow)
-	WindowFollowing          WindowBoundKind = WindowBoundKind(ir.BoundFollowing)
-	WindowUnboundedFollowing WindowBoundKind = WindowBoundKind(ir.BoundUnboundedFollowing)
+	WindowUnboundedPreceding WindowBoundKind = iota + 1
+	WindowPreceding
+	WindowCurrentRow
+	WindowFollowing
+	WindowUnboundedFollowing
 )
 
 type WindowBound struct {

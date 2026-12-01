@@ -124,6 +124,16 @@ func TestJSONExpressions(t *testing.T) {
 	}
 }
 
+func TestWindowEnumParity(t *testing.T) {
+	runtimeWant(t, WindowRows, WindowFrameMode(ir.FrameRows))
+	runtimeWant(t, WindowRange, WindowFrameMode(ir.FrameRange))
+	runtimeWant(t, WindowUnboundedPreceding, WindowBoundKind(ir.BoundUnboundedPreceding))
+	runtimeWant(t, WindowPreceding, WindowBoundKind(ir.BoundPreceding))
+	runtimeWant(t, WindowCurrentRow, WindowBoundKind(ir.BoundCurrentRow))
+	runtimeWant(t, WindowFollowing, WindowBoundKind(ir.BoundFollowing))
+	runtimeWant(t, WindowUnboundedFollowing, WindowBoundKind(ir.BoundUnboundedFollowing))
+}
+
 func TestWindowsApplyOverBeforeCasts(t *testing.T) {
 	u := UInt64()
 	row := Param(u, 7)

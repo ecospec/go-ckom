@@ -15,8 +15,6 @@ import (
 	"unicode/utf8"
 
 	ckom "github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/internal/errcodes"
-	"github.com/MunMunMiao/go-ckom/internal/sqllex"
 )
 
 type traceFunc func(context.Context, SpanStart) (context.Context, Span)
@@ -123,7 +121,7 @@ func TestStartAndFinishAttributes(t *testing.T) {
 		Database: "warehouse", Table: "events", ServerAddress: "db.example", ServerPort: 8123,
 		Format: "JSON", RequestTimeout: 1500 * time.Microsecond, StartTime: now,
 	}
-	hash := sqllex.StructuralFingerprintHash(event.UnsafeStatement)
+	hash := ckom.StatementFingerprintHash(event.UnsafeStatement)
 	var start SpanStart
 	var end SpanResult
 	var sample LatencySample
@@ -215,7 +213,7 @@ func TestSpanNamesAndHash(t *testing.T) {
 			p.Start(t.Context(), ckom.QueryStart{Operation: tc.operation, Fingerprint: "ALTER TABLE x"}).Finish(ckom.QueryEnd{Duration: -time.Second})
 			equal(t, start.Name, tc.name)
 			equal(t, attrMap(t, start.Attributes)["db.query.summary"], any(tc.summary))
-			equal(t, start.FingerprintHash, sqllex.StructuralFingerprintHash("ALTER TABLE x"))
+			equal(t, start.FingerprintHash, ckom.StatementFingerprintHash("ALTER TABLE x"))
 			equal(t, end.Duration, time.Duration(0))
 			wantAttrs(t, end.Attributes, map[string]any{"db.query.duration_ms": float64(0), "ckom.duration_ms": float64(0)})
 			p.Start(t.Context(), ckom.QueryStart{FingerprintHash: "supplied", UnsafeStatement: "SELECT 2"})
@@ -323,22 +321,29 @@ func TestClosedErrorProjection(t *testing.T) {
 		equal(t, sample.ExecutionState, state)
 		equal(t, sample.StatusCode, status)
 	}
-	ch, http := errcodes.ClickHouseEntries(), errcodes.AssignedHTTPStatuses()
-	equal(t, len(ch), 647)
-	equal(t, len(http), 64)
 	class := ckom.SafeErrorClassification{ErrorType: "raw", StatusCode: "raw", Kind: "request_failed", ExecutionState: "rejected"}
-	for _, e := range ch {
-		if e.Code == 0 {
-			equal(t, e.Name, "OK")
+	foundCH := 0
+	for code := -10; code <= 2000; code++ {
+		got := ckom.ClassifyError(&ckom.Error{Kind: ckom.ErrorKindRequestFailed, ExecutionState: ckom.ExecutionStateRejected, ClickHouseCode: code, HTTPStatus: 404})
+		if code == 0 || got.ClickHouseCode != code {
 			continue
 		}
-		class.ClickHouseCode, class.HTTPStatus = e.Code, 404
-		check(ckom.QueryEnd{Error: class, UnsafeErr: unreadableError{}}, e.Name, "request_failed", "rejected", strconv.Itoa(e.Code))
+		foundCH++
+		class.ClickHouseCode, class.HTTPStatus = code, 404
+		check(ckom.QueryEnd{Error: class, UnsafeErr: unreadableError{}}, got.ErrorType, "request_failed", "rejected", strconv.Itoa(code))
 	}
-	for _, status := range http {
+	equal(t, foundCH, 646)
+	foundHTTP := 0
+	for status := 100; status <= 599; status++ {
+		got := ckom.ClassifyError(&ckom.Error{Kind: ckom.ErrorKindRequestFailed, ExecutionState: ckom.ExecutionStateRejected, HTTPStatus: status})
+		if got.HTTPStatus != status {
+			continue
+		}
+		foundHTTP++
 		class.ClickHouseCode, class.HTTPStatus = 0, status
 		check(ckom.QueryEnd{Error: class}, "request_failed", "request_failed", "rejected", strconv.Itoa(status))
 	}
+	equal(t, foundHTTP, 64)
 	for _, kind := range []ckom.ErrorKind{
 		ckom.ErrorKindClientValidation, ckom.ErrorKindSession, ckom.ErrorKindInternal, ckom.ErrorKindDecode,
 		ckom.ErrorKindRequestFailed, ckom.ErrorKindTimeout, ckom.ErrorKindAborted,

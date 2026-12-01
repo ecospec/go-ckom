@@ -36,6 +36,12 @@ type QueryStart struct {
 	UnsafeStatement                 string
 }
 
+// CompactStatement collapses whitespace runs and trims the statement.
+func CompactStatement(sql string) string { return sqllex.CompactStatement(sql) }
+
+// StatementFingerprintHash hashes the bounded, redacted SQL with FNV-1a.
+func StatementFingerprintHash(sql string) string { return sqllex.StructuralFingerprintHash(sql) }
+
 type QueryScope struct {
 	Context context.Context
 	Trace   TraceContext
@@ -291,7 +297,7 @@ func (c *Client) observe(ctx context.Context, request *TransportRequest) (contex
 	obs := &observation{start: now}
 	event := QueryStart{
 		Operation: request.Operation, Mode: request.Mode, Kind: string(c.cfg.Protocol),
-		Fingerprint: sqllex.StructuralFingerprint(request.SQL), FingerprintHash: sqllex.StructuralFingerprintHash(request.SQL),
+		Fingerprint: sqllex.StructuralFingerprint(request.SQL), FingerprintHash: StatementFingerprintHash(request.SQL),
 		ExecutionID: uuid.NewV4().String(), QueryID: request.QueryID, SessionID: request.SessionID,
 		Database: request.Database, Table: request.Table, Format: request.Format, RequestTimeout: request.Timeout, StartTime: now,
 		ServerAddress: request.ServerAddress, ServerPort: request.ServerPort,
