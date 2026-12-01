@@ -61,6 +61,9 @@ wait_for_clickhouse
 CKOM_E2E_SKIP_SEED=0 go test -tags=e2e -v -count=1 -race -run "^TestDatasetSmoke$" ./e2e/...
 export CKOM_E2E_SKIP_SEED=1
 test_args=(./e2e/...)
+if [[ "${CKOM_E2E_SKIP_EXAMPLES:-0}" != 1 ]]; then
+    test_args+=(./examples/...)
+fi
 if [[ -n "${CKOM_E2E_RUN:-}" ]]; then
     test_args=(-run "$CKOM_E2E_RUN" "${test_args[@]}")
 fi
