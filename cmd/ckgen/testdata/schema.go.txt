@@ -1,0 +1,139 @@
+package schema
+
+import (
+	"example.test/schema/state"
+	c "github.com/MunMunMiao/go-ckom"
+	optional "github.com/MunMunMiao/go-ckom/cktype"
+)
+
+type Status = state.Status
+
+const (
+	db     = "audit"
+	idName = "user_" + "id"
+	idKey  = "account_uuid"
+)
+
+var ckgenContext = "context"
+var context = 7
+var table c.Table[c.Memory]
+var b struct {
+	ID       c.WritableCol[uint64]
+	Code     c.WritableCol[string]
+	Count    c.WritableCol[uint64]
+	Note     c.WritableCol[optional.Option[string]]
+	Maybe    c.WritableCol[optional.Option[string]]
+	Helper   c.EphemeralCol[string]
+	Material c.ComputedCol[uint64]
+	Alias    c.ComputedCol[string]
+}
+
+func init() {
+	tb := c.NewTableBuilderIn(db, "batch_records", c.NewMemory())
+	configure(tb)
+	table = tb.Build().WithOptions(c.TableOptions{Comment: "retains builder columns"})
+}
+
+func configure(tb *c.TableBuilder[c.Memory]) {
+	b.ID = c.AddColumn(tb, c.Column(idName, c.UInt64()).Key(idKey).RequiredOnInsert())
+	b.Code = c.AddColumn(tb, c.Column("code", c.FixedString(2)))
+	b.Count = c.AddColumn(tb, c.Column("counter", c.UInt64()).Default(3))
+	b.Note = c.AddColumn(tb, c.Column("note", c.Nullable(c.String())).Default(optional.Null[string]()))
+	b.Maybe = c.AddColumn(tb, c.Column("maybe", c.Nullable(c.String())))
+	b.Helper = c.AddColumn(tb, c.Column("helper", c.String()).Ephemeral().Key("insert_only"))
+	b.Material = c.AddColumn(tb, c.Column("stored_value", c.UInt64()).Materialized(c.Literal(c.UInt64(), 7)))
+	b.Alias = c.AddColumn(tb, c.Column("virtual_value", c.String()).Alias(c.Literal(c.String(), "alias")))
+}
+
+var (
+	enabled = c.Column("enabled", c.Bool())
+	Scalars = newScalars("scalars", enabled)
+)
+
+func newScalars(name string, flag c.WritableCol[bool]) c.Table[c.Memory] {
+	precision := uint8(3)
+	extra := []c.AnyColumn{
+		flag,
+		c.Column("total", c.Decimal(18, 2)),
+		c.Column("created_at", c.DateTime64(precision, "UTC")),
+		c.Column("occurred_at", c.DateTime("UTC")),
+		c.Column("src_ipv4", c.IPv4()),
+		c.Column("request_uuid", c.UUID()),
+		c.Column("items", c.Array(c.Int32())),
+		c.Column("labels", c.Map(c.String(), c.UInt64())),
+		c.Column("pair", c.Tuple2(c.UInt64(), c.String())),
+		c.Column("status", c.Enum8As[state.Status](c.EnumMember{Label: "ready", Value: 1})),
+		c.Column("message", c.String()).DefaultExpr(c.Literal(c.String(), "hello")),
+		c.Column("scratch", c.FixedString(2)).Ephemeral(),
+	}
+	t := c.NewTable(name, c.Memory{}, c.TableOptions{Columns: []c.AnyColumn{c.Column("removed", c.String())}})
+	return t.WithOptions(c.TableOptions{Columns: extra})
+}
+
+var multiValue, multiCol = func() (tbl c.Table[c.Memory], col c.WritableCol[int32]) {
+	tb := c.NewTableBuilder("multi_value", c.Memory{})
+	col = c.AddColumn(tb, c.Column("range", c.Int32()))
+	tbl = tb.Build()
+	return
+}()
+
+var base = c.NewTable("bound", c.Memory{})
+var prebound = c.BindWritable(base, c.Column("name", c.String()))
+var boundEphemeral = c.BindEphemeral(base, c.Column("helper", c.String()).Ephemeral())
+var boundComputed = c.BindComputed(base, c.Column("computed", c.String()).Alias(c.Literal(c.String(), "x")))
+var Bound = base.WithOptions(c.TableOptions{Columns: []c.AnyColumn{c.ColFrom(base, prebound), boundEphemeral, boundComputed}})
+
+var globalBuilder = c.NewTableBuilder("global_builder", c.Memory{})
+var globalAdded = c.AddColumn(globalBuilder, c.Column("one", c.UInt64()))
+var after = c.Column("two", c.String())
+var globalOptions = []c.TableOptions{{Columns: []c.AnyColumn{after}}}
+var GlobalTable = globalBuilder.Build(globalOptions...)
+
+var catalog = &struct {
+	Separate c.Table[c.Memory]
+}{
+	Separate: c.NewTable("separate", c.Memory{}, c.TableOptions{Columns: []c.AnyColumn{
+		c.Column("alias_for_read", c.String()).Alias(c.Literal(c.String(), "x")).Key("same"),
+		c.Column("ephemeral_for_write", c.String()).Ephemeral().Key("same"),
+	}}),
+}
+
+func MakeStandalone() (result c.Table[c.Memory]) {
+	var base []c.AnyColumn
+	var options []c.TableOptions
+	tb := c.NewTableBuilder("standalone", c.Memory{})
+	{
+		if yes := true; yes {
+			const width = 2
+			var dt = c.FixedString(width)
+			extras := []c.AnyColumn{c.Column("code", dt)}
+			options = append(options, c.TableOptions{Columns: append(base, extras...)})
+		}
+	}
+	var defaults c.TableOptions
+	result = tb.Build(options...).WithOptions(defaults)
+	return
+}
+
+func MissFalseBranch() c.Table[c.Memory] {
+	var rec c.Table[c.Memory]
+	if false {
+		rec = c.NewTable("wrong", c.Memory{})
+	} else {
+		rec = c.NewTableBuilder("right", c.Memory{}).Build([]c.TableOptions{}...)
+	}
+	return rec
+}
+
+var EmptySlice = c.NewTable("empty_slice", c.Memory{}).WithOptions(c.TableOptions{Columns: []c.AnyColumn{}})
+
+var Generic = makeGeneric[state.Status](c.Memory{})
+
+func makeGeneric[T ~string, E c.Engine](engine E) c.Table[E] {
+	typ := c.Enum8As[T](c.EnumMember{Label: "ready", Value: 1})
+	return c.NewTableIn("generic_db", "generic", engine, c.TableOptions{Columns: []c.AnyColumn{
+		c.Column("status_list", c.Array(typ)),
+		c.Column("nullable_status", c.Nullable(typ)),
+		c.Column("status_by_id", c.Map(c.UInt64(), typ)),
+	}})
+}

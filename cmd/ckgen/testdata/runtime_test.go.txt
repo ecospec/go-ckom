@@ -1,0 +1,309 @@
+package schema
+
+import (
+	ctxpkg "context"
+	json "encoding/json/v2"
+	"net/netip"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	c "github.com/MunMunMiao/go-ckom"
+	o "github.com/MunMunMiao/go-ckom/cktype"
+)
+
+func must[T any](t *testing.T, value T, err error) T {
+	t.Helper()
+	ok(t, err)
+	return value
+}
+
+func ok(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func containsError(t *testing.T, err error, part string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), part) {
+		t.Fatalf("wanted %q, got %v", part, err)
+	}
+}
+
+func client(t *testing.T, transport c.Transport) *c.Client {
+	t.Helper()
+	out, err := c.Open(c.Config{Transport: transport})
+	ok(t, err)
+	t.Cleanup(func() { ok(t, out.Close()) })
+	return out
+}
+
+type scanTransport struct{}
+
+func (scanTransport) Execute(_ ctxpkg.Context, _ c.TransportRequest) (c.TransportResponse, error) {
+	return c.TransportResponse{
+		Columns: []c.TransportColumn{
+			{Name: "account_uuid", Type: c.UInt64().TypeInfo()},
+			{Name: "stored_value", Type: c.UInt64().TypeInfo()},
+			{Name: "virtual_value", Type: c.String().TypeInfo()},
+		},
+		Rows: [][]any{{uint64(7), uint64(9), "alias"}},
+	}, nil
+}
+
+func TestGeneratedRows(t *testing.T) {
+	row, err := c.From(table).ScanStructs[TableSelectRow](b.ID, b.Material, b.Alias).One(t.Context(), client(t, scanTransport{}))
+	ok(t, err)
+	if row.AccountUUID != 7 || row.StoredValue != 9 || row.VirtualValue != "alias" {
+		t.Fatalf("unexpected scanned row %#v", row)
+	}
+	selectType, insertType := reflect.TypeFor[TableSelectRow](), reflect.TypeFor[TableInsertRow]()
+	if _, has := selectType.FieldByName("InsertOnly"); has {
+		t.Fatal("ephemeral select field")
+	}
+	for _, name := range []string{"StoredValue", "VirtualValue"} {
+		if _, has := insertType.FieldByName(name); has {
+			t.Fatal("computed insert field", name)
+		}
+	}
+	if field, has := insertType.FieldByName("InsertOnly"); !has || field.Tag.Get("db") != "insert_only" || field.Tag.Get("json") != "helper" {
+		t.Fatal("unexpected ephemeral field", field)
+	}
+	_ = ScalarsSelectRow{
+		Enabled: true, Total: o.MustParseDecimal("24.00"),
+		CreatedAt:  o.MustParseDateTime64("1970-01-01T00:00:02.345Z", 3),
+		OccurredAt: time.Unix(1, 0).UTC(), SrcIPv4: netip.MustParseAddr("127.0.0.1"),
+		RequestUUID: o.MustParseUUID("a38eeb29-dbbb-41c7-9831-3e744903abf0"),
+		Items:       []int32{1, 2}, Labels: []o.MapEntry[string, uint64]{{Key: "name", Value: 2}},
+		Pair: c.Pair[uint64, string]{V1: 3, V2: "value"}, Status: Status("ready"), Message: "hey",
+	}
+	_ = ScalarsInsertRow{Message: o.Some("text"), Scratch: "ok"}
+	_ = MultiValueInsertRow{Range: 1}
+	_ = BoundInsertRow{Name: "bound", Helper: "helper"}
+	for _, tc := range []struct {
+		counter o.Option[uint64]
+		note    o.Option[string]
+		want    string
+	}{
+		{o.None[uint64](), o.None[string](), `{"user_id":4,"code":"ok","maybe":null,"helper":"h"}`},
+		{o.Some(uint64(10)), o.Null[string](), `{"user_id":4,"code":"ok","counter":10,"note":null,"maybe":null,"helper":"h"}`},
+		{o.Some(uint64(0)), o.Some("value"), `{"user_id":4,"code":"ok","counter":0,"note":"value","maybe":null,"helper":"h"}`},
+		{o.Null[uint64](), o.Some("value"), `{"user_id":4,"code":"ok","counter":null,"note":"value","maybe":null,"helper":"h"}`},
+	} {
+		got, err := json.Marshal(TableInsertRow{AccountUUID: 4, Code: "ok", Counter: tc.counter, Note: tc.note, Maybe: o.Null[string](), InsertOnly: "h"})
+		ok(t, err)
+		if string(got) != tc.want {
+			t.Fatalf("got %s, want %s", got, tc.want)
+		}
+	}
+}
+
+func TestNativeBatch(t *testing.T) {
+	ctx := t.Context()
+	rec := c.NewRecordingTransport(nil)
+	runner := client(t, rec)
+	inserter, err := NewTableBatchInserter(ctx, runner, table)
+	out := must(t, inserter, err)
+	if out.Batch() == nil {
+		t.Fatal("missing batch")
+	}
+	row := TableInsertRow{AccountUUID: 1, Code: "ok", Counter: o.Some(uint64(5)), Note: o.Null[string](), Maybe: o.Some("x"), InsertOnly: "h"}
+
+	ok(t, out.Append(row))
+	for _, tc := range []struct {
+		change  func(*TableInsertRow)
+		message string
+	}{
+		{func(r *TableInsertRow) { r.Counter = o.None[uint64]() }, "unset; Native blocks"},
+		{func(r *TableInsertRow) { r.Counter = o.Null[uint64]() }, "non-nullable column cannot be null"},
+		{func(r *TableInsertRow) { r.Note = o.None[string]() }, "Native blocks require"},
+		{func(r *TableInsertRow) { r.Code = "overflow" }, "FixedString"},
+	} {
+		bad := row
+		tc.change(&bad)
+		containsError(t, out.Append(bad), tc.message)
+		if out.Rows() != 1 {
+			t.Fatalf("Append changed row count to %d", out.Rows())
+		}
+		containsError(t, out.AppendRows([]TableInsertRow{row, bad}), tc.message)
+		if out.Rows() != 1 {
+			t.Fatalf("AppendRows changed row count to %d", out.Rows())
+		}
+	}
+	ok(t, out.AppendRows([]TableInsertRow{row, row}))
+	if out.Rows() != 3 {
+		t.Fatalf("got %d rows", out.Rows())
+	}
+	ok(t, out.Flush(ctx))
+	if out.Rows() != 0 {
+		t.Fatalf("flush left %d rows", out.Rows())
+	}
+	ok(t, out.Append(row))
+	ok(t, out.Send(ctx))
+
+	plain, err := c.Batch(ctx, runner, table)
+	hand := must(t, plain, err)
+	for range 3 {
+		ok(t, hand.AppendRow(row.AccountUUID, row.Code, uint64(5), row.Note, row.Maybe, row.InsertOnly))
+	}
+	ok(t, hand.Flush(ctx))
+	ok(t, hand.AppendRow(row.AccountUUID, row.Code, uint64(5), row.Note, row.Maybe, row.InsertOnly))
+	ok(t, hand.Send(ctx))
+	reqs := rec.Requests()
+	if len(reqs) != 2 || reqs[0].Format != "Native" || !strings.HasSuffix(reqs[0].SQL, "FORMAT Native") || reqs[0].SQL != reqs[1].SQL || reqs[0].Body == "" || reqs[0].Body != reqs[1].Body {
+		t.Fatalf("generated and handwritten Native requests differ %#v", reqs)
+	}
+}
+
+func TestBatchSelection(t *testing.T) {
+	ctx := t.Context()
+	rec := c.NewRecordingTransport(nil)
+	runner := client(t, rec)
+	raw, err := NewTableBatchInserter(ctx, runner, table, b.ID, b.Code)
+	inserter := must(t, raw, err)
+	reused, err := NewTableBatchInserterFromBatch(inserter.Batch())
+	out := must(t, reused, err)
+	row := TableInsertRow{AccountUUID: 7, Code: "ok", InsertOnly: "ignored"}
+	ok(t, out.Append(row))
+	for _, change := range []func(*TableInsertRow){
+		func(r *TableInsertRow) { r.Counter = o.Some(uint64(5)) },
+		func(r *TableInsertRow) { r.Note = o.Null[string]() },
+		func(r *TableInsertRow) { r.Maybe = o.Some("excluded") },
+	} {
+		bad := row
+		change(&bad)
+		containsError(t, out.Append(bad), "excluded from the batch")
+		if out.Rows() != 1 {
+			t.Fatalf("got %d rows", out.Rows())
+		}
+	}
+	ok(t, out.Abort(ctx))
+	if out.Rows() != 0 || len(rec.Requests()) != 0 {
+		t.Fatal("abort sent data or retained rows")
+	}
+	_, err = NewTableBatchInserter(ctx, runner, table, b.Code)
+	containsError(t, err, "required column")
+	_, err = NewTableBatchInserterFromBatch(nil)
+	containsError(t, err, "missing typed batch")
+	_, err = NewTableBatchInserterFromBatch(new(c.TypedBatch))
+	containsError(t, err, "missing typed batch")
+	_, err = NewTableBatchInserterFromBatch(out.Batch())
+	containsError(t, err, "closed")
+
+	otherID := c.Column(idName, c.UInt64())
+	other := c.NewTable("other", c.Memory{}, c.TableOptions{Columns: []c.AnyColumn{otherID}})
+	wrong, err := c.NewTypedBatch(ctx, runner, other)
+	ok(t, err)
+	_, err = NewTableBatchInserterFromBatch(wrong)
+	containsError(t, err, "does not belong")
+	ok(t, wrong.Abort(ctx))
+
+	// A replacement table with the same owner can omit a column the
+	// generator requires. Exclusion must still fail for that field.
+	idAsOptional := c.Column(idName, c.UInt64())
+	code := c.Column("code", c.FixedString(2))
+	relaxed := table.WithOptions(c.TableOptions{Columns: []c.AnyColumn{idAsOptional, code}})
+	_, err = NewTableBatchInserter(ctx, runner, relaxed)
+	containsError(t, err, "unknown writable column")
+	_, err = NewTableBatchInserter(ctx, runner, relaxed, code)
+	containsError(t, err, "required column")
+	missing, err := c.NewTypedBatch(ctx, runner, relaxed, code)
+	ok(t, err)
+	_, err = NewTableBatchInserterFromBatch(missing)
+	containsError(t, err, "excluded from the batch")
+	ok(t, missing.Abort(ctx))
+
+	var nilOut *TableBatchInserter
+	containsError(t, nilOut.Append(row), "missing typed batch")
+	containsError(t, nilOut.AppendRows(nil), "missing typed batch")
+	containsError(t, nilOut.Flush(ctx), "missing typed batch")
+	containsError(t, nilOut.Send(ctx), "missing typed batch")
+	containsError(t, nilOut.Abort(ctx), "missing typed batch")
+	if nilOut.Rows() != 0 || nilOut.Batch() != nil {
+		t.Fatal("unexpected nil inserter value")
+	}
+}
+
+func TestInlineBatch(t *testing.T) {
+	ctx := t.Context()
+	rec := c.NewRecordingTransport(nil)
+	runner := client(t, rec)
+	batch, err := NewScalarsBatchInserter(ctx, runner, Scalars, enabled)
+	out := must(t, batch, err)
+	ok(t, out.Append(ScalarsInsertRow{Enabled: true}))
+	ok(t, out.Send(ctx))
+	row := ScalarsInsertRow{
+		Enabled: true, Total: o.MustParseDecimal("24.00"),
+		CreatedAt:  o.MustParseDateTime64("1970-01-01T00:00:02.345Z", 3),
+		OccurredAt: time.Unix(1, 0).UTC(), SrcIPv4: netip.MustParseAddr("127.0.0.1"),
+		RequestUUID: o.MustParseUUID("a38eeb29-dbbb-41c7-9831-3e744903abf0"),
+		Items:       []int32{1, 2}, Labels: []o.MapEntry[string, uint64]{{Key: "name", Value: 2}},
+		Pair: c.Pair[uint64, string]{V1: 3, V2: "value"}, Status: Status("ready"), Message: o.Some("hey"), Scratch: "ok",
+	}
+	reopened, err := NewScalarsBatchInserter(ctx, runner, Scalars)
+	ok(t, err)
+	enumErr := reopened.Append(row)
+	containsError(t, enumErr, "cannot append context.Status")
+	if reopened.Rows() != 0 {
+		t.Fatal("failed enum append changed buffer")
+	}
+	ok(t, reopened.Abort(ctx))
+
+	enum := c.Column("status", c.Enum8As[Status](c.EnumMember{Label: "ready", Value: 1}))
+	hand, err := c.Batch(ctx, runner, Scalars, enum)
+	ok(t, err)
+	containsError(t, hand.AppendRow(row.Status), "cannot append context.Status")
+	ok(t, hand.Abort(ctx))
+
+	// The upstream Native enum codec rejects named strings on both paths.
+	// Select the other rich columns explicitly to compare their wire encoding.
+	columns := []c.WriteColumn{
+		enabled, c.Column("total", c.Decimal(18, 2)), c.Column("created_at", c.DateTime64(3, "UTC")),
+		c.Column("occurred_at", c.DateTime("UTC")), c.Column("src_ipv4", c.IPv4()),
+		c.Column("request_uuid", c.UUID()), c.Column("items", c.Array(c.Int32())),
+		c.Column("labels", c.Map(c.String(), c.UInt64())), c.Column("pair", c.Tuple2(c.UInt64(), c.String())),
+		c.Column("message", c.String()), c.Column("scratch", c.FixedString(2)).Ephemeral(),
+	}
+	selected, err := NewScalarsBatchInserter(ctx, runner, Scalars, columns...)
+	ok(t, err)
+	ok(t, selected.Append(row))
+	ok(t, selected.Send(ctx))
+	plain, err := c.Batch(ctx, runner, Scalars, columns...)
+	ok(t, err)
+	message, _ := row.Message.Get()
+	ok(t, plain.AppendRow(row.Enabled, row.Total, row.CreatedAt, row.OccurredAt, row.SrcIPv4, row.RequestUUID, row.Items, row.Labels, row.Pair, message, row.Scratch))
+	ok(t, plain.Send(ctx))
+	reqs := rec.Requests()
+	if len(reqs) != 3 || reqs[1].SQL != reqs[2].SQL || reqs[1].Body == "" || reqs[1].Body != reqs[2].Body {
+		t.Fatalf("rich Native requests differ: %#v", reqs)
+	}
+}
+
+func TestAlternateDeclarations(t *testing.T) {
+	ctx := t.Context()
+	rec := c.NewRecordingTransport(nil)
+	runner := client(t, rec)
+	tbl := MakeStandalone()
+	inserter, err := NewMakeStandaloneBatchInserter(ctx, runner, tbl)
+	ok(t, err)
+	ok(t, inserter.Append(MakeStandaloneInsertRow{Code: "xx"}))
+	reopened, err := NewMakeStandaloneBatchInserterFromBatch(inserter.Batch())
+	ok(t, err)
+	ok(t, reopened.Send(ctx))
+	if len(rec.Requests()) != 1 || !strings.Contains(rec.Requests()[0].SQL, "standalone") {
+		t.Fatal(rec.Requests())
+	}
+	_, err = NewEmptySliceBatchInserterFromBatch(inserter.Batch())
+	containsError(t, err, "no insertable columns")
+	_ = GlobalTableSelectRow{One: 7, Two: "second"}
+	_ = SeparateSelectRow{Same: "read"}
+	_ = SeparateInsertRow{Same: "write"}
+	_ = MissFalseBranchInsertRow{}
+	_ = GenericSelectRow{
+		StatusList: []Status{"ready"}, NullableStatus: o.Some(Status("ready")),
+		StatusByID: []o.MapEntry[uint64, Status]{{Key: 1, Value: "ready"}},
+	}
+}
