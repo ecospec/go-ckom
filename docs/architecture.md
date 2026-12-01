@@ -41,14 +41,14 @@ The table is a topological order of permitted direct imports within the project.
 | `internal/sqllex/` | — | Identifiers, single-statement SQL lexer, escapers, and statement fingerprint |
 | `internal/errcodes/` | — | Closed lookup tables for 647 ClickHouse error codes and 64 HTTP status codes |
 | `internal/chtype/` | `cktype`, `internal/wire`, `internal/sqllex` | Canonical type grammar, descriptors, bounds, recursive parameter and column/field codecs |
-| `internal/ir/` | `cktype`, `internal/chtype`, `internal/sqllex` | Immutable expression, query, and schema nodes and common lowering primitives |
+| `internal/ir/` | `cktype`, `internal/chtype`, `internal/sqllex` | Immutable expression, query, and schema nodes, SQL/parameter compiler, and deterministic DDL compiler |
 | `internal/chframe/` | `internal/wire`, `internal/cityhash`, `internal/lz4block` | Checksum-verified compression frames, chunking and optional codec dispatch |
 | `internal/nativeblock/` | `internal/wire`, `internal/chtype` | Native block envelope, column metadata, state prefixes, and column buffers |
-| `cksql/` | `internal/ir`, `internal/chtype` | Composable SQL fragments with typed holes and identifiers |
-| `fn/` | `cktype`, `internal/ir`, `internal/chtype` | Typed ClickHouse functions, aggregate descriptors, and result inference |
 | `internal/tcp/` | `internal/wire`, `internal/chtype`, `internal/chframe`, `internal/nativeblock`, `internal/pool`, `internal/sqllex`, `internal/errcodes` | Native handshake, packets, and exchange lifecycle |
 | `internal/httpch/` | `internal/wire`, `internal/chtype`, `internal/chframe`, `internal/nativeblock`, `internal/sqllex`, `internal/errcodes` | HTTP(S) request envelopes, format readers, body ownership, and terminal errors |
-| Root `ckom` | `cktype`, `cksql`, `fn`, `internal/ir`, `internal/chtype`, `internal/nativeblock`, `internal/tcp`, `internal/httpch`, `internal/sqllex`, `internal/errcodes` | Public client, schema, queries, binding, batches, sessions, and plugin contracts |
+| Root `ckom` | `cktype`, `internal/ir`, `internal/chtype`, `internal/nativeblock`, `internal/tcp`, `internal/httpch`, `internal/sqllex`, `internal/errcodes` | Public client, schema, queries, binding, batches, sessions, and plugin contracts |
+| `cksql/` | Root `ckom`, `cktype` | Composable SQL fragments with typed holes and identifiers |
+| `fn/` | Root `ckom`, `cktype` | Typed ClickHouse functions, aggregate descriptors, and result inference |
 | `otel/` | Root `ckom`, `internal/errcodes` | Dependency-free tracer adapter and W3C trace propagation against the public plugin contract |
 | `sqlcompat/` | Root `ckom` | Stdlib `database/sql` compatibility over the primary client |
 | `cmd/ckgen` | — | Optional Go schema generator using standard tooling and the Go command. Generated files use public APIs. |

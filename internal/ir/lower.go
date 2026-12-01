@@ -1,0 +1,324 @@
+package ir
+
+import (
+	"slices"
+	"strconv"
+
+	"github.com/MunMunMiao/go-ckom/internal/chtype"
+)
+
+type sourceBinding struct {
+	name     string
+	id       uint64
+	nullable bool
+}
+
+type cteBinding struct {
+	name string
+	cte  CTE
+}
+
+type sourceScope struct {
+	parent  *sourceScope
+	byID    map[uint64][]sourceBinding
+	byName  map[string]sourceBinding
+	ctes    []cteBinding
+	sources []sourceBinding
+}
+
+func (r *renderer) lower(q *SelectPlan) *sourceScope {
+	s := &sourceScope{parent: r.scope, byID: make(map[uint64][]sourceBinding), byName: make(map[string]sourceBinding)}
+	reserved := make(map[string]bool)
+	cteIDs := make(map[uint64]bool)
+	cteNames := make(map[string]bool)
+	for _, c := range q.With {
+		if !c.Anonymous && c.Name != "" {
+			if cteNames[c.Name] {
+				r.fail("duplicate CTE %q", c.Name)
+			}
+			cteNames[c.Name], reserved[c.Name] = true, true
+		}
+		if c.SourceID != 0 {
+			if cteIDs[c.SourceID] {
+				r.fail("duplicate CTE source ID %d", c.SourceID)
+			}
+			cteIDs[c.SourceID] = true
+		}
+	}
+
+	var sources []TableSource
+	if q.From != nil {
+		sources = append(sources, *q.From)
+	}
+	for _, j := range q.Joins {
+		sources = append(sources, j.Source)
+	}
+	for _, src := range sources {
+		name := sourceName(src)
+		if name != "" {
+			reserved[name] = true
+		}
+	}
+	for _, c := range q.With {
+		name := c.Name
+		if c.Anonymous || name == "" {
+			name = generatedName("__cte_", &r.nextCTE, reserved)
+		}
+		r.ident(name)
+		s.ctes = append(s.ctes, cteBinding{name: name, cte: c})
+	}
+
+	seenCTE := make(map[string]bool)
+	seenSub := make(map[*SelectPlan]bool)
+	seenSubID := make(map[uint64]bool)
+	lastRight := -1
+	for i, j := range q.Joins {
+		if j.Kind == JoinRight || j.Kind == JoinFull {
+			lastRight = i + 1
+		}
+	}
+	for i, src := range sources {
+		name, id := sourceName(src), src.SourceID
+		switch {
+		case src.CTE != nil:
+			cte, ok := s.findCTE(src.CTE)
+			if !ok {
+				r.fail("undefined CTE %q", src.CTE.Name)
+			}
+			if src.Alias == "" {
+				name = cte.name
+				if cte.cte.Anonymous || cte.cte.Name == "" {
+					if seenCTE[name] {
+						r.fail("anonymous CTE %q is reused in one SELECT", name)
+					}
+					seenCTE[name] = true
+				}
+			}
+			if id == 0 {
+				id = cte.cte.SourceID
+			}
+		case src.Subquery != nil && src.Alias == "":
+			if seenSub[src.Subquery] || id != 0 && seenSubID[id] {
+				r.fail("anonymous subquery is reused in one SELECT")
+			}
+			seenSub[src.Subquery], seenSubID[id] = true, true
+			name = generatedName("__sub_", &r.nextSub, reserved)
+		case src.Table != nil && id == 0:
+			id = src.Table.SourceID
+		}
+
+		nullable := i < lastRight
+		if i > 0 && q.From != nil {
+			switch q.Joins[i-1].Kind {
+			case JoinLeft, JoinFull, JoinAsofLeft:
+				nullable = true
+			}
+		}
+		b := sourceBinding{name: name, id: id, nullable: nullable}
+		if name != "" {
+			r.ident(name)
+			if _, exists := s.byName[name]; exists {
+				r.fail("duplicate source name %q", name)
+			}
+			s.byName[name] = b
+		}
+		if id != 0 {
+			s.byID[id] = append(s.byID[id], b)
+		}
+		s.sources = append(s.sources, b)
+	}
+	return s
+}
+
+func generatedName(prefix string, next *int, reserved map[string]bool) string {
+	for {
+		*next = *next + 1
+		name := prefix + strconv.Itoa(*next)
+		if !reserved[name] {
+			reserved[name] = true
+			return name
+		}
+	}
+}
+
+func (s *sourceScope) findCTE(ref *CTE) (cteBinding, bool) {
+	for scope := s; scope != nil; scope = scope.parent {
+		for _, c := range scope.ctes {
+			switch {
+			case ref.SourceID != 0:
+				if c.cte.SourceID == ref.SourceID {
+					return c, true
+				}
+			case ref.Name != "" && !ref.Anonymous:
+				if !c.cte.Anonymous && c.cte.Name == ref.Name {
+					return c, true
+				}
+			default:
+				if c.cte.Query == ref.Query && (c.cte.Anonymous || c.cte.Name == "") {
+					return c, true
+				}
+			}
+		}
+	}
+	return cteBinding{}, false
+}
+
+func sourceName(s TableSource) string {
+	switch {
+	case s.Alias != "":
+		return s.Alias
+	case s.Table != nil && s.Table.Alias != "":
+		return s.Table.Alias
+	case s.Table != nil:
+		return tableRef(s.Table).Name
+	case s.TableRef.Name != "":
+		return s.TableRef.Name
+	case s.CTE != nil && !s.CTE.Anonymous:
+		return s.CTE.Name
+	}
+	return ""
+}
+
+func tableRef(t *TableDef) TableRef {
+	name := t.Name
+	if t.OriginalName != "" {
+		name = t.OriginalName
+	}
+	return TableRef{Database: t.Database, Name: name}
+}
+
+func (s *sourceScope) columnBinding(c ColumnRef) (sourceBinding, bool) {
+	for scope := s; scope != nil; scope = scope.parent {
+		if c.SourceID != 0 {
+			bindings := scope.byID[c.SourceID]
+			if c.SourceAlias != "" {
+				for _, b := range bindings {
+					if b.name == c.SourceAlias {
+						return b, true
+					}
+				}
+			}
+			if len(bindings) == 1 {
+				return bindings[0], true
+			}
+			continue
+		}
+		name := c.SourceAlias
+		if name == "" {
+			name = c.SourceName
+		}
+		if b, ok := scope.byName[name]; ok {
+			return b, true
+		}
+	}
+	return sourceBinding{}, false
+}
+
+func projectionName(p Projection) (key, alias string) {
+	key, alias = p.Key, p.Alias
+	switch n := nodeValue(p.Expr).(type) {
+	case Alias:
+		if alias == "" {
+			alias = n.Alias
+		}
+	case ColumnRef:
+		if key == "" {
+			key = n.Key
+		}
+		if key == "" && alias == "" {
+			key = n.Name
+		}
+	}
+	if alias == "" {
+		alias = key
+	}
+	if key == "" {
+		key = alias
+	}
+	return key, alias
+}
+
+func directColumn(node ExprNode) (ColumnRef, bool) {
+	if a, ok := nodeValue(node).(Alias); ok {
+		node = a.Expr
+	}
+	c, ok := nodeValue(node).(ColumnRef)
+	return c, ok
+}
+
+func (r *renderer) projectionMetadata(p Projection, key, alias string) ProjectionMetadata {
+	m := ProjectionMetadata{Key: key, Alias: alias, Type: p.Type}
+	if m.Type.Kind() == chtype.Invalid {
+		m.Type = exprType(p.Expr)
+	}
+	if c, ok := directColumn(p.Expr); ok {
+		if source, ok := r.scope.columnBinding(c); ok {
+			if source.nullable {
+				c = c.LiftNullable()
+			}
+			c.SourceAlias = source.name
+			if c.SourceID == 0 {
+				c.SourceID = source.id
+			}
+		}
+		c.Nullable = c.Nullable || chtype.IsNullable(c.Type)
+		m.Column = &c
+	}
+	return m
+}
+
+// withSettings copies the slice header and backing array before adding local settings.
+func (r *renderer) withSettings(settings []Setting) {
+	r.settings = append(r.settings, settings...)
+}
+
+func (r *renderer) renderCTEs(s *sourceScope) string {
+	if len(s.ctes) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(s.ctes))
+	// ClickHouse exposes only the earlier CTE declarations in each definition.
+	for i, c := range s.ctes {
+		r.scope = &sourceScope{parent: s.parent, ctes: s.ctes[:i]}
+		parts = append(parts, r.ident(c.name)+" AS "+r.subquery(c.cte.Query))
+	}
+	r.scope = s
+	return "WITH " + joinComma(parts) + " "
+}
+
+func effectiveProjections(q *SelectPlan) []Projection {
+	if len(q.Projections) != 0 || q.From == nil || q.From.Table == nil {
+		return q.Projections
+	}
+	t := q.From.Table
+	id := q.From.SourceID
+	if id == 0 {
+		id = t.SourceID
+	}
+	out := make([]Projection, 0, len(t.Columns))
+	for _, c := range t.Columns {
+		if c.Role == ColumnEphemeral || c.DefaultMode == DefaultEphemeral {
+			continue
+		}
+		out = append(out, Projection{Expr: ColumnRef{
+			SourceID: id, SourceName: tableRef(t).Name, SourceAlias: sourceName(*q.From),
+			Name: c.Name, Key: c.Key, Type: c.Type, Computed: c.generated(),
+		}})
+	}
+	return out
+}
+
+func sortedSettings(settings []Setting) []Setting {
+	out := slices.Clone(settings)
+	slices.SortStableFunc(out, func(a, b Setting) int {
+		switch {
+		case a.Key < b.Key:
+			return -1
+		case a.Key > b.Key:
+			return 1
+		default:
+			return 0
+		}
+	})
+	return out
+}

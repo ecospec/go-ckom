@@ -1,0 +1,543 @@
+package ir
+
+import (
+	"cmp"
+	"fmt"
+	"io"
+	"maps"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/MunMunMiao/go-ckom/internal/chtype"
+	"github.com/MunMunMiao/go-ckom/internal/sqllex"
+)
+
+type DDLCompiler struct{ compiler Compiler }
+
+func NewDDLCompiler(config CompilerConfig) *DDLCompiler {
+	return &DDLCompiler{compiler: *NewCompiler(config)}
+}
+
+type ExportOptions struct {
+	IfNotExists               bool
+	OnCluster                 string
+	IncludeTemporary          bool
+	AllowExternalDependencies bool
+	Plain                     bool
+}
+
+type DropOptions struct {
+	IfExists, Sync, Temporary bool
+	OnCluster                 string
+}
+
+func (d DDLCompiler) renderer() *renderer {
+	r := d.compiler.renderer()
+	r.persisted, r.unqualified = true, true
+	r.relations = make(map[TableRef]bool)
+	return r
+}
+
+func (d DDLCompiler) CompileCreateTable(table TableDef, options ...ExportOptions) (CompiledQuery, error) {
+	r := d.renderer()
+	return r.result(ModeCommand, r.createTable(table, ddlOptions(options)), "")
+}
+
+func (d DDLCompiler) CompileCreateTemporaryTable(table TableDef, options ...ExportOptions) (CompiledQuery, error) {
+	table.Temporary = true
+	return d.CompileCreateTable(table, options...)
+}
+
+func (d DDLCompiler) CompileCreateMaterializedView(view MaterializedViewDef, options ...ExportOptions) (CompiledQuery, error) {
+	r := d.renderer()
+	return r.result(ModeCommand, r.createView(view, ddlOptions(options)), "")
+}
+
+func (d DDLCompiler) CompileDropTable(table TableRef, options ...DropOptions) (CompiledQuery, error) {
+	var opts DropOptions
+	if len(options) != 0 {
+		opts = options[0]
+	}
+	r := d.renderer()
+	sql := "DROP "
+	if opts.Temporary {
+		sql += "TEMPORARY "
+	}
+	sql += "TABLE "
+	if opts.IfExists {
+		sql += "IF EXISTS "
+	}
+	sql += r.relation(table) + r.cluster(opts.OnCluster, opts.Temporary)
+	if opts.Sync {
+		sql += " SYNC"
+	}
+	return r.result(ModeCommand, sql, "")
+}
+
+func ddlOptions(options []ExportOptions) ExportOptions {
+	if len(options) != 0 {
+		return options[0]
+	}
+	return ExportOptions{}
+}
+
+func (r *renderer) cluster(name string, temporary bool) string {
+	if name == "" {
+		return ""
+	}
+	if temporary {
+		return r.fail("temporary tables cannot use ON CLUSTER")
+	}
+	return " ON CLUSTER " + r.ident(name)
+}
+
+func (r *renderer) createTable(table TableDef, opts ExportOptions) string {
+	ref := tableRef(&table)
+	r.metadata.TableName = ref.Name
+	if table.Alias != "" || table.Temporary && table.Database != "" || len(table.Columns) == 0 {
+		return r.fail("invalid CREATE TABLE target or empty column list")
+	}
+	engine := tableEngine(table)
+	if table.Temporary && !engine.AllowedInTemporary() {
+		return r.fail("engine is not allowed for a temporary table")
+	}
+	if !engine.IsMergeTreeFamily() &&
+		(table.HasOrderBy || len(table.OrderBy)+len(table.PartitionBy)+len(table.PrimaryKey)+len(table.TTL)+len(table.Indices)+len(table.Projections) != 0 || table.SampleBy != nil) {
+		return r.fail("table clauses require a MergeTree engine")
+	}
+
+	sql := "CREATE "
+	if table.Temporary {
+		sql += "TEMPORARY "
+	}
+	sql += "TABLE "
+	if opts.IfNotExists && !opts.Plain {
+		sql += "IF NOT EXISTS "
+	}
+	sql += r.relation(ref)
+	if !opts.Plain {
+		cluster := table.OnCluster
+		if !table.Temporary {
+			cluster = cmp.Or(cluster, opts.OnCluster)
+		}
+		sql += r.cluster(cluster, table.Temporary)
+	}
+
+	var entries []string
+	seen := make(map[string]bool)
+	for _, c := range table.Columns {
+		if seen[c.Name] {
+			return r.fail("duplicate column %q", c.Name)
+		}
+		seen[c.Name] = true
+		entries = append(entries, r.columnDDL(c))
+	}
+	for _, c := range table.Columns {
+		for _, f := range nestedFields(c) {
+			name := c.Name + "." + f.Name
+			if seen[name] {
+				return r.fail("duplicate physical column %q", name)
+			}
+			seen[name] = true
+		}
+	}
+	indices := slices.Clone(table.Indices)
+	slices.SortFunc(indices, func(a, b IndexDef) int { return cmp.Compare(a.Name, b.Name) })
+	for i, idx := range indices {
+		if i > 0 && indices[i-1].Name == idx.Name || idx.Granularity == 0 {
+			return r.fail("duplicate index or invalid granularity for %q", idx.Name)
+		}
+		kind := idx.Type
+		r.check(sqllex.ValidateIdentifierRole(kind, "index type"))
+		if len(idx.Args) != 0 {
+			kind += "(" + r.list(idx.Args) + ")"
+		}
+		entries = append(entries, "INDEX "+r.ident(idx.Name)+" "+r.required(idx.Expr)+
+			" TYPE "+kind+" GRANULARITY "+strconv.FormatUint(idx.Granularity, 10))
+	}
+	projections := slices.Clone(table.Projections)
+	slices.SortFunc(projections, func(a, b ProjectionDef) int { return cmp.Compare(a.Name, b.Name) })
+	for i, p := range projections {
+		if i > 0 && projections[i-1].Name == p.Name {
+			return r.fail("duplicate table projection %q", p.Name)
+		}
+		entries = append(entries, "PROJECTION "+r.ident(p.Name)+" "+r.subquery(p.Select))
+	}
+
+	sql += " (\n  " + strings.Join(entries, ",\n  ") + "\n)"
+	sql += "\nENGINE = " + r.engine(engine)
+	for _, clause := range []struct {
+		name  string
+		exprs []ExprNode
+	}{
+		{"PARTITION BY", table.PartitionBy},
+		{"PRIMARY KEY", table.PrimaryKey},
+		{"ORDER BY", table.OrderBy},
+	} {
+		if len(clause.exprs) == 0 {
+			if clause.name == "ORDER BY" && engine.IsMergeTreeFamily() && (table.HasOrderBy || len(table.PrimaryKey) == 0) {
+				sql += "\nORDER BY tuple()"
+			}
+			continue
+		}
+		expr := r.list(clause.exprs)
+		if len(clause.exprs) > 1 {
+			expr = "(" + expr + ")"
+		}
+		sql += "\n" + clause.name + " " + expr
+	}
+	if table.SampleBy != nil {
+		sql += "\nSAMPLE BY " + r.required(table.SampleBy)
+	}
+	if len(table.TTL) != 0 {
+		sql += "\nTTL " + r.list(table.TTL)
+	}
+	if len(table.Settings) != 0 {
+		sql += "\nSETTINGS " + r.renderSettings(table.Settings)
+	}
+	if table.Comment != "" {
+		sql += "\nCOMMENT " + sqllex.QuoteSQLString(table.Comment)
+	}
+	return sql
+}
+
+func (r *renderer) columnDDL(c ColumnDef) string {
+	typ := c.Type
+	if len(c.Nested) != 0 {
+		if typ.Kind() != chtype.Invalid && typ.Kind() != chtype.Nested {
+			return r.fail("column %q has inconsistent Nested metadata", c.Name)
+		}
+		fields := make([]string, 0, len(c.Nested))
+		for _, f := range c.Nested {
+			r.check(sqllex.ValidateIdentifier(f.Name))
+			fields = append(fields, f.Name+" "+r.typ(f.Type))
+		}
+		var err error
+		nested, err := chtype.Parse("Nested(" + joinComma(fields) + ")")
+		r.check(err)
+		if typ.Kind() != chtype.Invalid && !typ.Equal(nested) {
+			return r.fail("column %q has inconsistent Nested types", c.Name)
+		}
+		typ = nested
+	}
+	sql := r.physical(c.Name) + " " + r.typ(typ)
+	mode := c.DefaultMode
+	if c.Role > ColumnEphemeral || mode > DefaultEphemeral {
+		return r.fail("invalid role or default mode for column %q", c.Name)
+	}
+	roleMode := [...]DefaultMode{DefaultNone, DefaultMaterialized, DefaultAlias, DefaultEphemeral}[c.Role]
+	if roleMode != DefaultNone {
+		if mode != DefaultNone && mode != roleMode {
+			return r.fail("role conflicts with default mode for column %q", c.Name)
+		}
+		mode = roleMode
+	}
+	switch mode {
+	case DefaultNone:
+		if c.DefaultExpr != nil || c.DefaultValue != nil {
+			return r.fail("column %q has a default without a mode", c.Name)
+		}
+	case DefaultValue:
+		if c.DefaultExpr != nil {
+			return r.fail("column %q has both default value and expression", c.Name)
+		}
+		sql += " DEFAULT " + r.literal(typ, c.DefaultValue)
+	default:
+		if c.DefaultValue != nil {
+			return r.fail("column %q has both default value and expression", c.Name)
+		}
+		sql += [...]string{DefaultExpr: " DEFAULT", DefaultMaterialized: " MATERIALIZED", DefaultAlias: " ALIAS", DefaultEphemeral: " EPHEMERAL"}[mode]
+		if c.DefaultExpr != nil || mode != DefaultEphemeral {
+			sql += " " + r.required(c.DefaultExpr)
+		}
+	}
+	if c.HasComment || c.Comment != "" {
+		sql += " COMMENT " + sqllex.QuoteSQLString(c.Comment)
+	}
+	if len(c.Codecs) != 0 {
+		parts := make([]string, 0, len(c.Codecs))
+		for _, codec := range c.Codecs {
+			r.check(sqllex.ValidateIdentifierRole(codec.Name, "codec"))
+			name := codec.Name
+			if len(codec.Args) != 0 {
+				name = r.function(name, codec.Args, false)
+			}
+			parts = append(parts, name)
+		}
+		sql += " CODEC(" + joinComma(parts) + ")"
+	}
+	if c.TTL != nil {
+		sql += " TTL " + r.required(c.TTL)
+	}
+	return sql
+}
+
+func (r *renderer) engine(e EngineDef) string {
+	names := [...]string{
+		EngineMergeTree: "MergeTree", EngineReplacingMergeTree: "ReplacingMergeTree",
+		EngineAggregatingMergeTree: "AggregatingMergeTree", EngineSummingMergeTree: "SummingMergeTree",
+		EngineCollapsingMergeTree: "CollapsingMergeTree", EngineVersionedCollapsingMergeTree: "VersionedCollapsingMergeTree",
+		EngineGraphiteMergeTree: "GraphiteMergeTree", EngineCoalescingMergeTree: "CoalescingMergeTree",
+		EngineMemory: "Memory", EngineLog: "Log", EngineTinyLog: "TinyLog", EngineStripeLog: "StripeLog",
+		EngineDistributed: "Distributed", EngineBuffer: "Buffer", EngineNull: "Null",
+	}
+	if e.Kind < EngineMergeTree || e.Kind > EngineNull {
+		return r.fail("invalid engine kind")
+	}
+	sql := names[e.Kind]
+	var args []string
+	if e.Replicated {
+		if !e.IsMergeTreeFamily() || e.ZooKeeperPath == "" || e.ReplicaName == "" {
+			return r.fail("replicated engine requires a MergeTree engine, ZooKeeper path, and replica name")
+		}
+		sql = "Replicated" + sql
+		args = append(args, sqllex.QuoteSQLString(e.ZooKeeperPath), sqllex.QuoteSQLString(e.ReplicaName))
+	} else if e.ZooKeeperPath != "" || e.ReplicaName != "" {
+		return r.fail("replica arguments require a replicated engine")
+	}
+	switch e.Kind {
+	case EngineReplacingMergeTree:
+		if e.VersionColumn != "" {
+			args = append(args, r.physical(e.VersionColumn))
+		}
+		if e.IsDeletedColumn != "" {
+			if e.VersionColumn == "" {
+				return r.fail("ReplacingMergeTree deletion column requires a version column")
+			}
+			args = append(args, r.physical(e.IsDeletedColumn))
+		}
+	case EngineSummingMergeTree, EngineCoalescingMergeTree:
+		if len(e.SummingColumns) != 0 {
+			names := make([]string, 0, len(e.SummingColumns))
+			for _, name := range e.SummingColumns {
+				names = append(names, r.physical(name))
+			}
+			args = append(args, "("+joinComma(names)+")")
+		}
+	case EngineCollapsingMergeTree, EngineVersionedCollapsingMergeTree:
+		args = append(args, r.physical(e.SignColumn))
+		if e.Kind == EngineVersionedCollapsingMergeTree {
+			args = append(args, r.physical(e.VersionColumn))
+		}
+	case EngineGraphiteMergeTree:
+		if e.GraphiteConfig == "" {
+			return r.fail("GraphiteMergeTree requires a configuration name")
+		}
+		args = append(args, sqllex.QuoteSQLString(e.GraphiteConfig))
+	case EngineDistributed:
+		if e.DistributedCluster == "" || e.DistributedDatabase == "" || e.DistributedTable == "" {
+			return r.fail("Distributed requires cluster, database, and table")
+		}
+		args = append(args, sqllex.QuoteSQLString(e.DistributedCluster), sqllex.QuoteSQLString(e.DistributedDatabase), sqllex.QuoteSQLString(e.DistributedTable))
+		if e.DistributedShardingKey != nil {
+			args = append(args, r.required(e.DistributedShardingKey))
+		}
+		if e.DistributedPolicy != "" {
+			if e.DistributedShardingKey == nil {
+				return r.fail("Distributed policy requires a sharding key")
+			}
+			args = append(args, sqllex.QuoteSQLString(e.DistributedPolicy))
+		}
+	case EngineBuffer:
+		args = append(args, r.ident(e.BufferDatabase), r.ident(e.BufferTable))
+		if e.BufferNumLayers == 0 || e.BufferMinTime > e.BufferMaxTime || e.BufferMinRows > e.BufferMaxRows || e.BufferMinBytes > e.BufferMaxBytes {
+			return r.fail("invalid Buffer engine thresholds")
+		}
+		for _, n := range []uint64{e.BufferNumLayers, e.BufferMinTime, e.BufferMaxTime, e.BufferMinRows, e.BufferMaxRows, e.BufferMinBytes, e.BufferMaxBytes} {
+			args = append(args, strconv.FormatUint(n, 10))
+		}
+	}
+	if len(args) != 0 {
+		sql += "(" + joinComma(args) + ")"
+	}
+	return sql
+}
+
+func (r *renderer) createView(view MaterializedViewDef, opts ExportOptions) string {
+	ref := TableRef{Database: view.Database, Name: view.Name}
+	r.metadata.TableName = view.Name
+	sql := "CREATE MATERIALIZED VIEW "
+	if (view.IfNotExists || opts.IfNotExists) && !opts.Plain {
+		sql += "IF NOT EXISTS "
+	}
+	sql += r.relation(ref)
+	if !opts.Plain {
+		sql += r.cluster(cmp.Or(view.OnCluster, opts.OnCluster), false)
+	}
+	if view.ToTable != "" {
+		if !view.Engine.IsZero() || view.Populate {
+			return r.fail("materialized view TO cannot specify ENGINE or POPULATE")
+		}
+		target := TableRef{Database: view.ToDatabase, Name: view.ToTable}
+		r.relations[target] = true
+		sql += " TO " + r.relation(target)
+	} else if view.ToDatabase != "" || view.Engine.IsZero() {
+		return r.fail("materialized view requires a TO target or engine")
+	} else {
+		sql += "\nENGINE = " + r.engine(view.Engine)
+		if view.Engine.IsMergeTreeFamily() {
+			sql += "\nORDER BY tuple()"
+		}
+	}
+	if view.Populate {
+		sql += "\nPOPULATE"
+	}
+	selectSQL := r.selectSQL(view.Select, false)
+	settings := slices.Clone(view.Settings)
+	r.withSettings(view.Settings)
+	if len(r.forced) != 0 {
+		for key, value := range r.forced {
+			if !slices.ContainsFunc(settings, func(s Setting) bool { return s.Key == key }) {
+				settings = append(settings, Setting{Key: key, Value: value})
+			}
+		}
+	}
+	if len(settings) != 0 {
+		// An outer SELECT gives view-level settings their own scope.
+		selectSQL = "SELECT * FROM (" + selectSQL + ") AS `__ck_inner` SETTINGS " + r.renderSettings(settings)
+	}
+	sql += "\nAS " + selectSQL
+	if view.Comment != "" {
+		sql += "\nCOMMENT " + sqllex.QuoteSQLString(view.Comment)
+	}
+	return sql
+}
+
+type schemaObject struct {
+	statement string
+	deps      []TableRef
+	temporary bool
+}
+
+func ExportDDL(schema SchemaDef, opts ExportOptions) ([]byte, error) {
+	var compiler DDLCompiler
+	objects := make(map[TableRef]schemaObject)
+	add := func(ref TableRef, r *renderer, stmt string, temporary bool) error {
+		q, err := r.result(ModeCommand, stmt, "")
+		if err != nil {
+			return fmt.Errorf("ir: %s: %w", qualified(ref), err)
+		}
+		if _, ok := objects[ref]; ok {
+			return fmt.Errorf("ir: duplicate schema object %s", qualified(ref))
+		}
+		objects[ref] = schemaObject{statement: q.Statement, deps: slices.SortedFunc(maps.Keys(r.relations), compareRefs), temporary: temporary}
+		return nil
+	}
+
+	for _, table := range schema.Tables {
+		r := compiler.renderer()
+		for _, ref := range table.DependsOn {
+			r.relation(ref)
+			r.relations[ref] = true
+		}
+		switch table.Engine.Kind {
+		case EngineBuffer:
+			r.relations[TableRef{Database: table.Engine.BufferDatabase, Name: table.Engine.BufferTable}] = true
+		case EngineDistributed:
+			r.relations[TableRef{Database: table.Engine.DistributedDatabase, Name: table.Engine.DistributedTable}] = true
+		}
+		if err := add(tableRef(&table), r, r.createTable(table, opts), table.Temporary); err != nil {
+			return nil, err
+		}
+	}
+	for _, view := range schema.MaterializedViews {
+		r := compiler.renderer()
+		ref := TableRef{Database: view.Database, Name: view.Name}
+		if err := add(ref, r, r.createView(view, opts), false); err != nil {
+			return nil, err
+		}
+	}
+	return orderSchema(objects, opts)
+}
+
+func qualified(ref TableRef) string {
+	if ref.Database == "" {
+		return ref.Name
+	}
+	return ref.Database + "." + ref.Name
+}
+
+func compareRefs(a, b TableRef) int { return cmp.Compare(qualified(a), qualified(b)) }
+
+func orderSchema(objects map[TableRef]schemaObject, opts ExportOptions) ([]byte, error) {
+	degree := make(map[TableRef]int)
+	dependents := make(map[TableRef][]TableRef)
+	var ready []TableRef
+	keys := slices.SortedFunc(maps.Keys(objects), compareRefs)
+	for _, ref := range keys {
+		obj := objects[ref]
+		seen := make(map[TableRef]bool)
+		for _, dep := range obj.deps {
+			if dep.Database == "" && ref.Database != "" {
+				if _, ok := objects[TableRef{Database: ref.Database, Name: dep.Name}]; ok {
+					dep.Database = ref.Database
+				}
+			}
+			if seen[dep] {
+				continue
+			}
+			seen[dep] = true
+			parent, ok := objects[dep]
+			if !ok {
+				if opts.AllowExternalDependencies {
+					continue
+				}
+				return nil, fmt.Errorf("ir: %s has unresolved dependency %s", qualified(ref), qualified(dep))
+			}
+			if parent.temporary && !obj.temporary {
+				return nil, fmt.Errorf("ir: %s depends on temporary object %s", qualified(ref), qualified(dep))
+			}
+			degree[ref]++
+			dependents[dep] = append(dependents[dep], ref)
+		}
+		if degree[ref] == 0 {
+			ready = append(ready, ref)
+		}
+	}
+	var out strings.Builder
+	emitted := 0
+	for len(ready) != 0 {
+		ref := ready[0]
+		ready = ready[1:]
+		obj := objects[ref]
+		if !obj.temporary || opts.IncludeTemporary {
+			out.WriteString(obj.statement)
+			const marker = "__ir_statement_end"
+			if !strings.HasSuffix(sqllex.RedactSQL(obj.statement+" "+marker, 0), " "+marker) {
+				out.WriteByte('\n')
+			}
+			out.WriteString(";\n")
+		}
+		emitted++
+		for _, child := range dependents[ref] {
+			degree[child]--
+			if degree[child] == 0 {
+				i, _ := slices.BinarySearchFunc(ready, child, compareRefs)
+				ready = slices.Insert(ready, i, child)
+			}
+		}
+	}
+	if emitted != len(objects) {
+		var names []string
+		for _, ref := range keys {
+			if degree[ref] > 0 {
+				names = append(names, qualified(ref))
+			}
+		}
+		return nil, fmt.Errorf("ir: schema dependency cycle involving %s", joinComma(names))
+	}
+	return []byte(out.String()), nil
+}
+
+func ExportSchemaSQL(w io.Writer, schema SchemaDef, opts ExportOptions) error {
+	data, err := ExportDDL(schema, opts)
+	if err != nil {
+		return err
+	}
+	n, err := w.Write(data)
+	if err == nil && n != len(data) {
+		return io.ErrShortWrite
+	}
+	return err
+}
