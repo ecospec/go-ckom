@@ -1,0 +1,26 @@
+# Go binaries and build artifacts
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.out
+*.cover
+coverage/
+ckgen
+docgen
+/go-ckom
+!/cmd/ckgen/
+!/cmd/docgen/
+
+# OS files
+.DS_Store
+
+# Generated E2E certificates
+e2e/certs/*.key
+e2e/certs/*.crt
+e2e/certs/*.pem
+e2e/certs/*.csr
+e2e/certs/*.srl
