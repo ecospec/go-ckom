@@ -1,0 +1,32 @@
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:${CKOM_E2E_CLICKHOUSE_VERSION:-26.3}
+    restart: "no"
+    ports:
+      - "127.0.0.1:${CKOM_E2E_HTTP_PORT:-18123}:8123"
+      - "127.0.0.1:${CKOM_E2E_NATIVE_PORT:-19000}:9000"
+    environment:
+      CLICKHOUSE_DB: ${CKOM_E2E_DATABASE:-ck_orm_e2e}
+      CLICKHOUSE_USER: ${CKOM_E2E_USER:-e2e}
+      CLICKHOUSE_PASSWORD: ${CKOM_E2E_PASSWORD:-e2e_password}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes:
+      - ./clickhouse-config/e2e-access-management.xml:/etc/clickhouse-server/users.d/e2e-access-management.xml:ro
+      - ./clickhouse-init/01-rbac-fixtures.sql:/docker-entrypoint-initdb.d/01-rbac-fixtures.sql:ro
+    # The mounted overlay augments the image-generated e2e user.
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        if [ "$$CLICKHOUSE_USER" != e2e ]; then
+          printf '%s\n' '<clickhouse><users><e2e remove="remove"/></users></clickhouse>' \
+            > /etc/clickhouse-server/users.d/zz-e2e-remove-unused-user.xml
+        fi
+        exec /entrypoint.sh "$$@"
+      - --
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse-client --user \"$$CLICKHOUSE_USER\" --password \"$$CLICKHOUSE_PASSWORD\" --database \"$$CLICKHOUSE_DB\" --query 'SELECT 1'"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 5s

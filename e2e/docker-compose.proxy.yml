@@ -1,0 +1,11 @@
+services:
+  clickhouse:
+    ports:
+      - "127.0.0.1:${CKOM_E2E_HTTPS_PORT:-18443}:8443"
+      - "127.0.0.1:${CKOM_E2E_NATIVE_TLS_PORT:-19440}:9440"
+    volumes:
+      - ./clickhouse-config/e2e-https.xml:/etc/clickhouse-server/config.d/e2e-https.xml:ro
+      - ./clickhouse-config/e2e-tls.xml:/etc/clickhouse-server/config.d/e2e-tls.xml:ro
+      - ${CKOM_E2E_CERT_DIR:-./certs}/ca.crt:/etc/clickhouse-server/certs/ca.crt:ro
+      - ${CKOM_E2E_CERT_DIR:-./certs}/server.crt:/etc/clickhouse-server/certs/server.crt:ro
+      - ${CKOM_E2E_CERT_DIR:-./certs}/server.key:/etc/clickhouse-server/certs/server.key:ro

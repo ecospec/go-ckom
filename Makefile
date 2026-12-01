@@ -28,7 +28,7 @@ e2e:
 	bash ./e2e/run.sh
 
 e2e-proxy:
-	CKOM_E2E_PROXY=1 bash ./e2e/run.sh
+	bash ./e2e/run-proxy.sh
 
 docs-check:
 	go run ./cmd/docgen --check && go run ./cmd/docgen --check-i18n && go test ./docs/...
