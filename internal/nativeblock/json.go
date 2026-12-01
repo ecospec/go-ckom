@@ -133,14 +133,14 @@ func (c *ColJSON) AppendAny(v any) error {
 		row, err = newJSONRow([]byte(x))
 	case []byte:
 		row, err = newJSONRow(x)
-	case map[string]any:
+	case jsontext.Value:
+		row, err = newJSONRow(x)
+	default:
 		var b []byte
-		b, err = json.Marshal(x, json.Deterministic(true))
+		b, err = json.Marshal(v, json.Deterministic(true))
 		if err == nil {
 			row, err = newJSONRow(b)
 		}
-	default:
-		return badValue(c.Type(), v)
 	}
 	if err != nil {
 		return err

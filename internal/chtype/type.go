@@ -408,14 +408,14 @@ func (d TypeDesc) format(out *strings.Builder, canonical bool) {
 		}
 		for _, hint := range d.hints {
 			arg()
-			out.WriteString(hint.Path)
+			out.WriteString(formatJSONPath(hint.Path, "SKIP"))
 			out.WriteByte(' ')
 			hint.Type.format(out, canonical)
 		}
 		for _, skip := range d.skips {
 			arg()
 			out.WriteString("SKIP ")
-			out.WriteString(skip)
+			out.WriteString(formatJSONPath(skip, "REGEXP"))
 		}
 		for _, pattern := range d.regexps {
 			arg()
@@ -450,6 +450,14 @@ func (d TypeDesc) format(out *strings.Builder, canonical bool) {
 	if count != 0 {
 		out.WriteByte(')')
 	}
+}
+
+func formatJSONPath(path, keyword string) string {
+	if path != keyword && validateUnquotedJSONPath(path) == nil {
+		return path
+	}
+	quoted, _ := sqllex.QuoteBacktick(path) // The parser rejects empty paths and controls.
+	return quoted
 }
 
 // Escape decoded controls as hex so Format output obeys the input grammar too.

@@ -3,10 +3,76 @@ package nativeblock
 import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"slices"
 
 	"github.com/MunMunMiao/go-ckom/cktype"
 	"github.com/MunMunMiao/go-ckom/internal/wire"
 )
+
+// ColPoint stores typed rows and writes the Native Tuple(Float64, Float64)
+// layout, with all X coordinates followed by all Y coordinates.
+type ColPoint struct{ values[cktype.Point] }
+
+func (*ColPoint) Type() string { return "Point" }
+
+func (c *ColPoint) AppendAny(v any) error {
+	p, ok := v.(cktype.Point)
+	if !ok {
+		return badValue(c.Type(), v)
+	}
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	return c.values.AppendAny(p)
+}
+
+func (c *ColPoint) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
+func (c *ColPoint) encode(w output) error {
+	for _, p := range c.Data {
+		if err := p.Validate(); err != nil {
+			return err
+		}
+	}
+	if w.validating {
+		return w.Err()
+	}
+	for axis := range 2 {
+		if err := encodeValues(w, c.Data, func(w output, p cktype.Point) error {
+			return w.WriteFloat64(p[axis])
+		}); err != nil {
+			return err
+		}
+	}
+	return w.Err()
+}
+
+func (c *ColPoint) DecodeColumn(r *wire.Reader, rows int) error {
+	if err := checkCount(rows, maxItems); err != nil {
+		return err
+	}
+	c.Reset()
+	c.Data = slices.Grow(c.Data, min(rows, 256))
+	for range rows {
+		x, err := r.ReadFloat64()
+		if err != nil {
+			c.Reset()
+			return err
+		}
+		c.Data = append(c.Data, cktype.Point{x, 0})
+	}
+	for i := range c.Data {
+		y, err := r.ReadFloat64()
+		if err == nil {
+			c.Data[i][1] = y
+			err = c.Data[i].Validate()
+		}
+		if err != nil {
+			c.truncate(i)
+			return err
+		}
+	}
+	return nil
+}
 
 type ColRing struct {
 	geoArray[cktype.Ring, cktype.Point, ColPoint]

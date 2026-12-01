@@ -5,9 +5,11 @@ package e2e_test
 import (
 	"cmp"
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -191,6 +193,15 @@ func TestIndustryLLMTracing(t *testing.T) {
 
 			seen := make(map[uint64]bool, len(rows))
 			children := make(map[uint64][]uint64)
+			// ClickHouse HTTP JSON can quote integers inside JSON objects.
+			metadataOptions := json.WithUnmarshalers(json.UnmarshalFromFunc(func(dec *jsontext.Decoder, step *int) error {
+				token, err := dec.ReadToken()
+				if err != nil {
+					return err
+				}
+				*step, err = strconv.Atoi(token.String())
+				return err
+			}))
 			for i, got := range rows {
 				want := wantRows[i]
 				if got.project != projectA || got.trace != traceID || got.id != want.id ||
@@ -213,7 +224,7 @@ func TestIndustryLLMTracing(t *testing.T) {
 				}
 				seen[got.id] = true
 
-				payload, err := cktype.JSONAs[spanMetadata](got.metadata)
+				payload, err := cktype.JSONAs[spanMetadata](got.metadata, metadataOptions)
 				if err != nil || payload != want.metadata || got.model != want.metadata.Model || got.provider != want.provider {
 					t.Errorf("span %d metadata = %s, model = %q, provider = %q, decode error = %v; want %+v, %q",
 						want.id, got.metadata, got.model, got.provider, err, want.metadata, want.provider)

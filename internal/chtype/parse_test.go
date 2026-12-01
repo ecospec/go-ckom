@@ -36,6 +36,7 @@ func TestParseCanonical(t *testing.T) {
 		{"Enum16('min'= -32768, 'max' =32767)", "Enum16('min' = -32768, 'max' = 32767)"},
 		{`Enum8('a''b'=-1,'a\\b'=2,'a\nb'=3,'%;--/* */"` + "`" + `'=4,'a\%\_'=5,'a\zb'=6)`,
 			`Enum8('a\'b' = -1, 'a\\b' = 2, 'a\x0Ab' = 3, '%;--/* */"` + "`" + `' = 4, 'a\\%\\_' = 5, 'a\\zb' = 6)`},
+		{"AggregateFunction ( count )", "AggregateFunction(count)"},
 		{"AggregateFunction(sum, UInt64)", ""},
 		{"AggregateFunction(quantile(0.5), Float64)", ""},
 		{"AggregateFunction(topK ( 10 ), String)", "AggregateFunction(topK(10), String)"},
@@ -51,6 +52,7 @@ func TestParseCanonical(t *testing.T) {
 		{"Dynamic(max_types = 255)", "Dynamic(max_types=255)"},
 		{"Dynamic ( )", "Dynamic"},
 		{"JSON()", "JSON"},
+		{"Nullable(JSON)", ""},
 		{"JSON(SKIP z, z.b UInt8, SKIP REGEXP '^z', max_dynamic_types=255, a DateTime64(3, 'UTC'), SKIP a.b, SKIP REGEXP '^a', max_dynamic_paths = 0)",
 			"JSON(max_dynamic_paths=0, max_dynamic_types=255, a DateTime64(3, 'UTC'), z.b UInt8, SKIP a.b, SKIP z, SKIP REGEXP '^a', SKIP REGEXP '^z')"},
 	}
@@ -116,7 +118,8 @@ func TestParseRejects(t *testing.T) {
 		"JSON(a UInt8, SKIP a)", "JSON(SKIP a, SKIP a)", "JSON(SKIP REGEXP 'a', SKIP REGEXP 'a')",
 		"JSON(SKIP REGEXP)", "JSON(SKIP 'a')", "JSON(SKIP .a)", "JSON(a..b UInt8)", "JSON(a.0b UInt8)",
 		"JSON(a NoSuchType)", "JSON(a UInt8,)",
-		"AggregateFunction(sum(), UInt64)", "AggregateFunction(sum)", "AggregateFunction(quantile(now()), Float64)",
+		"AggregateFunction(sum(), UInt64)", "AggregateFunction()", "AggregateFunction(count,)",
+		"AggregateFunction(quantile(now()), Float64)", "SimpleAggregateFunction(sum)",
 		"AggregateFunction(quantile(0.5 + 0.1), Float64)", "SimpleAggregateFunction(quantile(0.5), Float64)",
 		"SimpleAggregateFunction(0bad, Float64)", "AggregateFunction(a-b, Float64)", "AggregateFunction(sum, Unknown)",
 		"Object('json', 'extra')", "Object('xml')", "Object(json)", "QBit(Float32)", "QBit(Float32, nope)",
@@ -133,6 +136,9 @@ func TestParseRejects(t *testing.T) {
 		"Variant(UInt8)", "Dynamic", "JSON",
 	} {
 		for _, wrapper := range []string{"Nullable", "LowCardinality", "Nullable(LowCardinality"} {
+			if shape == "JSON" && wrapper == "Nullable" {
+				continue
+			}
 			closing := strings.Repeat(")", strings.Count(wrapper, "(")+1)
 			s := wrapper + "(" + shape + closing
 			if _, err := Parse(s); err == nil {
@@ -237,6 +243,10 @@ func TestDescriptorAccessorsAndOwnership(t *testing.T) {
 		t.Fatal(agg, args)
 	}
 	args[0] = TypeDesc{}
+	count, err := Parse("AggregateFunction(count)")
+	if err != nil || count.AggFunc() != "count" || len(count.AggArgs()) != 0 {
+		t.Fatalf("count aggregate descriptor = %s, args = %v, error = %v", count, count.AggArgs(), err)
+	}
 	variant := MustParse("Variant(UInt8, String)")
 	variant.Variants()[0] = TypeDesc{}
 	json := MustParse("JSON(max_dynamic_paths=0, max_dynamic_types=3, a String, SKIP b, SKIP REGEXP 'c')")

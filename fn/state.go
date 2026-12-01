@@ -10,9 +10,6 @@ import (
 )
 
 func stateType[T any](signature string, args []ckom.AnyExpr) ckom.TypeInfo {
-	if len(args) == 0 {
-		return ckom.TypeInfo{}
-	}
 	types := make([]ckom.AnyDataType, len(args))
 	for i, arg := range args {
 		typ, err := ckom.DataTypeFromInfo[any](storageType(arg))

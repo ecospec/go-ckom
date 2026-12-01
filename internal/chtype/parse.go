@@ -64,6 +64,7 @@ const (
 	badToken
 	atomToken
 	quotedToken
+	identifierToken
 )
 
 type token struct {
@@ -114,9 +115,12 @@ func (p *parser) next() {
 	switch c {
 	case '(', ')', ',', '=':
 		p.token.kind = c
-	case '\'':
+	case '\'', '`', '"':
 		p.token.kind = quotedToken
-		p.token.text, p.err = p.quoted()
+		if c != '\'' {
+			p.token.kind = identifierToken
+		}
+		p.token.text, p.err = p.quoted(c)
 		if p.err != nil {
 			p.token.kind = badToken
 		}
@@ -144,13 +148,13 @@ var escapeBytes = map[byte]byte{
 	'r': '\r', 't': '\t', 'v': '\v', '0': 0,
 }
 
-func (p *parser) quoted() (string, error) {
+func (p *parser) quoted(quote byte) (string, error) {
 	var out strings.Builder
 	for p.pos < len(p.input) {
 		c := p.input[p.pos]
 		p.pos++
-		if c == '\'' {
-			if p.pos == len(p.input) || p.input[p.pos] != '\'' {
+		if c == quote {
+			if p.pos == len(p.input) || p.input[p.pos] != quote {
 				return out.String(), nil
 			}
 			p.pos++
@@ -178,7 +182,7 @@ func (p *parser) quoted() (string, error) {
 		}
 		out.WriteByte(c)
 	}
-	return "", p.fail("unterminated single-quoted literal")
+	return "", p.fail("unterminated quoted token")
 }
 
 func hexByte(c byte) bool { return digit(c) || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F' }
@@ -370,7 +374,7 @@ func (p *parser) container(n *typeNode, depth int) error {
 	switch n.kind {
 	case Nullable:
 		switch storageCore(elem).Kind() {
-		case Array, Map, Tuple, Nullable, Variant, Dynamic, JSON, Nested:
+		case Array, Map, Tuple, Nullable, Variant, Dynamic, Nested:
 			return p.fail("unsupported Nullable element " + elem.Kind().String())
 		}
 	case LowCardinality:
@@ -472,11 +476,11 @@ func (p *parser) variants(n *typeNode, depth int) error {
 func (p *parser) json(n *typeNode, depth int) error {
 	paths, regexps := make(map[string]bool), make(map[string]bool)
 	for {
-		arg, err := p.take(atomToken, "JSON setting or path")
+		arg, quoted, err := p.jsonPath("JSON setting or path")
 		if err != nil {
 			return err
 		}
-		if p.eat('=') {
+		if !quoted && p.eat('=') {
 			switch arg {
 			case "max_dynamic_paths":
 				if n.hasDynamicPath {
@@ -492,12 +496,12 @@ func (p *parser) json(n *typeNode, depth int) error {
 			default:
 				return p.fail("unknown JSON setting " + arg)
 			}
-		} else if arg == "SKIP" {
-			path, e := p.take(atomToken, "JSON skip path")
+		} else if !quoted && arg == "SKIP" {
+			path, quoted, e := p.jsonPath("JSON skip path")
 			if e != nil {
 				return e
 			}
-			if path == "REGEXP" {
+			if !quoted && path == "REGEXP" {
 				pattern, err := p.take(quotedToken, "single-quoted regexp")
 				if err != nil {
 					return err
@@ -508,13 +512,13 @@ func (p *parser) json(n *typeNode, depth int) error {
 				regexps[pattern] = true
 				n.regexps = append(n.regexps, pattern)
 			} else {
-				if e := addJSONPath(p, paths, path); e != nil {
+				if e := addJSONPath(p, paths, path, quoted); e != nil {
 					return e
 				}
 				n.skips = append(n.skips, path)
 			}
 		} else {
-			if e := addJSONPath(p, paths, arg); e != nil {
+			if e := addJSONPath(p, paths, arg, quoted); e != nil {
 				return e
 			}
 			var typ TypeDesc
@@ -534,11 +538,31 @@ func (p *parser) json(n *typeNode, depth int) error {
 	return nil
 }
 
-func addJSONPath(p *parser, paths map[string]bool, path string) error {
+func (p *parser) jsonPath(want string) (string, bool, error) {
+	if p.token.kind == identifierToken {
+		path, err := p.take(identifierToken, want)
+		return path, true, err
+	}
+	path, err := p.take(atomToken, want)
+	return path, false, err
+}
+
+func validateUnquotedJSONPath(path string) error {
 	for segment := range strings.SplitSeq(path, ".") {
 		if err := sqllex.ValidateIdentifier(segment); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func addJSONPath(p *parser, paths map[string]bool, path string, quoted bool) error {
+	if quoted {
+		if path == "" || strings.IndexFunc(path, func(r rune) bool { return r < 32 || r == 127 }) >= 0 {
+			return p.fail("invalid quoted JSON path")
+		}
+	} else if err := validateUnquotedJSONPath(path); err != nil {
+		return err
 	}
 	if paths[path] {
 		return p.fail("duplicate JSON path " + path)
@@ -593,6 +617,9 @@ func (p *parser) aggregate(n *typeNode, depth int) error {
 	}
 	if err != nil {
 		return err
+	}
+	if n.kind == AggregateFunction && p.token.kind == ')' {
+		return nil
 	}
 	if err := p.require(','); err != nil {
 		return err

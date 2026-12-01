@@ -56,6 +56,10 @@ func QuoteNativeFieldDump(s string) string { return "'" + EscapeNativeFieldDump(
 
 // AppendFloat64SQL appends a ClickHouse floating-point literal to dst.
 func AppendFloat64SQL(dst []byte, x float64) []byte {
+	return appendFloatSQL(dst, x, 'g')
+}
+
+func appendFloatSQL(dst []byte, x float64, format byte) []byte {
 	switch {
 	case math.IsNaN(x):
 		return append(dst, "nan"...)
@@ -65,7 +69,7 @@ func AppendFloat64SQL(dst []byte, x float64) []byte {
 		return append(dst, "-inf"...)
 	}
 	start := len(dst)
-	dst = strconv.AppendFloat(dst, x, 'g', -1, 64)
+	dst = strconv.AppendFloat(dst, x, format, -1, 64)
 	if bytes.IndexAny(dst[start:], ".eE") < 0 {
 		dst = append(dst, ".0"...)
 	}
@@ -74,3 +78,7 @@ func AppendFloat64SQL(dst []byte, x float64) []byte {
 
 // FormatFloat64SQL returns a ClickHouse floating-point literal.
 func FormatFloat64SQL(x float64) string { return string(AppendFloat64SQL(nil, x)) }
+
+// FormatFloat32SQL uses fixed-point notation because the Values reader can
+// round the mantissa to Float32 before applying a decimal exponent.
+func FormatFloat32SQL(x float32) string { return string(appendFloatSQL(nil, float64(x), 'f')) }

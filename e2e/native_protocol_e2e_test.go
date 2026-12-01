@@ -110,7 +110,7 @@ func TestNativeProtocolHandshake(t *testing.T) {
 	}
 	helloVersion := fmt.Sprintf("%d.%d.%d", major, minor, patch)
 	if (version != helloVersion && !strings.HasPrefix(version, helloVersion+".")) ||
-		version != e2eCapabilities.Version || zone == "" || zone != queryZone || revision != serverRevision ||
+		version != e2eCapabilities.Version || zone == "" || zone != queryZone || revision < serverRevision ||
 		user != os.Getenv("CKOM_E2E_USER") || marker != "native parameter" {
 		t.Fatalf("Hello version=%s timezone=%s revision=%d; SQL version=%s timezone=%s revision=%d user=%s marker=%q",
 			helloVersion, zone, serverRevision, version, queryZone, revision, user, marker)

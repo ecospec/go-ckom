@@ -183,23 +183,6 @@ func (timeCodec) write(w output, v cktype.Time) error {
 	return binaryWrite(w, v, cktype.Time.AppendBinary)
 }
 
-type ColPoint struct {
-	scalar[cktype.Point, pointCodec]
-}
-type pointCodec struct{}
-
-func (pointCodec) name() string { return "Point" }
-func (pointCodec) read(r *wire.Reader) (cktype.Point, error) {
-	return binaryRead(r, 16, func(b []byte) (cktype.Point, int, error) {
-		var v cktype.Point
-		n, err := v.ReadBinary(b)
-		return v, n, err
-	})
-}
-func (pointCodec) write(w output, v cktype.Point) error {
-	return binaryWrite(w, v, cktype.Point.AppendBinary)
-}
-
 func (c *ColTime) AppendAny(v any) error {
 	t, ok := v.(cktype.Time)
 	if !ok {
@@ -209,14 +192,4 @@ func (c *ColTime) AppendAny(v any) error {
 		return err
 	}
 	return c.values.AppendAny(t)
-}
-func (c *ColPoint) AppendAny(v any) error {
-	p, ok := v.(cktype.Point)
-	if !ok {
-		return badValue(c.Type(), v)
-	}
-	if err := p.Validate(); err != nil {
-		return err
-	}
-	return c.values.AppendAny(p)
 }

@@ -3,9 +3,11 @@ package ckom
 import (
 	"bytes"
 	"context"
+	"encoding/json/jsontext"
 	"errors"
 	"io"
 	"maps"
+	"net/http"
 	"reflect"
 	"strings"
 	"sync"
@@ -198,6 +200,31 @@ func TestRuntimeJSONEachRow(t *testing.T) {
 	err := InsertJSONEachRow(t.Context(), c, TableRef{Name: "raw"}, []map[string]any{{"val": 1}},
 		WithSourceCloser(runtimeCloser(func() error { return closeErr })))
 	runtimeWant(t, err, closeErr)
+}
+
+func TestRuntimeHTTPJSONValuesRepresentations(t *testing.T) {
+	type payload struct {
+		ID uint64 `json:"id"`
+	}
+	const id = uint64(9007199254740993)
+	const document = `{"id":9007199254740993}`
+	rt := runtimeRoundTrip(func(r *http.Request) (*http.Response, error) {
+		literal := "('" + document + "')"
+		runtimeWant(t, r.URL.Query().Get("query"), "INSERT INTO `json_values` (`payload`) FORMAT Values")
+		body := readRuntimeBody(t, r.Body)
+		runtimeWant(t, body, strings.Join([]string{literal, literal, literal, literal}, ", "))
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil
+	})
+	client := runtimeClient(t, Config{RoundTripper: rt})
+	typ, err := DataTypeFromInfo[any](JSON().TypeInfo())
+	runtimeMust(t, err)
+	builder := NewTableBuilder("json_values", Memory{})
+	col := AddColumn(builder, Column("payload", typ))
+	insert := Insert(builder.Build())
+	for _, value := range []any{cktype.MustParseJSONDoc([]byte(document)), map[string]any{"id": id}, jsontext.Value(document), payload{ID: id}} {
+		insert = insert.Values(Value(col, value))
+	}
+	runtimeMust(t, insert.Exec(t.Context(), client))
 }
 
 func TestRuntimeJSONPreflightAndSourceFailure(t *testing.T) {

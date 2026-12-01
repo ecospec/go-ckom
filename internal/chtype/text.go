@@ -186,6 +186,9 @@ func scalarText(d TypeDesc, val any, mode textFormat) (string, error) {
 	case uint64:
 		return strconv.FormatUint(x, 10), nil
 	case float32:
+		if mode == sqlText {
+			return sqllex.FormatFloat32SQL(x), nil
+		}
 		return floatText(float64(x), 32, mode), nil
 	case float64:
 		return floatText(x, 64, mode), nil

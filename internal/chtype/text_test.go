@@ -231,3 +231,21 @@ func TestTextValidationAndDefault(t *testing.T) {
 		t.Fatalf("Unset = %v", err)
 	}
 }
+
+func TestSQLFloat32FixedPoint(t *testing.T) {
+	d := MustParse("Float32")
+	for _, tc := range []struct {
+		value float32
+		want  string
+	}{
+		{-math.MaxFloat32, "-340282346638528860000000000000000000000.0"},
+		{math.SmallestNonzeroFloat32, "0.000000000000000000000000000000000000000000001401298464324817"},
+		{0.1, "0.10000000149011612"},
+		{float32(math.Copysign(0, -1)), "-0.0"},
+	} {
+		got, err := FormatSQLLiteral(d, tc.value)
+		if err != nil || got != tc.want {
+			t.Errorf("SQL Float32 %g = %q, %v; want %q", tc.value, got, err, tc.want)
+		}
+	}
+}

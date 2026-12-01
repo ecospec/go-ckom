@@ -2,6 +2,8 @@ package otel
 
 import (
 	"context"
+	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"maps"
 	"math"
@@ -66,6 +68,50 @@ func capture(start *SpanStart, result *SpanResult) Tracer {
 		*start = s
 		return nil, &testSpan{end: func(r SpanResult) { *result = r }}
 	})
+}
+
+func TestExportDurationsJSON(t *testing.T) {
+	t.Parallel()
+	type exports struct {
+		Starts  []SpanStart
+		Results []SpanResult
+		Metrics []LatencySample
+	}
+	stats := ckom.QueryStatistics{Elapsed: 1700 * time.Microsecond}
+	want := exports{
+		Starts:  []SpanStart{{RequestTimeout: 2500 * time.Microsecond}},
+		Results: []SpanResult{{Duration: 2200 * time.Microsecond, Statistics: stats}},
+		Metrics: []LatencySample{{Duration: 2200 * time.Microsecond, Statistics: stats}},
+	}
+	legacy, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := jsonv2.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, data := range [][]byte{legacy, current} {
+		for _, field := range []string{`"RequestTimeout":2500000`, `"Duration":2200000`, `"Elapsed":1700000`} {
+			if !strings.Contains(string(data), field) {
+				t.Errorf("JSON %s is missing %s", data, field)
+			}
+		}
+	}
+	var decodedLegacy, decodedCurrent exports
+	if err := json.Unmarshal(legacy, &decodedLegacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := jsonv2.Unmarshal(current, &decodedCurrent); err != nil {
+		t.Fatal(err)
+	}
+	for _, got := range []exports{decodedLegacy, decodedCurrent} {
+		equal(t, got.Starts[0].RequestTimeout, want.Starts[0].RequestTimeout)
+		equal(t, got.Results[0].Duration, want.Results[0].Duration)
+		equal(t, got.Results[0].Statistics, stats)
+		equal(t, got.Metrics[0].Duration, want.Metrics[0].Duration)
+		equal(t, got.Metrics[0].Statistics, stats)
+	}
 }
 
 func TestStartAndFinishAttributes(t *testing.T) {

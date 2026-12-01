@@ -564,3 +564,100 @@ func TestRuntimeBlockSchemaMismatch(t *testing.T) {
 	runtimeWant(t, stream.Next(), false)
 	runtimeWant(t, IsDecodeError(stream.Err()), true)
 }
+
+func TestRuntimeOuterJoinProjectionNames(t *testing.T) {
+	left := NewTableBuilder("join_left", Memory{})
+	leftID := AddColumn(left, Column("id", Int32()))
+	right := NewTableBuilder("join_right", Memory{})
+	rightID := AddColumn(right, Column("id", Int32()))
+	label := AddColumn(right, Column("label", String()))
+	query, scope := From(left.Build()).LeftJoinScoped(right.Build(), EqExpr(leftID, rightID))
+	computed := JoinedNullable(scope, TypedFuncExpr[int64]("plus", Int64().TypeInfo(), rightID, Literal(Int32(), 1)))
+	selectRows := query.Select4(leftID, As(JoinedNullable(scope, rightID), "right_id"), JoinedPtr(scope, label), As(computed, "computed"))
+
+	cols := []ColumnMeta{
+		{"computed", Nullable(Int64()).TypeInfo()},
+		{"join_left.id", Int32().TypeInfo()},
+		{"right_id", Nullable(Int32()).TypeInfo()},
+		{"join_right.label", Nullable(String()).TypeInfo()},
+	}
+	for _, tc := range []struct {
+		name string
+		rows [][]any
+	}{
+		{"http", [][]any{
+			{jsontext.Value("3"), jsontext.Value("2"), jsontext.Value("2"), jsontext.Value(`"matched"`)},
+			{jsontext.Value("null"), jsontext.Value("4"), jsontext.Value("null"), jsontext.Value("null")},
+		}},
+		{"native", [][]any{{int64(3), int32(2), int32(2), "matched"}, {nil, int32(4), nil, nil}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := typedRuntimeClient(t, cols, tc.rows...)
+			rows, err := selectRows.All(t.Context(), client)
+			runtimeMust(t, err)
+			if len(rows) != 2 || rows[0].V1 != 2 || rows[0].V2 != cktype.Some(int32(2)) ||
+				rows[0].V3 == nil || *rows[0].V3 != "matched" || rows[0].V4 != cktype.Some(int64(3)) ||
+				rows[1].V1 != 4 || !rows[1].V2.IsNull() || rows[1].V3 != nil || !rows[1].V4.IsNull() {
+				t.Fatalf("outer join rows = %+v", rows)
+			}
+
+			// ClickHouse also qualifies a joined column when the left column is not projected.
+			client = typedRuntimeClient(t, []ColumnMeta{{"join_right.id", Nullable(Int32()).TypeInfo()}},
+				[]any{tc.rows[0][2]}, []any{tc.rows[1][2]})
+			ids, err := query.Select1(JoinedNullable(scope, rightID)).All(t.Context(), client)
+			runtimeMust(t, err)
+			if want := []cktype.Option[int32]{cktype.Some(int32(2)), cktype.Null[int32]()}; !slices.Equal(ids, want) {
+				t.Fatalf("joined IDs = %v, want %v", ids, want)
+			}
+		})
+	}
+}
+
+func TestRuntimeJSONDocumentTargets(t *testing.T) {
+	type payload struct {
+		ID  uint64 `json:"id"`
+		Tag string `json:"tag"`
+	}
+	const document = `{"id":9007199254740993,"tag":"123"}`
+	const quoted = `{"id":"9007199254740993","tag":"123"}`
+	const emptyDocument = "{\n\t}"
+	typ := JSON(JSONHintPath("id", UInt64())).TypeInfo()
+	for _, tc := range []struct {
+		name, raw    string
+		value, empty any
+		id           any
+	}{
+		{"http", quoted, jsontext.Value(quoted), jsontext.Value(emptyDocument), "9007199254740993"},
+		{"native", document, cktype.MustParseJSONDoc([]byte(document)), cktype.JSONDoc{}, stdjson.Number("9007199254740993")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, dst := range []any{new(cktype.JSONDoc), new(map[string]any), new(stdjson.RawMessage), new(payload)} {
+				runtimeMust(t, scanCells([]any{tc.value}, []ColumnMeta{{"payload", typ}}, 0, []any{dst}))
+				switch p := dst.(type) {
+				case *cktype.JSONDoc:
+					runtimeWant(t, p.String(), tc.raw)
+				case *map[string]any:
+					runtimeWant(t, (*p)["id"], tc.id)
+				case *stdjson.RawMessage:
+					runtimeWant(t, string(*p), tc.raw)
+				case *payload:
+					runtimeWant(t, *p, payload{ID: 9007199254740993, Tag: "123"})
+				}
+			}
+			var empty cktype.JSONDoc
+			runtimeMust(t, scanCells([]any{tc.empty}, []ColumnMeta{{"payload", typ}}, 0, []any{&empty}))
+			runtimeWant(t, empty.String(), "{}")
+		})
+	}
+}
+
+func TestRuntimeHTTPFloat32Boundary(t *testing.T) {
+	rt := runtimeRoundTrip(func(r *http.Request) (*http.Response, error) {
+		const response = `{"meta":[{"name":"f","type":"Float32"}],"data":[{"f":-3.4028235e38}],"rows":1}`
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(response))}, nil
+	})
+	client := runtimeClient(t, Config{RoundTripper: rt})
+	got, err := Select().Select1(As(Literal(Float32(), 0), "f")).One(t.Context(), client)
+	runtimeMust(t, err)
+	runtimeWant(t, math.Float32bits(got), math.Float32bits(-math.MaxFloat32))
+}

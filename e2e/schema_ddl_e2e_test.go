@@ -85,18 +85,22 @@ func TestSchemaDDLCreateModes(t *testing.T) {
 		}
 
 		original := build(id, note)
+		originalID := ckom.BindWritable(original, id)
+		originalNote := ckom.BindWritable(original, note)
 		sddlOK(t, client.CreateTable(ctx, original))
 		sddlServerError(t, client.CreateTable(ctx, original), "TABLE_ALREADY_EXISTS", 57)
-		sddlOK(t, ckom.Insert(original).Values(ckom.Value(id, 1), ckom.Value(note, "keep")).
+		sddlOK(t, ckom.Insert(original).Values(ckom.Value(originalID, 1), ckom.Value(originalNote, "keep")).
 			Exec(ctx, client, ckom.WithExecSettings(ckom.Settings{"async_insert": 0})))
 		sddlOK(t, client.CreateTable(ctx, build(id), ckom.ExportOptions{IfNotExists: true}))
 		columnNames("id", "note")
-		kept, err := ckom.From(original).Select2(id, note).One(ctx, client)
+		kept, err := ckom.From(original).Select2(originalID, originalNote).One(ctx, client)
 		if err != nil || kept.V1 != 1 || kept.V2 != "keep" {
 			t.Fatalf("IF NOT EXISTS preserved row = %+v, error = %v", kept, err)
 		}
 
 		replaced := build(id, label)
+		replacedID := ckom.BindWritable(replaced, id)
+		replacedLabel := ckom.BindWritable(replaced, label)
 		ddl, err := ckom.CompileCreateTable(replaced)
 		sddlOK(t, err)
 		body, ok := strings.CutPrefix(ddl.Statement, "CREATE TABLE ")
@@ -105,7 +109,7 @@ func TestSchemaDDLCreateModes(t *testing.T) {
 		}
 		sddlOK(t, client.Exec(ctx, "CREATE OR REPLACE TABLE "+body))
 		columnNames("id", "label")
-		rows, err := ckom.From(replaced).Select2(id, label).All(ctx, client)
+		rows, err := ckom.From(replaced).Select2(replacedID, replacedLabel).All(ctx, client)
 		if err != nil || len(rows) != 0 {
 			t.Fatalf("replaced table rows = %v, want empty (error: %v)", rows, err)
 		}

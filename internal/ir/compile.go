@@ -188,16 +188,29 @@ func (r *renderer) bindRebound(typ chtype.TypeDesc, value any) string {
 }
 
 func (r *renderer) force(key string, value any) {
-	if old, ok := r.forced[key]; ok && !settingEqual(old, value) {
+	if old, ok := r.forced[key]; ok && !settingEqual(key, old, value) {
 		r.fail("conflicting forced setting %s", key)
 	}
 	r.forced[key] = value
 }
 
-func settingEqual(a, b any) bool {
-	left, err1 := settingValue(a)
-	right, err2 := settingValue(b)
+func settingEqual(key string, a, b any) bool {
+	left, err1 := comparableSettingValue(key, a)
+	right, err2 := comparableSettingValue(key, b)
 	return err1 == nil && err2 == nil && left == right
+}
+
+func comparableSettingValue(key string, value any) (string, error) {
+	// Runtime settings arrive as text, including ClickHouse's boolean spellings.
+	if v := reflect.ValueOf(value); key == "join_use_nulls" && v.Kind() == reflect.String {
+		switch s := v.String(); {
+		case s == "1", strings.EqualFold(s, "true"):
+			return "1", nil
+		case s == "0", strings.EqualFold(s, "false"):
+			return "0", nil
+		}
+	}
+	return settingValue(value)
 }
 
 func (r *renderer) checkSettings() {
@@ -205,8 +218,8 @@ func (r *renderer) checkSettings() {
 		r.check(sqllex.ValidateIdentifierRole(s.Key, "setting"))
 		if forced, ok := r.forced[s.Key]; ok {
 			value, ok := s.Expr.(Literal)
-			if s.Expr == nil && settingEqual(s.Value, forced) ||
-				ok && !value.IsNull && settingEqual(value.Value, forced) {
+			if s.Expr == nil && settingEqual(s.Key, s.Value, forced) ||
+				ok && !value.IsNull && settingEqual(s.Key, value.Value, forced) {
 				continue
 			}
 			r.fail("setting %s conflicts with forced value %v", s.Key, forced)

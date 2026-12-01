@@ -209,7 +209,7 @@ func TestAggregateStateCombinators(t *testing.T) {
 		expressionCase{SumMerge(sumDecimal), "sumMerge(sumState(d))", "Decimal(50, 4)"},
 		expressionCase{SumMerge(raw[cktype.AggState[cktype.Decimal]]("opaque")), "sumMerge(opaque)", ""},
 		expressionCase{SumMerge(raw[cktype.AggState[int64]]("opaque")), "sumMerge(opaque)", "Int64"},
-		expressionCase{CountState(), "countState()", ""},
+		expressionCase{CountState(), "countState()", "AggregateFunction(count)"},
 		expressionCase{CountMerge(CountState()), "countMerge(countState())", "UInt64"},
 		expressionCase{countState, "countState(s)", "AggregateFunction(count, String)"},
 		expressionCase{CountMerge(countState), "countMerge(countState(s))", "UInt64"},

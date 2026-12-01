@@ -898,6 +898,12 @@ func (r QueryRows[T]) decode(cells []any, cols []ColumnMeta, rowIndex int, p []P
 			index := i
 			if name != "" && len(cols) != 0 {
 				index = slices.IndexFunc(cols, func(c ColumnMeta) bool { return c.Name == name })
+				// ClickHouse can qualify an implicitly named projection when a join
+				// has another source with the same column name.
+				if c := projection.Column; index < 0 && c != nil && c.SourceAlias != "" && name == c.Name {
+					qualified := c.SourceAlias + "." + c.Name
+					index = slices.IndexFunc(cols, func(c ColumnMeta) bool { return c.Name == qualified })
+				}
 			}
 			if index >= 0 && index < len(cells) {
 				reordered[i] = cells[index]
@@ -1105,6 +1111,9 @@ func decodeCell(dst reflect.Value, source any, typ TypeInfo) error {
 	if handled, err := decodeSpecial(dst, source, raw, typ); handled {
 		return err
 	}
+	if doc, ok := source.(cktype.JSONDoc); ok {
+		return decodeCell(dst, jsontext.Value(doc.Bytes()), typ)
+	}
 	switch dst.Kind() {
 	case reflect.Bool:
 		if v, ok := source.(bool); ok {
@@ -1171,6 +1180,17 @@ func decodeSpecial(dst reflect.Value, source any, raw jsontext.Value, typ TypeIn
 	out := dst.Addr().Interface()
 	text, isText := source.(string)
 	switch p := out.(type) {
+	case *cktype.JSONDoc:
+		if raw != nil {
+			// FORMAT JSON pretty-prints empty objects. Use the same empty
+			// document representation as the Native codec.
+			obj := bytes.TrimSpace(raw)
+			if len(obj) >= 2 && obj[0] == '{' && obj[len(obj)-1] == '}' && len(bytes.TrimSpace(obj[1:len(obj)-1])) == 0 {
+				*p = cktype.JSONDoc{}
+				return true, nil
+			}
+			return true, p.UnmarshalJSON(raw)
+		}
 	case *time.Time:
 		if isText {
 			v, err := parseInstant(text, typ)
@@ -1290,6 +1310,30 @@ func parseInstant(text string, typ TypeInfo) (time.Time, error) {
 	return time.ParseInLocation("2006-01-02 15:04:05", strings.Replace(text, "T", " ", 1), loc)
 }
 
+// HTTP may quote numbers within JSON columns. Only numeric destinations opt
+// into that representation, leaving strings and custom decoders untouched.
+var jsonColumnNumbers = json.WithUnmarshalers(json.UnmarshalFromFunc(func(dec *jsontext.Decoder, target any) error {
+	if dec.PeekKind() != '"' {
+		return errors.ErrUnsupported
+	}
+	switch target.(type) {
+	case json.Unmarshaler, json.UnmarshalerFrom, encoding.TextUnmarshaler:
+		return errors.ErrUnsupported
+	}
+	switch reflect.ValueOf(target).Elem().Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64:
+		raw, err := dec.ReadValue()
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal(raw, target, json.StringifyNumbers(true))
+	default:
+		return errors.ErrUnsupported
+	}
+}))
+
 func decodeComposite(dst reflect.Value, source any, raw jsontext.Value, typ TypeInfo) error {
 	if dst.Kind() == reflect.Slice && dst.Type().Elem().Kind() == reflect.Uint8 {
 		switch v := source.(type) {
@@ -1304,6 +1348,12 @@ func decodeComposite(dst reflect.Value, source any, raw jsontext.Value, typ Type
 	if typ.desc.Kind() == chtype.Map || dst.Kind() == reflect.Map ||
 		dst.Kind() == reflect.Slice && strings.HasPrefix(dst.Type().Elem().Name(), "MapEntry[") {
 		return decodeMap(dst, source, raw, typ)
+	}
+	if raw.Kind() == '{' && dst.Kind() == reflect.Struct {
+		switch typ.desc.Kind() {
+		case chtype.JSON, chtype.Object, chtype.Invalid:
+			return json.Unmarshal(raw, dst.Addr().Interface(), jsonColumnNumbers)
+		}
 	}
 	var list reflect.Value
 	if raw != nil && raw.Kind() == '[' {

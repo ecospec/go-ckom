@@ -190,8 +190,9 @@ func TestTypeOverridesDDLBrands(t *testing.T) {
 			}
 		}
 
-		sddlOK(t, ckom.Insert(table).
-			Values(ckom.Value(id, 10001), ckom.DefaultValue(role, cktype.None[string]())).
+		sddlOK(t, ckom.Insert(table).Columns(id, role, status, scratch).
+			Values(ckom.Value(id, 10001), ckom.DefaultValue(role, cktype.None[string]()),
+				ckom.DefaultValue(status, cktype.None[string]()), ckom.EphemeralDefaultValue(scratch, cktype.None[string]())).
 			Values(ckom.Value(id, 10002), ckom.DefaultValue(role, cktype.Some("explicit")),
 				ckom.Value(status, "b"), ckom.EphemeralValue(scratch, "music")).
 			Exec(ctx, client, ckom.WithExecSettings(ckom.Settings{"async_insert": 0})))
@@ -251,6 +252,12 @@ func TestTypeOverridesNamedEnumAndID(t *testing.T) {
 		table := build(actor, action, role)
 		plain := build(ckom.Column("actor_id", ckom.Int32()), ckom.Column("action", ckom.Enum8(actionMembers...)),
 			ckom.Column("actor_role", ckom.Enum8(roleMembers...)))
+		id = ckom.BindWritable(table, id)
+		actor = ckom.BindWritable(table, actor)
+		action = ckom.BindWritable(table, action)
+		role = ckom.BindWritable(table, role)
+		at = ckom.BindWritable(table, at)
+		note = ckom.BindWritable(table, note)
 		refinedDDL, err := ckom.CompileCreateTable(table)
 		sddlOK(t, err)
 		plainDDL, err := ckom.CompileCreateTable(plain)

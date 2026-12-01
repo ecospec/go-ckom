@@ -24,6 +24,39 @@ var (
 	column   = ColumnRef{Name: "value", Type: intType}
 )
 
+func TestForcedJoinUseNullsSettingValues(t *testing.T) {
+	t.Parallel()
+	type namedString string
+	type namedUint uint8
+	for _, tc := range []struct {
+		value any
+		valid bool
+	}{
+		{1, true}, {uint8(1), true}, {int64(1), true}, {uint64(1), true}, {uintptr(1), true},
+		{true, true}, {float32(1), true}, {float64(1), true}, {namedUint(1), true},
+		{"1", true}, {"true", true}, {namedString("TrUe"), true},
+		{0, false}, {false, false}, {"0", false}, {"false", false}, {1.5, false},
+		{"1.0", false}, {"invalid", false}, {nil, false},
+	} {
+		t.Run(fmt.Sprintf("%T/%v", tc.value, tc.value), func(t *testing.T) {
+			setting := Setting{Key: "join_use_nulls", Value: tc.value}
+			c := NewCompiler(CompilerConfig{CallerSettings: []Setting{setting}})
+			q, err := c.CompileSelect(outerPlan(JoinLeft))
+			if !tc.valid {
+				requireError(t, err, "join_use_nulls conflicts")
+				return
+			}
+			if requireQuery(t, q, err).ForcedSettings[setting.Key] != 1 {
+				t.Fatal(q.ForcedSettings)
+			}
+		})
+	}
+	plan := outerPlan(JoinLeft)
+	plan.Settings = []Setting{{Key: "join_use_nulls", Expr: Literal{Value: "1"}}}
+	q, err := compiler.CompileSelect(plan)
+	requireSQL(t, requireQuery(t, q, err).Statement, "SETTINGS join_use_nulls = '1'")
+}
+
 func selectOf(e ExprNode) *SelectPlan { return &SelectPlan{Projections: []Projection{{Expr: e}}} }
 
 func requireQuery(t *testing.T, q CompiledQuery, err error) CompiledQuery {

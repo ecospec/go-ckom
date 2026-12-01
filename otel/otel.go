@@ -4,6 +4,9 @@ package otel
 
 import (
 	"context"
+	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"math"
 	"time"
 
@@ -121,6 +124,44 @@ type LatencySample struct {
 	Status                                           SpanStatus
 	ErrorType, ErrorKind, ExecutionState, StatusCode string
 	Attributes                                       []Attribute
+}
+
+// Use the legacy nanosecond representation in both JSON packages, including
+// durations in the nested query statistics.
+type (
+	spanStartJSON     SpanStart
+	spanResultJSON    SpanResult
+	latencySampleJSON LatencySample
+)
+
+// MarshalJSONTo encodes the span start with durations in nanoseconds.
+func (s SpanStart) MarshalJSONTo(enc *jsontext.Encoder) error {
+	return jsonv2.MarshalEncode(enc, spanStartJSON(s), json.FormatDurationAsNano(true))
+}
+
+// UnmarshalJSONFrom decodes the span start with durations in nanoseconds.
+func (s *SpanStart) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	return jsonv2.UnmarshalDecode(dec, (*spanStartJSON)(s), json.FormatDurationAsNano(true))
+}
+
+// MarshalJSONTo encodes the span result with durations in nanoseconds.
+func (s SpanResult) MarshalJSONTo(enc *jsontext.Encoder) error {
+	return jsonv2.MarshalEncode(enc, spanResultJSON(s), json.FormatDurationAsNano(true))
+}
+
+// UnmarshalJSONFrom decodes the span result with durations in nanoseconds.
+func (s *SpanResult) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	return jsonv2.UnmarshalDecode(dec, (*spanResultJSON)(s), json.FormatDurationAsNano(true))
+}
+
+// MarshalJSONTo encodes the latency sample with durations in nanoseconds.
+func (s LatencySample) MarshalJSONTo(enc *jsontext.Encoder) error {
+	return jsonv2.MarshalEncode(enc, latencySampleJSON(s), json.FormatDurationAsNano(true))
+}
+
+// UnmarshalJSONFrom decodes the latency sample with durations in nanoseconds.
+func (s *LatencySample) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	return jsonv2.UnmarshalDecode(dec, (*latencySampleJSON)(s), json.FormatDurationAsNano(true))
 }
 
 type Metrics interface {

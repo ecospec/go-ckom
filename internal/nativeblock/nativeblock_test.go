@@ -262,6 +262,40 @@ func TestScalarGolden(t *testing.T) {
 	mustFail(t, col(t, "Bool").DecodeColumn(reader([]byte{2}), 1))
 }
 
+func TestGeoNativeTupleLayout(t *testing.T) {
+	const (
+		one    = "0100000000000000 "
+		two    = "0200000000000000 "
+		points = "000000000000f03f 0000000000000040 0000000000000840 0000000000001040"
+	)
+	first, second := cktype.Point{1, 3}, cktype.Point{2, 4}
+	for _, tc := range []struct {
+		typ  string
+		hex  string
+		rows []any
+	}{
+		{"Point", points, []any{first, second}},
+		{"Ring", two + points, []any{cktype.Ring{first, second}}},
+		{"LineString", two + points, []any{cktype.LineString{first, second}}},
+		{"MultiLineString", one + two + points, []any{cktype.MultiLineString{{first, second}}}},
+		{"Polygon", one + two + points, []any{cktype.Polygon{{first, second}}}},
+		{"MultiPolygon", one + one + two + points, []any{cktype.MultiPolygon{{{first, second}}}}},
+	} {
+		t.Run(tc.typ+"/encode", func(t *testing.T) {
+			c := col(t, tc.typ)
+			appendRows(t, c, tc.rows...)
+			wireBytes(t, c, tc.hex)
+		})
+		t.Run(tc.typ+"/decode", func(t *testing.T) {
+			c := col(t, tc.typ)
+			b := fromHex(t, tc.hex)
+			ok(t, c.DecodeColumn(reader(b), len(tc.rows)))
+			assertRows(t, c, tc.rows...)
+			mustFail(t, c.DecodeColumn(reader(b[:len(b)-1]), len(tc.rows)))
+		})
+	}
+}
+
 func TestComposites(t *testing.T) {
 	c := col(t, "Nullable(UInt8)")
 	u := uint8(17)
