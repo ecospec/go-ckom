@@ -1,0 +1,71 @@
+# go-ckom
+
+> A zero-dependency Go toolkit for ClickHouse with typed queries, schema and batch builders, and HTTP and Native TCP transports.
+
+Install with Go 1.27 or later: `go get github.com/MunMunMiao/go-ckom`.
+
+## Packages
+
+- [ckom](../): Client, transports, schema, typed queries, batches, and sessions.
+- [cktype](../cktype/): Go representations of ClickHouse types.
+- [fn](../fn/): ClickHouse functions and expressions.
+- [cksql](../cksql/): SQL formatting, identifiers, and raw SQL fragments.
+- [otel](../otel/): Core observability and trace context.
+- [sqlcompat](../sqlcompat/): Compatibility for database/sql callers.
+- [cmd/ckgen](../cmd/ckgen/): Typed batch and row code generation.
+- [contrib/otel](../contrib/otel/): Optional OpenTelemetry integration.
+
+## Docs
+
+- [Installation](reference/01-installation.md): Add go-ckom to a Go module to define ClickHouse schemas, compile typed queries, and run them over HTTP or Native TCP. Covers Requirements, Add the module, Package map, Verify without a server.
+- [Quickstart](reference/02-quickstart.md): Create a temporary ClickHouse table, insert two measurements, and read an exact decimal total. Covers Run the example, Mental model.
+- [Clients and transports](reference/03-clients-and-transports.md): Choose a ClickHouse transport when you open a client. Covers Open a client, Pick a transport and format, Authentication and TLS, Compression, Settings and execution options, Check and close the client.
+- [Schemas and engines](reference/04-schemas-and-engines.md): Define each ClickHouse table once and reuse its typed column handles in DDL, queries, and inserts. Covers Define a table, Column roles and modifiers, Engines and capabilities, Table options, Registry and views.
+- [Types and values](reference/05-types-and-values.md): Choose a `ckom.DataType[T]` for each column or typed parameter. Covers Scalar types, Exact decimals, Dates, instants, and clock values, Nullable values and enums, JSON columns and paths, Arrays, maps, tuples, and nested rows, Tagged, aggregate, spatial, and vector values, Inspect a type declaration.
+- [Query builder](reference/06-query-builder.md): Build a ClickHouse SELECT from typed columns and expressions, then choose how to decode its rows. Covers Source and projection, Filters and source modifiers, Grouping, order, and pagination, Subqueries, CTEs, and set operations, Expand arrays and read table functions, Inspect SQL and parameters.
+- [Expressions and functions](reference/07-expressions-and-functions.md): Compose ClickHouse expressions from typed columns, bound values, predicates, and functions. Covers Build a typed expression, Predicates, Window expressions, Aggregates in fn, Date and interval functions, Scalar and collection functions.
+- [Joins and nullability](reference/08-joins-and-nullability.md): Join tables, subqueries, and CTEs with typed predicates. Covers Choose a join, Preserve missing values, Identify each relation occurrence, Match the closest row with ASOF.
+- [Inserts and batches](reference/09-inserts-and-batches.md): Use `Insert` for a small set of typed rows, `InsertFromSelect` to copy or transform rows inside ClickHouse, and `InsertJSONEachRowStream` for records from an iterator. Covers Insert typed rows, Insert from a SELECT, Send JSONEachRow records, Fill and flush Native-format batches, Wait for async inserts to finish.
+- [Scanning and streaming](reference/10-scanning-and-streaming.md): Choose a typed projection when you know the result shape and raw rows when you need to inspect it at runtime. Covers Execute a typed projection, Bind without generated code, Read raw rows or execute a command, Bound memory and handle terminal errors.
+- [Sessions and temporary tables](reference/11-sessions-and-temp-tables.md): Use `RunInSession` when several operations need the same ClickHouse session, such as loading a temporary staging table and joining it to a permanent table. Covers Run a scoped workflow, Configure a session, Transport pinning and concurrency, Cleanup and errors.
+- [DDL and migrations](reference/12-ddl-and-migrations.md): Compile or execute a single DDL statement from a table or materialized view definition. Covers Compile or run one statement, Create an insert-triggered materialized view, Export a schema in dependency order, Generate and apply migrations.
+- [Raw SQL with cksql](reference/13-raw-sql-cksql.md): Use `cksql` for a ClickHouse statement or expression that is clearer in SQL or needs syntax outside the typed builder. Covers Compose SQL with `Build` and `Format`, Choose an interpolation helper, Check the statement boundary, Execute with the format and parameters you need.
+- [Code generation with ckgen](reference/14-codegen-ckgen.md): Use `cmd/ckgen` when you want Go result structs and typed batch writers generated from your schema declarations. Covers Set up generation, Use the generated bindings, Check generated code in CI.
+- [Plugins and OpenTelemetry](reference/15-plugins-and-otel.md): Register query plugins to measure ClickHouse latency, log query outcomes, and pass trace context to the server. Covers Query plugin lifecycle, Structured logging with slog, W3C trace context, Dependency-free telemetry, OpenTelemetry Go SDK bridge, Record requests offline.
+- [Pooling and failover](reference/16-pooling-and-failover.md): Reuse a client to share transport connections across operations. Covers Connection limits and timeouts, Configure multiple endpoints, Fail over before sending, Health probes and custom networking.
+- [sqlcompat and database/sql](reference/17-sqlcompat-database-sql.md): Use `sqlcompat` when a migration tool or application interface needs a standard `*sql.DB`. Covers Why go-ckom has a columnar API, Open a database handle, Bind and scan values, Run non-transactional migrations.
+- [Errors and security](reference/18-errors-and-security.md): Use the error kind to locate a failure and the execution state to decide whether retrying is safe. Covers Inspect typed errors, Decide whether to retry, Use bounded error labels, Check the end of a response, Build and validate SQL safely, Security and reliability invariants.
+- [Examples guide](reference/19-examples-guide.md): Run the examples to see the public API build, send, and scan ClickHouse queries. Covers Run the examples, Capture SQL offline, Core SQL and types, Joins and semi-structured data, Batches and rollups, Observability and resilience.
+- [Compatibility and benchmarks](reference/20-compatibility-and-benchmarks.md): go-ckom targets ClickHouse 24.x–26.x with a Native TCP client baseline of revision `54460`. Covers Protocol compatibility, Type and engine compatibility, Verified test and coverage snapshot, Comparative 100,000-row benchmarks, Reproduce the benchmarks.
+- [Architecture](architecture.md)
+- [Complete English reference](reference.md)
+- [Simplified Chinese reference](zh-hans/reference.md)
+
+## Examples
+
+- [Example catalog](examples/index.md)
+- [Latest quote with ASOF JOIN](../examples/asof-price/) — http.
+- [Querying JSON event payloads](../examples/bluesky-events/) — http.
+- [Roll up change data capture](../examples/cdc-rollup/) — http.
+- [Generated batch inserts and typed reads](../examples/codegen-typed-batch/) — http.
+- [Exact Decimal totals](../examples/decimal-sum/) — http.
+- [Filtering Map signals](../examples/dynamic-signals/) — http.
+- [Left join with NULLs](../examples/left-join/) — http.
+- [Safe literal search](../examples/literal-search/) — http.
+- [Streaming and row-atomic Native batches](../examples/native-tcp-batch/) — native.
+- [Trace ClickHouse queries](../examples/otel-tracing/) — http.
+- [Pooled HTTP requests and endpoint failover](../examples/pool-failover/) — http.
+- [Log queries and tag HTTP requests](../examples/query-plugins/) — http.
+- [Merge exact request latency percentiles](../examples/request-latency/) — http.
+- [Temporary tables in a pinned HTTP session](../examples/session-temp-table/) — http.
+- [Support ticket queue with typed validation](../examples/support-tickets/) — http.
+- [Trace list with filters and a total](../examples/trace-list/) — http.
+- [Merge minute usage totals](../examples/usage-metering/) — http.
+- [Website pageviews and distinct visitors](../examples/website-analytics/) — http.
+
+## Optional
+
+- [Full reference bundle](llms-full.txt)
+- [English README](../README.md)
+- [Simplified Chinese README](../README.zh-CN.md)
+- [End-to-end tests](../e2e/README.md)
