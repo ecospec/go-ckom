@@ -1,0 +1,111 @@
+# DDL and migrations
+
+Compile or execute a single DDL statement from a table or materialized view definition. Register related objects in a `Schema` to export deterministic desired-state SQL for a migration tool. Track changes to existing tables and migration history in that tool.
+
+## Compile or run one statement
+
+Each compiler returns `(CompiledDDL, error)`. `CompiledDDL.Statement` contains SQL and `CompiledDDL.TableName` contains the object name. Compilation requires no connection. The `Client` and `Session` runtime methods accept a context and send the statement to ClickHouse.
+
+| Compiler | Runtime method |
+| --- | --- |
+| `CompileCreateTable(table, opts...)` | `CreateTable(ctx, table, opts...)` |
+| `CompileCreateTemporaryTable(table, opts...)` | `Session.CreateTemporaryTable(ctx, table, opts...)` registers the table for cleanup. |
+| `CompileCreateMaterializedView(view, opts...)` | `CreateMaterializedView(ctx, view, opts...)` |
+| `CompileDropTable(table, opts...)` | `DropTable(ctx, table, opts...)` |
+| `CompileDropTableName(database, name, opts...)` | `DropTableRef(ctx, ckom.TableRef{Database: database, Name: name}, opts...)` |
+
+Create methods use `ExportOptions`. Pass one options value when you need deployment flags. `IfNotExists` allows an existing object and leaves its definition as it is. `OnCluster` supplies the fallback cluster for persistent objects. An object's own cluster takes precedence. `CompileCreateTable` honors `TableOptions.Temporary`, and `CompileCreateTemporaryTable` sets it explicitly. Use an unqualified name and a temporary-compatible engine such as `Memory`. For managed cleanup, use the session-specific method. [Schemas and engines](04-schemas-and-engines.md) · [Sessions and temporary tables](11-sessions-and-temp-tables.md)
+
+Drop methods use `DropOptions`.
+
+| Field | SQL and behavior |
+| --- | --- |
+| `IfExists` | Emit `IF EXISTS` so a missing object is allowed. |
+| `Sync` | Emit `SYNC` to request synchronous drop completion from ClickHouse. |
+| `Temporary` | Emit `DROP TEMPORARY TABLE` for a session-local table. |
+| `OnCluster` | Emit `ON CLUSTER` for a cluster-wide drop. It is incompatible with `Temporary`. |
+
+The table-based drop APIs inherit `Temporary` from the definition when you omit options. If you supply options for a temporary table, set `Temporary: true` in that value. Name and reference drops use the supplied options directly. Use a view's `Ref()` for `DropTableRef` when dropping a materialized view. Dropping a view with a `TO` target leaves the target table and its rows in place.
+
+## Create an insert-triggered materialized view
+
+`NewMaterializedView(name, opts)` uses an unqualified name. `NewMaterializedViewIn(database, name, opts)` qualifies it. Both take `MaterializedViewOptions`.
+
+| Field | Use |
+| --- | --- |
+| `To` | Write to an existing table from a schema definition or `TableRef`. Create the target first. |
+| `Engine` | Give the view its own storage engine. Use it when there is no `To` target. A MergeTree-family engine here renders `ORDER BY tuple()`. |
+| `Select` | Supply the SELECT that transforms newly inserted source rows. |
+| `Populate` | Emit `POPULATE` for an engine-backed view so it can read existing data during CREATE. The compiler rejects it with `To`. |
+| `IfNotExists` | Add `IF NOT EXISTS`. |
+| `OnCluster` | Choose the view's deployment cluster. |
+| `Settings` | Persist SELECT settings as `[]Setting` in the view statement. Settings forced by its query builder, such as `join_use_nulls`, are also carried into the DDL. |
+| `Comment` | Add a view comment. |
+
+ClickHouse matches the view's SELECT output to the `TO` table by column name. Give projected expressions SQL aliases matching the target's physical names. A Go key can differ from the physical name, so inspect the compiled SELECT and use `As` where needed. Supply compatible output types and account for any destination defaults. For a view with `To`, backfill existing rows explicitly with `InsertFromSelect`. When seeding the source for an immediate readback, use `WithExecSettings(ckom.Settings{"async_insert": 0})` on the insert to exercise the synchronous path. [Inserts and batches](09-inserts-and-batches.md)
+
+## Export a schema in dependency order
+
+Register tables and views with `RegisterTable` and `RegisterMaterializedView`. `MustRegisterTable` and `MustRegisterMaterializedView` are the panic-on-error forms. Register each database and object name once. `ExportDDL(schema, opts)` returns the SQL as `[]byte`. `ExportSchemaSQL(w, schema, opts)` writes the same bytes to an `io.Writer`.
+
+```go id="ch12-export-view-schema" kind="package"
+package migrations
+
+import (
+	"io"
+
+	"github.com/MunMunMiao/go-ckom"
+)
+
+func exportSchema(out io.Writer) error {
+	raw := ckom.NewTableBuilder("raw_usage", ckom.NewMergeTree())
+	units := ckom.AddColumn(raw, ckom.Column("units", ckom.UInt64()))
+	source := raw.Build(ckom.TableOptions{OrderBy: []ckom.AnyExpr{units}})
+
+	usage := ckom.NewTableBuilder("usage", ckom.NewMergeTree())
+	usedUnits := ckom.AddColumn(usage, ckom.Column("used_units", ckom.UInt64()))
+	target := usage.Build(ckom.TableOptions{OrderBy: []ckom.AnyExpr{usedUnits}})
+	view := ckom.NewMaterializedView("usage_mv", ckom.MaterializedViewOptions{
+		To:     target,
+		Select: ckom.From(source).Select(ckom.As(units, "used_units")),
+	})
+
+	schema := ckom.NewSchema()
+	if err := schema.RegisterMaterializedView(view); err != nil {
+		return err
+	}
+	if err := schema.RegisterTable(target); err != nil {
+		return err
+	}
+	if err := schema.RegisterTable(source); err != nil {
+		return err
+	}
+	return ckom.ExportSchemaSQL(out, schema, ckom.ExportOptions{Plain: true})
+}
+```
+
+The exporter topologically sorts objects and uses qualified-name order for objects that are ready at the same time. It accounts for view SELECT sources and `TO` targets, Distributed and Buffer targets, and explicit `TableOptions.DependsOn` references. It rejects duplicate registrations, dependency cycles, unresolved dependencies by default, and persistent objects that depend on temporary objects. The output has one semicolon-terminated statement per object and zero parameter slots. DDL expressions render typed values as SQL literals.
+
+| `ExportOptions` field | Effect |
+| --- | --- |
+| `IfNotExists` | Add the idempotent create clause. |
+| `OnCluster` | Supply a fallback cluster for persistent objects. |
+| `IncludeTemporary` | Include registered temporary objects in the export. By default their statements are omitted. |
+| `AllowExternalDependencies` | Allow references to objects managed outside the registry. |
+| `Plain` | Omit `IF NOT EXISTS` and `ON CLUSTER`, including flags set on an object, for canonical desired-state SQL. |
+
+## Generate and apply migrations
+
+### Atlas desired state
+
+Export the registry with `Plain: true` to `schema.sql`. Give Atlas a disposable ClickHouse dev database with the same version as the deployment target. Set `CKOM_ATLAS_DEV_URL` to that database's Atlas URL and run the diff from the directory containing `schema.sql`. [Atlas ClickHouse guide](https://www.atlasgo.io/guides/clickhouse)
+
+```sh
+atlas migrate diff initial --to file://schema.sql --dev-url "$CKOM_ATLAS_DEV_URL"
+```
+
+Review the migration, apply it to a clean dev database, and check that a subsequent diff against the same desired state is empty. ClickHouse can normalize equivalent expressions and engine clauses in `SHOW CREATE`, so compare schema semantics when inspecting the replay. [DDL verification in the architecture record](../../architecture.md#deterministic-ddl-and-atlas)
+
+### Goose over `database/sql`
+
+Use `sqlcompat.OpenDB(client)` to pass a `*sql.DB` to goose with its ClickHouse dialect. Mark SQL migration files with `-- +goose NO TRANSACTION` so goose executes the statements outside a transaction. Use `-- +goose Up` and, when applicable, `-- +goose Down` to delimit the migration directions. The adapter executes one statement per call and reports `sqlcompat.ErrTransactionsUnsupported` for transaction requests. A later failure can leave earlier migration statements applied. [SQL compatibility](17-sqlcompat-database-sql.md) · [Goose SQL annotations](https://pressly.github.io/goose/documentation/annotations/)
