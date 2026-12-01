@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"uuid"
 
 	"github.com/MunMunMiao/go-ckom/internal/chframe"
+	"github.com/MunMunMiao/go-ckom/internal/errcodes"
 	"github.com/MunMunMiao/go-ckom/internal/httpch"
 	"github.com/MunMunMiao/go-ckom/internal/ir"
 	"github.com/MunMunMiao/go-ckom/internal/pool"
@@ -841,8 +843,9 @@ func runtimeError(ctx context.Context, req TransportRequest, err error, state Ex
 		out = &Error{Kind: ErrorKind(h.Kind), ExecutionState: ExecutionState(h.ExecutionState), Message: h.Message,
 			HTTPStatus: h.HTTPStatus, ClickHouseCode: h.ClickHouseCode, ClickHouseName: h.ClickHouseName, ResponseText: h.ResponseText, Cause: h.Cause}
 	} else if e, ok := errors.AsType[*tcp.Exception](err); ok {
-		out = &Error{Kind: ErrorKindRequestFailed, ExecutionState: ExecutionStateRejected, ClickHouseCode: int(e.Code),
-			ClickHouseName: e.Name, Exception: serverException(e), Cause: err}
+		exception := serverException(e)
+		out = &Error{Kind: ErrorKindRequestFailed, ExecutionState: ExecutionStateRejected, ClickHouseCode: exception.Code,
+			ClickHouseName: exception.Name, Exception: exception, Cause: err}
 	} else {
 		kind, message := ErrorKindRequestFailed, "ClickHouse request failed"
 		switch {
@@ -868,11 +871,21 @@ func fillRequestError(e *Error, req TransportRequest) {
 	e.Operation, e.RequestTimeout = cmp.Or(e.Operation, req.Operation), cmp.Or(e.RequestTimeout, req.Timeout)
 }
 
+var trailingExceptionName = regexp.MustCompile(`\(([A-Z][A-Z0-9_]+)\)\.?\s*$`)
+
 func serverException(e *tcp.Exception) *ServerException {
 	if e == nil {
 		return nil
 	}
-	out := &ServerException{Code: int(e.Code), Name: e.Name, Message: e.Message, Stack: e.Stack}
+	name := e.Name
+	if name == "" || name == "DB::Exception" {
+		if canonical, ok := errcodes.LookupClickHouseError(int(e.Code)); ok {
+			name = canonical
+		} else if match := trailingExceptionName.FindStringSubmatch(e.Message); match != nil {
+			name = match[1]
+		}
+	}
+	out := &ServerException{Code: int(e.Code), Name: name, Message: e.Message, Stack: e.Stack}
 	for _, nested := range e.Nested {
 		out.Nested = append(out.Nested, serverException(nested))
 	}

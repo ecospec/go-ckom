@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/MunMunMiao/go-ckom/internal/nativeblock"
+	"github.com/MunMunMiao/go-ckom/internal/sqllex"
 )
 
 var errBatchDone = errors.New("tcp: batch is finished")
@@ -22,6 +23,7 @@ type Batch struct {
 }
 
 func (c *Client) PrepareBatch(ctx context.Context, req QueryRequest) (*Batch, error) {
+	req.SQL = sqllex.NativeBatchSQL(req.SQL)
 	x, err := c.start(ctx, req)
 	if err != nil {
 		return nil, err

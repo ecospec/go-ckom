@@ -33,7 +33,7 @@ const (
 	ExecutionStateUnknown  ExecutionState = "unknown"
 )
 
-// ServerException preserves the details returned by ClickHouse.
+// ServerException holds the details returned by ClickHouse, with a symbolic name when available.
 type ServerException struct {
 	Code                 int
 	Name, Message, Stack string

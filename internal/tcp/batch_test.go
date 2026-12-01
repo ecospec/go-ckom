@@ -24,6 +24,34 @@ func sampleBlock(t *testing.T) *nativeblock.Block {
 	return sample
 }
 
+func TestPrepareBatchSQL(t *testing.T) {
+	for _, tc := range []struct{ name, sql, want string }{
+		{"bare", "INSERT INTO t (id, text)", "INSERT INTO t (id, text) FORMAT Native"},
+		{"trailing comment", "INSERT INTO db.t (id, text); -- note", "INSERT INTO db.t (id, text) FORMAT Native -- note"},
+		{"explicit Native", " INSERT INTO t (id, text) fOrMaT\tNaTiVe ;  ", "INSERT INTO t (id, text) fOrMaT\tNaTiVe"},
+		{"VALUES", "INSERT INTO t VALUES", "INSERT INTO t VALUES"},
+		{"inline VALUES", "INSERT INTO t (id, text) values (1, 'FORMAT Native')", "INSERT INTO t (id, text) values (1, 'FORMAT Native')"},
+		{"keyword table", "INSERT INTO db.values", "INSERT INTO db.values FORMAT Native"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addr := mockServer(t, func(raw net.Conn) {
+				p := newPeer(raw)
+				p.readHello(t)
+				p.hello(t, ClientRevision, "")
+				equal(t, p.query(t, ClientRevision).sql, tc.want)
+				p.delimiter(t, nil)
+				p.sendBlock(t, ServerCodeData, sampleBlock(t), 0)
+				p.delimiter(t, nil)
+				p.send(t, ServerCodeEndOfStream)
+			})
+			c := mockClient(t, Config{Addrs: []string{addr}})
+			b, err := c.PrepareBatch(t.Context(), QueryRequest{SQL: tc.sql})
+			mustOK(t, err)
+			mustOK(t, b.Send(t.Context()))
+		})
+	}
+}
+
 func TestBatchFrames(t *testing.T) {
 	// A reversible test codec verifies dispatch and wire framing independently
 	// of a Zstandard module.

@@ -1074,7 +1074,8 @@ func decodeCell(dst reflect.Value, source any, typ TypeInfo) error {
 		return errors.New("NULL for non-nullable destination")
 	}
 	src := reflect.ValueOf(source)
-	if raw == nil && src.Type().AssignableTo(dst.Type()) && dst.Kind() != reflect.Slice && dst.Kind() != reflect.Map {
+	if raw == nil && src.Type().AssignableTo(dst.Type()) && dst.Kind() != reflect.Slice && dst.Kind() != reflect.Map &&
+		dst.Type() != reflect.TypeFor[cktype.Decimal]() {
 		dst.Set(src)
 		return nil
 	}
@@ -1168,9 +1169,6 @@ func numberText(source any) (string, bool) {
 
 func decodeSpecial(dst reflect.Value, source any, raw jsontext.Value, typ TypeInfo) (bool, error) {
 	out := dst.Addr().Interface()
-	if raw == nil && reflect.TypeOf(source).AssignableTo(dst.Type()) {
-		return false, nil
-	}
 	text, isText := source.(string)
 	switch p := out.(type) {
 	case *time.Time:
@@ -1219,12 +1217,47 @@ func decodeSpecial(dst reflect.Value, source any, raw jsontext.Value, typ TypeIn
 			*p = cktype.BFloat16FromFloat32(float32(f))
 			return true, err
 		}
+	case *cktype.Decimal:
+		var value cktype.Decimal
+		var err error
+		if raw != nil {
+			err = value.UnmarshalJSON(raw)
+		} else {
+			switch source := source.(type) {
+			case stdjson.Number:
+				err = value.UnmarshalJSON([]byte(source))
+			case float32, float64:
+				text, _ := numberText(source)
+				value, err = cktype.ParseDecimal(text)
+			default:
+				err = value.Scan(source)
+			}
+		}
+		if err != nil {
+			return true, err
+		}
+		if desc := typ.UnwrapValue().desc; desc.Kind() == chtype.Decimal {
+			spec := desc.DecimalSpec()
+			value, err = value.Quantize(int32(spec.Scale), cktype.RoundExact)
+			if err != nil {
+				return true, err
+			}
+			var buf [32]byte
+			if _, err := spec.AppendBinary(buf[:0], value); err != nil {
+				return true, err
+			}
+		}
+		*p = value
+		return true, nil
 	case *netip.Addr:
 		if isText {
 			v, err := netip.ParseAddr(text)
 			*p = v
 			return true, err
 		}
+	}
+	if raw == nil && reflect.TypeOf(source).AssignableTo(dst.Type()) {
+		return false, nil
 	}
 	if raw != nil {
 		if unmarshaler, ok := out.(interface{ UnmarshalJSON([]byte) error }); ok {

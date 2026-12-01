@@ -14,7 +14,48 @@ import (
 	"time"
 
 	"github.com/MunMunMiao/go-ckom/cktype"
+	"github.com/MunMunMiao/go-ckom/internal/tcp"
 )
+
+func TestRuntimeNativeTypedBatch(t *testing.T) {
+	for _, start := range []string{"Flush", "Send"} {
+		t.Run(start, func(t *testing.T) {
+			dial := runtimeNativeDial(t, func(peer runtimeTCPPeer) {
+				_, sql, _ := peer.query(t)
+				runtimeWant(t, sql, "INSERT INTO `typed_batch` (`id`) FORMAT Native")
+				peer.block(t, tcp.ServerCodeData, "id")
+				block := peer.data(t)
+				runtimeWant(t, block.Rows, 1)
+				runtimeWant[any](t, block.Columns[0].Column.RowAny(0), uint64(5))
+				runtimeWant(t, peer.data(t).Rows, 0)
+				peer.packet(t, tcp.ServerCodeEndOfStream)
+			})
+			c := runtimeClient(t, Config{Addrs: []string{"native:9000"}, DialContext: dial})
+			id := Column("id", UInt64())
+			table := NewTable("typed_batch", Memory{}, TableOptions{Columns: []AnyColumn{id}})
+			b, err := NewTypedBatch(t.Context(), c, table)
+			runtimeMust(t, err)
+			col, err := BindBatchColumn(b, id)
+			runtimeMust(t, err)
+			runtimeMust(t, col.Append(5))
+			if start == "Flush" {
+				runtimeMust(t, b.Flush(t.Context()))
+			}
+			runtimeMust(t, b.Send(t.Context()))
+		})
+	}
+}
+
+func TestRuntimeWireBatchKeepsExplicitFormat(t *testing.T) {
+	b := &wireBatch{
+		req: TransportRequest{SQL: "INSERT INTO t (id) fOrMaT Native; ", Format: "Native"},
+		transport: runtimeTransportFunc(func(_ context.Context, req TransportRequest) (TransportResponse, error) {
+			runtimeWant(t, req.SQL, "INSERT INTO t (id) fOrMaT Native")
+			return TransportResponse{}, nil
+		}),
+	}
+	runtimeMust(t, b.send(t.Context()))
+}
 
 func TestRuntimeInsertValues(t *testing.T) {
 	tb := NewTableBuilder("values_test", Memory{})

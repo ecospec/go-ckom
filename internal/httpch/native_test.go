@@ -208,6 +208,37 @@ func TestNativeWireAndCompression(t *testing.T) {
 	}
 }
 
+func TestNativeInsertKeepsExplicitFormat(t *testing.T) {
+	const sql = "INSERT INTO `events` (`s`) fOrMaT\tNaTiVe"
+	req := QueryRequest{SQL: sql + " ; \n"}
+	block := nativeTestBlock(t, "value")
+	body := nativeTestWire(t, nativeblock.RevisionHTTP, block)
+	var requests atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if got := r.URL.Query().Get("query"); got != sql {
+			t.Errorf("query = %q, want %q", got, sql)
+		}
+		if got := readBody(t, r.Body); !bytes.Equal(got, body) {
+			t.Errorf("body = %x, want %x", got, body)
+		}
+	}))
+	defer server.Close()
+	tr := testTransport(t, Config{Host: server.URL})
+	if err := tr.InsertNativeStream(t.Context(), InsertRequest{QueryRequest: req},
+		func(_ context.Context, emit func(*nativeblock.Block) error) error { return emit(block) }); err != nil {
+		t.Fatal(err)
+	}
+	for _, format := range []string{"", "Native"} {
+		if _, err := tr.Command(t.Context(), CommandRequest{QueryRequest: req, Format: format, Body: bytes.NewReader(body)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := requests.Load(); n != 3 {
+		t.Fatalf("got %d requests, want 3", n)
+	}
+}
+
 func TestNativeStreamBoundaries(t *testing.T) {
 	const tag = "native-test"
 	const diagnostic = "Code: 62. DB::Exception: late failure (SYNTAX_ERROR)\n"

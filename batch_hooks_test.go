@@ -297,7 +297,7 @@ func TestRuntimeCustomBatchLifecycle(t *testing.T) {
 func TestRuntimeNativeBatch(t *testing.T) {
 	dial := runtimeNativeDial(t, func(peer runtimeTCPPeer) {
 		_, sql, _ := peer.query(t)
-		runtimeWant(t, sql, "INSERT INTO `native_batch` (`id`)")
+		runtimeWant(t, sql, "INSERT INTO `native_batch` (`id`) FORMAT Native")
 		peer.block(t, tcp.ServerCodeData, "id")
 		for _, want := range []uint64{5, 6} {
 			block := peer.data(t)

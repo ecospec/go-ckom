@@ -989,7 +989,7 @@ func (b *wireBatch) flush(_ context.Context, block *nativeblock.Block) error {
 	return block.EncodeTo(&b.body, nativeblock.RevisionHTTP)
 }
 func (b *wireBatch) send(ctx context.Context) error {
-	b.req.SQL += " FORMAT Native"
+	b.req.SQL = sqllex.NativeBatchSQL(b.req.SQL)
 	b.req.Body = b.body.String()
 	_, err := b.transport.Execute(ctx, b.req)
 	return err

@@ -313,6 +313,38 @@ func TestRuntimeErrorNormalization(t *testing.T) {
 	runtimeWant(t, errors.Is(err, ex), true)
 }
 
+func TestRuntimeNativeExceptionNames(t *testing.T) {
+	for _, tc := range []struct {
+		test, name, message, want string
+		code                      int32
+	}{
+		{"canonical", "DB::Exception", "missing (OTHER_NAME)", "UNKNOWN_TABLE", 60},
+		{"message fallback", "DB::Exception", "failed (EARLIER) (CUSTOM_ERR_NAME).\n", "CUSTOM_ERR_NAME", 123456},
+		{"empty wire name", "", "invalid query", "SYNTAX_ERROR", 62},
+		{"symbolic wire name", "EXPLICIT_NAME", "missing (OTHER_NAME)", "EXPLICIT_NAME", 60},
+		{"no trailing name", "DB::Exception", "failed (EARLIER) while executing", "DB::Exception", 123456},
+	} {
+		t.Run(tc.test, func(t *testing.T) {
+			ex := &tcp.Exception{Code: tc.code, Name: tc.name, Message: tc.message, Stack: "server stack",
+				Nested: []*tcp.Exception{{Code: 62, Name: "DB::Exception", Nested: []*tcp.Exception{
+					{Code: 123456, Message: "nested failure (CUSTOM_NESTED)"},
+				}}}}
+			err := runtimeError(t.Context(), TransportRequest{}, ex, ExecutionStateUnknown)
+			e := requireKind(t, err, ErrorKindRequestFailed)
+			runtimeWant(t, e.ExecutionState, ExecutionStateRejected)
+			runtimeWant(t, e.ClickHouseCode, int(tc.code))
+			runtimeWant(t, e.ClickHouseName, tc.want)
+			runtimeWant(t, e.Exception.Name, tc.want)
+			runtimeWant(t, e.Exception.Message, tc.message)
+			runtimeWant(t, e.Exception.Stack, "server stack")
+			runtimeWant(t, e.Exception.Nested[0].Name, "SYNTAX_ERROR")
+			runtimeWant(t, e.Exception.Nested[0].Nested[0].Name, "CUSTOM_NESTED")
+			runtimeWant(t, errors.Unwrap(err), error(ex))
+			runtimeWant(t, ex.Name, tc.name)
+		})
+	}
+}
+
 func TestRuntimeHTTPFormats(t *testing.T) {
 	for _, format := range []string{"Native", "JSONEachRow"} {
 		t.Run(format, func(t *testing.T) {

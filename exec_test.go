@@ -2,10 +2,13 @@ package ckom
 
 import (
 	"context"
+	stdjson "encoding/json"
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"net/http"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -341,6 +344,98 @@ func TestRuntimeStreamAndDecodeFailure(t *testing.T) {
 	requireKind(t, raw.Err(), ErrorKindAborted)
 	runtimeMust(t, raw.Close())
 	runtimeWant(t, s.closed, 1)
+}
+
+func TestRuntimeDecodeDecimalScale(t *testing.T) {
+	decimal, err := ParseTypeInfo("Decimal(10, 2)")
+	runtimeMust(t, err)
+	stringType, err := ParseTypeInfo("String")
+	runtimeMust(t, err)
+	for _, tc := range []struct {
+		name   string
+		source any
+		typ    TypeInfo
+		want   string
+		scale  int32
+	}{
+		{"quoted JSON", jsontext.Value(`"22"`), decimal, "22.00", 2},
+		{"negative JSON", jsontext.Value(`"-22.5"`), decimal, "-22.50", 2},
+		{"bare JSON", jsontext.Value("22"), decimal, "22.00", 2},
+		{"text", "22", decimal, "22.00", 2},
+		{"JSON number", stdjson.Number("22.500"), decimal, "22.50", 2},
+		{"float", float64(-22.5), decimal, "-22.50", 2},
+		{"native value", cktype.MustParseDecimal("22.00"), decimal, "22.00", 2},
+		{"decimal with different scale", cktype.MustParseDecimal("22.000"), decimal, "22.00", 2},
+		{"String metadata", jsontext.Value(`"12.34"`), stringType, "12.34", 2},
+		{"absent metadata", "12.34", TypeInfo{}, "12.34", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out cktype.Decimal
+			runtimeMust(t, scanCells([]any{tc.source}, []ColumnMeta{{"v", tc.typ}}, 0, []any{&out}))
+			runtimeWant(t, out.String(), tc.want)
+			runtimeWant(t, out.Scale(), tc.scale)
+		})
+	}
+	nullable, err := ParseTypeInfo("Nullable(Decimal64(2))")
+	runtimeMust(t, err)
+	var option cktype.Option[cktype.Decimal]
+	var pointer *cktype.Decimal
+	cols := []ColumnMeta{{"option", nullable}, {"pointer", nullable}}
+	targets := []any{&option, &pointer}
+	runtimeMust(t, scanCells([]any{jsontext.Value(`"22"`), jsontext.Value(`"-22.5"`)}, cols, 0, targets))
+	out, present := option.Get()
+	runtimeWant(t, present, true)
+	runtimeWant(t, out.String(), "22.00")
+	runtimeWant(t, out.Scale(), int32(2))
+	runtimeWant(t, pointer.String(), "-22.50")
+	runtimeWant(t, pointer.Scale(), int32(2))
+	runtimeMust(t, scanCells([]any{jsontext.Value("null"), jsontext.Value("null")}, cols, 1, targets))
+	runtimeWant(t, option.IsNull(), true)
+	runtimeWant(t, pointer, nil)
+
+	for _, tc := range []struct {
+		source jsontext.Value
+		want   error
+	}{
+		{jsontext.Value(`"22.125"`), cktype.ErrDecimalInexact},
+		{jsontext.Value("100000000"), nil},
+		{jsontext.Value("1e4096"), cktype.ErrDecimalBudget},
+	} {
+		t.Run(string(tc.source), func(t *testing.T) {
+			out := cktype.MustParseDecimal("7")
+			err := scanCells([]any{tc.source}, []ColumnMeta{{"v", decimal}}, 0, []any{&out})
+			runtimeWant(t, IsDecodeError(err), true)
+			if tc.want != nil {
+				runtimeWant(t, errors.Is(err, tc.want), true)
+			} else {
+				runtimeWant(t, strings.Contains(errors.Unwrap(err).Error(), "coefficient exceeds"), true)
+			}
+			runtimeWant(t, out.String(), "7")
+		})
+	}
+}
+
+func TestRuntimeHTTPJSONDecimalScale(t *testing.T) {
+	for _, tc := range []struct{ format, response string }{
+		{"JSON", `{"meta":[{"name":"v","type":"Decimal(38, 2)"}],"data":[{"v":"22"},{"v":-22.5}],"rows":2}`},
+		{"JSONEachRow", "{\"v\":\"22\"}\n{\"v\":-22.5}\n"},
+	} {
+		t.Run(tc.format, func(t *testing.T) {
+			rt := runtimeRoundTrip(func(r *http.Request) (*http.Response, error) {
+				runtimeWant(t, strings.HasSuffix(readRuntimeBody(t, r.Body), "\nFORMAT "+tc.format), true)
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.response))}, nil
+			})
+			c := runtimeClient(t, Config{RoundTripper: rt, DefaultHTTPFormat: tc.format})
+			expr := As(Literal(Decimal(38, 2), cktype.MustParseDecimal("22.00")), "v")
+			rows, err := Select().Select1(expr).All(t.Context(), c)
+			runtimeMust(t, err)
+			runtimeWant(t, len(rows), 2)
+			for i, want := range []string{"22.00", "-22.50"} {
+				runtimeWant(t, rows[i].String(), want)
+				runtimeWant(t, rows[i].Scale(), int32(2))
+			}
+		})
+	}
 }
 
 func TestRuntimeDecodeMatrix(t *testing.T) {
