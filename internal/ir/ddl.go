@@ -60,19 +60,21 @@ func (d DDLCompiler) CompileDropTable(table TableRef, options ...DropOptions) (C
 		opts = options[0]
 	}
 	r := d.renderer()
-	sql := "DROP "
+	w := borrowSQL()
+	defer w.release()
+	w.WriteString("DROP ")
 	if opts.Temporary {
-		sql += "TEMPORARY "
+		w.WriteString("TEMPORARY ")
 	}
-	sql += "TABLE "
+	w.WriteString("TABLE ")
 	if opts.IfExists {
-		sql += "IF EXISTS "
+		w.WriteString("IF EXISTS ")
 	}
-	sql += r.relation(table) + r.cluster(opts.OnCluster, opts.Temporary)
+	w.write(r.relation(table), r.cluster(opts.OnCluster, opts.Temporary))
 	if opts.Sync {
-		sql += " SYNC"
+		w.WriteString(" SYNC")
 	}
-	return r.result(ModeCommand, sql, "")
+	return r.result(ModeCommand, w.String(), "")
 }
 
 func ddlOptions(options []ExportOptions) ExportOptions {
@@ -372,13 +374,15 @@ func (r *renderer) engine(e EngineDef) string {
 func (r *renderer) createView(view MaterializedViewDef, opts ExportOptions) string {
 	ref := TableRef{Database: view.Database, Name: view.Name}
 	r.metadata.TableName = view.Name
-	sql := "CREATE MATERIALIZED VIEW "
+	w := borrowSQL()
+	defer w.release()
+	w.WriteString("CREATE MATERIALIZED VIEW ")
 	if (view.IfNotExists || opts.IfNotExists) && !opts.Plain {
-		sql += "IF NOT EXISTS "
+		w.WriteString("IF NOT EXISTS ")
 	}
-	sql += r.relation(ref)
+	w.WriteString(r.relation(ref))
 	if !opts.Plain {
-		sql += r.cluster(cmp.Or(view.OnCluster, opts.OnCluster), false)
+		w.WriteString(r.cluster(cmp.Or(view.OnCluster, opts.OnCluster), false))
 	}
 	if view.ToTable != "" {
 		if !view.Engine.IsZero() || view.Populate {
@@ -386,21 +390,21 @@ func (r *renderer) createView(view MaterializedViewDef, opts ExportOptions) stri
 		}
 		target := TableRef{Database: view.ToDatabase, Name: view.ToTable}
 		r.relations[target] = true
-		sql += " TO " + r.relation(target)
+		w.write(" TO ", r.relation(target))
 	} else if view.ToDatabase != "" || view.Engine.IsZero() {
 		return r.fail("materialized view requires a TO target or engine")
 	} else {
-		sql += "\nENGINE = " + r.engine(view.Engine)
+		w.write("\nENGINE = ", r.engine(view.Engine))
 		if view.Engine.IsMergeTreeFamily() {
-			sql += "\nORDER BY tuple()"
+			w.WriteString("\nORDER BY tuple()")
 		}
 	}
 	if view.Populate {
-		sql += "\nPOPULATE"
+		w.WriteString("\nPOPULATE")
 	}
 	selectSQL := r.selectSQL(view.Select, false)
 	settings := slices.Clone(view.Settings)
-	r.withSettings(view.Settings)
+	r.settings = append(r.settings, view.Settings...)
 	if len(r.forced) != 0 {
 		for key, value := range r.forced {
 			if !slices.ContainsFunc(settings, func(s Setting) bool { return s.Key == key }) {
@@ -410,17 +414,15 @@ func (r *renderer) createView(view MaterializedViewDef, opts ExportOptions) stri
 	}
 	if len(settings) != 0 {
 		// An outer SELECT gives view-level settings their own scope.
-		w := borrowSQL()
-		defer w.release()
-		w.write("SELECT * FROM (", selectSQL, ") AS `__ck_inner`")
+		w.write("\nAS SELECT * FROM (", selectSQL, ") AS `__ck_inner`")
 		r.writeSettings(w, " SETTINGS ", settings)
-		selectSQL = w.String()
+	} else {
+		w.write("\nAS ", selectSQL)
 	}
-	sql += "\nAS " + selectSQL
 	if view.Comment != "" {
-		sql += "\nCOMMENT " + sqllex.QuoteSQLString(view.Comment)
+		w.write("\nCOMMENT ", sqllex.QuoteSQLString(view.Comment))
 	}
-	return sql
+	return w.String()
 }
 
 type schemaObject struct {

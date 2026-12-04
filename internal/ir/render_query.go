@@ -2,7 +2,6 @@ package ir
 
 import (
 	"fmt"
-	"math"
 	"reflect"
 	"strconv"
 	"strings"
@@ -44,7 +43,7 @@ func (r *renderer) writeSelect(w sqlWriter, q *SelectPlan, root bool) {
 	r.unqualified = oldQual && q.From == nil
 	scope = r.lower(q)
 	r.scope = scope
-	r.withSettings(q.Settings)
+	r.settings = append(r.settings, q.Settings...)
 	if len(q.Unions) != 0 {
 		w.WriteByte('(')
 	}
@@ -209,7 +208,7 @@ func (r *renderer) writeProjections(w sqlWriter, projections []Projection, root 
 		}
 		r.writeRequired(w, node)
 		if c, ok := nodeValue(node).(ColumnRef); alias != "" && (!ok || c.Name != alias || p.Alias != "") {
-			r.check(validatePath(alias))
+			r.check(sqllex.ValidatePath(alias))
 			w.write(" AS `", alias, "`")
 		}
 		if root && r.err == nil {
@@ -393,26 +392,14 @@ func (r *renderer) writeJoin(w sqlWriter, j JoinClause, b sourceBinding) {
 }
 
 func settingValue(value any) (string, error) {
-	v := reflect.ValueOf(value)
-	switch v.Kind() {
-	case reflect.String:
-		return sqllex.QuoteSQLString(v.String()), nil
-	case reflect.Bool:
-		if v.Bool() {
-			return "1", nil
-		}
-		return "0", nil
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return strconv.FormatInt(v.Int(), 10), nil
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		return strconv.FormatUint(v.Uint(), 10), nil
-	case reflect.Float32, reflect.Float64:
-		f := v.Float()
-		if !math.IsNaN(f) && !math.IsInf(f, 0) {
-			return strconv.FormatFloat(f, 'g', -1, v.Type().Bits()), nil
-		}
+	text, ok := sqllex.SettingText(value, true)
+	if !ok {
+		return "", fmt.Errorf("ir: unsupported setting value %T", value)
 	}
-	return "", fmt.Errorf("ir: unsupported setting value %T", value)
+	if reflect.ValueOf(value).Kind() == reflect.String {
+		return sqllex.QuoteSQLString(text), nil
+	}
+	return text, nil
 }
 
 func (r *renderer) writeSettings(w sqlWriter, prefix string, settings []Setting) {

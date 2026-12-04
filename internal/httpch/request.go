@@ -10,7 +10,6 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
-	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -124,7 +123,7 @@ func headerValueOK(s string) bool {
 }
 
 func metadataTextOK(s string) bool {
-	return headerValueOK(s) && !strings.ContainsRune(s, '\t')
+	return sqllex.ValidPlainText(s)
 }
 
 func validateRequestMetadata(application, quotaKey string, roles []string) error {
@@ -157,15 +156,37 @@ func headerNameOK(s string) bool {
 }
 
 func mergeHeaders(layers ...http.Header) (http.Header, error) {
+	return mergeHeaderLayers(false, layers)
+}
+
+// MergeRequestHeaders validates header layers before they reach a transport.
+// Ambiguous casing within a caller-provided layer is rejected.
+func MergeRequestHeaders(layers ...http.Header) (http.Header, error) {
+	return mergeHeaderLayers(true, layers)
+}
+
+func mergeHeaderLayers(strict bool, layers []http.Header) (http.Header, error) {
 	out := make(http.Header)
 	for _, h := range layers {
+		if len(h) == 0 {
+			continue
+		}
+		var seen map[string]bool
+		if strict {
+			seen = make(map[string]bool, len(h))
+		}
 		for _, name := range slices.Sorted(maps.Keys(h)) {
 			values := h[name]
 			if !headerNameOK(name) || slices.ContainsFunc(values, func(value string) bool { return !headerValueOK(value) }) {
 				return nil, validation("invalid HTTP header")
 			}
 			key := http.CanonicalHeaderKey(name)
-			if name != key {
+			if strict {
+				if seen[key] {
+					return nil, validation("invalid HTTP header")
+				}
+				seen[key] = true
+			} else if name != key {
 				if _, canonical := h[key]; canonical {
 					continue
 				}
@@ -395,10 +416,10 @@ func mergeSettings(layers ...Settings) (Settings, error) {
 	for _, settings := range layers {
 		for _, key := range slices.Sorted(maps.Keys(settings)) {
 			name := strings.ToLower(key)
-			switch name {
-			case "query", "query_id", "database", "session_id", "session_timeout", "session_check",
-				"role", "default_format", "user", "username", "password":
+			if sqllex.ReservedSettingKey(name) {
 				return nil, validation("reserved ClickHouse setting")
+			}
+			switch name {
 			case "async_insert", "wait_for_async_insert", "enable_http_compression", "wait_end_of_query",
 				"http_wait_end_of_query", "http_write_exception_in_output_format", "output_format_json_quote_64bit_integers",
 				"output_format_json_quote_decimals", "date_time_output_format", "network_compression_method", "compress", "decompress", "quota_key",
@@ -406,42 +427,17 @@ func mergeSettings(layers ...Settings) (Settings, error) {
 			default:
 				name = key
 			}
-			if strings.HasPrefix(strings.ToLower(key), "param_") {
-				return nil, validation("reserved ClickHouse setting")
-			}
 			if sqllex.ValidateIdentifier(key) != nil {
 				return nil, validation("invalid ClickHouse setting name")
 			}
-			text, ok := settingText(settings[key])
-			if !ok {
+			text, ok := sqllex.SettingText(settings[key], false)
+			if !ok || !metadataTextOK(text) {
 				return nil, validation("invalid ClickHouse setting value")
 			}
 			out[name] = text
 		}
 	}
 	return out, nil
-}
-
-func settingText(value any) (string, bool) {
-	v := reflect.ValueOf(value)
-	switch v.Kind() {
-	case reflect.String:
-		s := v.String()
-		return s, metadataTextOK(s)
-	case reflect.Bool:
-		if v.Bool() {
-			return "1", true
-		}
-		return "0", true
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return strconv.FormatInt(v.Int(), 10), true
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		return strconv.FormatUint(v.Uint(), 10), true
-	case reflect.Float32, reflect.Float64:
-		return strconv.FormatFloat(v.Float(), 'g', -1, v.Type().Bits()), true
-	default:
-		return "", false
-	}
 }
 
 func settingFlag(settings Settings, key string) (bool, bool) {

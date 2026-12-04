@@ -12,6 +12,7 @@ import (
 	"github.com/MunMunMiao/go-ckom/cktype"
 	"github.com/MunMunMiao/go-ckom/internal/chtype"
 	"github.com/MunMunMiao/go-ckom/internal/ir"
+	"github.com/MunMunMiao/go-ckom/internal/sqllex"
 )
 
 // AnyQuery is a SELECT plan usable in a subquery, CTE, or UNION.
@@ -309,7 +310,7 @@ func DerivedColByName[T any](src Relation, name string, typ DataType[T]) Expr[T]
 
 func derivedColumn[T any](rel Relation, name string, typ chtype.TypeDesc, err error) Expr[T] {
 	src, sourceErr := sourceOf(rel)
-	err = cmp.Or(err, sourceErr, validatePath(name))
+	err = cmp.Or(err, sourceErr, sqllex.ValidatePath(name))
 	n := ir.ColumnRef{SourceID: src.SourceID, SourceAlias: sourceName(src), Name: name}
 	p := src.Subquery
 	if src.CTE != nil {
@@ -915,19 +916,28 @@ type ColumnInfo struct {
 }
 
 func (q Query[E]) ToSQL(opts ...ToSQLOption) (CompiledQuery, error) {
-	var cfg sqlOptions
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
+	return q.compileSQL(false, opts)
+}
+
+func (q Query[E]) compileSQL(count bool, opts []ToSQLOption) (CompiledQuery, error) {
+	operation := "select"
+	if count {
+		operation = "count"
 	}
+	cfg := configuredSQL(opts)
 	p, err := q.irPlan()
 	if err = cmp.Or(err, cfg.err); err != nil {
-		return CompiledQuery{}, validationError("select", err)
+		return CompiledQuery{}, validationError(operation, err)
 	}
-	compiled, err := ir.NewCompiler(cfg.compiler).CompileSelect(p)
+	compiler := ir.NewCompiler(cfg.compiler)
+	var compiled ir.CompiledQuery
+	if count {
+		compiled, err = compiler.CompileCount(p)
+	} else {
+		compiled, err = compiler.CompileSelect(p)
+	}
 	if err != nil {
-		return CompiledQuery{}, validationError("select", err)
+		return CompiledQuery{}, validationError(operation, err)
 	}
 	if cfg.pretty {
 		compiled.Statement = prettySQL(compiled.Statement)

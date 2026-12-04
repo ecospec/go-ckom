@@ -7,6 +7,7 @@ import (
 
 	"github.com/MunMunMiao/go-ckom"
 	"github.com/MunMunMiao/go-ckom/cktype"
+	"github.com/MunMunMiao/go-ckom/internal/chtype"
 )
 
 func invalidExpr[T any](message string) ckom.Expr[T] {
@@ -49,55 +50,24 @@ func CountIf(pred ckom.BoolExpr) ckom.WindowExpr[uint64] {
 }
 
 func numericKind[T any]() string {
-	typ := reflect.TypeFor[T]()
-	switch typ {
-	case reflect.TypeFor[cktype.Decimal]():
-		return "Decimal"
-	case reflect.TypeFor[cktype.BFloat16]():
-		return "BFloat16"
-	case reflect.TypeFor[cktype.Int128]():
-		return "Int128"
-	case reflect.TypeFor[cktype.Int256]():
-		return "Int256"
-	case reflect.TypeFor[cktype.UInt128]():
-		return "UInt128"
-	case reflect.TypeFor[cktype.UInt256]():
-		return "UInt256"
-	}
-	switch typ.Kind() {
+	switch reflect.TypeFor[T]().Kind() {
 	case reflect.Int:
 		return "Int"
-	case reflect.Int8:
-		return "Int8"
-	case reflect.Int16:
-		return "Int16"
-	case reflect.Int32:
-		return "Int32"
-	case reflect.Int64:
-		return "Int64"
 	case reflect.Uint:
 		return "UInt"
-	case reflect.Uint8:
-		return "UInt8"
-	case reflect.Uint16:
-		return "UInt16"
-	case reflect.Uint32:
-		return "UInt32"
-	case reflect.Uint64:
-		return "UInt64"
-	case reflect.Float32:
-		return "Float32"
-	case reflect.Float64:
-		return "Float64"
 	}
-	return ""
+	kind := chtype.GoScalarKind[T]()
+	if kind == chtype.Bool || kind == chtype.String {
+		return ""
+	}
+	return kind.String()
 }
 
 func sumResult[R, T ckom.Numeric](input ckom.TypeInfo) (ckom.TypeInfo, error) {
 	input = input.UnwrapValue()
-	kind := numericKind[T]()
-	if input.Valid() {
-		kind = input.Kind()
+	kind := input.Kind()
+	if !input.Valid() {
+		kind = numericKind[T]()
 	}
 	var result ckom.TypeInfo
 	switch kind {

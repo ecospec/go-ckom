@@ -208,6 +208,17 @@ func (t *Transport) insert(ctx context.Context, req InsertRequest, format, conte
 	return r.finish(readErr)
 }
 
+func produceSlice[T any](rows []T) func(context.Context, func(T) error) error {
+	return func(_ context.Context, emit func(T) error) error {
+		for _, row := range rows {
+			if err := emit(row); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}
+
 func emitRows[T any](ctx context.Context, producer func(context.Context, func(T) error) error, write func(T) error) error {
 	var emitErr error
 	err := producer(ctx, func(row T) error {

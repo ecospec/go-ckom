@@ -29,11 +29,10 @@ func Plugin(tracer Tracer, opts ...Option) ckom.QueryPlugin {
 	config.Attributes = slices.DeleteFunc(slices.Clone(config.Attributes), func(a Attribute) bool {
 		return !a.Valid() || strings.HasPrefix(a.Key, "db.") || terminalKey(a.Key)
 	})
-	if config.IncludeStatement != nil {
-		config.IncludeStatement = Bool(*config.IncludeStatement)
-	}
-	if config.IncludeRowCount != nil {
-		config.IncludeRowCount = Bool(*config.IncludeRowCount)
+	for _, setting := range []**bool{&config.IncludeStatement, &config.IncludeRowCount} {
+		if *setting != nil {
+			*setting = new(**setting)
+		}
 	}
 	if config.MaxDiagnosticBytes <= 0 {
 		config.MaxDiagnosticBytes = 1024
@@ -257,17 +256,19 @@ func appendStats(attrs []Attribute, stats ckom.QueryStatistics) []Attribute {
 	if stats.Elapsed > 0 {
 		attrs = append(attrs, Float64Attr("ckom.server.elapsed_ms", milliseconds(stats.Elapsed)))
 	}
-	if stats.RowsRead > 0 {
-		attrs = append(attrs, Int64Attr("ckom.read.rows", attrCount(stats.RowsRead)))
-	}
-	if stats.BytesRead > 0 {
-		attrs = append(attrs, Int64Attr("ckom.read.bytes", attrCount(stats.BytesRead)))
-	}
-	if stats.Rows > 0 {
-		attrs = append(attrs, Int64Attr("ckom.result.rows", attrCount(stats.Rows)))
-	}
-	if stats.HasRowsBeforeLimit {
-		attrs = append(attrs, Int64Attr("ckom.rows_before_limit_at_least", attrCount(stats.RowsBeforeLimitAtLeast)))
+	for _, count := range []struct {
+		key     string
+		value   uint64
+		present bool
+	}{
+		{"ckom.read.rows", stats.RowsRead, stats.RowsRead > 0},
+		{"ckom.read.bytes", stats.BytesRead, stats.BytesRead > 0},
+		{"ckom.result.rows", stats.Rows, stats.Rows > 0},
+		{"ckom.rows_before_limit_at_least", stats.RowsBeforeLimitAtLeast, stats.HasRowsBeforeLimit},
+	} {
+		if count.present {
+			attrs = append(attrs, Int64Attr(count.key, attrCount(count.value)))
+		}
 	}
 	return attrs
 }

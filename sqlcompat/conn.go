@@ -114,16 +114,7 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 }
 
 func (c *conn) exec(ctx context.Context, p statement, args []driver.NamedValue) (driver.Result, error) {
-	if err := c.ResetSession(ctx); err != nil {
-		return nil, err
-	}
-	c.txMu.Lock()
-	inBatch := c.tx != nil
-	c.txMu.Unlock()
-	if inBatch {
-		return nil, ErrTransactionsUnsupported
-	}
-	query, opts, err := p.bind(args, c.connector.options.execOpts)
+	query, opts, err := c.bind(ctx, p, args)
 	if err != nil {
 		return nil, err
 	}
@@ -135,16 +126,7 @@ func (c *conn) exec(ctx context.Context, p statement, args []driver.NamedValue) 
 }
 
 func (c *conn) query(ctx context.Context, p statement, args []driver.NamedValue) (driver.Rows, error) {
-	if err := c.ResetSession(ctx); err != nil {
-		return nil, err
-	}
-	c.txMu.Lock()
-	inBatch := c.tx != nil
-	c.txMu.Unlock()
-	if inBatch {
-		return nil, ErrTransactionsUnsupported
-	}
-	query, opts, err := p.bind(args, c.connector.options.execOpts)
+	query, opts, err := c.bind(ctx, p, args)
 	if err != nil {
 		return nil, err
 	}
@@ -158,6 +140,19 @@ func (c *conn) query(ctx context.Context, p statement, args []driver.NamedValue)
 		return nil, c.streamError(err)
 	}
 	return &rows{conn: c, raw: raw, cols: cols}, nil
+}
+
+func (c *conn) bind(ctx context.Context, p statement, args []driver.NamedValue) (string, []ckom.ExecOption, error) {
+	if err := c.ResetSession(ctx); err != nil {
+		return "", nil, err
+	}
+	c.txMu.Lock()
+	inBatch := c.tx != nil
+	c.txMu.Unlock()
+	if inBatch {
+		return "", nil, ErrTransactionsUnsupported
+	}
+	return p.bind(args, c.connector.options.execOpts)
 }
 
 func (c *conn) operationError(ctx context.Context, err error) error {

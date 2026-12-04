@@ -315,7 +315,7 @@ func jsonValue(c Column, raw jsontext.Value) (any, error) {
 	case *ColLowCardinality:
 		return jsonValue(x.Dictionary, raw)
 	case *ColSimpleAggregate:
-		return jsonValue(x.Inner, raw)
+		return jsonValue(x.Column, raw)
 	case *ColDynamic:
 		return dynamicJSON(raw)
 	case *ColJSON:
@@ -340,19 +340,7 @@ func jsonValue(c Column, raw jsontext.Value) (any, error) {
 		}
 		return cktype.ParseTime64(s, x.Precision)
 	case *ColArray:
-		var a []jsontext.Value
-		if err := json.Unmarshal(raw, &a); err != nil {
-			return nil, err
-		}
-		out := make([]any, len(a))
-		for i, p := range a {
-			v, err := jsonValue(x.Values, p)
-			if err != nil {
-				return nil, err
-			}
-			out[i] = v
-		}
-		return out, nil
+		return decodeJSONArray(raw, func(v jsontext.Value) (any, error) { return jsonValue(x.Values, v) })
 	case *ColTuple:
 		return jsonTuple(x, raw)
 	case *ColMap:
@@ -379,6 +367,22 @@ func jsonValue(c Column, raw jsontext.Value) (any, error) {
 	default:
 		return nil, badValue(c.Type(), raw)
 	}
+}
+
+func decodeJSONArray[T any](raw jsontext.Value, convert func(jsontext.Value) (T, error)) ([]T, error) {
+	var values []jsontext.Value
+	if err := json.Unmarshal(raw, &values); err != nil {
+		return nil, err
+	}
+	out := make([]T, len(values))
+	for i, raw := range values {
+		value, err := convert(raw)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = value
+	}
+	return out, nil
 }
 
 func jsonScalarText(raw jsontext.Value) (string, error) {
@@ -485,19 +489,11 @@ func dynamicJSON(raw jsontext.Value) (cktype.Dynamic, error) {
 			return cktype.Dynamic{}, err
 		}
 	case '[':
-		var arr []jsontext.Value
-		if err := json.Unmarshal(raw, &arr); err != nil {
+		arr, err := decodeJSONArray(raw, dynamicJSON)
+		if err != nil {
 			return cktype.Dynamic{}, err
 		}
-		out := make([]cktype.Dynamic, len(arr))
-		for i, v := range arr {
-			item, err := dynamicJSON(v)
-			if err != nil {
-				return cktype.Dynamic{}, err
-			}
-			out[i] = item
-		}
-		kind, value = "Array(Dynamic)", out
+		kind, value = "Array(Dynamic)", arr
 	case '{':
 		d, err := cktype.ParseJSONDoc(raw)
 		if err != nil {
@@ -617,7 +613,7 @@ func (c *ColJSON) encodeState(w output) error {
 			return err
 		}
 	}
-	return visitNamedColumns(func(col Column) error { return encodeStates(w, col) }, c.typed, c.dynamic)
+	return encodeNamedStates(w, c.typed, c.dynamic)
 }
 func (c *ColJSON) decodeState(r *wire.Reader, depth int) error {
 	mode, err := r.ReadUInt64()
@@ -661,7 +657,7 @@ func (c *ColJSON) decodeState(r *wire.Reader, depth int) error {
 		c.dynamic = append(c.dynamic, NamedColumn{Name: name, Column: c.newDynamic()})
 		c.dynamicBirth = append(c.dynamicBirth, -1)
 	}
-	return visitNamedColumns(func(col Column) error { return decodeStates(r, depth, col) }, c.typed, c.dynamic)
+	return decodeNamedStates(r, depth, c.typed, c.dynamic)
 }
 func (c *ColJSON) encode(w output) error {
 	switch c.Mode {
@@ -679,12 +675,7 @@ func (c *ColJSON) encode(w output) error {
 		if c.strings.Rows() != 0 {
 			return fmt.Errorf("nativeblock: JSON mode changed after append")
 		}
-		if err := visitNamedColumns(func(col Column) error {
-			if err := checkChildren(c.rows, col); err != nil {
-				return err
-			}
-			return writeColumn(w, col)
-		}, c.typed, c.dynamic); err != nil {
+		if err := writeNamedColumns(w, c.rows, c.typed, c.dynamic); err != nil {
 			return err
 		}
 		if c.Mode == JSONLegacy {
@@ -723,7 +714,7 @@ func (c *ColJSON) DecodeColumn(r *wire.Reader, rows int) error {
 			return err
 		}
 	case JSONLegacy, JSONFlattened:
-		if err := visitNamedColumns(func(col Column) error { return col.DecodeColumn(r, rows) }, c.typed, c.dynamic); err != nil {
+		if err := readNamedColumns(r, rows, c.typed, c.dynamic); err != nil {
 			return err
 		}
 		if c.Mode == JSONLegacy {

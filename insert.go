@@ -776,7 +776,7 @@ func (c *Client) PrepareNativeBatch(ctx context.Context, table TableRef, columns
 }
 
 func quoteColumnPath(name string) (string, error) {
-	if err := validatePath(name); err != nil {
+	if err := sqllex.ValidatePath(name); err != nil {
 		return "", err
 	}
 	return sqllex.QuoteBacktick(name)

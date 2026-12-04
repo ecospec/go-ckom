@@ -860,71 +860,57 @@ func LiftNullable[T any](x Expr[T]) NullableExpr[T] {
 }
 func PassNullable[T any](x NullableExpr[T]) NullableExpr[T] { return x }
 
+func optionalPredicate[X, V any](x Expr[X], value *V, predicate func(Expr[X], V) BoolExpr) BoolExpr {
+	if value == nil {
+		return omitted()
+	}
+	return predicate(x, *value)
+}
+
 func Eq[T any](left Expr[T], right T) BoolExpr   { return compareValue(ir.BinaryEq, left, right) }
 func EqExpr[T any](left, right Expr[T]) BoolExpr { return compare(ir.BinaryEq, left, right) }
 func EqOpt[T any](left Expr[T], right *T) BoolExpr {
-	if right == nil {
-		return omitted()
-	}
-	return Eq(left, *right)
+	return optionalPredicate(left, right, Eq)
 }
 
 func Neq[T any](left Expr[T], right T) BoolExpr   { return compareValue(ir.BinaryNe, left, right) }
 func NeqExpr[T any](left, right Expr[T]) BoolExpr { return compare(ir.BinaryNe, left, right) }
 func NeqOpt[T any](left Expr[T], right *T) BoolExpr {
-	if right == nil {
-		return omitted()
-	}
-	return Neq(left, *right)
+	return optionalPredicate(left, right, Neq)
 }
 
 func Gt[T any](left Expr[T], right T) BoolExpr   { return compareValue(ir.BinaryGt, left, right) }
 func GtExpr[T any](left, right Expr[T]) BoolExpr { return compare(ir.BinaryGt, left, right) }
 func GtOpt[T any](left Expr[T], right *T) BoolExpr {
-	if right == nil {
-		return omitted()
-	}
-	return Gt(left, *right)
+	return optionalPredicate(left, right, Gt)
 }
 
 func Gte[T any](left Expr[T], right T) BoolExpr   { return compareValue(ir.BinaryGe, left, right) }
 func GteExpr[T any](left, right Expr[T]) BoolExpr { return compare(ir.BinaryGe, left, right) }
 func GteOpt[T any](left Expr[T], right *T) BoolExpr {
-	if right == nil {
-		return omitted()
-	}
-	return Gte(left, *right)
+	return optionalPredicate(left, right, Gte)
 }
 
 func Lt[T any](left Expr[T], right T) BoolExpr   { return compareValue(ir.BinaryLt, left, right) }
 func LtExpr[T any](left, right Expr[T]) BoolExpr { return compare(ir.BinaryLt, left, right) }
 func LtOpt[T any](left Expr[T], right *T) BoolExpr {
-	if right == nil {
-		return omitted()
-	}
-	return Lt(left, *right)
+	return optionalPredicate(left, right, Lt)
 }
 
 func Lte[T any](left Expr[T], right T) BoolExpr   { return compareValue(ir.BinaryLe, left, right) }
 func LteExpr[T any](left, right Expr[T]) BoolExpr { return compare(ir.BinaryLe, left, right) }
 func LteOpt[T any](left Expr[T], right *T) BoolExpr {
-	if right == nil {
-		return omitted()
-	}
-	return Lte(left, *right)
+	return optionalPredicate(left, right, Lte)
 }
 
 func Like[S ~string](x Expr[S], pattern string) BoolExpr {
-	return makeExpr[bool](ir.Like(ir.Like{Expr: node(x), Pattern: pattern}), Bool().TypeInfo(), x)
+	return makeExpr[bool](ir.Like{Expr: node(x), Pattern: pattern}, Bool().TypeInfo(), x)
 }
 func LikeExpr[S ~string](x Expr[S], pattern Expr[S]) BoolExpr {
-	return makeExpr[bool](ir.Like(ir.Like{Expr: node(x), PatternExpr: node(pattern)}), Bool().TypeInfo(), x, pattern)
+	return makeExpr[bool](ir.Like{Expr: node(x), PatternExpr: node(pattern)}, Bool().TypeInfo(), x, pattern)
 }
 func LikeOpt[S ~string](x Expr[S], pattern *string) BoolExpr {
-	if pattern == nil {
-		return omitted()
-	}
-	return Like(x, *pattern)
+	return optionalPredicate(x, pattern, Like)
 }
 
 func ILike[S ~string](x Expr[S], pattern string) BoolExpr {
@@ -934,10 +920,7 @@ func ILikeExpr[S ~string](x Expr[S], pattern Expr[S]) BoolExpr {
 	return makeExpr[bool](ir.ILike(ir.Like{Expr: node(x), PatternExpr: node(pattern)}), Bool().TypeInfo(), x, pattern)
 }
 func ILikeOpt[S ~string](x Expr[S], pattern *string) BoolExpr {
-	if pattern == nil {
-		return omitted()
-	}
-	return ILike(x, *pattern)
+	return optionalPredicate(x, pattern, ILike)
 }
 
 func NotLike[S ~string](x Expr[S], pattern string) BoolExpr {
@@ -947,10 +930,7 @@ func NotLikeExpr[S ~string](x Expr[S], pattern Expr[S]) BoolExpr {
 	return makeExpr[bool](ir.NotLike(ir.Like{Expr: node(x), PatternExpr: node(pattern)}), Bool().TypeInfo(), x, pattern)
 }
 func NotLikeOpt[S ~string](x Expr[S], pattern *string) BoolExpr {
-	if pattern == nil {
-		return omitted()
-	}
-	return NotLike(x, *pattern)
+	return optionalPredicate(x, pattern, NotLike)
 }
 
 func NotILike[S ~string](x Expr[S], pattern string) BoolExpr {
@@ -960,70 +940,49 @@ func NotILikeExpr[S ~string](x Expr[S], pattern Expr[S]) BoolExpr {
 	return makeExpr[bool](ir.NotILike(ir.Like{Expr: node(x), PatternExpr: node(pattern)}), Bool().TypeInfo(), x, pattern)
 }
 func NotILikeOpt[S ~string](x Expr[S], pattern *string) BoolExpr {
-	if pattern == nil {
-		return omitted()
-	}
-	return NotILike(x, *pattern)
+	return optionalPredicate(x, pattern, NotILike)
 }
 
 func Contains[S ~string](x Expr[S], text string) BoolExpr {
-	return makeExpr[bool](ir.Contains(ir.Contains{Expr: node(x), Text: text}), Bool().TypeInfo(), x)
+	return makeExpr[bool](ir.Contains{Expr: node(x), Text: text}, Bool().TypeInfo(), x)
 }
 func ContainsOpt[S ~string](x Expr[S], text *string) BoolExpr {
-	if text == nil {
-		return omitted()
-	}
-	return Contains(x, *text)
+	return optionalPredicate(x, text, Contains)
 }
 
 func StartsWith[S ~string](x Expr[S], text string) BoolExpr {
 	return makeExpr[bool](ir.StartsWith(ir.Contains{Expr: node(x), Text: text}), Bool().TypeInfo(), x)
 }
 func StartsWithOpt[S ~string](x Expr[S], text *string) BoolExpr {
-	if text == nil {
-		return omitted()
-	}
-	return StartsWith(x, *text)
+	return optionalPredicate(x, text, StartsWith)
 }
 
 func EndsWith[S ~string](x Expr[S], text string) BoolExpr {
 	return makeExpr[bool](ir.EndsWith(ir.Contains{Expr: node(x), Text: text}), Bool().TypeInfo(), x)
 }
 func EndsWithOpt[S ~string](x Expr[S], text *string) BoolExpr {
-	if text == nil {
-		return omitted()
-	}
-	return EndsWith(x, *text)
+	return optionalPredicate(x, text, EndsWith)
 }
 
 func ContainsIgnoreCase[S ~string](x Expr[S], text string) BoolExpr {
 	return makeExpr[bool](ir.ContainsIgnoreCase(ir.Contains{Expr: node(x), Text: text}), Bool().TypeInfo(), x)
 }
 func ContainsIgnoreCaseOpt[S ~string](x Expr[S], text *string) BoolExpr {
-	if text == nil {
-		return omitted()
-	}
-	return ContainsIgnoreCase(x, *text)
+	return optionalPredicate(x, text, ContainsIgnoreCase)
 }
 
 func StartsWithIgnoreCase[S ~string](x Expr[S], text string) BoolExpr {
 	return makeExpr[bool](ir.StartsWithIgnoreCase(ir.Contains{Expr: node(x), Text: text}), Bool().TypeInfo(), x)
 }
 func StartsWithIgnoreCaseOpt[S ~string](x Expr[S], text *string) BoolExpr {
-	if text == nil {
-		return omitted()
-	}
-	return StartsWithIgnoreCase(x, *text)
+	return optionalPredicate(x, text, StartsWithIgnoreCase)
 }
 
 func EndsWithIgnoreCase[S ~string](x Expr[S], text string) BoolExpr {
 	return makeExpr[bool](ir.EndsWithIgnoreCase(ir.Contains{Expr: node(x), Text: text}), Bool().TypeInfo(), x)
 }
 func EndsWithIgnoreCaseOpt[S ~string](x Expr[S], text *string) BoolExpr {
-	if text == nil {
-		return omitted()
-	}
-	return EndsWithIgnoreCase(x, *text)
+	return optionalPredicate(x, text, EndsWithIgnoreCase)
 }
 
 func Has[T any](x Expr[[]T], value T) BoolExpr {

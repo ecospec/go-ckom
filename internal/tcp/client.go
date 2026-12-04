@@ -16,6 +16,7 @@ import (
 	"github.com/MunMunMiao/go-ckom/internal/chframe"
 	"github.com/MunMunMiao/go-ckom/internal/nativeblock"
 	"github.com/MunMunMiao/go-ckom/internal/pool"
+	"github.com/MunMunMiao/go-ckom/internal/sqllex"
 	"github.com/MunMunMiao/go-ckom/internal/wire"
 )
 
@@ -48,7 +49,7 @@ type Client struct {
 }
 
 func New(cfg Config) (*Client, error) {
-	if !validPlainText(cfg.ClientName) || !validPlainText(cfg.QuotaKey) {
+	if !sqllex.ValidPlainText(cfg.ClientName) || !sqllex.ValidPlainText(cfg.QuotaKey) {
 		return nil, errors.New("tcp: invalid client name or quota key")
 	}
 	switch cfg.Compression {
@@ -139,18 +140,12 @@ func (c *Conn) Ping(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	done := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		c.raw.SetDeadline(time.Now())
-		close(done)
-	})
+	unwatch := pool.AfterFuncWait(ctx, func() { c.raw.SetDeadline(time.Now()) })
 	_, err := wire.WriteFull(c.raw, []byte{ClientCodePing})
 	if err == nil {
 		err = expectPacket(c.r, ServerCodePong, "Pong")
 	}
-	if !stop() {
-		<-done
-	}
+	unwatch()
 	return pool.ContextError(ctx, err)
 }
 

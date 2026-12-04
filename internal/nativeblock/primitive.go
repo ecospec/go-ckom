@@ -2,70 +2,32 @@ package nativeblock
 
 import (
 	"encoding/binary"
-	"github.com/MunMunMiao/go-ckom/cktype"
-	"github.com/MunMunMiao/go-ckom/internal/wire"
 	"time"
+
+	"github.com/MunMunMiao/go-ckom/cktype"
+	"github.com/MunMunMiao/go-ckom/internal/chtype"
+	"github.com/MunMunMiao/go-ckom/internal/wire"
 )
 
-type ColInt8 struct{ fixed[int8] }
+type ColInt8 = primitiveColumn[int8]
+type ColInt16 = primitiveColumn[int16]
+type ColInt32 = primitiveColumn[int32]
+type ColInt64 = primitiveColumn[int64]
+type ColUInt8 = primitiveColumn[uint8]
+type ColUInt16 = primitiveColumn[uint16]
+type ColUInt32 = primitiveColumn[uint32]
+type ColUInt64 = primitiveColumn[uint64]
+type ColFloat32 = primitiveColumn[float32]
+type ColFloat64 = primitiveColumn[float64]
+type ColInt128 = primitiveColumn[cktype.Int128]
+type ColInt256 = primitiveColumn[cktype.Int256]
+type ColUInt128 = primitiveColumn[cktype.UInt128]
+type ColUInt256 = primitiveColumn[cktype.UInt256]
+type ColBFloat16 = primitiveColumn[cktype.BFloat16]
 
-func (*ColInt8) Type() string { return "Int8" }
+type primitiveColumn[T fixedValue] struct{ fixed[T] }
 
-type ColInt16 struct{ fixed[int16] }
-
-func (*ColInt16) Type() string { return "Int16" }
-
-type ColInt32 struct{ fixed[int32] }
-
-func (*ColInt32) Type() string { return "Int32" }
-
-type ColInt64 struct{ fixed[int64] }
-
-func (*ColInt64) Type() string { return "Int64" }
-
-type ColUInt8 struct{ fixed[uint8] }
-
-func (*ColUInt8) Type() string { return "UInt8" }
-
-type ColUInt16 struct{ fixed[uint16] }
-
-func (*ColUInt16) Type() string { return "UInt16" }
-
-type ColUInt32 struct{ fixed[uint32] }
-
-func (*ColUInt32) Type() string { return "UInt32" }
-
-type ColUInt64 struct{ fixed[uint64] }
-
-func (*ColUInt64) Type() string { return "UInt64" }
-
-type ColFloat32 struct{ fixed[float32] }
-
-func (*ColFloat32) Type() string { return "Float32" }
-
-type ColFloat64 struct{ fixed[float64] }
-
-func (*ColFloat64) Type() string { return "Float64" }
-
-type ColInt128 struct{ fixed[cktype.Int128] }
-
-func (*ColInt128) Type() string { return "Int128" }
-
-type ColInt256 struct{ fixed[cktype.Int256] }
-
-func (*ColInt256) Type() string { return "Int256" }
-
-type ColUInt128 struct{ fixed[cktype.UInt128] }
-
-func (*ColUInt128) Type() string { return "UInt128" }
-
-type ColUInt256 struct{ fixed[cktype.UInt256] }
-
-func (*ColUInt256) Type() string { return "UInt256" }
-
-type ColBFloat16 struct{ fixed[cktype.BFloat16] }
-
-func (*ColBFloat16) Type() string { return "BFloat16" }
+func (*primitiveColumn[T]) Type() string { return chtype.GoScalarKind[T]().String() }
 
 type ColDate struct{ fixed[cktype.Date] }
 

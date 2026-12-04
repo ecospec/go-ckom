@@ -3,6 +3,7 @@ package sqllex
 import (
 	"bytes"
 	"math"
+	"reflect"
 	"strconv"
 	"strings"
 )
@@ -81,3 +82,25 @@ func FormatFloat64SQL(x float64) string { return string(AppendFloat64SQL(nil, x)
 // FormatFloat32SQL uses fixed-point notation because the Values reader can
 // round the mantissa to Float32 before applying a decimal exponent.
 func FormatFloat32SQL(x float32) string { return string(appendFloatSQL(nil, float64(x), 'f')) }
+
+// SettingText formats a scalar setting before transport validation or SQL quoting.
+func SettingText(value any, finiteOnly bool) (string, bool) {
+	v := reflect.ValueOf(value)
+	switch v.Kind() {
+	case reflect.String:
+		return v.String(), true
+	case reflect.Bool:
+		if v.Bool() {
+			return "1", true
+		}
+		return "0", true
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return strconv.FormatInt(v.Int(), 10), true
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return strconv.FormatUint(v.Uint(), 10), true
+	case reflect.Float32, reflect.Float64:
+		f := v.Float()
+		return strconv.FormatFloat(f, 'g', -1, v.Type().Bits()), !finiteOnly || !math.IsNaN(f) && !math.IsInf(f, 0)
+	}
+	return "", false
+}

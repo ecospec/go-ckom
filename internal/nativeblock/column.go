@@ -161,6 +161,30 @@ func visitNamedColumns(visit func(Column) error, groups ...[]NamedColumn) error 
 	return nil
 }
 
+func writeNamedColumns(w output, rows int, groups ...[]NamedColumn) error {
+	if err := visitNamedColumns(func(col Column) error {
+		if err := checkChildren(rows, col); err != nil {
+			return err
+		}
+		return writeColumn(w, col)
+	}, groups...); err != nil {
+		return err
+	}
+	return w.Err()
+}
+
+func readNamedColumns(r *wire.Reader, rows int, groups ...[]NamedColumn) error {
+	return visitNamedColumns(func(col Column) error { return col.DecodeColumn(r, rows) }, groups...)
+}
+
+func encodeNamedStates(w output, groups ...[]NamedColumn) error {
+	return visitNamedColumns(func(col Column) error { return encodeStates(w, col) }, groups...)
+}
+
+func decodeNamedStates(r *wire.Reader, depth int, groups ...[]NamedColumn) error {
+	return visitNamedColumns(func(col Column) error { return decodeStates(r, depth, col) }, groups...)
+}
+
 func readStateMode(r *wire.Reader, kind string, want uint64) error {
 	got, err := r.ReadUInt64()
 	if err != nil {

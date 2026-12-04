@@ -1203,7 +1203,7 @@ func TestLocalDictionaryAndScalarBoundaryErrors(t *testing.T) {
 	if got := (&ColDateTime{Location: time.UTC}).Type(); got != "DateTime('UTC')" {
 		t.Fatal(got)
 	}
-	if got := quoteType("a'\\\x01"); got != "'a\\'\\\\\\x01'" {
+	if got := chtype.QuoteTypeLiteral("a'\\\x01"); got != "'a\\'\\\\\\x01'" {
 		t.Fatalf("got %q", got)
 	}
 }

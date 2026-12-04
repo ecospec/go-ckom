@@ -409,24 +409,22 @@ func (c Compiler) CompileInsertJSONEachRow(plan *InsertJSONEachRowPlan) (Compile
 	}
 	stmt := borrowSQL()
 	defer stmt.release()
-	var body strings.Builder
+	body := borrowSQL()
+	defer body.release()
 	r.writeInsertHeader(stmt, target, nil)
 	stmt.WriteString(" FORMAT JSONEachRow")
+	encoder := newJSONEachRowEncoder(r, target)
 	for _, row := range plan.Rows {
-		if r.err != nil {
+		if err := encoder.Encode(body.Buffer, row); err != nil {
+			r.check(err)
 			break
 		}
-		value := r.jsonRow(target, row)
-		data, err := jsonv2.Marshal(value, jsonv2.Deterministic(true))
-		r.check(err)
-		body.Write(data)
-		body.WriteByte('\n')
 	}
 	return r.result(ModeInsert, stmt.String(), body.String())
 }
 
 type JSONEachRowEncoder struct {
-	renderer renderer
+	renderer *renderer
 	target   insertTarget
 	keys     []string
 	out      map[string]any
@@ -434,9 +432,12 @@ type JSONEachRowEncoder struct {
 }
 
 func NewJSONEachRowEncoder(table *TableDef, database, name string) *JSONEachRowEncoder {
-	e := &JSONEachRowEncoder{renderer: renderer{maxDepth: 128}, out: make(map[string]any), seen: make(map[string]bool)}
-	e.target = e.renderer.insertTarget(table, database, name)
-	return e
+	r := &renderer{maxDepth: 128}
+	return newJSONEachRowEncoder(r, r.insertTarget(table, database, name))
+}
+
+func newJSONEachRowEncoder(r *renderer, target insertTarget) *JSONEachRowEncoder {
+	return &JSONEachRowEncoder{renderer: r, target: target, out: make(map[string]any), seen: make(map[string]bool)}
 }
 
 // Encode stages a record in dst. Discard the buffer if it fails.
@@ -459,12 +460,6 @@ func (e *JSONEachRowEncoder) Encode(dst *bytes.Buffer, row map[string]any) error
 		return err
 	}
 	return dst.WriteByte('\n')
-}
-
-func (r *renderer) jsonRow(target insertTarget, row map[string]any) map[string]any {
-	out := make(map[string]any, len(row))
-	r.fillJSONRow(target, row, slices.Sorted(maps.Keys(row)), out, make(map[string]bool))
-	return out
 }
 
 func (r *renderer) fillJSONRow(target insertTarget, row map[string]any, keys []string, out map[string]any, seen map[string]bool) {

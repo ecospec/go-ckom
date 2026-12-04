@@ -198,16 +198,7 @@ func (w *dataWriter) Write(p []byte) (int, error) {
 // watch interrupts I/O for an operation context as well as for the exchange's
 // original context. Wait for a fired callback before returning from the call.
 func (x *exchange) watch(ctx context.Context) func() {
-	done := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		x.finish(ctx.Err(), true)
-		close(done)
-	})
-	return func() {
-		if !stop() {
-			<-done
-		}
-	}
+	return pool.AfterFuncWait(ctx, func() { x.finish(ctx.Err(), true) })
 }
 
 func (x *exchange) finishOperation(ctx context.Context, err error) error {

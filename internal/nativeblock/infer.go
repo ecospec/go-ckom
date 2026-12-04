@@ -145,7 +145,7 @@ func InferColumnDesc(d chtype.TypeDesc) (Column, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &ColSimpleAggregate{Function: d.AggFunc(), Inner: inner}, nil
+		return &ColSimpleAggregate{Function: d.AggFunc(), Column: inner}, nil
 	case chtype.Variant:
 		c := &ColVariant{types: d.Variants()}
 		if err := checkCount(len(c.types), variantNull); err != nil {

@@ -45,6 +45,31 @@ func ValidateIdentifierRole(name, role string) error {
 	}
 }
 
+// ValidatePath checks each identifier in a dotted name.
+func ValidatePath(path string) error {
+	for part := range strings.SplitSeq(path, ".") {
+		if err := ValidateIdentifier(part); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ValidPlainText accepts UTF-8 text without ASCII control characters.
+func ValidPlainText(s string) bool {
+	return utf8.ValidString(s) && !strings.ContainsFunc(s, func(r rune) bool { return r < ' ' || r == 127 })
+}
+
+// ReservedSettingKey reports whether a lowercase key is reserved for request metadata.
+func ReservedSettingKey(key string) bool {
+	switch key {
+	case "query", "query_id", "database", "session_id", "session_timeout", "session_check",
+		"role", "default_format", "user", "username", "password":
+		return true
+	}
+	return strings.HasPrefix(key, "param_")
+}
+
 // QuoteIdentifier strictly validates name and quotes it as a SQL identifier.
 func QuoteIdentifier(name string) (string, error) {
 	if err := ValidateIdentifier(name); err != nil {

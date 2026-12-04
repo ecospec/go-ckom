@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/MunMunMiao/go-ckom/cktype"
-	"github.com/MunMunMiao/go-ckom/internal/chtype"
 	"github.com/MunMunMiao/go-ckom/internal/httpch"
 	"github.com/MunMunMiao/go-ckom/internal/nativeblock"
 )
@@ -58,16 +57,14 @@ func cachedExpr(expr AnyExpr) *expressionData {
 }
 
 func makeRowBinding[R any](bind func(*RowBinder, *R), sample RowBinder, offsets []uintptr) *rowBinding[R] {
-	if len(offsets) > maxFastBindings {
-		return nil
-	}
 	shape := rowBindingShape{
-		exprs: sample.exprs, offsets: offsets, types: make([]reflect.Type, len(offsets)),
+		exprs: make([]AnyExpr, len(offsets)), offsets: offsets, types: make([]reflect.Type, len(offsets)),
 		cached: make([]*expressionData, len(offsets)),
 	}
-	for i, dst := range sample.targets {
-		shape.types[i] = reflect.TypeOf(dst)
-		shape.cached[i] = cachedExpr(sample.exprs[i])
+	for i := range offsets {
+		shape.exprs[i] = sample.targets[2*i].(AnyExpr)
+		shape.types[i] = reflect.TypeOf(sample.targets[2*i+1])
+		shape.cached[i] = cachedExpr(shape.exprs[i])
 	}
 	return &rowBinding[R]{bind: bind, shape: shape}
 }
@@ -103,6 +100,13 @@ func (b *rowBinding[R]) rowTargets(row *R, state *RowBinder, fields []any) (err 
 		return invalidConfig("row binder changed its binding shape")
 	}
 	return nil
+}
+
+func (b *rowBinding[R]) targets(row *R, _ []ProjectionInfo) ([]any, error) {
+	var state RowBinder
+	fields := make([]any, len(b.shape.exprs))
+	err := b.rowTargets(row, &state, fields)
+	return state.targets, err
 }
 
 func projectionIndex(p ProjectionInfo, columns []ColumnMeta) int {
@@ -494,14 +498,6 @@ func (s *jsonEnvelopeRows) assign(dst any, raw jsontext.Value, typ TypeInfo) err
 			return err
 		case *time.Time:
 			if raw.Kind() == '"' {
-				if len(text) > 10 && text[10] == ' ' {
-					loc, err := typ.UnwrapValue().desc.Location()
-					if err != nil {
-						return err
-					}
-					*p, err = time.ParseInLocation("2006-01-02 15:04:05", text, cmp.Or(loc, time.UTC))
-					return err
-				}
 				v, err := parseInstant(text, typ)
 				*p = v
 				return err
@@ -511,19 +507,7 @@ func (s *jsonEnvelopeRows) assign(dst any, raw jsontext.Value, typ TypeInfo) err
 			if err != nil {
 				return err
 			}
-			if d := typ.UnwrapValue().desc; d.Kind() == chtype.Decimal {
-				spec := d.DecimalSpec()
-				v, err = v.Quantize(int32(spec.Scale), cktype.RoundExact)
-				if err == nil {
-					var buf [32]byte
-					_, err = spec.AppendBinary(buf[:0], v)
-				}
-				if err != nil {
-					return err
-				}
-			}
-			*p = v
-			return nil
+			return assignDecimal(p, v, typ)
 		}
 	}
 	if p, ok := dst.(*[]byte); ok && raw.Kind() == '[' {

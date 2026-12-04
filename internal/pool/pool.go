@@ -215,20 +215,28 @@ func onSocket(ctx context.Context, raw net.Conn, run func() error) error {
 	if err := raw.SetDeadline(at); err != nil {
 		return ContextError(ctx, err)
 	}
-	done := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		raw.SetDeadline(time.Now())
-		close(done)
-	})
+	stop := AfterFuncWait(ctx, func() { raw.SetDeadline(time.Now()) })
 	err := run()
-	if !stop() {
-		<-done
-	}
+	stop()
 	err = ContextError(ctx, err)
 	if err != nil {
 		return err
 	}
 	return ContextError(ctx, raw.SetDeadline(time.Time{}))
+}
+
+// AfterFuncWait stops cleanup or waits for it to finish if it already started.
+func AfterFuncWait(ctx context.Context, cleanup func()) func() {
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		cleanup()
+		close(done)
+	})
+	return func() {
+		if !stop() {
+			<-done
+		}
+	}
 }
 
 func (p *ConnPool) dial(ctx context.Context) (*socket, error) {

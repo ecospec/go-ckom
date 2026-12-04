@@ -368,20 +368,11 @@ func (r *renderer) ident(name string) string {
 }
 
 func (r *renderer) physical(name string) string {
-	if err := validatePath(name); err != nil {
+	if err := sqllex.ValidatePath(name); err != nil {
 		r.check(err)
 		return ""
 	}
 	return "`" + name + "`"
-}
-
-func validatePath(path string) error {
-	for part := range strings.SplitSeq(path, ".") {
-		if err := sqllex.ValidateIdentifier(part); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (r *renderer) relation(ref TableRef) string {

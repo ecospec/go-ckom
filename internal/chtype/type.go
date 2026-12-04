@@ -3,6 +3,7 @@ package chtype
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -155,6 +156,41 @@ func (k Kind) String() string {
 		return ""
 	}
 	return typeSpecs[k].name
+}
+
+var primitiveKinds = [...]Kind{
+	reflect.Bool: Bool, reflect.String: String,
+	reflect.Int: Int64, reflect.Int8: Int8, reflect.Int16: Int16, reflect.Int32: Int32, reflect.Int64: Int64,
+	reflect.Uint: UInt64, reflect.Uint8: UInt8, reflect.Uint16: UInt16, reflect.Uint32: UInt32, reflect.Uint64: UInt64,
+	reflect.Float32: Float32, reflect.Float64: Float64,
+}
+
+// GoScalarKind identifies Go primitive carriers and the named numeric types.
+func GoScalarKind[T any]() Kind {
+	var zero T
+	switch any(zero).(type) {
+	case cktype.Decimal:
+		return Decimal
+	case cktype.BFloat16:
+		return BFloat16
+	case cktype.Int128:
+		return Int128
+	case cktype.Int256:
+		return Int256
+	case cktype.UInt128:
+		return UInt128
+	case cktype.UInt256:
+		return UInt256
+	}
+	return GoPrimitiveKind(reflect.TypeFor[T]().Kind())
+}
+
+// GoPrimitiveKind identifies the ClickHouse carrier for a Go primitive kind.
+func GoPrimitiveKind(k reflect.Kind) Kind {
+	if int(k) < len(primitiveKinds) {
+		return primitiveKinds[k]
+	}
+	return Invalid
 }
 
 type Field struct {
@@ -382,7 +418,7 @@ func (d TypeDesc) format(out *strings.Builder, canonical bool) {
 	}
 	lit := func(s string) {
 		arg()
-		out.WriteString(quoteTypeLiteral(s))
+		out.WriteString(QuoteTypeLiteral(s))
 	}
 	switch k {
 	case FixedString:
@@ -442,7 +478,7 @@ func (d TypeDesc) format(out *strings.Builder, canonical bool) {
 		for _, pattern := range d.regexps {
 			arg()
 			out.WriteString("SKIP REGEXP ")
-			out.WriteString(quoteTypeLiteral(pattern))
+			out.WriteString(QuoteTypeLiteral(pattern))
 		}
 	case Array, Nullable, LowCardinality, Map, Variant, QBit, SimpleAggregateFunction, AggregateFunction:
 		if d.agg != "" {
@@ -482,8 +518,8 @@ func formatJSONPath(path, keyword string) string {
 	return quoted
 }
 
-// Escape decoded controls and invalid UTF-8 bytes so Format obeys the input grammar.
-func quoteTypeLiteral(s string) string {
+// QuoteTypeLiteral escapes decoded controls and invalid UTF-8 bytes for type declarations.
+func QuoteTypeLiteral(s string) string {
 	var out strings.Builder
 	out.WriteByte('\'')
 	start := 0

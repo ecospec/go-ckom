@@ -54,13 +54,6 @@ func InferType(value any) (chtype.TypeDesc, error) {
 	return chtype.Parse(name)
 }
 
-var primitiveTypeNames = [...]string{
-	reflect.Bool: "Bool", reflect.String: "String",
-	reflect.Int: "Int64", reflect.Int8: "Int8", reflect.Int16: "Int16", reflect.Int32: "Int32", reflect.Int64: "Int64",
-	reflect.Uint: "UInt64", reflect.Uint8: "UInt8", reflect.Uint16: "UInt16", reflect.Uint32: "UInt32", reflect.Uint64: "UInt64",
-	reflect.Float32: "Float32", reflect.Float64: "Float64",
-}
-
 func inferType(value any, depth int) (string, error) {
 	if depth > chtype.MaxNestingDepth {
 		return "", fmt.Errorf("ir: parameter type inference nesting exceeds %d", chtype.MaxNestingDepth)
@@ -127,8 +120,8 @@ func inferType(value any, depth int) (string, error) {
 		return "String", nil
 	default:
 		rv := reflect.ValueOf(value)
-		if kind := int(rv.Kind()); kind < len(primitiveTypeNames) && primitiveTypeNames[kind] != "" {
-			return primitiveTypeNames[kind], nil
+		if k := chtype.GoPrimitiveKind(rv.Kind()); k != chtype.Invalid {
+			return k.String(), nil
 		}
 		switch rv.Kind() {
 		case reflect.Array, reflect.Slice, reflect.Map:

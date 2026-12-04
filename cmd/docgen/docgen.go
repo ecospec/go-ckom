@@ -180,13 +180,18 @@ func RenderAll(ctx context.Context, root string) (map[string][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	readme, err := readMarkdown(root, "README.md")
-	if err != nil {
-		return nil, err
+	prose := []struct {
+		source string
+		lines  []markdownLine
+	}{
+		{source: "README.md"},
+		{source: "docs/architecture.md"},
 	}
-	architecture, err := readMarkdown(root, "docs/architecture.md")
-	if err != nil {
-		return nil, err
+	for i := range prose {
+		prose[i].lines, err = readMarkdown(root, prose[i].source)
+		if err != nil {
+			return nil, err
+		}
 	}
 	captured, err := captureAllExamples(ctx, root)
 	if err != nil {
@@ -197,6 +202,7 @@ func RenderAll(ctx context.Context, root string) (map[string][]byte, error) {
 		examples[example.Name] = example
 	}
 	rendered := make(map[string][]byte)
+	referencePage := func(body string) []byte { return []byte(generated + "\n\n" + body + "\n") }
 	pages := make(map[string]string, len(english))
 	for _, ch := range english {
 		pages[path.Join(enSource, ch.file)] = path.Join(reference, ch.file)
@@ -207,7 +213,7 @@ func RenderAll(ctx context.Context, root string) (map[string][]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		rendered[pages[source]] = []byte(generated + "\n\n" + body + "\n")
+		rendered[pages[source]] = referencePage(body)
 	}
 
 	enBody, err := renderReference(english, "go-ckom Reference", enSource, "docs", pages, examples)
@@ -218,13 +224,13 @@ func RenderAll(ctx context.Context, root string) (map[string][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	readmeBody, err := renderMarkdown(readme, "README.md", "docs", nil, examples, false)
-	if err != nil {
-		return nil, err
-	}
-	architectureBody, err := renderMarkdown(architecture, "docs/architecture.md", "docs", nil, examples, false)
-	if err != nil {
-		return nil, err
+	sections := make([]string, 0, len(prose)+2)
+	for _, page := range prose {
+		body, err := renderMarkdown(page.lines, page.source, "docs", nil, examples, false)
+		if err != nil {
+			return nil, err
+		}
+		sections = append(sections, body)
 	}
 	exampleIndex := renderExampleIndex(captured)
 	_, exampleBody, _ := strings.Cut(exampleIndex, "\n\n")
@@ -232,13 +238,11 @@ func RenderAll(ctx context.Context, root string) (map[string][]byte, error) {
 		return rebaseTarget(target, "docs/examples", "docs", nil)
 	})
 
-	rendered["docs/reference.md"] = []byte(generated + "\n\n" + enBody + "\n")
-	rendered["docs/zh-hans/reference.md"] = []byte(generated + "\n\n" + zhBody + "\n")
+	rendered["docs/reference.md"] = referencePage(enBody)
+	rendered["docs/zh-hans/reference.md"] = referencePage(zhBody)
 	rendered["docs/examples/index.md"] = []byte(exampleIndex)
 	rendered["docs/llms.txt"] = []byte(renderLLMS(english, captured))
-	rendered["docs/llms-full.txt"] = []byte(generated + "\n\n" + strings.Join([]string{
-		readmeBody, architectureBody, enBody, strings.TrimSpace(exampleBody),
-	}, "\n\n---\n\n") + "\n")
+	rendered["docs/llms-full.txt"] = []byte(generated + "\n\n" + strings.Join(append(sections, enBody, strings.TrimSpace(exampleBody)), "\n\n---\n\n") + "\n")
 	return rendered, nil
 }
 

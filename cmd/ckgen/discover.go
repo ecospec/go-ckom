@@ -305,35 +305,31 @@ func (d *discovery) assign(lhs ast.Expr, v value, locals scope) {
 	}
 }
 
+func (d *discovery) assignList(locals scope, lhs func(int) ast.Expr, count int, rhs []ast.Expr) {
+	values := d.evalList(rhs, locals)
+	for i := range min(count, len(values)) {
+		d.assign(lhs(i), values[i], locals)
+	}
+}
+
 func (d *discovery) body(block *ast.BlockStmt, locals scope) ([]value, bool) {
 	for _, stmt := range block.List {
 		switch s := stmt.(type) {
 		case *ast.ExprStmt:
-			if v := d.eval(s.X, locals); v.data != nil {
-				if _, failed := v.data.(error); failed {
-					return []value{v}, true
-				}
+			v := d.eval(s.X, locals)
+			if _, failed := v.data.(error); failed {
+				return []value{v}, true
 			}
 		case *ast.AssignStmt:
 			if s.Tok != token.ASSIGN && s.Tok != token.DEFINE {
 				continue
 			}
-			values := d.evalList(s.Rhs, locals)
-			for i, lhs := range s.Lhs {
-				if i < len(values) {
-					d.assign(lhs, values[i], locals)
-				}
-			}
+			d.assignList(locals, func(i int) ast.Expr { return s.Lhs[i] }, len(s.Lhs), s.Rhs)
 		case *ast.DeclStmt:
 			if decl, ok := s.Decl.(*ast.GenDecl); ok && decl.Tok == token.VAR {
 				for _, spec := range decl.Specs {
 					v := spec.(*ast.ValueSpec)
-					values := d.evalList(v.Values, locals)
-					for i, name := range v.Names {
-						if i < len(values) {
-							d.assign(name, values[i], locals)
-						}
-					}
+					d.assignList(locals, func(i int) ast.Expr { return v.Names[i] }, len(v.Names), v.Values)
 				}
 			}
 		case *ast.ReturnStmt:
@@ -590,9 +586,10 @@ func (d *discovery) dsl(fn *types.Func, sel *ast.SelectorExpr, call *ast.CallExp
 			next.role, next.typ = role, concreteType(typ, locals)
 			switch name {
 			case "Key":
-				key, ok := stringValue(arg(0))
+				v := arg(0)
+				key, ok := stringValue(v)
 				if !ok {
-					return value{data: unresolved(arg(0), "column key")}, true
+					return value{data: unresolved(v, "column key")}, true
 				}
 				next.key = key
 			case "Default", "DefaultExpr":
@@ -609,15 +606,17 @@ func (d *discovery) dsl(fn *types.Func, sel *ast.SelectorExpr, call *ast.CallExp
 		var t table
 		index := 0
 		if name == "NewTableIn" || name == "NewTableBuilderIn" {
-			db, ok := stringValue(arg(0))
+			v := arg(0)
+			db, ok := stringValue(v)
 			if !ok {
-				return value{data: unresolved(arg(0), "table database")}, true
+				return value{data: unresolved(v, "table database")}, true
 			}
 			t.database, index = db, 1
 		}
-		physical, ok := stringValue(arg(index))
+		v := arg(index)
+		physical, ok := stringValue(v)
 		if !ok {
-			return value{data: unresolved(arg(index), "table name")}, true
+			return value{data: unresolved(v, "table name")}, true
 		}
 		t.name = physical
 		if name == "NewTableBuilder" || name == "NewTableBuilderIn" {
@@ -625,9 +624,10 @@ func (d *discovery) dsl(fn *types.Func, sel *ast.SelectorExpr, call *ast.CallExp
 		}
 		return d.options(t, call, index+2, locals, false), true
 	case "Column":
-		physical, ok := stringValue(arg(0))
+		v := arg(0)
+		physical, ok := stringValue(v)
 		if !ok {
-			return value{data: unresolved(arg(0), "physical column name")}, true
+			return value{data: unresolved(v, "physical column name")}, true
 		}
 		return value{data: &column{name: physical, role: writable, typ: concreteType(instantiated(d.info.TypeOf(call), ckomPath, writable).TypeArgs().At(0), locals), datatype: &expression{call.Args[1], maps.Clone(locals)}}}, true
 	case "AddColumn":

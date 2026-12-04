@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/MunMunMiao/go-ckom/cktype"
 	"github.com/MunMunMiao/go-ckom/internal/chtype"
@@ -240,20 +241,12 @@ func Enum16(members ...EnumMember) DataType[string]         { return Enum16As[st
 func Enum8As[S ~string](members ...EnumMember) DataType[S]  { return enumType[S]("Enum8", members) }
 func Enum16As[S ~string](members ...EnumMember) DataType[S] { return enumType[S]("Enum16", members) }
 
-// Type declarations reject raw control characters, including inside quoted arguments.
 func quoteTypeArgument(s string) string {
-	quoted := sqllex.QuoteSQLString(s)
-	// The parser supports hexadecimal escapes for control bytes outside the SQL escaper.
-	var out strings.Builder
-	for i := range len(quoted) {
-		b := quoted[i]
-		if b < 32 || b == 127 {
-			fmt.Fprintf(&out, "\\x%02x", b)
-		} else {
-			out.WriteByte(b)
-		}
+	// Preserve malformed input so the type parser rejects it.
+	if !utf8.ValidString(s) {
+		return sqllex.QuoteSQLString(s)
 	}
-	return out.String()
+	return chtype.QuoteTypeLiteral(s)
 }
 
 func enumType[S ~string](name string, members []EnumMember) DataType[S] {
@@ -338,20 +331,11 @@ func MaxDynamicTypes(n int) JSONOption {
 	return JSONOption{sql: fmt.Sprintf("max_dynamic_types = %d", n)}
 }
 
-func validatePath(path string) error {
-	for part := range strings.SplitSeq(path, ".") {
-		if err := ValidateIdentifier(part); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func JSONHintPath[T any](path string, typ DataType[T]) JSONOption {
-	return JSONOption{sql: path + " " + typ.String(), err: cmp.Or(validatePath(path), typ.typeError())}
+	return JSONOption{sql: path + " " + typ.String(), err: cmp.Or(sqllex.ValidatePath(path), typ.typeError())}
 }
 func SkipPath(path string) JSONOption {
-	return JSONOption{sql: "SKIP " + path, err: validatePath(path)}
+	return JSONOption{sql: "SKIP " + path, err: sqllex.ValidatePath(path)}
 }
 func SkipRegexp(pattern string) JSONOption {
 	return JSONOption{sql: "SKIP REGEXP " + quoteTypeArgument(pattern)}
@@ -498,7 +482,7 @@ func (c EphemeralCol[T]) Ref() Expr[T] { return c.col }
 // Column declares a writable column. AddColumn or ColFrom binds its source.
 func Column[T any](name string, typ DataType[T]) WritableCol[T] {
 	def := ir.ColumnDef{Name: name, Type: typ.desc, Nested: typ.nested}
-	err := cmp.Or(validatePath(name), typ.typeError())
+	err := cmp.Or(sqllex.ValidatePath(name), typ.typeError())
 	return WritableCol[T]{Col[T]{columnState{def: def, err: err}}}
 }
 

@@ -314,11 +314,6 @@ func (r *renderer) projectionMetadata(p Projection, key, alias string) Projectio
 	return m
 }
 
-// withSettings copies the slice header and backing array before adding local settings.
-func (r *renderer) withSettings(settings []Setting) {
-	r.settings = append(r.settings, settings...)
-}
-
 func (r *renderer) writeCTEs(w sqlWriter, s *sourceScope) {
 	if len(s.ctes) == 0 {
 		return

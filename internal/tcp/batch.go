@@ -90,14 +90,7 @@ func (b *Batch) flush(ctx context.Context) error {
 	if block.Rows == 0 {
 		return nil
 	}
-	if err := b.x.sendData("", block); err != nil {
-		return b.x.finishOperation(ctx, fmt.Errorf("tcp: flush batch: %w", err))
-	}
-	b.tuple.Reset()
-	if done, err := b.x.status(); done {
-		return err
-	}
-	return nil
+	return b.sendBlock(ctx, block, true)
 }
 
 // FlushBlock sends a caller-owned block without copying it into the sample.
@@ -112,13 +105,18 @@ func (b *Batch) FlushBlock(ctx context.Context, block *nativeblock.Block) error 
 	}
 	unwatch := b.x.watch(ctx)
 	defer unwatch()
+	return b.sendBlock(ctx, block, false)
+}
+
+func (b *Batch) sendBlock(ctx context.Context, block *nativeblock.Block, reset bool) error {
 	if err := b.x.sendData("", block); err != nil {
 		return b.x.finishOperation(ctx, fmt.Errorf("tcp: flush batch: %w", err))
 	}
-	if done, err := b.x.status(); done {
-		return err
+	if reset {
+		b.tuple.Reset()
 	}
-	return nil
+	_, err := b.x.status()
+	return err
 }
 
 // Send finishes the batch and returns the previously recorded outcome on repeat calls.

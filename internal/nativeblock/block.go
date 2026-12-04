@@ -111,7 +111,7 @@ func columnChildren(c Column, visit func(Column) error) error {
 	case *ColMap:
 		children = []Column{x.Keys, x.Values}
 	case *ColSimpleAggregate:
-		children = []Column{x.Inner}
+		children = []Column{x.Column}
 	case *ColTuple:
 		return visitNamedColumns(visit, x.Fields)
 	case *ColVariant:

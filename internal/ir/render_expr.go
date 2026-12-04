@@ -346,7 +346,7 @@ func (r *renderer) writeIdent(w sqlWriter, name string) {
 }
 
 func (r *renderer) writeColumn(w sqlWriter, c ColumnRef) {
-	r.check(validatePath(c.Name))
+	r.check(sqllex.ValidatePath(c.Name))
 	if !r.unqualified {
 		name := c.SourceName
 		if c.SourceAlias != "" {
@@ -392,7 +392,7 @@ func (r *renderer) writeFunction(w sqlWriter, name string, args []ExprNode, dist
 }
 
 func (r *renderer) writeJSONPath(w sqlWriter, column ExprNode, path, prefix string) {
-	r.check(validatePath(path))
+	r.check(sqllex.ValidatePath(path))
 	r.writeRequired(w, column)
 	w.write(".", prefix, path)
 }

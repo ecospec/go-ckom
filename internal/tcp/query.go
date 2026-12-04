@@ -16,7 +16,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
 	"uuid"
 
 	"github.com/MunMunMiao/go-ckom/internal/chtype"
@@ -120,10 +119,6 @@ type QueryRequest struct {
 	Handlers
 }
 
-func validPlainText(s string) bool {
-	return utf8.ValidString(s) && !strings.ContainsFunc(s, func(r rune) bool { return r < ' ' || r == 127 })
-}
-
 func (c *Client) writeQuery(w *wire.Writer, conn *Conn, req QueryRequest) error {
 	sql, err := sqllex.ValidateSingleStatement(req.SQL)
 	if err != nil {
@@ -139,7 +134,7 @@ func (c *Client) writeQuery(w *wire.Writer, conn *Conn, req QueryRequest) error 
 		sql += "\n" + req.Body
 	}
 	for _, role := range req.Roles {
-		if !validPlainText(role) || sqllex.ValidateIdentifier(role) != nil {
+		if !sqllex.ValidPlainText(role) || sqllex.ValidateIdentifier(role) != nil {
 			return errors.New("tcp: invalid role name")
 		}
 	}
@@ -150,8 +145,8 @@ func (c *Client) writeQuery(w *wire.Writer, conn *Conn, req QueryRequest) error 
 		return err
 	}
 	info := req.Info
-	if !validPlainText(info.ClientName) || !validPlainText(c.cfg.ClientName) ||
-		!validPlainText(info.QuotaKey) || !validPlainText(c.cfg.QuotaKey) {
+	if !sqllex.ValidPlainText(info.ClientName) || !sqllex.ValidPlainText(c.cfg.ClientName) ||
+		!sqllex.ValidPlainText(info.QuotaKey) || !sqllex.ValidPlainText(c.cfg.QuotaKey) {
 		return errors.New("tcp: invalid client name or quota key")
 	}
 	if info.Trace != (TraceContext{}) {

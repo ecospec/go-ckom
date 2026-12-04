@@ -236,7 +236,7 @@ func (c *enumColumn[T]) Type() string {
 		if i > 0 {
 			b.WriteString(", ")
 		}
-		fmt.Fprintf(&b, "%s = %d", quoteType(m.Name), m.Value)
+		fmt.Fprintf(&b, "%s = %d", chtype.QuoteTypeLiteral(m.Name), m.Value)
 	}
 	b.WriteByte(')')
 	return b.String()

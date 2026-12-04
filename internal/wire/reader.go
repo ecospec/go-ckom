@@ -126,7 +126,15 @@ func (r *Reader) readOwned(limit int) ([]byte, error) {
 
 // ReadStringAppend appends one string to the caller's arena, enforcing string limits.
 func (r *Reader) ReadStringAppend(dst []byte) ([]byte, error) {
-	n, err := r.readLen(min(r.limits.maxStringLen, r.maxAllocLen, math.MaxInt-len(dst)))
+	return r.readAppend(dst, r.limits.maxStringLen)
+}
+
+func (r *Reader) ReadBytesAppend(dst []byte) ([]byte, error) {
+	return r.readAppend(dst, r.limits.maxBytesLen)
+}
+
+func (r *Reader) readAppend(dst []byte, limit int) ([]byte, error) {
+	n, err := r.readLen(min(limit, r.maxAllocLen, math.MaxInt-len(dst)))
 	if err != nil {
 		return dst, err
 	}
@@ -135,18 +143,6 @@ func (r *Reader) ReadStringAppend(dst []byte) ([]byte, error) {
 		return dst, err
 	}
 	return buf, nil
-}
-
-func (r *Reader) ReadBytesAppend(dst []byte) ([]byte, error) {
-	n, err := r.readLen(min(r.limits.maxBytesLen, r.maxAllocLen, math.MaxInt-len(dst)))
-	if err != nil {
-		return dst, err
-	}
-	b, err := r.ReadRaw(n)
-	if err != nil {
-		return dst, err
-	}
-	return append(dst, b...), nil
 }
 
 // ReadRaw reads into scratch space valid until the next string, bytes, or raw read.

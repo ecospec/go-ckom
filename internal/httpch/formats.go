@@ -251,14 +251,7 @@ func readLine(input *bufio.Reader, dst []byte, limit int) ([]byte, error) {
 }
 
 func (t *Transport) InsertJSONEachRow(ctx context.Context, req InsertRequest, rows [][]byte) error {
-	return t.InsertJSONEachRowStream(ctx, req, func(_ context.Context, emit func([]byte) error) error {
-		for _, row := range rows {
-			if err := emit(row); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	return t.InsertJSONEachRowStream(ctx, req, produceSlice(rows))
 }
 
 func (t *Transport) InsertJSONEachRowStream(ctx context.Context, req InsertRequest, producer func(context.Context, func([]byte) error) error) error {
@@ -287,10 +280,7 @@ type CommandResult struct {
 	Meta ResponseMeta
 }
 
-type EndpointResult struct {
-	Body []byte
-	Meta ResponseMeta
-}
+type EndpointResult = CommandResult
 
 func (t *Transport) Command(ctx context.Context, req CommandRequest) (*CommandResult, error) {
 	p, err := t.statement(ctx, req.QueryRequest, req.Format, false, true, req.Body != nil)
@@ -303,11 +293,7 @@ func (t *Transport) Command(ctx context.Context, req CommandRequest) (*CommandRe
 			return nil, err
 		}
 	}
-	body, meta, err := t.readResponse(ctx, p, maxResponseBody)
-	if err != nil {
-		return nil, err
-	}
-	return &CommandResult{Body: body, Meta: meta}, nil
+	return t.readResult(ctx, p)
 }
 
 func (t *Transport) Endpoint(ctx context.Context, req EndpointRequest) (*EndpointResult, error) {
@@ -336,11 +322,7 @@ func (t *Transport) Endpoint(ctx context.Context, req EndpointRequest) (*Endpoin
 		}
 	}
 	p.applyCompression(req.Body != nil)
-	body, meta, err := t.readResponse(ctx, p, maxResponseBody)
-	if err != nil {
-		return nil, err
-	}
-	return &EndpointResult{Body: body, Meta: meta}, nil
+	return t.readResult(ctx, p)
 }
 
 func (t *Transport) Ping(ctx context.Context) error {
@@ -350,6 +332,14 @@ func (t *Transport) Ping(ctx context.Context) error {
 
 func (t *Transport) ReplicasStatus(ctx context.Context) (*EndpointResult, error) {
 	return t.Endpoint(ctx, EndpointRequest{Path: "/replicas_status"})
+}
+
+func (t *Transport) readResult(ctx context.Context, p *requestPlan) (*CommandResult, error) {
+	body, meta, err := t.readResponse(ctx, p, maxResponseBody)
+	if err != nil {
+		return nil, err
+	}
+	return &CommandResult{Body: body, Meta: meta}, nil
 }
 
 func (t *Transport) readResponse(ctx context.Context, p *requestPlan, limit int64) ([]byte, ResponseMeta, error) {

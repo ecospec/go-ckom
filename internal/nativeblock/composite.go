@@ -108,7 +108,7 @@ func readOffsets(r *wire.Reader, dst []uint64, rows int) ([]uint64, int, error) 
 	return v.Data, int(end), err
 }
 
-func encodeOffsets(w output, offsets []uint64, children ...Column) error {
+func writeOffsetColumns(w output, offsets []uint64, children ...Column) error {
 	var end uint64
 	if err := checkOffsets(offsets, &end); err != nil {
 		return err
@@ -116,7 +116,29 @@ func encodeOffsets(w output, offsets []uint64, children ...Column) error {
 	if err := checkChildren(int(end), children...); err != nil {
 		return err
 	}
-	return writeFixed(w, offsets)
+	if err := writeFixed(w, offsets); err != nil {
+		return err
+	}
+	for _, child := range children {
+		if err := writeColumn(w, child); err != nil {
+			return err
+		}
+	}
+	return w.Err()
+}
+
+func readOffsetColumns(r *wire.Reader, rows int, offsets *[]uint64, children ...Column) error {
+	data, count, err := readOffsets(r, *offsets, rows)
+	if err != nil {
+		return err
+	}
+	*offsets = data
+	for _, child := range children {
+		if err := child.DecodeColumn(r, count); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type ColArray struct {
@@ -207,18 +229,10 @@ func (c *ColArray) RowAny(row int) any {
 	return out
 }
 func (c *ColArray) encode(w output) error {
-	if err := encodeOffsets(w, c.Offsets, c.Values); err != nil {
-		return err
-	}
-	return writeColumn(w, c.Values)
+	return writeOffsetColumns(w, c.Offsets, c.Values)
 }
 func (c *ColArray) DecodeColumn(r *wire.Reader, rows int) error {
-	o, n, err := readOffsets(r, c.Offsets, rows)
-	if err != nil {
-		return err
-	}
-	c.Offsets = o
-	return c.Values.DecodeColumn(r, n)
+	return readOffsetColumns(r, rows, &c.Offsets, c.Values)
 }
 func (c *ColArray) encodeState(w output) error { return encodeStates(w, c.Values) }
 func (c *ColArray) decodeState(r *wire.Reader, depth int) error {
@@ -329,44 +343,23 @@ func (c *ColTuple) RowAny(row int) any {
 	return out
 }
 func (c *ColTuple) encode(w output) error {
-	rows := c.Rows()
-	for _, f := range c.Fields {
-		if err := checkChildren(rows, f.Column); err != nil {
-			return err
-		}
-		if err := writeColumn(w, f.Column); err != nil {
-			return err
-		}
-	}
-	return w.Err()
+	return writeNamedColumns(w, c.Rows(), c.Fields)
 }
 func (c *ColTuple) DecodeColumn(r *wire.Reader, rows int) error {
 	if err := checkCount(rows, maxItems); err != nil {
 		return err
 	}
-	for _, f := range c.Fields {
-		if err := f.Column.DecodeColumn(r, rows); err != nil {
-			return err
-		}
+	if err := readNamedColumns(r, rows, c.Fields); err != nil {
+		return err
 	}
 	c.rows = rows
 	return nil
 }
 func (c *ColTuple) encodeState(w output) error {
-	for _, f := range c.Fields {
-		if err := encodeStates(w, f.Column); err != nil {
-			return err
-		}
-	}
-	return nil
+	return encodeNamedStates(w, c.Fields)
 }
 func (c *ColTuple) decodeState(r *wire.Reader, depth int) error {
-	for _, f := range c.Fields {
-		if err := decodeStates(r, depth, f.Column); err != nil {
-			return err
-		}
-	}
-	return nil
+	return decodeNamedStates(r, depth, c.Fields)
 }
 
 type ColMap struct {
@@ -453,24 +446,10 @@ func (c *ColMap) RowAny(row int) any {
 	return out
 }
 func (c *ColMap) encode(w output) error {
-	if err := encodeOffsets(w, c.Offsets, c.Keys, c.Values); err != nil {
-		return err
-	}
-	if err := writeColumn(w, c.Keys); err != nil {
-		return err
-	}
-	return writeColumn(w, c.Values)
+	return writeOffsetColumns(w, c.Offsets, c.Keys, c.Values)
 }
 func (c *ColMap) DecodeColumn(r *wire.Reader, rows int) error {
-	o, n, err := readOffsets(r, c.Offsets, rows)
-	if err != nil {
-		return err
-	}
-	c.Offsets = o
-	if err := c.Keys.DecodeColumn(r, n); err != nil {
-		return err
-	}
-	return c.Values.DecodeColumn(r, n)
+	return readOffsetColumns(r, rows, &c.Offsets, c.Keys, c.Values)
 }
 func (c *ColMap) encodeState(w output) error { return encodeStates(w, c.Keys, c.Values) }
 func (c *ColMap) decodeState(r *wire.Reader, depth int) error {
@@ -479,23 +458,16 @@ func (c *ColMap) decodeState(r *wire.Reader, depth int) error {
 
 type ColSimpleAggregate struct {
 	Function string
-	Inner    Column
+	Column
 }
 
 func (c *ColSimpleAggregate) Type() string {
-	return "SimpleAggregateFunction(" + c.Function + ", " + c.Inner.Type() + ")"
+	return "SimpleAggregateFunction(" + c.Function + ", " + c.Column.Type() + ")"
 }
-func (c *ColSimpleAggregate) Rows() int             { return c.Inner.Rows() }
-func (c *ColSimpleAggregate) Reset()                { c.Inner.Reset() }
-func (c *ColSimpleAggregate) truncate(n int)        { truncate(c.Inner, n) }
-func (c *ColSimpleAggregate) AppendAny(v any) error { return c.Inner.AppendAny(v) }
-func (c *ColSimpleAggregate) appendDefault() error  { return appendDefault(c.Inner) }
-func (c *ColSimpleAggregate) RowAny(row int) any    { return c.Inner.RowAny(row) }
-func (c *ColSimpleAggregate) encode(w output) error { return writeColumn(w, c.Inner) }
-func (c *ColSimpleAggregate) DecodeColumn(r *wire.Reader, rows int) error {
-	return c.Inner.DecodeColumn(r, rows)
-}
-func (c *ColSimpleAggregate) encodeState(w output) error { return encodeStates(w, c.Inner) }
+func (c *ColSimpleAggregate) truncate(n int)             { truncate(c.Column, n) }
+func (c *ColSimpleAggregate) appendDefault() error       { return appendDefault(c.Column) }
+func (c *ColSimpleAggregate) encode(w output) error      { return writeColumn(w, c.Column) }
+func (c *ColSimpleAggregate) encodeState(w output) error { return encodeStates(w, c.Column) }
 func (c *ColSimpleAggregate) decodeState(r *wire.Reader, depth int) error {
-	return decodeStates(r, depth, c.Inner)
+	return decodeStates(r, depth, c.Column)
 }

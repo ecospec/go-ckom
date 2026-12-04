@@ -14,7 +14,6 @@ import (
 	"io"
 	"iter"
 	"maps"
-	"math"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -382,6 +381,7 @@ func jsonResponse(result *httpch.JSONResult) (TransportResponse, error) {
 }
 
 func jsonResponseMetadata(out *TransportResponse, meta []httpch.JSONMetaColumn) error {
+	out.Columns = slices.Grow(out.Columns, len(meta))
 	seen := make(map[string]bool, len(meta))
 	for _, col := range meta {
 		typ, err := ParseTypeInfo(col.Type)
@@ -674,7 +674,7 @@ func (q Query[E]) Select5[A, B, C, D, F any](a Expr[A], b Expr[B], c Expr[C], d 
 }
 
 type RowBinder struct {
-	exprs   []AnyExpr
+	// Samples interleave expressions and destinations. Execution keeps only destinations.
 	targets []any
 	err     error
 	shape   *rowBindingShape
@@ -690,7 +690,7 @@ func (b *RowBinder) Bind[T any](expr Expr[T], dst *T) {
 		b.err = invalidConfig("row binding requires a non-nil expression and field")
 		return
 	}
-	b.exprs, b.targets = append(b.exprs, expr), append(b.targets, dst)
+	b.targets = append(b.targets, expr, dst)
 }
 
 func runBinder[R any](bind func(*RowBinder, *R), row *R) (b RowBinder) {
@@ -708,8 +708,9 @@ func runBinder[R any](bind func(*RowBinder, *R), row *R) (b RowBinder) {
 		return b
 	}
 	rv := reflect.ValueOf(row).Elem()
-	seen := make(map[any]bool, len(b.targets))
-	for _, target := range b.targets {
+	seen := make(map[any]bool, len(b.targets)/2)
+	for i := 1; i < len(b.targets); i += 2 {
+		target := b.targets[i]
 		ptr := reflect.ValueOf(target)
 		start, address := rv.Addr().Pointer(), ptr.Pointer()
 		if seen[target] || address < start || address-start >= rv.Type().Size() {
@@ -725,9 +726,14 @@ func sameBindings(a, b RowBinder) bool {
 	if a.err != nil || b.err != nil || len(a.targets) != len(b.targets) {
 		return false
 	}
-	for i := range a.targets {
-		if !sameBindingExpression(a.exprs[i], b.exprs[i]) || reflect.TypeOf(a.targets[i]) != reflect.TypeOf(b.targets[i]) {
+	for i := 0; i < len(a.targets); i += 2 {
+		if !sameBindingExpression(a.targets[i].(AnyExpr), b.targets[i].(AnyExpr)) || reflect.TypeOf(a.targets[i+1]) != reflect.TypeOf(b.targets[i+1]) {
 			return false
+		}
+		for j := 1; j < len(b.targets); j += 2 {
+			if a.targets[i+1] == b.targets[j] {
+				return false
+			}
 		}
 	}
 	return true
@@ -746,9 +752,9 @@ func sameBindingExpression(a, b AnyExpr) bool {
 
 func bindingOffsets[R any](row *R, b RowBinder) []uintptr {
 	start := reflect.ValueOf(row).Pointer()
-	out := make([]uintptr, len(b.targets))
-	for i, p := range b.targets {
-		out[i] = reflect.ValueOf(p).Pointer() - start
+	out := make([]uintptr, len(b.targets)/2)
+	for i := range out {
+		out[i] = reflect.ValueOf(b.targets[2*i+1]).Pointer() - start
 	}
 	return out
 }
@@ -763,26 +769,15 @@ func (q Query[E]) SelectRow[R any](bind func(*RowBinder, *R)) QueryRows[R] {
 		return invalidRows[R](err)
 	}
 	offsets := bindingOffsets(&first, a)
-	if !sameBindings(a, b) || !slices.Equal(offsets, bindingOffsets(&second, b)) || slices.ContainsFunc(a.targets, func(p any) bool { return slices.Contains(b.targets, p) }) {
+	if !sameBindings(a, b) || !slices.Equal(offsets, bindingOffsets(&second, b)) {
 		return invalidRows[R](invalidConfig("row binder changed its binding shape"))
 	}
 	binding := makeRowBinding(bind, a, offsets)
-	a.targets = nil
-	return QueryRows[R]{q.Select(a.exprs...).ToSQL, func(row *R, _ []ProjectionInfo) ([]any, error) {
-		current := runBinder(bind, row)
-		if current.err != nil {
-			return nil, current.err
-		}
-		if len(current.exprs) != len(a.exprs) || !slices.Equal(offsets, bindingOffsets(row, current)) {
-			return nil, invalidConfig("row binder changed its binding shape")
-		}
-		for i, expr := range current.exprs {
-			if !sameBindingExpression(expr, a.exprs[i]) {
-				return nil, invalidConfig("row binder changed its expression")
-			}
-		}
-		return current.targets, nil
-	}, binding}
+	var fast *rowBinding[R]
+	if len(offsets) <= maxFastBindings {
+		fast = binding
+	}
+	return QueryRows[R]{q.Select(binding.shape.exprs...).ToSQL, binding.targets, fast}
 }
 
 func invalidRows[T any](err error) QueryRows[T] {
@@ -938,24 +933,7 @@ func (q Query[E]) CountRows() QueryRows[uint64] {
 
 func (q Query[E]) CountQuery() QueryRows[uint64] {
 	return QueryRows[uint64]{func(opts ...ToSQLOption) (CompiledQuery, error) {
-		var o sqlOptions
-		for _, opt := range opts {
-			if opt != nil {
-				opt(&o)
-			}
-		}
-		p, err := q.irPlan()
-		if err = cmp.Or(err, o.err); err != nil {
-			return CompiledQuery{}, validationError("count", err)
-		}
-		c, err := ir.NewCompiler(o.compiler).CompileCount(p)
-		if err != nil {
-			return CompiledQuery{}, validationError("count", err)
-		}
-		if o.pretty {
-			c.Statement = prettySQL(c.Statement)
-		}
-		return wrapCompiledQuery(c), nil
+		return q.compileSQL(true, opts)
 	}, countTargets, nil}
 }
 
@@ -1000,25 +978,26 @@ func (r QueryRows[T]) decode(cells []any, cols []ColumnMeta, rowIndex int, p []P
 		return row, err
 	}
 	if len(p) == len(targets) {
-		expected := make([]ColumnMeta, len(p))
-		reordered := make([]any, len(p))
-		for i, projection := range p {
-			name := cmp.Or(projection.Alias, projection.Key)
-			expected[i] = ColumnMeta{Name: name, Type: projection.Type}
-			index := i
-			if name != "" && len(cols) != 0 {
-				index = projectionIndex(projection, cols)
-			}
-			if index >= 0 && index < len(cells) {
-				reordered[i] = cells[index]
-				if index < len(cols) && cols[index].Type.Valid() {
-					expected[i].Type = cols[index].Type
-				}
+		var storage [maxFastBindings]scanColumn
+		var plan []scanColumn
+		if len(p) <= len(storage) {
+			plan = storage[:len(p)]
+		} else {
+			plan = make([]scanColumn, len(p))
+		}
+		scanColumns(plan, p, cols)
+		for i, col := range plan {
+			var value any = missingColumn{}
+			if col.index >= 0 && col.index < len(cells) {
+				value = cells[col.index]
 			} else {
-				reordered[i] = missingColumn{}
+				col.meta.Type = p[i].Type
+			}
+			if err := scanCell(targets[i], value, col.meta, rowIndex, i); err != nil {
+				return row, err
 			}
 		}
-		cells, cols = reordered, expected
+		return row, nil
 	}
 	return row, scanCells(cells, cols, rowIndex, targets)
 }
@@ -1120,13 +1099,20 @@ func scanCells(cells []any, cols []ColumnMeta, row int, targets []any) error {
 		if i < len(cols) {
 			col = cols[i]
 		}
-		dst := reflect.ValueOf(target)
-		if dst.Kind() != reflect.Pointer || dst.IsNil() {
-			return newDecodeError("", col.Name, col.Type.String(), row, cells[i], errors.New("scan destination must be a non-nil pointer"))
+		if err := scanCell(target, cells[i], col, row, i); err != nil {
+			return err
 		}
-		if err := decodeCell(dst.Elem(), cells[i], col.Type); err != nil {
-			return newDecodeError(fmt.Sprintf("[%d]", i), col.Name, col.Type.String(), row, cells[i], err)
-		}
+	}
+	return nil
+}
+
+func scanCell(target, value any, col ColumnMeta, row, index int) error {
+	dst := reflect.ValueOf(target)
+	if dst.Kind() != reflect.Pointer || dst.IsNil() {
+		return newDecodeError("", col.Name, col.Type.String(), row, value, errors.New("scan destination must be a non-nil pointer"))
+	}
+	if err := decodeCell(dst.Elem(), value, col.Type); err != nil {
+		return newDecodeError(fmt.Sprintf("[%d]", index), col.Name, col.Type.String(), row, value, err)
 	}
 	return nil
 }
@@ -1368,19 +1354,7 @@ func decodeSpecial(dst reflect.Value, source any, raw jsontext.Value, typ TypeIn
 		if err != nil {
 			return true, err
 		}
-		if desc := typ.UnwrapValue().desc; desc.Kind() == chtype.Decimal {
-			spec := desc.DecimalSpec()
-			value, err = value.Quantize(int32(spec.Scale), cktype.RoundExact)
-			if err != nil {
-				return true, err
-			}
-			var buf [32]byte
-			if _, err := spec.AppendBinary(buf[:0], value); err != nil {
-				return true, err
-			}
-		}
-		*p = value
-		return true, nil
+		return true, assignDecimal(p, value, typ)
 	case *netip.Addr:
 		if isText {
 			v, err := netip.ParseAddr(text)
@@ -1407,39 +1381,39 @@ func decodeSpecial(dst reflect.Value, source any, raw jsontext.Value, typ TypeIn
 	return false, nil
 }
 
-func parseSpecialFloat(text string) (float64, bool) {
-	switch strings.ToLower(text) {
-	case "-nan":
-		return math.Copysign(math.NaN(), -1), true
-	case "+nan", "nan":
-		return math.NaN(), true
-	case "inf", "+inf", "infinity", "+infinity":
-		return math.Inf(1), true
-	case "-inf", "-infinity":
-		return math.Inf(-1), true
-	default:
-		return 0, false
-	}
-}
-
 func parseFloatText(text string, bits int) (float64, error) {
-	if v, ok := parseSpecialFloat(text); ok {
+	if v, ok := chtype.ParseSpecialFloat(text); ok {
 		return v, nil
 	}
 	return strconv.ParseFloat(text, bits)
 }
 
-func parseInstant(text string, typ TypeInfo) (time.Time, error) {
-	if t, err := time.Parse(time.RFC3339Nano, text); err == nil {
-		return t, nil
-	}
-	loc := time.UTC
-	if name := typ.UnwrapValue().Timezone(); name != "" {
+func assignDecimal(dst *cktype.Decimal, value cktype.Decimal, typ TypeInfo) error {
+	if desc := typ.UnwrapValue().desc; desc.Kind() == chtype.Decimal {
+		spec := desc.DecimalSpec()
 		var err error
-		loc, err = time.LoadLocation(name)
+		value, err = value.Quantize(int32(spec.Scale), cktype.RoundExact)
 		if err != nil {
-			return time.Time{}, err
+			return err
 		}
+		var buf [32]byte
+		if _, err := spec.AppendBinary(buf[:0], value); err != nil {
+			return err
+		}
+	}
+	*dst = value
+	return nil
+}
+
+func parseInstant(text string, typ TypeInfo) (time.Time, error) {
+	if len(text) <= 10 || text[10] != ' ' {
+		if t, err := time.Parse(time.RFC3339Nano, text); err == nil {
+			return t, nil
+		}
+	}
+	loc, err := typ.UnwrapValue().desc.Location()
+	if err != nil {
+		return time.Time{}, err
 	}
 	return time.ParseInLocation("2006-01-02 15:04:05", strings.Replace(text, "T", " ", 1), loc)
 }
@@ -1465,7 +1439,7 @@ var jsonColumnNumbers = json.WithUnmarshalers(json.UnmarshalFromFunc(func(dec *j
 		if elem := reflect.ValueOf(target).Elem(); elem.Kind() == reflect.Float32 || elem.Kind() == reflect.Float64 {
 			var text string
 			if err := json.Unmarshal(raw, &text); err == nil {
-				if v, handled := parseSpecialFloat(text); handled {
+				if v, handled := chtype.ParseSpecialFloat(text); handled {
 					elem.SetFloat(v)
 					return nil
 				}

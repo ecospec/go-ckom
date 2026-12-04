@@ -36,38 +36,6 @@ var bareTypes = func() [len(typeSpecs)]typeNode {
 	return types
 }()
 
-func bareKind(name string) Kind {
-	switch name {
-	case "Bool":
-		return Bool
-	case "Int64":
-		return Int64
-	case "UInt64":
-		return UInt64
-	case "Float32":
-		return Float32
-	case "Float64":
-		return Float64
-	case "BFloat16":
-		return BFloat16
-	case "String":
-		return String
-	case "UUID":
-		return UUID
-	case "IPv4":
-		return IPv4
-	case "IPv6":
-		return IPv6
-	case "Date":
-		return Date
-	case "Date32":
-		return Date32
-	case "DateTime":
-		return DateTime
-	}
-	return Invalid
-}
-
 const (
 	parseCacheEntries  = 4096
 	parseCacheKeyBytes = 128
@@ -99,7 +67,7 @@ func (c *typeCache) store(key string, d TypeDesc) TypeDesc {
 
 // Parse validates a type declaration and builds its canonical descriptor.
 func Parse(typeExpr string) (TypeDesc, error) {
-	if k := bareKind(typeExpr); k != Invalid {
+	if k := kindsByName[typeExpr]; bareTypes[k].kind != Invalid {
 		return TypeDesc{&bareTypes[k]}, nil
 	}
 	cacheable := len(typeExpr) <= parseCacheKeyBytes
@@ -680,7 +648,7 @@ func (p *parser) aggregateSignature() (string, error) {
 	for {
 		switch {
 		case p.token.kind == quotedToken:
-			parts = append(parts, quoteTypeLiteral(p.token.text))
+			parts = append(parts, QuoteTypeLiteral(p.token.text))
 		case p.token.kind == atomToken && aggregateNumber.MatchString(p.token.text):
 			parts = append(parts, p.token.text)
 		default:

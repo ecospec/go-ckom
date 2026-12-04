@@ -49,20 +49,29 @@ func floatValue(val any, bits int) (float64, error) {
 		return f, nil
 	}
 	s := integerText(val)
-	switch strings.ToLower(s) {
-	case "nan", "+nan":
-		return math.NaN(), nil
-	case "-nan":
-		return math.Copysign(math.NaN(), -1), nil
-	case "inf", "+inf", "infinity", "+infinity":
-		return math.Inf(1), nil
-	case "-inf", "-infinity":
-		return math.Inf(-1), nil
+	if f, ok := ParseSpecialFloat(s); ok {
+		return f, nil
 	}
 	if !decimalFloat.MatchString(s) {
 		return 0, fmt.Errorf("chtype: invalid floating-point value of Go type %T", val)
 	}
 	return strconv.ParseFloat(s, bits)
+}
+
+// ParseSpecialFloat recognizes ClickHouse spellings of NaN and infinity.
+func ParseSpecialFloat(text string) (float64, bool) {
+	switch strings.ToLower(text) {
+	case "-nan":
+		return math.Copysign(math.NaN(), -1), true
+	case "+nan", "nan":
+		return math.NaN(), true
+	case "inf", "+inf", "infinity", "+infinity":
+		return math.Inf(1), true
+	case "-inf", "-infinity":
+		return math.Inf(-1), true
+	default:
+		return 0, false
+	}
 }
 
 func stringValue(d TypeDesc, val any) (string, error) {

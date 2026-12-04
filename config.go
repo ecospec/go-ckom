@@ -8,12 +8,10 @@ import (
 	"errors"
 	"log/slog"
 	"maps"
-	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
-	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -155,39 +153,16 @@ func invalidConfig(message string) *Error {
 	return newError(ErrorKindClientValidation, ExecutionStateNotSent, message, nil)
 }
 
-func validPlainText(s string) bool {
-	return utf8.ValidString(s) && !strings.ContainsFunc(s, func(r rune) bool { return r < ' ' || r == 127 })
-}
-
 func settingText(value any) (string, bool) {
-	v := reflect.ValueOf(value)
-	switch v.Kind() {
-	case reflect.String:
-		if validPlainText(v.String()) {
-			return v.String(), true
-		}
-	case reflect.Bool:
-		if v.Bool() {
-			return "1", true
-		}
-		return "0", true
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return strconv.FormatInt(v.Int(), 10), true
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		return strconv.FormatUint(v.Uint(), 10), true
-	case reflect.Float32, reflect.Float64:
-		f := v.Float()
-		return strconv.FormatFloat(f, 'g', -1, v.Type().Bits()), !math.IsNaN(f) && !math.IsInf(f, 0)
+	text, ok := sqllex.SettingText(value, true)
+	if !sqllex.ValidPlainText(text) {
+		return "", false
 	}
-	return "", false
+	return text, ok
 }
 
 func validSettingKey(key string) bool {
-	switch key {
-	case "query", "query_id", "database", "session_id", "session_timeout", "session_check", "role", "default_format", "user", "username", "password":
-		return false
-	}
-	return !strings.HasPrefix(key, "param_") && sqllex.ValidateIdentifier(key) == nil
+	return !sqllex.ReservedSettingKey(key) && sqllex.ValidateIdentifier(key) == nil
 }
 
 func settingFlag(value any) (bool, bool) {

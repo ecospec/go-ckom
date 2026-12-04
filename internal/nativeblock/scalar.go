@@ -402,7 +402,7 @@ func temporalType(kind, arg, zone string, loc *time.Location) string {
 		if arg != "" {
 			arg += ", "
 		}
-		arg += quoteType(zone)
+		arg += chtype.QuoteTypeLiteral(zone)
 	}
 	if arg == "" {
 		return kind
@@ -583,22 +583,6 @@ func (c *ColNothing) DecodeColumn(r *wire.Reader, rows int) error {
 	}
 	c.rows = rows
 	return nil
-}
-
-func quoteType(s string) string {
-	out := []byte{39}
-	for i := range len(s) {
-		b := s[i]
-		switch {
-		case b == 39 || b == 92:
-			out = append(out, 92, b)
-		case b < 32 || b == 127:
-			out = fmt.Appendf(out, "\\x%02X", b)
-		default:
-			out = append(out, b)
-		}
-	}
-	return string(append(out, 39))
 }
 
 func descriptorLocation(d chtype.TypeDesc) (*time.Location, error) {

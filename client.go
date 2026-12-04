@@ -392,7 +392,7 @@ func normalizeConfig(c Config) (Config, error) {
 	if err := ValidateSettings(c.Settings); err != nil {
 		return Config{}, err
 	}
-	if !validPlainText(c.Application) || !validPlainText(c.QuotaKey) {
+	if !sqllex.ValidPlainText(c.Application) || !sqllex.ValidPlainText(c.QuotaKey) {
 		return Config{}, invalidConfig("invalid application or quota key")
 	}
 	if !validRoles(c.Roles) {
@@ -657,23 +657,11 @@ func mergeDefaults(prior, next Settings, priorErr error) (Settings, error) {
 }
 
 func mergeRequestHeaders(layers ...http.Header) (http.Header, error) {
-	out := make(http.Header)
-	for _, h := range layers {
-		seen := make(map[string]bool, len(h))
-		for key, values := range h {
-			canonical := http.CanonicalHeaderKey(key)
-			if key == "" || seen[canonical] || !utf8.ValidString(key) || strings.ContainsFunc(key, func(r rune) bool {
-				return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("!#$%&'*+-.^_`|~", r))
-			}) || slices.ContainsFunc(values, func(s string) bool {
-				return !utf8.ValidString(s) || strings.ContainsFunc(s, func(r rune) bool { return r < ' ' && r != '\t' || r == 127 })
-			}) {
-				return nil, invalidConfig("invalid HTTP header")
-			}
-			seen[canonical] = true
-			out[canonical] = slices.Clone(values)
-		}
+	headers, err := httpch.MergeRequestHeaders(layers...)
+	if err != nil {
+		return nil, invalidConfig("invalid HTTP header")
 	}
-	return out, nil
+	return headers, nil
 }
 
 func (r runtimeAPI) transport() Transport {
@@ -744,7 +732,7 @@ func (r runtimeAPI) preflight(ctx context.Context, o execOptions, mode string) (
 	if !validRoles(req.Roles) {
 		return req, invalidConfig("invalid role name")
 	}
-	if !validPlainText(req.ReplicaTag) {
+	if !sqllex.ValidPlainText(req.ReplicaTag) {
 		return req, invalidConfig("invalid replica tag")
 	}
 	var headers http.Header

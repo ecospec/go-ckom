@@ -63,14 +63,7 @@ func (t *Transport) InsertNative(ctx context.Context, req InsertRequest, blocks 
 			return validation("invalid Native block")
 		}
 	}
-	return t.InsertNativeStream(ctx, req, func(_ context.Context, emit func(*nativeblock.Block) error) error {
-		for _, block := range blocks {
-			if err := emit(block); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	return t.InsertNativeStream(ctx, req, produceSlice(blocks))
 }
 
 func (t *Transport) InsertNativeStream(ctx context.Context, req InsertRequest, producer func(context.Context, func(*nativeblock.Block) error) error) error {

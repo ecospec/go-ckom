@@ -90,6 +90,8 @@ func parseDays(s string) (int64, error) {
 	return 0, fmt.Errorf("cktype: expected YYYY-MM-DD civil date")
 }
 
+func midnightUTC(days int64) time.Time { return time.Unix(days*secondsPerDay, 0).UTC() }
+
 // Date counts unsigned days since 1970-01-01.
 type Date uint16
 
@@ -131,7 +133,7 @@ func MustParseDate(s string) Date { return must(ParseDate(s)) }
 func (d Date) Days() uint16 { return uint16(d) }
 
 // Time returns midnight UTC on d.
-func (d Date) Time() time.Time { return time.Unix(int64(d)*secondsPerDay, 0).UTC() }
+func (d Date) Time() time.Time { return midnightUTC(int64(d)) }
 
 // AppendBinary appends a little-endian day count.
 func (d Date) AppendBinary(dst []byte) ([]byte, error) {
@@ -187,7 +189,7 @@ func MustParseDate32(s string, opts ...DateOption) Date32 { return must(ParseDat
 func (d Date32) Days() int32 { return int32(d) }
 
 // Time returns midnight UTC on d.
-func (d Date32) Time() time.Time { return time.Unix(int64(d)*secondsPerDay, 0).UTC() }
+func (d Date32) Time() time.Time { return midnightUTC(int64(d)) }
 
 // AppendBinary appends the signed little-endian day count.
 func (d Date32) AppendBinary(dst []byte) ([]byte, error) {
@@ -196,8 +198,7 @@ func (d Date32) AppendBinary(dst []byte) ([]byte, error) {
 
 // ReadBinary consumes one Date32 in the portable range.
 func (d *Date32) ReadBinary(src []byte) (int, error) {
-	v, n, err := ReadDate32Binary(src)
-	return n, setDecoded(d, v, err)
+	return consumeBinary(d, src, func(data []byte) (Date32, int, error) { return ReadDate32Binary(data) })
 }
 
 // ReadDate32Binary consumes one Date32 with the given range policy.
