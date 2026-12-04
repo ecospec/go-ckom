@@ -7,7 +7,6 @@ import (
 
 	"github.com/MunMunMiao/go-ckom"
 	"github.com/MunMunMiao/go-ckom/cktype"
-	"github.com/MunMunMiao/go-ckom/internal/chtype"
 )
 
 func invalidExpr[T any](message string) ckom.Expr[T] {
@@ -49,18 +48,39 @@ func CountIf(pred ckom.BoolExpr) ckom.WindowExpr[uint64] {
 	return window[uint64]("countIf", ckom.UInt64().TypeInfo(), pred)
 }
 
+var wideNumericKinds = map[reflect.Type]string{
+	reflect.TypeFor[cktype.Decimal]():  "Decimal",
+	reflect.TypeFor[cktype.BFloat16](): "BFloat16",
+	reflect.TypeFor[cktype.Int128]():   "Int128",
+	reflect.TypeFor[cktype.Int256]():   "Int256",
+	reflect.TypeFor[cktype.UInt128]():  "UInt128",
+	reflect.TypeFor[cktype.UInt256]():  "UInt256",
+}
+
+var scalarNumericKinds = [...]string{
+	reflect.Int:     "Int",
+	reflect.Int8:    "Int8",
+	reflect.Int16:   "Int16",
+	reflect.Int32:   "Int32",
+	reflect.Int64:   "Int64",
+	reflect.Uint:    "UInt",
+	reflect.Uint8:   "UInt8",
+	reflect.Uint16:  "UInt16",
+	reflect.Uint32:  "UInt32",
+	reflect.Uint64:  "UInt64",
+	reflect.Float32: "Float32",
+	reflect.Float64: "Float64",
+}
+
 func numericKind[T any]() string {
-	switch reflect.TypeFor[T]().Kind() {
-	case reflect.Int:
-		return "Int"
-	case reflect.Uint:
-		return "UInt"
+	typ := reflect.TypeFor[T]()
+	if kind, ok := wideNumericKinds[typ]; ok {
+		return kind
 	}
-	kind := chtype.GoScalarKind[T]()
-	if kind == chtype.Bool || kind == chtype.String {
-		return ""
+	if k := int(typ.Kind()); k < len(scalarNumericKinds) {
+		return scalarNumericKinds[k]
 	}
-	return kind.String()
+	return ""
 }
 
 func sumResult[R, T ckom.Numeric](input ckom.TypeInfo) (ckom.TypeInfo, error) {
