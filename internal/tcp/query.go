@@ -125,11 +125,18 @@ func validPlainText(s string) bool {
 }
 
 func (c *Client) encodeQuery(conn *Conn, req QueryRequest) ([]byte, error) {
-	if !utf8.ValidString(req.SQL) || strings.ContainsRune(req.SQL, 0) {
-		return nil, errors.New("tcp: invalid query text")
+	sql, err := sqllex.ValidateSingleStatement(req.SQL)
+	if err != nil {
+		return nil, err
 	}
-	if strings.TrimSpace(req.SQL) == "" {
-		return nil, errors.New("tcp: empty query")
+	if req.Body != "" {
+		if strings.ContainsRune(req.Body, 0) {
+			return nil, errors.New("tcp: query body contains a NUL byte")
+		}
+		if !sqllex.HasLeadingWords(sql, "INSERT") {
+			return nil, errors.New("tcp: query body requires an INSERT statement")
+		}
+		sql += "\n" + req.Body
 	}
 	for _, role := range req.Roles {
 		if !validPlainText(role) || sqllex.ValidateIdentifier(role) != nil {
@@ -186,10 +193,6 @@ func (c *Client) encodeQuery(conn *Conn, req QueryRequest) ([]byte, error) {
 		w.WriteUVarInt(0)
 	} else {
 		w.WriteUVarInt(1)
-	}
-	sql := req.SQL
-	if req.Body != "" {
-		sql += "\n" + req.Body
 	}
 	w.WriteString(sql)
 	if v >= FeatureParameters {

@@ -28,6 +28,18 @@ func StripLeadingComments(stmt string) string {
 	return stmt[scan.pos-len(first.text):]
 }
 
+// HasLeadingWords matches the first SQL word tokens, ignoring whitespace, comments and case.
+func HasLeadingWords(stmt string, words ...string) bool {
+	scan := lexer{sql: stmt}
+	for _, expected := range words {
+		actual := scan.nextSignificant()
+		if actual.kind != word || !strings.EqualFold(actual.text, expected) {
+			return false
+		}
+	}
+	return true
+}
+
 // ClassifyOperation returns a known leading SQL operation or QUERY.
 func ClassifyOperation(stmt string) string {
 	scan := lexer{sql: stmt}

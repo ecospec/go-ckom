@@ -403,17 +403,40 @@ func TestQueryEncoding(t *testing.T) {
 }
 
 func TestQueryEncodingBinaryBody(t *testing.T) {
-	req := QueryRequest{SQL: "INSERT INTO t FORMAT Values", Body: "(1,'\xff')"}
+	const sql = "/* payload */ insert INTO t FORMAT Values"
+	req := QueryRequest{SQL: "  " + sql + ";  ", Body: "(1,'\xff\xfe\x80')"}
 	addr := mockServer(t, func(raw net.Conn) {
 		p := newPeer(raw)
 		p.readHello(t)
 		p.hello(t, MinRevision, "")
-		equal(t, p.query(t, MinRevision).sql, req.SQL+"\n"+req.Body)
+		equal(t, p.query(t, MinRevision).sql, sql+"\n"+req.Body)
 		p.delimiter(t, nil)
 		p.send(t, ServerCodeEndOfStream)
 	})
 	c := mockClient(t, Config{Addrs: []string{addr}})
 	mustOK(t, c.Exec(t.Context(), req))
+}
+
+func TestEncodeQueryBoundaries(t *testing.T) {
+	c := &Client{}
+	conn := &Conn{server: ServerHello{EffectiveRevision: ClientRevision}}
+	for _, test := range []struct{ name, sql, body, want string }{
+		{"comment only", "-- no statement", "", "SQL statement is empty"},
+		{"multiple statements", "SELECT 1; SELECT 2", "", "multiple statements"},
+		{"multiple insert headers", "INSERT INTO t FORMAT Values; SELECT 1", "(1)", "multiple statements"},
+		{"non-insert", "SELECT 1", "2", "requires an INSERT"},
+		{"non-insert binary", "SELECT 1", "\xff", "requires an INSERT"},
+		{"partial keyword", "/* leading */ INSERT_EXTRA INTO t", "(1)", "requires an INSERT"},
+		{"quoted keyword", "`INSERT` INTO t", "(1)", "requires an INSERT"},
+		{"NUL in body", "INSERT INTO t FORMAT Values", "(1, '\x00')", "contains a NUL byte"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			packet, err := c.encodeQuery(conn, QueryRequest{SQL: test.sql, Body: test.body, Info: ClientInfo{InitialAddress: "test"}})
+			if len(packet) != 0 || err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("got %d encoded bytes, error %v, want error containing %q", len(packet), err, test.want)
+			}
+		})
+	}
 }
 
 func TestEncodeValidation(t *testing.T) {

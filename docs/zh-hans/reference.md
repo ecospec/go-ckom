@@ -357,7 +357,9 @@ HTTP 可以连接 HTTP 端点和代理。用 Native TCP 建立 Native 协议连�
 | `WithExecTrace(TraceContext)` | 显式设置追踪上下文。运行时默认从 Go 上下文查找追踪信息。 |
 | `WithIgnoreErrorResponse(...bool)` | 省略参数时取 true。如果 HTTP 命令被拒绝，且归类为请求失败，`ExecRaw` 会在 `ExecResult` 中返回响应体和状态。先检查状态，再判断命令是否成功。 |
 
-HTTP 在请求中发送选定的角色。请求的角色发生变化时，Native TCP 会在查询或批处理开始前，在租用的套接字上执行 `SET ROLE`。显式传入空角色列表时，Native 会执行 `SET ROLE NONE`。后续执行未指定角色时，Native 会用 `SET ROLE DEFAULT` 清除先前由客户端设置的角色。只要没有客户端指定的角色覆盖，在固定的 Native 会话中手动执行的 `SET ROLE` 就会在后续执行中继续生效。
+不带参数调用 `WithRoles()` 或 `WithExecRoles()`，或者把 `Config.Roles` 设为 `[]string{}`，都会显式选择空角色列表。Native TCP 会执行 `SET ROLE NONE`。HTTP 通过查询参数发送角色名，这些参数无法表达 `SET ROLE NONE`，因此语句使用空角色列表时，客户端会在发送请求前返回验证错误。仍然可以创建 HTTP 客户端、调用 `Ping`，或用 `WithExecRoles("analyst")` 为单次执行覆盖空的默认角色列表。
+
+Native TCP 会在查询或批处理开始前，在租用的套接字上应用请求指定的角色。如果后续执行未指定角色，Native 会用 `SET ROLE DEFAULT` 清除缓存的客户端角色设置。手动执行 `SET ROLE` 或 `SET DEFAULT ROLE` 会使该缓存失效。在 `RunInSession` 的固定连接中，下一次指定了客户端角色的执行会重新应用这些角色。没有此类角色覆盖时，手动执行的 `SET ROLE` 会在固定连接中继续生效。在固定会话之外，传输层会在上述任一手动角色语句执行后关闭该套接字。
 
 ### 检查并关闭客户端
 

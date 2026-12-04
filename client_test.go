@@ -321,6 +321,41 @@ func TestRuntimeValidatesRequestMetadataAndRawSQL(t *testing.T) {
 	}
 }
 
+func TestRuntimeHTTPEmptyRoles(t *testing.T) {
+	var requests []string
+	rt := runtimeRoundTrip(func(r *http.Request) (*http.Response, error) {
+		requests = append(requests, r.URL.Path+":"+r.URL.Query().Get("role"))
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
+	})
+	c := runtimeClient(t, Config{Roles: []string{}, RoundTripper: rt})
+	ctx := t.Context()
+	requireNotSent := func(err error) {
+		t.Helper()
+		e := requireKind(t, err, ErrorKindClientValidation)
+		runtimeWant(t, e.ExecutionState, ExecutionStateNotSent)
+		if !strings.Contains(e.Error(), "SET ROLE NONE") {
+			t.Fatalf("unexpected validation error: %v", e)
+		}
+	}
+	requireNotSent(c.Exec(ctx, "SELECT 1"))
+	_, err := c.QueryRaw(ctx, "SELECT 1")
+	requireNotSent(err)
+	requireNotSent(InsertJSONEachRow(ctx, c, TableRef{Name: "events"}, []map[string]any{{"id": 1}}))
+	table := NewTable("events", Memory{}, TableOptions{Columns: []AnyColumn{Column("id", UInt64())}})
+	_, err = Batch(ctx, c, table)
+	requireNotSent(err)
+	withDefault := runtimeClient(t, Config{Roles: []string{"reader"}, RoundTripper: rt})
+	requireNotSent(withDefault.Exec(ctx, "SELECT 1", WithExecRoles()))
+	runtimeWant(t, len(requests), 0)
+
+	runtimeMust(t, c.Ping(ctx))
+	runtimeMust(t, c.Exec(ctx, "SELECT 1", WithExecRoles("analyst")))
+	runtimeMust(t, withDefault.Exec(ctx, "SELECT 1"))
+	if want := []string{"/ping:", "/:analyst", "/:reader"}; !reflect.DeepEqual(requests, want) {
+		t.Fatalf("requests = %v, want %v", requests, want)
+	}
+}
+
 type runtimeDeadlineOnlyContext struct {
 	context.Context
 	at time.Time
@@ -342,10 +377,12 @@ func TestRuntimeSocketDeadlineClassification(t *testing.T) {
 }
 
 func TestNativeRequestRolePresence(t *testing.T) {
-	req := nativeRequest(TransportRequest{})
+	var cfg Config
+	req := nativeRequest(TransportRequest{Roles: cfg.Roles})
 	runtimeWant(t, req.HasRoles, false)
 	runtimeWant(t, req.Roles == nil, true)
-	req = nativeRequest(TransportRequest{Roles: []string{}})
+	WithRoles()(&cfg)
+	req = nativeRequest(TransportRequest{Roles: cfg.Roles})
 	runtimeWant(t, req.HasRoles, true)
 	runtimeWant(t, req.Roles == nil, false)
 	roles := []string{"reader"}

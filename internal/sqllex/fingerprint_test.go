@@ -29,6 +29,29 @@ func TestStripLeadingComments(t *testing.T) {
 	}
 }
 
+func TestHasLeadingWords(t *testing.T) {
+	for _, test := range []struct {
+		sql   string
+		words []string
+		want  bool
+	}{
+		{" \t-- leading\n # role comment\n /* nested /* inner */ */ sEt /* gap */ rOlE reader", []string{"SET", "ROLE"}, true},
+		{"set default\n# gap\n role reader to user", []string{"SET", "DEFAULT", "ROLE"}, true},
+		{"/* insert */ iNsErT INTO t", []string{"INSERT"}, true},
+		{"SET ROLE_FOO = 1", []string{"SET", "ROLE"}, false},
+		{"SET ROLE$NAME = 1", []string{"SET", "ROLE"}, false},
+		{"SET `ROLE` = 1", []string{"SET", "ROLE"}, false},
+		{"SET DEFAULT", []string{"SET", "DEFAULT", "ROLE"}, false},
+		{"SELECT 'SET ROLE reader'", []string{"SET", "ROLE"}, false},
+		{"WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x", []string{"INSERT"}, false},
+		{"-- SET ROLE reader", []string{"SET"}, false},
+	} {
+		if got := HasLeadingWords(test.sql, test.words...); got != test.want {
+			t.Errorf("HasLeadingWords(%q, %v) = %t, want %t", test.sql, test.words, got, test.want)
+		}
+	}
+}
+
 func TestClassifyOperation(t *testing.T) {
 	for _, tt := range []struct{ sql, want string }{
 		{"\t#! setup\r/* /* nested */ comment */\nselect(1)", "SELECT"},

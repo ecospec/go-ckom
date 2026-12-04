@@ -354,7 +354,9 @@ Use dedicated APIs for reserved keys `query`, `query_id`, `database`, `session_i
 | `WithExecTrace(TraceContext)` | Set trace context explicitly. By default the runtime checks the Go context. |
 | `WithIgnoreErrorResponse(...bool)` | Omit the argument for true. For a rejected HTTP command classified as a request failure, `ExecRaw` returns the response body and status in `ExecResult`. Check the status before treating the command as successful. |
 
-HTTP sends the selected roles in the request. Native TCP applies `SET ROLE` on the leased socket before a query or batch when the requested roles change. An explicit empty role list applies `SET ROLE NONE` on Native. When a later execution supplies no roles, Native clears any prior client-managed role selection with `SET ROLE DEFAULT`. A manual `SET ROLE` on a pinned Native session persists across executions while no client-managed role override is in effect.
+Calling `WithRoles()` or `WithExecRoles()` with zero arguments, or setting `Config.Roles` to `[]string{}`, selects an explicit empty role list. Native TCP enforces it with `SET ROLE NONE`. HTTP sends named roles as query parameters, which cannot express `SET ROLE NONE`, so a statement with an effective empty role list returns a client validation error before sending a request. You can still open the HTTP client, call `Ping`, or override the empty default for an execution with `WithExecRoles("analyst")`.
+
+Native TCP applies the requested roles on the leased socket before a query or batch. If a later execution omits roles, Native clears a cached client-managed selection with `SET ROLE DEFAULT`. Manual `SET ROLE` and `SET DEFAULT ROLE` invalidate the role cache. A pinned `RunInSession` reapplies client-managed roles on the next execution that specifies them. Without such an override, a manual `SET ROLE` remains in effect on the pinned connection. Outside a pinned session, the transport retires the socket after either manual role statement.
 
 ### Check and close the client
 

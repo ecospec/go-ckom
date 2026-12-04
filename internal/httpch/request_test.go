@@ -18,6 +18,7 @@ import (
 	"uuid"
 
 	"github.com/MunMunMiao/go-ckom/internal/chtype"
+	"github.com/MunMunMiao/go-ckom/internal/nativeblock"
 )
 
 const traceExample = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
@@ -261,6 +262,71 @@ func TestRequestMetadataValidation(t *testing.T) {
 		Application: "应用", QuotaKey: "team/组", Roles: []string{"default_role"},
 		Settings: Settings{"custom": "✓"}, Headers: http.Header{"X-Test": {"a\tb"}},
 	})
+}
+
+func TestEmptyRolesFailBeforeHTTP(t *testing.T) {
+	for _, test := range []struct {
+		name              string
+		defaults, request []string
+	}{
+		{name: "empty default", defaults: []string{}},
+		{name: "empty override", defaults: []string{"reader"}, request: []string{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var paths, roles []string
+			tr := testTransport(t, Config{Roles: test.defaults, RoundTripper: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				paths = append(paths, r.URL.Path)
+				roles = append(roles, r.URL.Query()["role"]...)
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
+			})})
+			ctx := t.Context()
+			q := QueryRequest{SQL: "SELECT 1", Roles: test.request}
+			ins := InsertRequest{Table: "events", Roles: test.request}
+			var uploads atomic.Int64
+			check := func(err error) {
+				t.Helper()
+				e := mustError(t, err, KindClientValidation, StateNotSent)
+				if !strings.Contains(e.Error(), "SET ROLE NONE") {
+					t.Fatalf("unexpected validation error: %v", e)
+				}
+			}
+			_, err := tr.Command(ctx, CommandRequest{QueryRequest: q})
+			check(err)
+			_, err = tr.QueryJSON(ctx, q)
+			check(err)
+			_, err = tr.QueryJSONEachRow(ctx, q)
+			check(err)
+			_, err = tr.QueryNative(ctx, q)
+			check(err)
+			_, err = tr.QueryRowBinaryWithNamesAndTypes(ctx, q)
+			check(err)
+			check(tr.InsertJSONEachRowStream(ctx, ins, func(context.Context, func([]byte) error) error {
+				uploads.Add(1)
+				return nil
+			}))
+			check(tr.InsertNativeStream(ctx, ins, func(context.Context, func(*nativeblock.Block) error) error {
+				uploads.Add(1)
+				return nil
+			}))
+			_, err = tr.Endpoint(ctx, EndpointRequest{Path: "/ping", Roles: []string{}})
+			check(err)
+			check(tr.statementSettings(&requestPlan{query: make(url.Values)}, q.RequestOptions, false, false))
+			if len(paths) != 0 || uploads.Load() != 0 {
+				t.Fatalf("validation reached HTTP or an upload: paths=%v, uploads=%d", paths, uploads.Load())
+			}
+
+			if err := tr.Ping(ctx); err != nil {
+				t.Fatal(err)
+			}
+			q.Roles = []string{"analyst"}
+			if _, err := tr.Command(ctx, CommandRequest{QueryRequest: q}); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(paths, []string{"/ping", "/"}) || !slices.Equal(roles, []string{"analyst"}) {
+				t.Fatalf("unexpected requests: paths=%v, roles=%v", paths, roles)
+			}
+		})
+	}
 }
 
 func TestSQLFormat(t *testing.T) {

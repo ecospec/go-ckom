@@ -10,12 +10,10 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 	"uuid"
@@ -307,43 +305,7 @@ func newRoleClient(t testing.TB, protocol ckom.Protocol, roles []string, opts ..
 	cfg := baseConfig(protocol, os.Getenv("CKOM_E2E_DATABASE"))
 	cfg.Auth = ckom.Auth{Username: os.Getenv("CKOM_E2E_ROLE_USER"), Password: os.Getenv("CKOM_E2E_ROLE_PASSWORD")}
 	cfg.Roles = roles
-	if protocol != ckom.ProtocolNative || roles == nil {
-		return openClient(t, cfg, opts...)
-	}
-
-	// Native SET ROLE is connection-scoped. Fail closed if that connection is lost.
-	opts = append(opts, func(cfg *ckom.Config) {
-		cfg.Pool.MaxOpenConns, cfg.Pool.MaxIdleConns = 1, 1
-		cfg.Pool.ConnMaxLifetime, cfg.Pool.ConnMaxIdleTime = 0, 0
-		dial := cfg.DialContext
-		if dial == nil {
-			dial = (&net.Dialer{}).DialContext
-		}
-		var connected atomic.Bool
-		cfg.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if connected.Load() {
-				return nil, errors.New("Native role fixture connection was lost")
-			}
-			conn, err := dial(ctx, network, addr)
-			if err == nil {
-				connected.Store(true)
-			}
-			return conn, err
-		}
-	})
-	client := openClient(t, cfg, opts...)
-	roleList := make([]ckom.Fragment, 0, len(roles))
-	for _, role := range roles {
-		roleList = append(roleList, cksql.Identifier(role))
-	}
-	statement := cksql.Raw("SET ROLE NONE")
-	if len(roleList) != 0 {
-		statement = cksql.Build("SET ROLE ", cksql.Join(", ", roleList...))
-	}
-	if err := client.ExecFragment(t.Context(), statement); err != nil {
-		t.Fatal(err)
-	}
-	return client
+	return openClient(t, cfg, opts...)
 }
 
 func tlsConfig() ckom.TLSConfig {

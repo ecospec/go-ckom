@@ -268,7 +268,23 @@ func (t *Transport) setAuth(ctx context.Context, p *requestPlan, override *Auth)
 	return nil
 }
 
+const EmptyRoleSetMessage = "HTTP transport cannot enforce an empty role set (SET ROLE NONE); specify explicit roles or use ProtocolNative"
+
+func validateEffectiveRoles(opts RequestOptions, defaultRoles []string, statement bool) ([]string, error) {
+	roles := opts.Roles
+	if statement && roles == nil {
+		roles = defaultRoles
+	}
+	if roles != nil && len(roles) == 0 {
+		return nil, validation(EmptyRoleSetMessage)
+	}
+	return roles, nil
+}
+
 func (t *Transport) prepare(ctx context.Context, opts RequestOptions, statement bool) (*requestPlan, error) {
+	if _, err := validateEffectiveRoles(opts, t.cfg.Roles, statement); err != nil {
+		return nil, err
+	}
 	if err := validateRequestMetadata(t.cfg.Application, opts.QuotaKey, opts.Roles); err != nil {
 		return nil, err
 	}
@@ -448,6 +464,10 @@ func settingFlag(settings Settings, key string) (bool, bool) {
 }
 
 func (t *Transport) statementSettings(p *requestPlan, opts RequestOptions, streaming, eager bool) error {
+	roles, err := validateEffectiveRoles(opts, t.cfg.Roles, true)
+	if err != nil {
+		return err
+	}
 	settings, err := mergeSettings(t.cfg.Settings, t.cfg.Session.Settings, opts.Session.Settings, opts.Settings, opts.ForcedSettings)
 	if err != nil {
 		return err
@@ -485,10 +505,6 @@ func (t *Transport) statementSettings(p *requestPlan, opts RequestOptions, strea
 	if db := cmp.Or(opts.Database, t.cfg.Database); db != "" &&
 		(db != "default" || opts.Database == "default" && t.cfg.Database != "" && t.cfg.Database != "default") {
 		p.query.Set("database", db)
-	}
-	roles := opts.Roles
-	if roles == nil {
-		roles = t.cfg.Roles
 	}
 	for _, role := range roles {
 		p.query.Add("role", role)

@@ -52,7 +52,7 @@ func WithAuth(v Auth) Option                 { return func(c *Config) { c.Auth =
 func WithPool(v PoolConfig) Option           { return func(c *Config) { c.Pool = v } }
 func WithHeaders(v http.Header) Option       { return func(c *Config) { c.Headers = v.Clone() } }
 func WithApplication(v string) Option        { return func(c *Config) { c.Application = v } }
-func WithRoles(v ...string) Option           { return func(c *Config) { c.Roles = slices.Clone(v) } }
+func WithRoles(v ...string) Option           { return func(c *Config) { c.Roles = append([]string{}, v...) } }
 func WithQuotaKey(v string) Option           { return func(c *Config) { c.QuotaKey = v } }
 func WithSessionID(v string) Option          { return func(c *Config) { c.SessionID = v } }
 func WithSessionMaxConcurrentRequests(v int) Option {
@@ -731,8 +731,11 @@ func (r runtimeAPI) preflight(ctx context.Context, o execOptions, mode string) (
 	if err := c.validateCompression(*req.Compression, *req.RequestCompression); err != nil {
 		return req, err
 	}
-	if req.Roles == nil {
+	if req.Roles == nil && (c.Protocol != ProtocolHTTP || mode != "endpoint" || len(c.Roles) != 0) {
 		req.Roles = slices.Clone(c.Roles)
+	}
+	if c.Protocol == ProtocolHTTP && mode != "endpoint" && req.Roles != nil && len(req.Roles) == 0 {
+		return req, invalidConfig(httpch.EmptyRoleSetMessage)
 	}
 	if !validRoles(req.Roles) {
 		return req, invalidConfig("invalid role name")
@@ -1534,6 +1537,7 @@ func (c *pinnedConn) Close() error {
 
 func (t *nativeTransport) pin(index int) (*nativeTransport, string, error) {
 	cfg := t.cfg
+	cfg.Pinned = true
 	address := cfg.Addrs[index]
 	cfg.Addrs, cfg.MaxOpenConns, cfg.MaxIdleConns = []string{address}, 1, 1
 	cfg.ConnMaxLifetime, cfg.ConnMaxIdleTime = 0, 0
@@ -1563,6 +1567,7 @@ func (t *nativeTransport) pin(index int) (*nativeTransport, string, error) {
 
 func (t *nativeTransport) recoveryTransport() (*nativeTransport, error) {
 	cfg := t.cfg
+	cfg.Pinned = false
 	cfg.DialContext = t.recoveryDial
 	tr, err := tcp.New(cfg)
 	return &nativeTransport{tr: tr, cfg: cfg}, err

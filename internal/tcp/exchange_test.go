@@ -96,6 +96,56 @@ func TestQueryRoleSynchronization(t *testing.T) {
 	}
 }
 
+func TestManualRoleChangeInvalidatesPinnedCacheAndRetiresPooledSocket(t *testing.T) {
+	for _, manual := range []string{
+		"-- leading\n# comment\n/* block */ sEt /* gap */ rOlE auditor",
+		"SET DEFAULT /* gap */ ROLE auditor TO observer",
+	} {
+		for _, pinned := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/pinned=%t", manual, pinned), func(t *testing.T) {
+				readStatement := func(p peer, want string) {
+					t.Helper()
+					equal(t, p.query(t, ClientRevision).sql, want)
+					p.delimiter(t, nil)
+					p.send(t, ServerCodeEndOfStream)
+				}
+				serveManual := func(raw net.Conn) {
+					p := newPeer(raw)
+					p.readHello(t)
+					p.hello(t, ClientRevision, "")
+					readStatement(p, "SET ROLE `reader`")
+					readStatement(p, manual)
+					if !pinned {
+						p.awaitRetire(t)
+						return
+					}
+					p.ping(t)
+					readStatement(p, "SET ROLE `reader`")
+					readStatement(p, "SELECT 'SET ROLE auditor'")
+					p.ping(t)
+					readStatement(p, "SELECT 1")
+				}
+				serveFresh := func(raw net.Conn) {
+					p := newPeer(raw)
+					p.readHello(t)
+					p.hello(t, ClientRevision, "")
+					readStatement(p, "SELECT 1")
+				}
+				addr := mockServer(t, serveManual, serveFresh)
+				c := mockClient(t, Config{Addrs: []string{addr}, Pinned: pinned})
+				roles := []string{"reader"}
+				mustOK(t, c.Exec(t.Context(), QueryRequest{SQL: manual, Roles: roles}))
+				if pinned {
+					mustOK(t, c.Exec(t.Context(), QueryRequest{SQL: "SELECT 'SET ROLE auditor'", Roles: roles}))
+					mustOK(t, c.Exec(t.Context(), QueryRequest{SQL: "SELECT 1", Roles: roles}))
+				} else {
+					mustOK(t, c.Exec(t.Context(), QueryRequest{SQL: "SELECT 1"}))
+				}
+			})
+		}
+	}
+}
+
 func TestFailedRoleChangeStopsTheUserQuery(t *testing.T) {
 	for _, mode := range []string{"exception", "cancel"} {
 		t.Run(mode, func(t *testing.T) {

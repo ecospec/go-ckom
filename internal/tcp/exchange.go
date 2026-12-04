@@ -61,6 +61,12 @@ func (c *Client) start(ctx context.Context, req QueryRequest) (*exchange, error)
 		}
 		conn.rolesApplied, conn.activeRoles = hasRoles, slices.Clone(req.Roles)
 	}
+	if statementChangesRoles(req.SQL) {
+		conn.rolesApplied, conn.activeRoles = false, nil
+		if !c.cfg.Pinned {
+			conn.tainted = true
+		}
+	}
 	x := &exchange{ctx: ctx, lease: lease, conn: conn, handlers: req.Handlers}
 	x.mu.Lock()
 	x.stop = context.AfterFunc(ctx, func() { x.finish(ctx.Err(), true) })
@@ -73,6 +79,10 @@ func (c *Client) start(ctx context.Context, req QueryRequest) (*exchange, error)
 		return nil, err
 	}
 	return x, nil
+}
+
+func statementChangesRoles(stmt string) bool {
+	return sqllex.HasLeadingWords(stmt, "SET", "ROLE") || sqllex.HasLeadingWords(stmt, "SET", "DEFAULT", "ROLE")
 }
 
 func (c *Client) applyRoles(ctx context.Context, lease *pool.Lease, conn *Conn, roles []string, hasRoles bool) error {
@@ -220,6 +230,9 @@ func (x *exchange) finish(err error, cancel bool) error {
 	}
 	if err == nil {
 		if !x.keepLease {
+			if x.conn.tainted {
+				return x.lease.Retire(nil)
+			}
 			x.lease.Release()
 		}
 		return nil

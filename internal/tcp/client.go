@@ -28,6 +28,7 @@ type Config struct {
 	ReadTimeout                time.Duration // Bounds explicit and idle-validation pings.
 	DialContext                func(context.Context, string, string) (net.Conn, error)
 	TLSConfig                  *tls.Config
+	Pinned                     bool
 
 	Database, Username, Password, QuotaKey string
 	JWT                                    string
@@ -108,6 +109,7 @@ type Conn struct {
 
 	rolesApplied bool
 	activeRoles  []string
+	tainted      bool
 }
 
 func connect(ctx context.Context, raw net.Conn, cfg Config) (*Conn, error) {
