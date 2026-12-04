@@ -547,12 +547,18 @@ func NewTableBuilderIn[E Engine](database, name string, engine E) *TableBuilder[
 
 // AddColumn binds a column to the builder's table and registers it.
 func AddColumn[E Engine, C BindableColumn[C]](tb *TableBuilder[E], col C) C {
+	if tb == nil {
+		return col
+	}
 	bound := ColFrom[E](tb.table, col)
 	tb.columns = append(tb.columns, bound)
 	return bound
 }
 
 func (tb *TableBuilder[E]) Build(opts ...TableOptions) Table[E] {
+	if tb == nil {
+		return Table[E]{err: invalidConfig("missing table builder")}
+	}
 	var options TableOptions
 	if len(opts) != 0 {
 		options = opts[0]
@@ -573,10 +579,13 @@ func (t Table[E]) bindingOwner() uint64 { return t.def.SourceID }
 
 func (t Table[E]) tableTarget() (TableRef, error) { return t.Ref(), cmp.Or(t.err, t.Ref().validate()) }
 func (t Table[E]) irTable() (ir.TableDef, error) {
+	if t.err != nil {
+		return t.def, t.err
+	}
 	if t.def.SourceID == 0 {
 		return t.def, fmt.Errorf("missing table definition")
 	}
-	return t.def, t.err
+	return t.def, nil
 }
 
 func (t Table[E]) relationSource() (ir.TableSource, error) {

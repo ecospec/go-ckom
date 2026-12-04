@@ -54,18 +54,22 @@ type Error struct {
 
 func (e *Error) Error() string {
 	if e.ClickHouseCode != 0 {
-		if name, ok := errcodes.LookupClickHouseError(e.ClickHouseCode); ok {
+		name, _ := errcodes.LookupClickHouseError(e.ClickHouseCode)
+		if name := cmp.Or(name, e.ClickHouseName); name != "" {
 			return fmt.Sprintf("httpch: ClickHouse error %d (%s)", e.ClickHouseCode, name)
 		}
 		return fmt.Sprintf("httpch: ClickHouse error %d", e.ClickHouseCode)
 	}
-	if e.Kind == KindClientValidation {
-		return "httpch: " + e.Message
+	if e.ClickHouseName != "" {
+		if e.HTTPStatus != 0 {
+			return fmt.Sprintf("httpch: %s (HTTP %d)", e.ClickHouseName, e.HTTPStatus)
+		}
+		return "httpch: " + e.ClickHouseName
 	}
 	if e.Kind == KindRequestFailed && e.HTTPStatus != 0 {
 		return fmt.Sprintf("httpch: request failed (HTTP %d)", e.HTTPStatus)
 	}
-	return "httpch: " + string(e.Kind)
+	return "httpch: " + cmp.Or(e.Message, string(e.Kind), "error")
 }
 
 func (e *Error) Unwrap() error { return e.Cause }
@@ -126,28 +130,37 @@ func (m ResponseMeta) serverError(text string, cause error) *Error {
 			code = exceptionCode(match[1])
 		}
 	}
-	name, known := errcodes.LookupClickHouseError(code)
+	name, known := "", false
+	if code != 0 {
+		name, known = errcodes.LookupClickHouseError(code)
+	}
+	if !known && !credentialRejection(m.HTTPStatus, name) {
+		name = m.Headers.Get("X-ClickHouse-Exception-Name")
+		if len(name) > 128 || !exceptionName.MatchString(name) {
+			name = ""
+			if bodyCode.MatchString(text) {
+				for rest := text; ; {
+					match := bodyName.FindStringSubmatchIndex(rest)
+					if match == nil {
+						break
+					}
+					candidate := rest[match[2]:match[3]]
+					name = candidate[:min(len(candidate), 128)]
+					rest = rest[match[1]:]
+				}
+			}
+		}
+	}
 	if credentialRejection(m.HTTPStatus, name) {
 		e := m.err(KindRequestFailed, StateRejected, "ClickHouse authentication failed", nil)
 		e.ClickHouseCode, e.ClickHouseName = code, name
 		return e
 	}
-	if !known {
-		name = m.Headers.Get("X-ClickHouse-Exception-Name")
-		if len(name) > 128 || !exceptionName.MatchString(name) {
-			name = ""
-			for rest := text; ; {
-				match := bodyName.FindStringSubmatchIndex(rest)
-				if match == nil {
-					break
-				}
-				candidate := rest[match[2]:match[3]]
-				name = candidate[:min(len(candidate), 128)]
-				rest = rest[match[1]:]
-			}
-		}
+	var message string
+	if code == 0 && name == "" {
+		message = "ClickHouse rejected the request"
 	}
-	e := m.err(KindRequestFailed, StateRejected, cmp.Or(text, "ClickHouse rejected the request"), cause)
+	e := m.err(KindRequestFailed, StateRejected, message, cause)
 	e.ClickHouseCode, e.ClickHouseName, e.ResponseText = code, name, text
 	return e
 }

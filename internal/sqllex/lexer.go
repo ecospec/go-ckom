@@ -62,7 +62,7 @@ func (l *lexer) next() token {
 	c := s[0]
 	switch {
 	case c == '#' || strings.HasPrefix(s, "--"):
-		end := strings.IndexAny(s, "\r\n")
+		end := strings.IndexByte(s, '\n')
 		if end < 0 {
 			end = len(s)
 		}
@@ -87,7 +87,7 @@ func (l *lexer) next() token {
 	}
 	if isDigit(c) || c == '.' && len(s) > 1 && isDigit(s[1]) {
 		end := len(numericLiteral.FindString(s))
-		if end > 0 && (end == len(s) || !isWordByte(s[end]) && s[end] != '$') {
+		if end > 0 && (end == len(s) || !isWordByte(s[end])) {
 			if c == '.' && l.pos > 0 && isWordByte(l.sql[l.pos-1]) {
 				// Keep tuple field syntax such as tuple_column.1 intact.
 				return l.take(word, end)
@@ -95,11 +95,11 @@ func (l *lexer) next() token {
 			return l.take(number, end)
 		}
 	}
-	if isWordByte(c) {
-		// A dollar inside a bare word cannot start a heredoc. A completed
+	if identifier := isIdentifierStart(c); identifier || isDigit(c) {
+		// A dollar inside an identifier cannot start a heredoc. A completed
 		// heredoc ends its token, allowing another one to start immediately.
 		end := 1
-		for end < len(s) && (isWordByte(s[end]) || s[end] == '$') {
+		for end < len(s) && (isWordByte(s[end]) || identifier && s[end] == '$') {
 			end++
 		}
 		return l.take(word, end)
@@ -146,6 +146,31 @@ func quoteEnd(s string, delimiter byte) int {
 // ValidateSingleStatement removes trailing statement terminators and trims SQL.
 // Whitespace and comments may follow a terminator, and comments are retained.
 func ValidateSingleStatement(stmt string) (string, error) {
+	return validateSingleStatement(stmt, false)
+}
+
+// ValidateCompiledStatement validates IR-compiled SQL while allowing its
+// internal {\x00orm_param...} placeholder markers before token verification.
+func ValidateCompiledStatement(stmt string) (string, error) {
+	return validateSingleStatement(stmt, true)
+}
+
+func hasOnlyCompiledMarkers(stmt string) bool {
+	for i := range len(stmt) {
+		if stmt[i] == 0 {
+			if i == 0 || stmt[i-1] != '{' || !strings.HasPrefix(stmt[i+1:], "orm_param") {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validateSingleStatement(stmt string, allowCompiledMarker bool) (string, error) {
+	if !utf8.ValidString(stmt) || (!allowCompiledMarker && strings.ContainsRune(stmt, 0)) ||
+		(allowCompiledMarker && !hasOnlyCompiledMarkers(stmt)) {
+		return "", errors.New("SQL statement must be valid UTF-8 without NUL bytes")
+	}
 	var normalized strings.Builder
 	var sawCode, sawSemicolon bool
 	keepFrom := 0
@@ -177,9 +202,14 @@ func ValidateSingleStatement(stmt string) (string, error) {
 			sawSemicolon = true
 			normalized.WriteString(stmt[keepFrom:start])
 			keepFrom = scan.pos
+		case '\\':
+			return "", errors.New("unexpected backslash in SQL statement")
 		default:
 			if sawSemicolon {
 				return "", errors.New("SQL contains multiple statements")
+			}
+			if t.kind == '*' && strings.HasPrefix(stmt[scan.pos:], "/") && !strings.HasPrefix(stmt[scan.pos:], "/*") {
+				return "", errors.New("unexpected block comment terminator in SQL statement")
 			}
 			if t.unterminated {
 				if t.kind == heredoc {

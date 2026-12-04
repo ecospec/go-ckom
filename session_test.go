@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/MunMunMiao/go-ckom/internal/tcp"
 )
 
 func TestRuntimeSessionLifecycle(t *testing.T) {
@@ -352,4 +354,119 @@ func TestRuntimeClientCloseCancelsRecoveryAndAdmission(t *testing.T) {
 	})
 	runtimeMust(t, c.Close())
 	runtimeWant(t, errors.Is(<-result, context.Canceled), true)
+}
+
+func TestRuntimePinnedSessionPreservesManualRole(t *testing.T) {
+	dial := runtimeNativeDial(t, func(peer runtimeTCPPeer) {
+		steps := []struct {
+			query string
+			ping  bool
+		}{
+			{"SET ROLE `manual`", false},
+			{"SELECT 1", true},
+			{"SET ROLE `reader`", true},
+			{"SELECT 2", false},
+			{"SET ROLE NONE", true},
+			{"SELECT 3", false},
+			{"SET ROLE DEFAULT", true},
+			{"SELECT 4", false},
+		}
+		for _, step := range steps {
+			if step.ping {
+				runtimeWant(t, runtimeRead(t, peer.r.ReadUVarInt), uint64(tcp.ClientCodePing))
+				peer.packet(t, tcp.ServerCodePong)
+			}
+			_, sql, _ := peer.query(t)
+			runtimeWant(t, sql, step.query)
+			peer.packet(t, tcp.ServerCodeEndOfStream)
+		}
+	})
+	c := runtimeClient(t, Config{Addrs: []string{"native:9000"}, DialContext: dial})
+	_, err := RunInSession(t.Context(), c, func(ctx context.Context, s *Session) (int, error) {
+		runtimeMust(t, s.Exec(ctx, "SET ROLE `manual`"))
+		runtimeMust(t, s.Exec(ctx, "SELECT 1"))
+		runtimeMust(t, s.Exec(ctx, "SELECT 2", WithExecRoles("reader")))
+		runtimeMust(t, s.Exec(ctx, "SELECT 3", WithExecRoles()))
+		runtimeMust(t, s.Exec(ctx, "SELECT 4"))
+		runtimeMust(t, s.close())
+		requireKind(t, s.Exec(ctx, "SELECT 5"), ErrorKindSession)
+		runtimeMust(t, c.Close())
+		return 0, nil
+	})
+	runtimeMust(t, err)
+}
+
+func TestRuntimePinnedBatchDisconnectState(t *testing.T) {
+	var connections atomic.Int32
+	dial := runtimeNativeDial(t, func(peer runtimeTCPPeer) {
+		connections.Add(1)
+		_, sql, _ := peer.query(t)
+		runtimeWant(t, sql, "INSERT INTO `pinned_batch` (`id`) FORMAT Native")
+		peer.block(t, tcp.ServerCodeData, "id")
+		runtimeWant(t, peer.data(t).Rows, 1)
+		runtimeWant(t, peer.data(t).Rows, 0)
+		// Drop the reply after receiving the complete insert.
+	})
+	c := runtimeClient(t, Config{Addrs: []string{"native:9000"}, DialContext: dial})
+	table := NewTable("pinned_batch", Memory{}, TableOptions{Columns: []AnyColumn{Column("id", UInt64())}})
+	_, err := RunInSession(t.Context(), c, func(ctx context.Context, s *Session) (int, error) {
+		b, err := Batch(ctx, s, table)
+		runtimeMust(t, err)
+		runtimeMust(t, b.AppendRow(uint64(1)))
+		lost := requireKind(t, b.Send(ctx), ErrorKindSession)
+		runtimeWant(t, lost.ExecutionState, ExecutionStateUnknown)
+		runtimeWant(t, errors.Is(lost, io.EOF), true)
+		lost = requireKind(t, s.Exec(ctx, "SELECT 1"), ErrorKindSession)
+		runtimeWant(t, lost.ExecutionState, ExecutionStateNotSent)
+		runtimeWant(t, errors.Is(lost, errPinnedConnectionLost), true)
+		b, err = Batch(ctx, s, table)
+		runtimeMust(t, err)
+		runtimeMust(t, b.AppendRow(uint64(2)))
+		lost = requireKind(t, b.Send(ctx), ErrorKindSession)
+		runtimeWant(t, lost.ExecutionState, ExecutionStateNotSent)
+		runtimeWant(t, errors.Is(lost, errPinnedConnectionLost), true)
+		return 0, nil
+	})
+	runtimeMust(t, err)
+	runtimeWant(t, connections.Load(), int32(1))
+}
+
+type runtimeCloseTransport struct {
+	runtimeTransportFunc
+	close func() error
+}
+
+func (tr runtimeCloseTransport) Close() error { return tr.close() }
+
+func TestRuntimeClientCloseWaitsForRecoveryStreamClose(t *testing.T) {
+	transportClosing, streamClosing := make(chan struct{}), make(chan struct{})
+	releaseTransport, releaseStream := make(chan struct{}), make(chan struct{})
+	allowTransport := sync.OnceFunc(func() { close(releaseTransport) })
+	allowStream := sync.OnceFunc(func() { close(releaseStream) })
+	defer allowTransport()
+	defer allowStream()
+	c := runtimeClient(t, Config{Transport: runtimeCloseTransport{close: func() error {
+		close(transportClosing)
+		<-releaseTransport
+		return nil
+	}}})
+	closed := make(chan error, 1)
+	go func() { closed <- c.Close() }()
+	<-transportClosing
+	done := make(chan struct{})
+	c.api().recoverSession(TransportRequest{SessionID: "named"}, func() { close(done) }, func() error {
+		close(streamClosing)
+		<-releaseStream
+		return nil
+	})
+	<-done
+	<-streamClosing
+	allowTransport()
+	select {
+	case err := <-closed:
+		t.Fatalf("Client.Close returned while stream close was pending: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	allowStream()
+	runtimeMust(t, <-closed)
 }

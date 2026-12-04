@@ -8,6 +8,13 @@ import (
 	"testing"
 )
 
+func TestExportSchemaSQLRejectsNilWriter(t *testing.T) {
+	var buf *bytes.Buffer
+	for _, w := range []io.Writer{nil, buf} {
+		requireKind(t, ExportSchemaSQL(w, NewSchema(), ExportOptions{}), ErrorKindClientValidation)
+	}
+}
+
 func TestDDLExportAndViews(t *testing.T) {
 	options := TableOptions{Columns: []AnyColumn{Column("data", UInt64())}}
 	source := NewTableIn("prod", "source", Memory{}, options)

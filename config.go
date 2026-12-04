@@ -155,11 +155,17 @@ func invalidConfig(message string) *Error {
 	return newError(ErrorKindClientValidation, ExecutionStateNotSent, message, nil)
 }
 
+func validPlainText(s string) bool {
+	return utf8.ValidString(s) && !strings.ContainsFunc(s, func(r rune) bool { return r < ' ' || r == 127 })
+}
+
 func settingText(value any) (string, bool) {
 	v := reflect.ValueOf(value)
 	switch v.Kind() {
 	case reflect.String:
-		return v.String(), true
+		if validPlainText(v.String()) {
+			return v.String(), true
+		}
 	case reflect.Bool:
 		if v.Bool() {
 			return "1", true

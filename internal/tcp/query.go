@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 	"uuid"
 
 	"github.com/MunMunMiao/go-ckom/internal/chtype"
@@ -109,16 +110,31 @@ type ExternalTable struct {
 
 type QueryRequest struct {
 	SQL, QueryID, InterserverSecret string
+	Body                            string
 	Info                            ClientInfo
 	Settings                        []Setting
 	Params                          map[string]Param
 	ExternalTables                  []ExternalTable
+	Roles                           []string
+	HasRoles                        bool // An explicit empty role list selects NONE.
 	Handlers
 }
 
+func validPlainText(s string) bool {
+	return utf8.ValidString(s) && !strings.ContainsFunc(s, func(r rune) bool { return r < ' ' || r == 127 })
+}
+
 func (c *Client) encodeQuery(conn *Conn, req QueryRequest) ([]byte, error) {
+	if !utf8.ValidString(req.SQL) || strings.ContainsRune(req.SQL, 0) {
+		return nil, errors.New("tcp: invalid query text")
+	}
 	if strings.TrimSpace(req.SQL) == "" {
 		return nil, errors.New("tcp: empty query")
+	}
+	for _, role := range req.Roles {
+		if !validPlainText(role) || sqllex.ValidateIdentifier(role) != nil {
+			return nil, errors.New("tcp: invalid role name")
+		}
 	}
 	id := req.QueryID
 	if id == "" {
@@ -127,6 +143,10 @@ func (c *Client) encodeQuery(conn *Conn, req QueryRequest) ([]byte, error) {
 		return nil, err
 	}
 	info := req.Info
+	if !validPlainText(info.ClientName) || !validPlainText(c.cfg.ClientName) ||
+		!validPlainText(info.QuotaKey) || !validPlainText(c.cfg.QuotaKey) {
+		return nil, errors.New("tcp: invalid client name or quota key")
+	}
 	if info.Trace != (TraceContext{}) {
 		if !info.Trace.validIDs() {
 			return nil, errors.New("tcp: invalid trace or span ID")
@@ -167,7 +187,11 @@ func (c *Client) encodeQuery(conn *Conn, req QueryRequest) ([]byte, error) {
 	} else {
 		w.WriteUVarInt(1)
 	}
-	w.WriteString(req.SQL)
+	sql := req.SQL
+	if req.Body != "" {
+		sql += "\n" + req.Body
+	}
+	w.WriteString(sql)
 	if v >= FeatureParameters {
 		for _, name := range slices.Sorted(maps.Keys(req.Params)) {
 			if err := sqllex.ValidateQueryParamKey(name); err != nil {

@@ -66,6 +66,9 @@ func (b *Batch) AppendRow(vals ...any) error {
 }
 
 func (b *Batch) Flush(ctx context.Context) error {
+	if ctx == nil {
+		return errMissingContext
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	unwatch := b.x.watch(ctx)
@@ -99,6 +102,9 @@ func (b *Batch) flush(ctx context.Context) error {
 
 // Send finishes the batch and returns the previously recorded outcome on repeat calls.
 func (b *Batch) Send(ctx context.Context) error {
+	if ctx == nil {
+		return errMissingContext
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if done, err := b.x.status(); done {

@@ -53,8 +53,10 @@ func floatValue(val any, bits int) (float64, error) {
 	}
 	s := integerText(val)
 	switch strings.ToLower(s) {
-	case "nan":
+	case "nan", "+nan":
 		return math.NaN(), nil
+	case "-nan":
+		return math.Copysign(math.NaN(), -1), nil
 	case "inf", "+inf", "infinity", "+infinity":
 		return math.Inf(1), nil
 	case "-inf", "-infinity":

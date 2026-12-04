@@ -82,7 +82,8 @@ func TestRedactSQL(t *testing.T) {
 		{"SELECT $$private trailing value", "SELECT ?"},
 		{"SELECT \"unterminated secret", "SELECT ?"}, {"SELECT `unterminated secret", "SELECT ?"},
 		{"SELECT /* private trailing comment", "SELECT"}, {"SELECT -- private at EOF", "SELECT"},
-		{"SELECT -- secret\r42;# secret at EOF", "SELECT ?;"},
+		{"SELECT -- secret\n42;# secret at EOF", "SELECT ?;"},
+		{"SELECT -- secret\r private\n42 # secret\r private", "SELECT ?"},
 		{"# only private text", ""}, {"/* unterminated private text", ""}, {"\t\n", ""},
 		{"/*a*/SELECT/*b*/id/*c*/FROM t", "SELECT id FROM t"},
 	} {

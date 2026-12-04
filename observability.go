@@ -188,6 +188,9 @@ func WithTraceContext(ctx context.Context, trace TraceContext) context.Context {
 }
 
 func TraceContextFromContext(ctx context.Context) (TraceContext, bool) {
+	if ctx == nil {
+		return TraceContext{}, false
+	}
 	t, ok := ctx.Value(traceKey{}).(TraceContext)
 	return t, ok && t.Valid()
 }
@@ -283,7 +286,11 @@ type observerContext struct {
 }
 
 func (c observerContext) Value(key any) any {
-	if v := c.values.Value(key); v != nil {
+	v := func() (value any) {
+		defer func() { _ = recover() }()
+		return c.values.Value(key)
+	}()
+	if v != nil {
 		return v
 	}
 	return c.Context.Value(key)

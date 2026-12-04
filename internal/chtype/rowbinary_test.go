@@ -229,7 +229,6 @@ func TestRowBinaryRejectsInvalidWrite(t *testing.T) {
 		{"Int8", 128}, {"UInt16", -1}, {"String", false}, {"Float32", math.MaxFloat64},
 		{"Decimal(3, 2)", "10"}, {"Decimal(3, 2)", "0.001"},
 		{"FixedString(2)", []byte("hi!")},
-		{fmt.Sprintf("FixedString(%d)", wire.DefaultMaxStringLen+1), ""},
 		{"IPv4", "2001:db8::1"}, {"IPv6", "fe80::1%eth0"}, {"UUID", "bad"},
 		{"Date32", cktype.Date32(math.MaxInt32)}, {"Time", cktype.Time(math.MaxInt32)},
 		{"Time64(0)", cktype.MustParseTime64("00:00:00.1", 1)},
@@ -284,7 +283,6 @@ func TestRowBinaryRejectsMalformedRead(t *testing.T) {
 		{"Time64(3)", wire.AppendInt64(nil, math.MaxInt64), nil},
 		{"String", []byte{2, 'a', 'b'}, []wire.ReaderOption{wire.WithMaxStringLen(1)}},
 		{"FixedString(2)", []byte{'a', 'b'}, []wire.ReaderOption{wire.WithMaxAllocLen(1)}},
-		{fmt.Sprintf("FixedString(%d)", wire.DefaultMaxStringLen+1), nil, nil},
 		{"Array(Nothing)", wire.AppendUVarInt(nil, maxCollectionItems+1), nil},
 		{"Array(Array(Nothing))", wire.AppendUVarInt([]byte{2}, maxCollectionItems), nil},
 		{"Array(UInt8)", []byte{2, 1, 2}, []wire.ReaderOption{wire.WithMaxAllocLen(1)}},
@@ -299,6 +297,18 @@ func TestRowBinaryRejectsMalformedRead(t *testing.T) {
 	}
 	if _, err := ReadRowBinaryValue(rowReader(nil), TypeDesc{}); err == nil {
 		t.Fatal("accepted invalid descriptor")
+	}
+}
+
+func TestRowBinaryRejectsOversizedFixedStringDescriptor(t *testing.T) {
+	// Construct the descriptor directly to exercise the codec's own size checks.
+	d := TypeDesc{&typeNode{kind: FixedString, number: wire.DefaultMaxStringLen + 1}}
+	prefix := []byte{0xfe}
+	if got, err := AppendRowBinaryValue(prefix, d, ""); !errors.Is(err, wire.ErrSizeLimitExceeded) || !bytes.Equal(got, prefix) {
+		t.Errorf("append oversized FixedString = %x, %v", got, err)
+	}
+	if got, err := ReadRowBinaryValue(rowReader(nil), d); !errors.Is(err, wire.ErrSizeLimitExceeded) || got != nil {
+		t.Errorf("read oversized FixedString = %v, %v", got, err)
 	}
 }
 

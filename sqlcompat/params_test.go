@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"reflect"
 	"strings"
@@ -155,6 +157,139 @@ func TestBindPlaceholderStyles(t *testing.T) {
 			_, err := stmt.ExecContext(t.Context(), tc.args...)
 			check(t, err)
 		})
+	}
+}
+
+func TestBindInLists(t *testing.T) {
+	for _, tc := range []struct {
+		name, query, rewritten string
+		args                   []any
+		params                 map[string]any
+	}{
+		{"heterogeneous", "SELECT id IN (?,?)",
+			"SELECT id IN ({cksql_p1:Int64},{cksql_p2:UInt64})",
+			[]any{1, uint64(2)}, map[string]any{"cksql_p1": 1, "cksql_p2": uint64(2)}},
+		{"null argument", "SELECT id IN (?,?)",
+			"SELECT id IN ({cksql_p1:Int64},{cksql_p2:Nullable(String)})",
+			[]any{1, nil}, map[string]any{"cksql_p1": 1, "cksql_p2": nil}},
+		{"NULL literal", "SELECT id IN (?, NULL, ?)",
+			"SELECT id IN ({cksql_p1:Int64}, NULL, {cksql_p2:Int64})",
+			[]any{1, 2}, map[string]any{"cksql_p1": 1, "cksql_p2": 2}},
+		{"string elements", "SELECT label NOT IN(?, ?)",
+			"SELECT label NOT IN {cksql_in0:Array(String)}",
+			[]any{"a,b", "c'? "}, map[string]any{"cksql_in0": []any{"a,b", "c'? "}}},
+		{"single item", "SELECT id IN (?)",
+			"SELECT id IN ({cksql_p1:Int64})",
+			[]any{1}, map[string]any{"cksql_p1": 1}},
+		{"expression", "SELECT id IN (? + 1, ?)",
+			"SELECT id IN ({cksql_p1:Int64} + 1, {cksql_p2:Int64})",
+			[]any{1, 2}, map[string]any{"cksql_p1": 1, "cksql_p2": 2}},
+		{"subquery", "SELECT id IN (SELECT ?, ?)",
+			"SELECT id IN (SELECT {cksql_p1:Int64}, {cksql_p2:Int64})",
+			[]any{1, 2}, map[string]any{"cksql_p1": 1, "cksql_p2": 2}},
+		{"function call", "SELECT in(?, ?), 1 AND in(?, ?)",
+			"SELECT in({cksql_p1:Int64}, {cksql_p2:Int64}), 1 AND in({cksql_p3:Int64}, {cksql_p4:Int64})",
+			[]any{1, 2, 3, 4}, map[string]any{"cksql_p1": 1, "cksql_p2": 2, "cksql_p3": 3, "cksql_p4": 4}},
+		{"function call after select modifiers", "SELECT DISTINCT ON (abs(id)) TOP (1) WITH TIES in(?, ?), (id) IN (?, ?)",
+			"SELECT DISTINCT ON (abs(id)) TOP (1) WITH TIES in({cksql_p1:Int64}, {cksql_p2:Int64}), (id) IN {cksql_in0:Array(Int64)}",
+			[]any{1, 2, 3, 4}, map[string]any{"cksql_p1": 1, "cksql_p2": 2, "cksql_in0": []any{3, 4}}},
+		{"multiple lists and scalar", "SELECT ?, id GLOBAL IN (?, ?), n gLoBaL nOt iN(?,?)",
+			"SELECT {cksql_p1:Bool}, id GLOBAL IN {cksql_in0:Array(Int64)}, n gLoBaL nOt iN {cksql_in1:Array(UInt8)}",
+			[]any{true, 2, 3, uint8(4), uint8(5)},
+			map[string]any{"cksql_p1": true, "cksql_in0": []any{2, 3}, "cksql_in1": []any{uint8(4), uint8(5)}}},
+		{"numbered reuse", "SELECT $1 IN ($2, $1, $2)",
+			"SELECT {cksql_p1:Int64} IN {cksql_in0:Array(Int64)}",
+			[]any{1, 2}, map[string]any{"cksql_p1": 1, "cksql_in0": []any{2, 1, 2}}},
+		{"named and explicit collisions", "SELECT @cksql_in0, {cksql_in1:Int64}, id IN (@a, @b)",
+			"SELECT {cksql_in0:String}, {cksql_in1:Int64}, id IN {cksql_in2:Array(Int64)}",
+			[]any{sql.Named("cksql_in0", "safe"), sql.Named("cksql_in1", 3), sql.Named("a", 1), sql.Named("b", 2)},
+			map[string]any{"cksql_in0": "safe", "cksql_in1": 3, "cksql_in2": []any{1, 2}}},
+		{"typed item", "SELECT id IN ({a:Nullable(Int64)}, @b)",
+			"SELECT id IN ({a:Nullable(Int64)}, {b:Int64})",
+			[]any{sql.Named("a", 1), sql.Named("b", 2)}, map[string]any{"a": 1, "b": 2}},
+		{"opaque text and list comments",
+			"SELECT 'id IN (?,?)', 1$q$' IN (?,?)$q$, id IN /* hint */(?, # ?\r?\n ?)",
+			"SELECT 'id IN (?,?)', 1$q$' IN (?,?)$q$, id IN /* hint */{cksql_in0:Array(Int64)}",
+			[]any{1, 2}, map[string]any{"cksql_in0": []any{1, 2}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &mockTransport{run: func(_ context.Context, req ckom.TransportRequest) (ckom.TransportResponse, error) {
+				if req.SQL != tc.rewritten || !reflect.DeepEqual(req.Params, tc.params) || len(req.ParamTypes) != len(tc.params) {
+					t.Fatalf("SQL %q, params %#v, types %#v", req.SQL, req.Params, req.ParamTypes)
+				}
+				return ckom.TransportResponse{}, nil
+			}}
+			db := must[*sql.DB](t)(OpenDB(mockClient(t, m)))
+			defer db.Close()
+			_, err := db.ExecContext(t.Context(), tc.query, tc.args...)
+			check(t, err)
+		})
+	}
+}
+
+func TestBindLargeInList(t *testing.T) {
+	const count = 5000
+	intArgs := make([]any, count)
+	strArgs := make([]any, count)
+	for i := range count {
+		intArgs[i] = i
+		strArgs[i] = fmt.Sprintf("absent-%d", i)
+	}
+	strArgs[123], strArgs[count-1] = "alpha,1", "o'reilly\\ops?"
+
+	for _, tc := range []struct {
+		name, typ string
+		args      []any
+	}{
+		{"int64", "Array(Int64)", intArgs},
+		{"string", "Array(String)", strArgs},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &mockTransport{run: func(_ context.Context, req ckom.TransportRequest) (ckom.TransportResponse, error) {
+				wantSQL := "SELECT id IN {cksql_in0:" + tc.typ + "}"
+				if req.SQL != wantSQL || len(req.Params) != 1 || len(req.ParamTypes) != 1 ||
+					req.ParamTypes["cksql_in0"].String() != tc.typ || !reflect.DeepEqual(req.Params["cksql_in0"], tc.args) {
+					t.Fatalf("large IN list produced %d bytes of SQL and %d parameters", len(req.SQL), len(req.Params))
+				}
+				return ckom.TransportResponse{}, nil
+			}}
+			db := must[*sql.DB](t)(OpenDB(mockClient(t, m)))
+			defer db.Close()
+			_, err := db.ExecContext(t.Context(), "SELECT id IN ("+strings.Repeat("?,", count-1)+"?)", tc.args...)
+			check(t, err)
+		})
+	}
+}
+
+func TestBindInListHTTPEncoding(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		want := map[string][]string{
+			"query":           {"SELECT 'a,b' IN {cksql_in0:Array(String)}"},
+			"param_cksql_in0": {`['a,b','c\'?']`},
+		}
+		if !reflect.DeepEqual(r.MultipartForm.Value, want) {
+			t.Errorf("multipart values = %q, want %q", r.MultipartForm.Value, want)
+		}
+	}))
+	defer server.Close()
+	c := must[driver.Connector](t)(OpenConnectorDSN(server.URL + "/default"))
+	db := sql.OpenDB(c)
+	defer db.Close()
+	_, err := db.ExecContext(t.Context(), "SELECT 'a,b' IN (?,?)", "a,b", "c'?")
+	check(t, err)
+}
+
+func TestBindDigitHeredocsAndLineComments(t *testing.T) {
+	prefix := "SELECT 1$q$' ? $q$, 1.5$q$' ? $q$, 12abc$q$' ? $q$, -- note\r ?\n # note\r ?\n "
+	p := must[statement](t)(parseStatement(prefix + "?"))
+	got, opts, err := p.bind([]driver.NamedValue{{Ordinal: 1, Value: 7}}, nil)
+	if err != nil || len(opts) != 1 || got != prefix+"{cksql_p1:Int64}" {
+		t.Fatalf("bind returned %q, %d params, %v", got, len(opts), err)
 	}
 }
 

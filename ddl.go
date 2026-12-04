@@ -34,6 +34,9 @@ func ExportDDL(schema Schema, opts ExportOptions) ([]byte, error) {
 }
 
 func ExportSchemaSQL(w io.Writer, schema Schema, opts ExportOptions) error {
+	if isNil(w) {
+		return invalidConfig("missing schema writer")
+	}
 	data, err := ExportDDL(schema, opts)
 	if err != nil {
 		return err

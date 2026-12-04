@@ -2,7 +2,7 @@
 
 用错误种类定位故障，用执行状态判断重试是否安全。即使已经收到有效的结果行，也要检查流是否正常结束。在应用边界绑定参数值、验证标识符，并使用取值范围有限的错误标签。
 
-<!-- src:docs/src/en/18-errors-and-security.md:ae6f97ca -->
+<!-- src:docs/src/en/18-errors-and-security.md:f1650be6 -->
 
 ## 检查带类型的错误
 
@@ -15,6 +15,8 @@
 | `AsDecodeError(err)`、`IsDecodeError(err)` | 查找错误链中的解码错误。 |
 
 `ErrorKind` 只允许 `client_validation`、`session`、`internal`、`decode`、`request_failed`、`timeout` 和 `aborted`。查看错误字段，区分本地验证失败、传输失败、服务器拒绝请求，以及收到响应后解码失败。
+
+HTTP 和 Native TCP 上的服务器拒绝错误都会对 `Error.Message` 和 `err.Error()` 做脱敏处理。错误文本会使用可用的 ClickHouse 错误码和名称或 HTTP 状态码。需要主动查看诊断信息时，HTTP 的 `Error.ResponseText` 保留长度受限的服务器响应文本，认证失败时会清空该字段。Native TCP 的 `Error.Exception` 保留大小受限的异常详情。这些诊断字段可能包含服务器返回的 SQL 或绑定值。
 
 <a name="decide-whether-to-retry"></a>
 

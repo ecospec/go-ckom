@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"reflect"
 	"strings"
 	"sync"
@@ -289,6 +290,68 @@ func TestRuntimeHTTPWire(t *testing.T) {
 	runtimeWant(t, res.HTTPStatus, http.StatusNotFound)
 	<-got
 	runtimeWant(t, len(record.Requests()), 5)
+}
+
+func TestRuntimeValidatesRequestMetadataAndRawSQL(t *testing.T) {
+	for _, protocol := range []Protocol{ProtocolHTTP, ProtocolNative} {
+		t.Run(string(protocol), func(t *testing.T) {
+			rec := NewRecordingTransport(nil)
+			c := runtimeClient(t, Config{Protocol: protocol, Transport: rec})
+			for _, opt := range []ExecOption{
+				WithExecRoles("bad role"),
+				WithExecRoles("bad\xffrole"),
+				WithExecReplicaTag("bad\ttag"),
+				WithExecReplicaTag("bad\xfftag"),
+				WithExecHeaders(http.Header{"X-Bad\xff": {"valid"}}),
+				WithExecHeaders(http.Header{"X-Value": {"bad\xffvalue"}}),
+				WithExecHeaders(http.Header{"X-Value": {"bad\r\nvalue"}}),
+			} {
+				requireKind(t, c.Exec(t.Context(), "SELECT 1", opt), ErrorKindClientValidation)
+			}
+			for _, sql := range []string{"SELECT '\xff'", "SELECT '\x00'"} {
+				requireKind(t, c.Exec(t.Context(), sql), ErrorKindClientValidation)
+				requireKind(t, c.ExecFragment(t.Context(), RawFragment(sql)), ErrorKindClientValidation)
+				_, err := c.QueryRaw(t.Context(), sql)
+				requireKind(t, err, ErrorKindClientValidation)
+			}
+			runtimeWant(t, len(rec.Requests()), 0)
+			runtimeMust(t, c.Exec(t.Context(), "SELECT 'é'\n", WithExecReplicaTag("replica"), WithExecHeaders(http.Header{"X-Value": {"valid\tvalue"}})))
+			runtimeWant(t, rec.Requests()[0].Headers.Get("X-Value"), "valid\tvalue")
+		})
+	}
+}
+
+type runtimeDeadlineOnlyContext struct {
+	context.Context
+	at time.Time
+}
+
+func (c runtimeDeadlineOnlyContext) Deadline() (time.Time, bool) { return c.at, true }
+
+func TestRuntimeSocketDeadlineClassification(t *testing.T) {
+	ctx := runtimeDeadlineOnlyContext{t.Context(), time.Now().Add(-time.Second)}
+	err := &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}
+	out := requireKind(t, runtimeError(ctx, TransportRequest{}, err, ExecutionStateUnknown), ErrorKindTimeout)
+	runtimeWant(t, out.ExecutionState, ExecutionStateUnknown)
+	runtimeWant(t, errors.Is(out, context.DeadlineExceeded), true)
+	runtimeMust(t, ctx.Err())
+	out = requireKind(t, runtimeError(nil, TransportRequest{}, err, ExecutionStateUnknown), ErrorKindRequestFailed)
+	runtimeWant(t, errors.Is(out, os.ErrDeadlineExceeded), true)
+	ctx.at = time.Now().Add(time.Minute)
+	requireKind(t, runtimeError(ctx, TransportRequest{}, err, ExecutionStateUnknown), ErrorKindRequestFailed)
+}
+
+func TestNativeRequestRolePresence(t *testing.T) {
+	req := nativeRequest(TransportRequest{})
+	runtimeWant(t, req.HasRoles, false)
+	runtimeWant(t, req.Roles == nil, true)
+	req = nativeRequest(TransportRequest{Roles: []string{}})
+	runtimeWant(t, req.HasRoles, true)
+	runtimeWant(t, req.Roles == nil, false)
+	roles := []string{"reader"}
+	req = nativeRequest(TransportRequest{Roles: roles})
+	roles[0] = "different"
+	runtimeWant(t, req.Roles[0], "reader")
 }
 
 func TestRuntimeErrorNormalization(t *testing.T) {

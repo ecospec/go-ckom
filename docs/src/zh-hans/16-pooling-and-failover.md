@@ -2,11 +2,13 @@
 
 复用客户端，让多个操作共享传输连接。用 `PoolConfig` 配置 Native TCP 套接字的租用规则和 HTTP 连接，并列出建连失败时可用的备用端点。如果无法确定上一次操作的结果，先由应用判断能否重试写入或重新发起流式查询。
 
-<!-- src:docs/src/en/16-pooling-and-failover.md:4c15de7e -->
+<!-- src:docs/src/en/16-pooling-and-failover.md:61ec103c -->
 
 ## 连接数限制与超时
 
 设置 `Config.Pool`，或在用 DSN 建立客户端时传入 `ckom.WithPool`。Native TCP 为每次协议交互独占租用一个已完成握手的套接字。查询会一直占用连接，直到关闭结果行。批处理会一直占用连接，直到完成或中止。连接池在复用空闲套接字前先用 Ping/Pong 验证连接。遇到异常、过期或协议状态失步的套接字，连接池会将它淘汰。
+
+如果本次执行未指定角色，而租用的 Native 套接字上仍保留客户端上次设置的角色，客户端会先在该套接字上执行 `SET ROLE DEFAULT`，再发送新语句。[客户端与传输方式](03-clients-and-transports.md)
 
 HTTP 使用 `http.Transport` 的连接池。读完结果行或关闭响应后，相关资源便会释放。自定义 `RoundTripper` 自行管理连接策略。
 

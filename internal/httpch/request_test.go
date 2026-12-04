@@ -225,6 +225,44 @@ func TestRequestValidationBeforeUpload(t *testing.T) {
 	}
 }
 
+func TestRequestMetadataValidation(t *testing.T) {
+	tr := testTransport(t, Config{RoundTripper: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("invalid metadata reached the transport")
+		return nil, nil
+	})})
+	for _, value := range []string{"a\r\nb", "a\x00b", "a\x1fb", "a\x7fb", "a\xffb", "a\tb"} {
+		configs := []Config{
+			{Application: value}, {QuotaKey: value}, {Roles: []string{value}},
+			{Settings: Settings{"custom": value}}, {Session: SessionOptions{Settings: Settings{"custom": value}}},
+		}
+		requests := []RequestOptions{
+			{QuotaKey: value}, {Roles: []string{value}}, {Settings: Settings{"custom": value}},
+			{Session: SessionOptions{Settings: Settings{"custom": value}}}, {ForcedSettings: Settings{"custom": value}},
+		}
+		if value != "a\tb" {
+			header := http.Header{"X-Test": {value}}
+			configs = append(configs, Config{Headers: header})
+			requests = append(requests, RequestOptions{Headers: header, PluginHeaders: header})
+		}
+		for _, cfg := range configs {
+			_, err := New(cfg)
+			mustError(t, err, KindClientValidation, StateNotSent)
+		}
+		for _, opts := range requests {
+			_, err := tr.Command(t.Context(), CommandRequest{SQL: "SELECT 1", RequestOptions: opts})
+			mustError(t, err, KindClientValidation, StateNotSent)
+		}
+	}
+	_, err := New(Config{Roles: []string{"default-role"}})
+	mustError(t, err, KindClientValidation, StateNotSent)
+	_, err = tr.Endpoint(t.Context(), EndpointRequest{Path: "/ping", Roles: []string{"default-role"}})
+	mustError(t, err, KindClientValidation, StateNotSent)
+	testTransport(t, Config{
+		Application: "应用", QuotaKey: "team/组", Roles: []string{"default_role"},
+		Settings: Settings{"custom": "✓"}, Headers: http.Header{"X-Test": {"a\tb"}},
+	})
+}
+
 func TestSQLFormat(t *testing.T) {
 	for _, tc := range []struct{ sql, format, want string }{
 		{"SELECT * FORMAT json /* x */; -- tail", "JSON", "SELECT * FORMAT json /* x */ -- tail"},

@@ -569,6 +569,17 @@ func TestInvalidDecodedSizeAndPayload(t *testing.T) {
 	}
 }
 
+func TestLZ4ExpansionLimit(t *testing.T) {
+	frame := makeFrame(MethodLZ4, []byte{0x10, 'x'}, 2*255+257)
+	r := NewFrameReader(bytes.NewReader(frame))
+	_, err := r.ReadFrame()
+	requireError(t, err, ErrInvalidFrameHeader)
+	requireError(t, err, ErrSizeLimitExceeded)
+	if cap(r.data) != 0 {
+		t.Fatal("reader allocated an output buffer for an impossible LZ4 size")
+	}
+}
+
 func TestWriterErrorsAndReset(t *testing.T) {
 	for _, limit := range []int{-1, 0} {
 		w := NewFrameWriter(MethodNone, WithMaxChunkSize(limit))

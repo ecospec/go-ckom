@@ -14,12 +14,14 @@ import (
 	"io"
 	"iter"
 	"maps"
+	"math"
 	"net/netip"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MunMunMiao/go-ckom/cktype"
@@ -36,19 +38,20 @@ type ColumnMeta struct {
 }
 
 type RawRows struct {
-	runtime                    runtimeAPI
-	ctx                        context.Context
-	req                        TransportRequest
-	res                        TransportResponse
-	done                       func()
-	observation                *observation
-	once                       sync.Once
-	bufferIndex, rowIndex      int
-	row                        []any
-	primed, stopped, exhausted bool
-	deferEOF                   bool
-	err, closeErr              error
-	observedRows               uint64
+	runtime               runtimeAPI
+	ctx                   context.Context
+	req                   TransportRequest
+	res                   TransportResponse
+	done                  func()
+	observation           *observation
+	once                  sync.Once
+	bufferIndex, rowIndex int
+	row                   []any
+	primed, deferEOF      bool
+	stopped, exhausted    atomic.Bool
+	err                   atomic.Pointer[error]
+	closeErr              error
+	observedRows          atomic.Uint64
 }
 
 type missingColumn struct{}
@@ -79,8 +82,13 @@ func (r runtimeAPI) openRows(ctx context.Context, o execOptions, q CompiledQuery
 	return &RawRows{runtime: r, ctx: ctx, req: req, res: res, done: done, observation: obs, rowIndex: -1}, nil
 }
 
+func (r *RawRows) initialized() bool { return r != nil && r.ctx != nil && r.done != nil }
+
 func (r *RawRows) Columns() []ColumnMeta {
-	if len(r.res.Columns) == 0 && r.res.Stream != nil && !r.stopped {
+	if !r.initialized() {
+		return nil
+	}
+	if len(r.res.Columns) == 0 && r.res.Stream != nil && !r.stopped.Load() {
 		r.res.Columns = r.res.Stream.Columns()
 		if len(r.res.Columns) == 0 && !r.primed {
 			r.primed = r.advance()
@@ -90,7 +98,10 @@ func (r *RawRows) Columns() []ColumnMeta {
 }
 
 func (r *RawRows) Next() bool {
-	if r.primed && !r.stopped {
+	if !r.initialized() {
+		return false
+	}
+	if r.primed && !r.stopped.Load() {
 		r.primed = false
 		return true
 	}
@@ -98,7 +109,7 @@ func (r *RawRows) Next() bool {
 }
 
 func (r *RawRows) advance() bool {
-	if r.stopped {
+	if !r.initialized() || r.stopped.Load() {
 		return false
 	}
 	if err := r.ctx.Err(); err != nil {
@@ -120,7 +131,9 @@ func (r *RawRows) advance() bool {
 				r.res.Columns = cols
 			}
 		}
-		r.exhausted = err == nil
+		if err == nil && !r.stopped.Load() {
+			r.exhausted.Store(true)
+		}
 		r.row = nil
 		if r.deferEOF && err == nil {
 			return false
@@ -128,15 +141,18 @@ func (r *RawRows) advance() bool {
 		r.finish(err)
 		return false
 	}
+	if r.stopped.Load() {
+		return false
+	}
 	r.rowIndex++
 	if r.observation != nil {
-		r.observedRows++
+		r.observedRows.Add(1)
 	}
 	return true
 }
 
 func (r *RawRows) Row() []any {
-	if r.primed {
+	if !r.initialized() || r.primed {
 		return nil
 	}
 	return publicCells(r.row)
@@ -185,7 +201,7 @@ func rawJSONValue(raw jsontext.Value) any {
 }
 
 func (r *RawRows) ScanRow(dst ...any) error {
-	if r.rowIndex < 0 || r.primed || r.stopped {
+	if !r.initialized() || r.rowIndex < 0 || r.primed || r.stopped.Load() {
 		return ErrNoRows
 	}
 	return scanCells(r.row, r.res.Columns, r.rowIndex, dst)
@@ -199,11 +215,17 @@ func (r *RawRows) totals() []any {
 }
 
 func (r *RawRows) Totals() ([]any, bool) {
+	if !r.initialized() {
+		return nil, false
+	}
 	row := r.totals()
 	return publicCells(row), row != nil
 }
 
 func (r *RawRows) Extremes() ([][]any, bool) {
+	if !r.initialized() {
+		return nil, false
+	}
 	data := r.res.Extremes
 	if s, ok := r.res.Stream.(interface{ extremes() [][]any }); ok {
 		data = s.extremes()
@@ -219,35 +241,57 @@ func (r *RawRows) Extremes() ([][]any, bool) {
 }
 
 func (r *RawRows) Statistics() QueryStatistics {
+	if !r.initialized() {
+		return QueryStatistics{}
+	}
 	if s, ok := r.res.Stream.(interface{ statistics() QueryStatistics }); ok {
 		return s.statistics()
 	}
 	return r.res.Statistics
 }
 
-func (r *RawRows) Err() error { return r.err }
+func (r *RawRows) Err() error {
+	if r.initialized() {
+		if err := r.err.Load(); err != nil {
+			return *err
+		}
+	}
+	return nil
+}
 
 func (r *RawRows) Close() error {
+	if !r.initialized() {
+		return nil
+	}
 	r.finish(nil)
 	return r.closeErr
 }
 
 func (r *RawRows) finish(err error) {
+	if !r.initialized() {
+		return
+	}
 	r.once.Do(func() {
 		err = runtimeError(r.ctx, r.req, err, ExecutionStateUnknown)
-		r.stopped = true
-		if stream, native := r.res.Stream.(*blockRows); native && stream.native && !r.exhausted && r.req.SessionID != "" {
-			r.err = err
-			r.observation.end(r.observedRows, true, r.Statistics(), err)
+		r.stopped.Store(true)
+		exhausted := r.exhausted.Load()
+		if stream, native := r.res.Stream.(*blockRows); native && stream.native && !exhausted && r.req.SessionID != "" {
+			if err != nil {
+				r.err.Store(new(err))
+			}
+			r.observation.end(r.observedRows.Load(), true, r.Statistics(), err)
 			r.runtime.recoverSession(r.req, r.done, stream.Close)
 			return
 		}
 		if r.res.Stream != nil {
 			r.closeErr = runtimeError(r.ctx, r.req, r.res.Stream.Close(), ExecutionStateUnknown)
 		}
-		r.err = cmp.Or(err, r.closeErr)
-		r.observation.end(r.observedRows, true, r.Statistics(), r.err)
-		if !r.exhausted && r.res.Stream != nil && r.req.SessionID != "" {
+		err = cmp.Or(err, r.closeErr)
+		if err != nil {
+			r.err.Store(new(err))
+		}
+		r.observation.end(r.observedRows.Load(), true, r.Statistics(), err)
+		if !exhausted && r.res.Stream != nil && r.req.SessionID != "" {
 			r.runtime.recoverSession(r.req, r.done)
 		} else {
 			r.done()
@@ -437,7 +481,7 @@ type blockRows struct {
 	index                     int
 	decodeErr                 error
 	totalsBlock, extremeBlock func() *nativeblock.Block
-	stats                     *QueryStatistics
+	stats                     func() QueryStatistics
 	native                    bool
 }
 
@@ -497,7 +541,7 @@ func (s *blockRows) statistics() QueryStatistics {
 	if s.stats == nil {
 		return QueryStatistics{}
 	}
-	return *s.stats
+	return s.stats()
 }
 
 func blockCells(b *nativeblock.Block, i int) []any {
@@ -510,13 +554,18 @@ func blockCells(b *nativeblock.Block, i int) []any {
 
 func (t *nativeTransport) query(ctx context.Context, r TransportRequest) (TransportResponse, error) {
 	req := nativeRequest(r)
-	stats := new(QueryStatistics)
+	var mu sync.Mutex
+	var stats QueryStatistics
 	req.OnProgress = func(p tcp.Progress) {
+		mu.Lock()
+		defer mu.Unlock()
 		stats.RowsRead += p.Rows
 		stats.BytesRead += p.Bytes
 		stats.Elapsed += time.Duration(p.ElapsedNs)
 	}
 	req.OnProfileInfo = func(p tcp.ProfileInfo) {
+		mu.Lock()
+		defer mu.Unlock()
 		stats.Rows = p.Rows
 		stats.RowsBeforeLimitAtLeast, stats.HasRowsBeforeLimit = p.RowsBeforeLimit, p.CalculatedRowsBeforeLimit
 	}
@@ -526,7 +575,12 @@ func (t *nativeTransport) query(ctx context.Context, r TransportRequest) (Transp
 	}
 	return TransportResponse{Stream: &blockRows{
 		next: func() bool { return rows.Next(ctx) }, block: rows.Block, close: rows.Close,
-		err: func() error { return t.transportError(rows.Err()) }, totalsBlock: rows.Totals, extremeBlock: rows.Extremes, stats: stats, native: true,
+		err: func() error { return t.transportError(rows.Err()) }, totalsBlock: rows.Totals, extremeBlock: rows.Extremes,
+		stats: func() QueryStatistics {
+			mu.Lock()
+			defer mu.Unlock()
+			return stats
+		}, native: true,
 	}}, nil
 }
 
@@ -1142,7 +1196,7 @@ func decodeCell(dst reflect.Value, source any, typ TypeInfo) error {
 		}
 	case reflect.Float32, reflect.Float64:
 		if text, ok := numberText(source); ok {
-			v, err := strconv.ParseFloat(text, dst.Type().Bits())
+			v, err := parseFloatText(text, dst.Type().Bits())
 			if err == nil {
 				dst.SetFloat(v)
 			}
@@ -1233,7 +1287,7 @@ func decodeSpecial(dst reflect.Value, source any, raw jsontext.Value, typ TypeIn
 		}
 	case *cktype.BFloat16:
 		if text, ok := numberText(source); ok {
-			f, err := strconv.ParseFloat(text, 32)
+			f, err := parseFloatText(text, 32)
 			*p = cktype.BFloat16FromFloat32(float32(f))
 			return true, err
 		}
@@ -1295,6 +1349,28 @@ func decodeSpecial(dst reflect.Value, source any, raw jsontext.Value, typ TypeIn
 	return false, nil
 }
 
+func parseSpecialFloat(text string) (float64, bool) {
+	switch strings.ToLower(text) {
+	case "-nan":
+		return math.Copysign(math.NaN(), -1), true
+	case "+nan", "nan":
+		return math.NaN(), true
+	case "inf", "+inf", "infinity", "+infinity":
+		return math.Inf(1), true
+	case "-inf", "-infinity":
+		return math.Inf(-1), true
+	default:
+		return 0, false
+	}
+}
+
+func parseFloatText(text string, bits int) (float64, error) {
+	if v, ok := parseSpecialFloat(text); ok {
+		return v, nil
+	}
+	return strconv.ParseFloat(text, bits)
+}
+
 func parseInstant(text string, typ TypeInfo) (time.Time, error) {
 	if t, err := time.Parse(time.RFC3339Nano, text); err == nil {
 		return t, nil
@@ -1327,6 +1403,15 @@ var jsonColumnNumbers = json.WithUnmarshalers(json.UnmarshalFromFunc(func(dec *j
 		raw, err := dec.ReadValue()
 		if err != nil {
 			return err
+		}
+		if elem := reflect.ValueOf(target).Elem(); elem.Kind() == reflect.Float32 || elem.Kind() == reflect.Float64 {
+			var text string
+			if err := json.Unmarshal(raw, &text); err == nil {
+				if v, handled := parseSpecialFloat(text); handled {
+					elem.SetFloat(v)
+					return nil
+				}
+			}
 		}
 		return json.Unmarshal(raw, target, json.StringifyNumbers(true))
 	default:

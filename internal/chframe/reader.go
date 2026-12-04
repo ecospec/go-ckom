@@ -113,6 +113,10 @@ func (r *FrameReader) readFrame() error {
 		r.data = resize(r.data, n)
 		copy(r.data, payload)
 	case MethodLZ4:
+		if uint64(uncompressed) > uint64(len(payload))*255+256 {
+			return fmt.Errorf("%w: %w (LZ4 payload %d cannot expand to %d bytes)",
+				ErrInvalidFrameHeader, ErrSizeLimitExceeded, len(payload), uncompressed)
+		}
 		data := resize(r.data, n)
 		size, err := lz4block.UncompressBlock(payload, data)
 		if err != nil {

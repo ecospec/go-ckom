@@ -225,6 +225,25 @@ func TestConnectionAndStatementInterfaces(t *testing.T) {
 	}
 }
 
+func TestNilContext(t *testing.T) {
+	connector := must[driver.Connector](t)(NewConnector(mockClient(t, &mockTransport{})))
+	var ctx context.Context
+	if c, err := connector.Connect(ctx); c != nil || !errors.Is(err, errNilContext) {
+		t.Fatalf("Connect(nil) = %v, %v", c, err)
+	}
+	c := must[driver.Conn](t)(connector.Connect(t.Context())).(*conn)
+	defer c.Close()
+	if err := c.ResetSession(ctx); !errors.Is(err, errNilContext) {
+		t.Fatalf("ResetSession(nil) = %v", err)
+	}
+	if err := c.Ping(ctx); !errors.Is(err, errNilContext) {
+		t.Fatalf("Ping(nil) = %v", err)
+	}
+	if _, err := c.PrepareContext(ctx, "SELECT 1"); !errors.Is(err, errNilContext) {
+		t.Fatalf("PrepareContext(nil) = %v", err)
+	}
+}
+
 func TestErrorClassification(t *testing.T) {
 	sour := errors.New("transport failure")
 	for _, tc := range []struct {

@@ -232,7 +232,7 @@ func (r *renderer) result(mode QueryMode, stmt, body string) (CompiledQuery, err
 	if r.err != nil {
 		return CompiledQuery{}, r.err
 	}
-	stmt, err := sqllex.ValidateSingleStatement(stmt)
+	stmt, err := sqllex.ValidateCompiledStatement(stmt)
 	if err != nil {
 		return CompiledQuery{}, err
 	}

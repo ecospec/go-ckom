@@ -294,7 +294,7 @@ HTTP works with HTTP endpoints and proxies. Use Native TCP for Native protocol c
 | `DefaultHTTPFormat` | Defaults to `JSON`. Accepted values are `JSON`, `JSONEachRow`, and `Native`. Streaming uses `JSONEachRow` when the default is `JSON` and there is no explicit format override. Native TCP query results use `Native`. |
 | `Application` | Sets the default HTTP `User-Agent` or the Native client name. |
 | `QuotaKey` | Supplies the ClickHouse quota key over HTTP or Native. |
-| `Roles` | Supplies roles for HTTP statement requests. The built-in Native transport does not send them as request roles. |
+| `Roles` | Sets default roles for HTTP and Native TCP statements. Use `WithRoles` to set them when opening a DSN. |
 | `Headers` | Supplies default HTTP headers as `http.Header`. Transport-managed headers and authentication have their own configuration. |
 | `RequestTimeout` | Sets a per-request duration. Zero leaves the client request timeout unset. A context deadline can also bound time spent waiting for a session slot. |
 | `Pool`, `Failover` | Set pool limits, transport timeouts, and endpoint selection. [Pooling and failover](reference/16-pooling-and-failover.md) |
@@ -348,11 +348,13 @@ Use dedicated APIs for reserved keys `query`, `query_id`, `database`, `session_i
 | `WithExecTimeout(time.Duration)` | Override the configured timeout with a positive duration. Zero falls back to the client default. |
 | `WithExecFormat(string)` | Request a result format supported by the transport and execution method. |
 | `WithExecHeaders(http.Header)` | Override or extend HTTP headers for the request. |
-| `WithExecRoles(...string)` | Supply HTTP request roles. |
+| `WithExecRoles(...string)` | Override the default roles for an HTTP or Native TCP execution. |
 | `WithExecAuth(Auth)` | Override credentials. The client rejects overrides when the DSN supplied credentials. |
 | `WithExecCompression(Compression)`, `WithExecRequestCompression(Compression)` | Override response or request compression. Pass `CompressionNone` to explicitly clear a default. |
 | `WithExecTrace(TraceContext)` | Set trace context explicitly. By default the runtime checks the Go context. |
 | `WithIgnoreErrorResponse(...bool)` | Omit the argument for true. For a rejected HTTP command classified as a request failure, `ExecRaw` returns the response body and status in `ExecResult`. Check the status before treating the command as successful. |
+
+HTTP sends the selected roles in the request. Native TCP applies `SET ROLE` on the leased socket before a query or batch when the requested roles change. An explicit empty role list applies `SET ROLE NONE` on Native. When a later execution supplies no roles, Native clears any prior client-managed role selection with `SET ROLE DEFAULT`. A manual `SET ROLE` on a pinned Native session persists across executions while no client-managed role override is in effect.
 
 ### Check and close the client
 
@@ -3216,6 +3218,8 @@ Reuse a client to share transport connections across operations. Configure Nativ
 
 Set `Config.Pool` or pass `ckom.WithPool` when opening a DSN. Native TCP checks out a handshaken socket exclusively for one exchange. A query holds its lease while rows are open. A batch holds its lease through completion or abort. Before reusing an idle socket, the pool checks it with Ping/Pong. It retires sockets that are unhealthy, expired, or left at an unsynchronized protocol boundary.
 
+If an execution supplies no roles and its Native lease retains a client-managed role selection from earlier work, the client runs `SET ROLE DEFAULT` on that socket before sending the new statement. [Clients and transports](reference/03-clients-and-transports.md)
+
 HTTP uses the connection pool in `http.Transport`. Consuming rows to completion or closing the response releases its resources. A custom `RoundTripper` owns its own connection policy.
 
 | `PoolConfig` field | Native TCP | Default HTTP transport |
@@ -3340,6 +3344,8 @@ Close the `*sql.DB` when done. Connectors borrow an existing `*ckom.Client` by d
 
 Use `sql.Named("id", value)` with `{id:UInt64}` to bind an explicit ClickHouse type. The adapter also accepts `@name`, `?`, and `$1` placeholders and infers their types from the input. A statement uses either named or positional parameters. Values travel as typed parameters through the underlying transport. Use an explicit `Nullable(T)` placeholder for a nil value, such as `cktype.Null[T]()`. A present `cktype.Option[T]` binds its inner value, and an unset option returns an error.
 
+In `IN (...)` and `NOT IN (...)`, the adapter combines a list of two or more plain placeholders, such as `IN (?, ?)` or `NOT IN ($1, $2)`, into a single bound `Array(T)` parameter when all values are non-nil and have the same inferred scalar type. Lists with mixed types, nulls, or expressions keep their scalar bindings.
+
 ```go
 package main
 
@@ -3427,6 +3433,8 @@ Use the error kind to locate a failure and the execution state to decide whether
 | `AsDecodeError(err)`, `IsDecodeError(err)` | Find a wrapped decode error. |
 
 `ErrorKind` is closed. Its values are `client_validation`, `session`, `internal`, `decode`, `request_failed`, `timeout`, and `aborted`. Inspect the fields to distinguish a local validation failure, a transport failure, a server rejection, or a decode error after a response arrived.
+
+For server rejections over HTTP and Native TCP, `Error.Message` and `err.Error()` are sanitized. The rendered error uses the ClickHouse code and name or HTTP status where available. For explicit diagnostic inspection, HTTP retains bounded server text in `Error.ResponseText` and clears it on authentication failures. Native TCP retains bounded exception details in `Error.Exception`. These diagnostic fields can contain SQL or bound values from the server.
 
 ### Decide whether to retry
 

@@ -36,6 +36,8 @@ Close the `*sql.DB` when done. Connectors borrow an existing `*ckom.Client` by d
 
 Use `sql.Named("id", value)` with `{id:UInt64}` to bind an explicit ClickHouse type. The adapter also accepts `@name`, `?`, and `$1` placeholders and infers their types from the input. A statement uses either named or positional parameters. Values travel as typed parameters through the underlying transport. Use an explicit `Nullable(T)` placeholder for a nil value, such as `cktype.Null[T]()`. A present `cktype.Option[T]` binds its inner value, and an unset option returns an error.
 
+In `IN (...)` and `NOT IN (...)`, the adapter combines a list of two or more plain placeholders, such as `IN (?, ?)` or `NOT IN ($1, $2)`, into a single bound `Array(T)` parameter when all values are non-nil and have the same inferred scalar type. Lists with mixed types, nulls, or expressions keep their scalar bindings.
+
 ```go
 package main
 

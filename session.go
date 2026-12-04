@@ -67,6 +67,7 @@ type sessionState struct {
 	params     map[string]any
 	transport  Transport
 	address    string
+	close      func() []error
 	mu         sync.Mutex
 	closed     bool
 	tables     []string
@@ -76,6 +77,9 @@ type sessionState struct {
 type cleanupContextKey struct{}
 
 func (s *sessionState) usable(ctx context.Context) bool {
+	if s == nil || ctx == nil {
+		return false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return !s.closed || ctx.Value(cleanupContextKey{}) == s
@@ -85,16 +89,106 @@ func sessionError(message string, cause error) *Error {
 	return newError(ErrorKindSession, ExecutionStateNotSent, message, cause)
 }
 
-func (s *Session) ID() string        { return s.session.id }
+func (s *Session) api() runtimeAPI {
+	if s == nil {
+		return runtimeAPI{}
+	}
+	return s.runtimeAPI
+}
+
+func (s *Session) Exec(ctx context.Context, sql string, opts ...ExecOption) error {
+	return s.api().Exec(ctx, sql, opts...)
+}
+
+func (s *Session) Command(ctx context.Context, sql string, opts ...ExecOption) error {
+	return s.api().Command(ctx, sql, opts...)
+}
+
+func (s *Session) ExecRaw(ctx context.Context, sql string, opts ...ExecOption) (ExecResult, error) {
+	return s.api().ExecRaw(ctx, sql, opts...)
+}
+
+func (s *Session) QueryRaw(ctx context.Context, sql string, opts ...ExecOption) (*RawRows, error) {
+	return s.api().QueryRaw(ctx, sql, opts...)
+}
+
+func (s *Session) RawQuery(ctx context.Context, sql string, opts ...ExecOption) (*RawRows, error) {
+	return s.api().RawQuery(ctx, sql, opts...)
+}
+
+func (s *Session) QueryColumnMetadata(ctx context.Context, sql string, opts ...ExecOption) ([]ColumnMeta, error) {
+	return s.api().QueryColumnMetadata(ctx, sql, opts...)
+}
+
+func (s *Session) ExecFragment(ctx context.Context, sql Fragment, opts ...ExecOption) error {
+	return s.api().ExecFragment(ctx, sql, opts...)
+}
+
+func (s *Session) CommandFragment(ctx context.Context, sql Fragment, opts ...ExecOption) error {
+	return s.api().CommandFragment(ctx, sql, opts...)
+}
+
+func (s *Session) RawQueryFragment(ctx context.Context, sql Fragment, opts ...ExecOption) (*RawRows, error) {
+	return s.api().RawQueryFragment(ctx, sql, opts...)
+}
+
+func (s *Session) CreateTable(ctx context.Context, table AnyTable, opts ...ExportOptions) error {
+	return s.api().CreateTable(ctx, table, opts...)
+}
+
+func (s *Session) CreateMaterializedView(ctx context.Context, mv MaterializedView, opts ...ExportOptions) error {
+	return s.api().CreateMaterializedView(ctx, mv, opts...)
+}
+
+func (s *Session) DropTable(ctx context.Context, table AnyTable, opts ...DropOptions) error {
+	return s.api().DropTable(ctx, table, opts...)
+}
+
+func (s *Session) DropTableRef(ctx context.Context, ref TableRef, opts ...DropOptions) error {
+	return s.api().DropTableRef(ctx, ref, opts...)
+}
+
+func (s *Session) Ping(ctx context.Context) error {
+	return s.api().Ping(ctx)
+}
+
+func (s *Session) HealthCheck(ctx context.Context) error {
+	return s.api().HealthCheck(ctx)
+}
+
+func (s *Session) runtimeState() runtimeAPI {
+	return s.api()
+}
+
+func (s *Session) ID() string {
+	if state := s.api().session; state != nil {
+		return state.id
+	}
+	return ""
+}
+
 func (s *Session) SessionID() string { return s.ID() }
 
 func (s *Session) WithSettings(settings Settings) *Session {
-	child := *s
-	child.settings, child.configErr = mergeDefaults(s.settings, settings, s.configErr)
-	return &child
+	api := s.api()
+	api.settings, api.configErr = mergeDefaults(api.settings, settings, api.configErr)
+	return &Session{api}
+}
+
+// close runs the session's temporary-table cleanup and releases its transport.
+func (s *Session) close() error {
+	if state := s.api().session; state != nil && state.close != nil {
+		if errs := state.close(); len(errs) != 0 {
+			return sessionError("temporary session cleanup failed", errors.Join(errs...))
+		}
+	}
+	return nil
 }
 
 func RunInSession[T any](ctx context.Context, runner Runner, fn func(context.Context, *Session) (T, error), opts ...SessionOption) (result T, err error) {
+	if ctx == nil {
+		return result, invalidConfig("missing context")
+	}
 	if isNil(runner) || fn == nil {
 		return result, sessionError("session requires a runner and callback", nil)
 	}
@@ -154,10 +248,22 @@ func RunInSession[T any](ctx context.Context, runner Runner, fn func(context.Con
 	s := &Session{runtimeAPI{root: r.root, session: state}}
 	var stopPin func() bool
 	if closePin != nil {
-		closePin = sync.OnceValue(closePin)
+		root := r.root
+		root.mu.Lock()
+		tracked := !root.closed && root.addWork()
+		root.mu.Unlock()
+		if !tracked {
+			_ = closePin()
+			return result, sessionError("session runner is closed", nil)
+		}
+		closeTransport := closePin
+		closePin = sync.OnceValue(func() error {
+			defer root.finishWork()
+			return closeTransport()
+		})
 		stopPin = context.AfterFunc(r.root.ctx, func() { _ = closePin() })
 	}
-	defer func() {
+	state.close = sync.OnceValue(func() []error {
 		errs := s.cleanup(cmp.Or(o.cleanupTimeout, r.root.client.cfg.RequestTimeout, 30*time.Second))
 		if closePin != nil {
 			stopPin()
@@ -165,6 +271,10 @@ func RunInSession[T any](ctx context.Context, runner Runner, fn func(context.Con
 				errs = append(errs, closeErr)
 			}
 		}
+		return errs
+	})
+	defer func() {
+		errs := state.close()
 		if len(errs) == 0 {
 			return
 		}
@@ -181,6 +291,9 @@ func RunInSession[T any](ctx context.Context, runner Runner, fn func(context.Con
 }
 
 func (s *Session) RegisterTempTable(name string) error {
+	if s == nil || s.session == nil {
+		return sessionError("missing session", nil)
+	}
 	if ValidateIdentifier(name) != nil {
 		return sessionError("invalid temporary table name", nil)
 	}
@@ -201,6 +314,12 @@ func (s *Session) RegisterTempTable(name string) error {
 }
 
 func (s *Session) CreateTemporaryTable(ctx context.Context, table AnyTable, opts ...ExportOptions) error {
+	if ctx == nil {
+		return invalidConfig("missing context")
+	}
+	if s == nil || s.session == nil {
+		return sessionError("missing session", nil)
+	}
 	d, err := tableDefinition(table)
 	if err != nil {
 		return validationError("create temporary table", err)
@@ -213,6 +332,12 @@ func (s *Session) CreateTemporaryTable(ctx context.Context, table AnyTable, opts
 }
 
 func (s *Session) CreateTemporaryTableRaw(ctx context.Context, name, sql string, opts ...ExecOption) error {
+	if ctx == nil {
+		return invalidConfig("missing context")
+	}
+	if s == nil || s.session == nil {
+		return sessionError("missing session", nil)
+	}
 	o := executionOptions(opts)
 	if o.request.DisableSession || o.sessionSet && o.request.SessionID != s.ID() {
 		return sessionError("temporary table requires its owning session", nil)
@@ -233,6 +358,9 @@ func (s *Session) CreateTemporaryTableRaw(ctx context.Context, name, sql string,
 }
 
 func (s *Session) cleanup(timeout time.Duration) []error {
+	if s == nil || s.session == nil {
+		return nil
+	}
 	state := s.session
 	state.mu.Lock()
 	state.closed = true
@@ -368,19 +496,27 @@ func (r runtimeAPI) recoverSession(req TransportRequest, done func(), closeStrea
 	}
 	root := r.root
 	root.mu.Lock()
-	defer root.mu.Unlock()
-	if root.closed {
-		done()
-		for _, close := range closeStream {
-			go func() { _ = close() }()
-		}
-		return
-	}
-	root.work.Go(func() {
-		defer done()
+	closed, tracked := root.closed, root.addWork()
+	root.mu.Unlock()
+	closeAll := func() {
 		for _, close := range closeStream {
 			_ = close()
 		}
+	}
+	if !tracked {
+		done()
+		closeAll()
+		return
+	}
+	go func() {
+		defer root.finishWork()
+		if closed {
+			done()
+			closeAll()
+			return
+		}
+		defer done()
+		closeAll()
 		ctx, cancel := context.WithTimeout(root.ctx, cmp.Or(req.Timeout, 30*time.Second))
 		defer cancel()
 		tr := r.transport()
@@ -423,7 +559,7 @@ func (r runtimeAPI) recoverSession(req TransportRequest, done func(), closeStrea
 				return
 			}
 		}
-	})
+	}()
 }
 
 func recoveryCommand(ctx context.Context, tr Transport, req TransportRequest) error {

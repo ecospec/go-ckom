@@ -16,6 +16,8 @@ Use the error kind to locate a failure and the execution state to decide whether
 
 `ErrorKind` is closed. Its values are `client_validation`, `session`, `internal`, `decode`, `request_failed`, `timeout`, and `aborted`. Inspect the fields to distinguish a local validation failure, a transport failure, a server rejection, or a decode error after a response arrived.
 
+For server rejections over HTTP and Native TCP, `Error.Message` and `err.Error()` are sanitized. The rendered error uses the ClickHouse code and name or HTTP status where available. For explicit diagnostic inspection, HTTP retains bounded server text in `Error.ResponseText` and clears it on authentication failures. Native TCP retains bounded exception details in `Error.Exception`. These diagnostic fields can contain SQL or bound values from the server.
+
 ## Decide whether to retry
 
 | `ExecutionState` | What it tells you | Caller action |

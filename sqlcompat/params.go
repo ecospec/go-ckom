@@ -119,10 +119,16 @@ type placeholder struct {
 	native     bool
 }
 
+type inList struct {
+	start, end  int
+	first, last int // Placeholder indexes, with last exclusive.
+}
+
 type statement struct {
 	sql          string
 	placeholders []placeholder
 	explicit     map[string]ckom.TypeInfo
+	inLists      []inList
 }
 
 func parseStatement(query string) (statement, error) {
@@ -135,11 +141,28 @@ func parseStatement(query string) (statement, error) {
 	}
 	p := statement{sql: query}
 	var named, positional bool
-	var questions int
+	var exprEnd, afterIn bool
+	var previousWord string
+	var questions, depth int
+	var selectModifierParens []struct {
+		depth    int
+		nextWord string
+	}
 	for i := 0; i < len(query); {
 		s := query[i:]
+		if n := skipTrivia(s); n != 0 {
+			i += n
+			continue
+		}
+		if afterIn && s[0] == '(' {
+			p.inLists = append(p.inLists, inList{start: i, first: len(p.placeholders)})
+		}
+		afterIn = false
+		previous := previousWord
+		previousWord = ""
 		if n := opaqueToken(s); n != 0 {
 			i += n
+			exprEnd = true
 			continue
 		}
 		token := placeholder{start: i}
@@ -179,11 +202,52 @@ func parseStatement(query string) (statement, error) {
 			i += end
 		default:
 			if wordByte(s[0]) {
-				i += wordEnd(s, 1)
-				for i < len(query) && query[i] == '$' {
-					i += wordEnd(query[i:], 1)
+				end := wordEnd(s, 1)
+				if s[0] < '0' || s[0] > '9' {
+					for end < len(s) && s[end] == '$' {
+						end += wordEnd(s[end:], 1)
+					}
 				}
+				previousWord = strings.ToUpper(s[:end])
+				afterIn = exprEnd && previousWord == "IN"
+				exprEnd = wordEndsExpression(previousWord, exprEnd)
+				switch {
+				case previousWord == "ON" && previous == "DISTINCT":
+					previousWord = "DISTINCT ON"
+				case previousWord == "TOP" && (previous == "SELECT" || previous == "ALL" || previous == "DISTINCT" || previous == "SELECT modifiers"):
+					previousWord, exprEnd = "SELECT TOP", false
+				case previous == "SELECT TOP" && s[0] >= '0' && s[0] <= '9':
+					previousWord, exprEnd = "SELECT TOP count", false
+				case previousWord == "WITH" && previous == "SELECT TOP count":
+					previousWord = "SELECT TOP count WITH"
+				case previousWord == "TIES" && previous == "SELECT TOP count WITH":
+					exprEnd = false
+				}
+				i += end
 			} else {
+				exprEnd = s[0] == ')' || s[0] == ']'
+				switch s[0] {
+				case '(':
+					depth++
+					switch previous {
+					case "DISTINCT ON", "SELECT TOP":
+						nextWord := "SELECT modifiers"
+						if previous == "SELECT TOP" {
+							nextWord = "SELECT TOP count"
+						}
+						selectModifierParens = append(selectModifierParens, struct {
+							depth    int
+							nextWord string
+						}{depth, nextWord})
+					}
+				case ')':
+					if n := len(selectModifierParens); n != 0 && selectModifierParens[n-1].depth == depth {
+						previousWord = selectModifierParens[n-1].nextWord
+						selectModifierParens = selectModifierParens[:n-1]
+						exprEnd = false
+					}
+					depth--
+				}
 				i++
 			}
 			continue
@@ -195,8 +259,71 @@ func parseStatement(query string) (statement, error) {
 		}
 		token.end = i
 		p.placeholders = append(p.placeholders, token)
+		exprEnd = true
 	}
+	lists := p.inLists[:0]
+	for _, list := range p.inLists {
+		if list, ok := p.plainInList(list); ok {
+			lists = append(lists, list)
+		}
+	}
+	p.inLists = lists
 	return p, nil
+}
+
+func wordEndsExpression(word string, previous bool) bool {
+	switch word {
+	case "GLOBAL", "NOT":
+		return previous
+	case "SELECT", "DISTINCT", "ALL", "WITH", "AS", "FROM", "JOIN", "ON", "USING",
+		"PREWHERE", "WHERE", "HAVING", "QUALIFY", "BY", "LIMIT", "OFFSET", "SETTINGS", "FORMAT",
+		"AND", "OR", "XOR", "BETWEEN", "IN", "IS", "LIKE", "ILIKE", "REGEXP", "RLIKE",
+		"CASE", "WHEN", "THEN", "ELSE", "INTERVAL", "OVER", "VALUES", "TABLE", "ARRAY":
+		return false
+	default:
+		return true
+	}
+}
+
+func (p statement) plainInList(list inList) (inList, bool) {
+	pos := list.start + 1
+	for i := list.first; i < len(p.placeholders); i++ {
+		token := p.placeholders[i]
+		pos += skipTrivia(p.sql[pos:])
+		if token.native || token.start != pos {
+			break
+		}
+		pos = token.end + skipTrivia(p.sql[token.end:])
+		if pos == len(p.sql) {
+			break
+		}
+		switch p.sql[pos] {
+		case ')':
+			list.last, list.end = i+1, pos+1
+			return list, list.last-list.first >= 2
+		case ',':
+			pos++
+		default:
+			return inList{}, false
+		}
+	}
+	return inList{}, false
+}
+
+func skipTrivia(s string) int {
+	i := 0
+	for i < len(s) {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == '\uFEFF' || r != '\u0085' && unicode.IsSpace(r):
+			i += size
+		case r == '#' || strings.HasPrefix(s[i:], "--") || strings.HasPrefix(s[i:], "/*"):
+			i += opaqueToken(s[i:])
+		default:
+			return i
+		}
+	}
+	return i
 }
 
 func wordByte(b byte) bool {
@@ -225,7 +352,7 @@ func validateParamName(name string) error {
 func opaqueToken(s string) int {
 	switch {
 	case s[0] == '#', strings.HasPrefix(s, "--"):
-		if i := strings.IndexAny(s, "\r\n"); i >= 0 {
+		if i := strings.IndexByte(s, '\n'); i >= 0 {
 			return i
 		}
 		return len(s)
@@ -301,12 +428,12 @@ func nativePlaceholder(s string) (string, ckom.TypeInfo, int, error) {
 
 func (p statement) bind(args []driver.NamedValue, defaults []ckom.ExecOption) (string, []ckom.ExecOption, error) {
 	named := make(map[string]int)
-	values := make([]any, len(args))
-	for i, arg := range args {
-		if err := checkNamedValue(&arg); err != nil {
+	args = slices.Clone(args)
+	for i := range args {
+		arg := &args[i]
+		if err := checkNamedValue(arg); err != nil {
 			return "", nil, err
 		}
-		values[i] = arg.Value
 		if arg.Name == "" {
 			continue
 		}
@@ -323,36 +450,54 @@ func (p statement) bind(args []driver.NamedValue, defaults []ckom.ExecOption) (s
 	bound := make(map[string]ckom.TypeInfo)
 	used := make([]bool, len(args))
 	var sql strings.Builder
-	end := 0
-	for _, token := range p.placeholders {
+	end, listIndex, arrayIndex := 0, 0, 0
+	for i := 0; i < len(p.placeholders); {
+		if listIndex < len(p.inLists) && p.inLists[listIndex].first == i {
+			list := p.inLists[listIndex]
+			listIndex++
+			if values, typ := p.arrayBinding(list, args, named, used); typ.Valid() {
+				var name string
+				for {
+					name = "cksql_in" + strconv.Itoa(arrayIndex)
+					arrayIndex++
+					if _, exists := named[name]; !exists && !p.explicit[name].Valid() {
+						break
+					}
+				}
+				opts = append(opts, ckom.WithTypedExecParam(name, typ, values))
+				sql.WriteString(p.sql[end:list.start])
+				if wordByte(p.sql[list.start-1]) {
+					sql.WriteByte(' ')
+				}
+				writePlaceholder(&sql, name, typ)
+				end, i = list.end, list.last
+				continue
+			}
+		}
+		token := p.placeholders[i]
+		i++
+		index, err := argumentIndex(token, args, named)
+		if err != nil {
+			return "", nil, err
+		}
 		name := token.name
-		index := token.position - 1
-		if name != "" {
-			var ok bool
-			index, ok = named[name]
-			if !ok {
-				return "", nil, fmt.Errorf("sqlcompat: missing argument %q", name)
-			}
-		} else {
-			if index >= len(args) || args[index].Name != "" {
-				return "", nil, fmt.Errorf("sqlcompat: missing positional argument %d", token.position)
-			}
+		if name == "" {
 			name = "cksql_p" + strconv.Itoa(token.position)
 		}
 		typ, ok := bound[name]
 		if !ok {
 			typ = p.explicit[name]
 			if !typ.Valid() {
-				if values[index] == nil {
+				if args[index].Value == nil {
 					typ = ckom.Nullable(ckom.String()).TypeInfo()
 				} else {
-					typ, ok = ckom.ExprTypeInfo(ckom.ParamAny(values[index]))
+					typ, ok = ckom.ExprTypeInfo(ckom.ParamAny(args[index].Value))
 					if !ok {
 						return "", nil, fmt.Errorf("%w: cannot infer type for parameter %q", ErrUnsupportedValue, name)
 					}
 				}
 			}
-			opts = append(opts, ckom.WithTypedExecParam(name, typ, values[index]))
+			opts = append(opts, ckom.WithTypedExecParam(name, typ, args[index].Value))
 			bound[name] = typ
 		}
 		used[index] = true
@@ -360,11 +505,7 @@ func (p statement) bind(args []driver.NamedValue, defaults []ckom.ExecOption) (s
 		if token.native {
 			sql.WriteString(p.sql[token.start:token.end])
 		} else {
-			sql.WriteByte('{')
-			sql.WriteString(name)
-			sql.WriteByte(':')
-			sql.WriteString(typ.String())
-			sql.WriteByte('}')
+			writePlaceholder(&sql, name, typ)
 		}
 		end = token.end
 	}
@@ -378,4 +519,71 @@ func (p statement) bind(args []driver.NamedValue, defaults []ckom.ExecOption) (s
 	}
 	sql.WriteString(p.sql[end:])
 	return sql.String(), opts, nil
+}
+
+func argumentIndex(token placeholder, args []driver.NamedValue, named map[string]int) (int, error) {
+	if token.name != "" {
+		if index, ok := named[token.name]; ok {
+			return index, nil
+		}
+		return 0, fmt.Errorf("sqlcompat: missing argument %q", token.name)
+	}
+	index := token.position - 1
+	if index >= len(args) || args[index].Name != "" {
+		return 0, fmt.Errorf("sqlcompat: missing positional argument %d", token.position)
+	}
+	return index, nil
+}
+
+func (p statement) arrayBinding(list inList, args []driver.NamedValue, named map[string]int, used []bool) ([]any, ckom.TypeInfo) {
+	count := list.last - list.first
+	if count > 1<<20 { // Match the parameter encoder's collection limit.
+		return nil, ckom.TypeInfo{}
+	}
+	values := make([]any, count)
+	indices := make([]int, count)
+	var elem ckom.TypeInfo
+	for i, token := range p.placeholders[list.first:list.last] {
+		index, err := argumentIndex(token, args, named)
+		if err != nil || p.explicit[token.name].Valid() {
+			return nil, ckom.TypeInfo{}
+		}
+		value := args[index].Value
+		if b, ok := value.([]byte); value == nil || ok && b == nil {
+			return nil, ckom.TypeInfo{}
+		}
+		typ, ok := ckom.ExprTypeInfo(ckom.ParamAny(value))
+		if !ok || !scalarInType(typ) || i != 0 && !typ.Equal(elem) {
+			return nil, ckom.TypeInfo{}
+		}
+		elem, values[i], indices[i] = typ, value, index
+	}
+	typ, err := ckom.ParseTypeInfo("Array(" + elem.String() + ")")
+	if err != nil {
+		return nil, ckom.TypeInfo{}
+	}
+	for _, index := range indices {
+		used[index] = true
+	}
+	return values, typ
+}
+
+func scalarInType(typ ckom.TypeInfo) bool {
+	if typ.IsNullable() {
+		return false
+	}
+	switch typ.Kind() {
+	case "Bool", "String", "UUID", "IPv4", "IPv6", "Date", "Date32", "DateTime", "DateTime64", "Time", "Time64":
+		return true
+	default:
+		return typ.IsNumeric()
+	}
+}
+
+func writePlaceholder(sql *strings.Builder, name string, typ ckom.TypeInfo) {
+	sql.WriteByte('{')
+	sql.WriteString(name)
+	sql.WriteByte(':')
+	sql.WriteString(typ.String())
+	sql.WriteByte('}')
 }

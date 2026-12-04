@@ -297,7 +297,7 @@ HTTP 可以连接 HTTP 端点和代理。用 Native TCP 建立 Native 协议连�
 | `DefaultHTTPFormat` | 默认为 `JSON`。可选值为 `JSON`、`JSONEachRow` 和 `Native`。默认值为 `JSON` 且没有显式指定其他格式时，流式读取使用 `JSONEachRow`。Native TCP 的查询结果使用 `Native`。 |
 | `Application` | 设置默认的 HTTP `User-Agent` 或 Native 客户端名称。 |
 | `QuotaKey` | 为 HTTP 或 Native 传输提供 ClickHouse 配额键。 |
-| `Roles` | 为执行 SQL 语句的 HTTP 请求指定角色。内置 Native 传输不会随请求发送这些角色。 |
+| `Roles` | 为 HTTP 和 Native TCP 语句设置默认角色。用 DSN 打开客户端时，可用 `WithRoles` 设置。 |
 | `Headers` | 用 `http.Header` 提供默认的 HTTP 请求头。传输层负责管理的请求头和认证有各自的配置项。 |
 | `RequestTimeout` | 设置单次请求的超时时长。设为 0 时，客户端不设置请求超时。Go 上下文的截止时间也可以限制等待会话名额的时长。 |
 | `Pool`、`Failover` | 设置连接池上限、传输超时和端点选择策略。[连接池与故障转移](../src/zh-hans/16-pooling-and-failover.md) |
@@ -351,11 +351,13 @@ HTTP 可以连接 HTTP 端点和代理。用 Native TCP 建立 Native 协议连�
 | `WithExecTimeout(time.Duration)` | 传入正的时长可覆盖已配置的超时。设为 0 时沿用客户端默认值。 |
 | `WithExecFormat(string)` | 请求传输方式和执行方法都支持的结果格式。 |
 | `WithExecHeaders(http.Header)` | 覆盖或补充本次请求的 HTTP 请求头。 |
-| `WithExecRoles(...string)` | 为 HTTP 请求指定角色。 |
+| `WithExecRoles(...string)` | 覆盖单次 HTTP 或 Native TCP 执行的默认角色。 |
 | `WithExecAuth(Auth)` | 覆盖凭据。如果凭据来自 DSN，客户端会拒绝覆盖。 |
 | `WithExecCompression(Compression)`、`WithExecRequestCompression(Compression)` | 覆盖响应或请求的压缩方式。传入 `CompressionNone` 可显式清除默认的压缩设置。 |
 | `WithExecTrace(TraceContext)` | 显式设置追踪上下文。运行时默认从 Go 上下文查找追踪信息。 |
 | `WithIgnoreErrorResponse(...bool)` | 省略参数时取 true。如果 HTTP 命令被拒绝，且归类为请求失败，`ExecRaw` 会在 `ExecResult` 中返回响应体和状态。先检查状态，再判断命令是否成功。 |
+
+HTTP 在请求中发送选定的角色。请求的角色发生变化时，Native TCP 会在查询或批处理开始前，在租用的套接字上执行 `SET ROLE`。显式传入空角色列表时，Native 会执行 `SET ROLE NONE`。后续执行未指定角色时，Native 会用 `SET ROLE DEFAULT` 清除先前由客户端设置的角色。只要没有客户端指定的角色覆盖，在固定的 Native 会话中手动执行的 `SET ROLE` 就会在后续执行中继续生效。
 
 ### 检查并关闭客户端
 
@@ -3236,6 +3238,8 @@ go get github.com/MunMunMiao/go-ckom/contrib/otel
 
 设置 `Config.Pool`，或在用 DSN 建立客户端时传入 `ckom.WithPool`。Native TCP 为每次协议交互独占租用一个已完成握手的套接字。查询会一直占用连接，直到关闭结果行。批处理会一直占用连接，直到完成或中止。连接池在复用空闲套接字前先用 Ping/Pong 验证连接。遇到异常、过期或协议状态失步的套接字，连接池会将它淘汰。
 
+如果本次执行未指定角色，而租用的 Native 套接字上仍保留客户端上次设置的角色，客户端会先在该套接字上执行 `SET ROLE DEFAULT`，再发送新语句。[客户端与传输方式](../src/zh-hans/03-clients-and-transports.md)
+
 HTTP 使用 `http.Transport` 的连接池。读完结果行或关闭响应后，相关资源便会释放。自定义 `RoundTripper` 自行管理连接策略。
 
 | `PoolConfig` 字段 | Native TCP | 默认 HTTP 传输 |
@@ -3363,6 +3367,8 @@ SELECT toUInt8(1) AS ready, hostName() AS node, currentDatabase() AS database
 
 用 `sql.Named("id", value)` 搭配 `{id:UInt64}`，绑定参数时显式指定 ClickHouse 类型。适配器也接受 `@name`、`?` 和 `$1` 占位符，并从输入值推断类型。一条语句只能使用命名参数或位置参数中的一种。参数带着类型经底层传输发送。如果值为 nil，要显式使用 `Nullable(T)` 占位符，例如传入 `cktype.Null[T]()`。`cktype.Option[T]` 有值时绑定内部值，未设置时返回错误。
 
+对于 `IN (...)` 和 `NOT IN (...)`，如果列表由至少两个独立占位符组成，例如 `IN (?, ?)` 或 `NOT IN ($1, $2)`，且绑定值均非 nil、推断出的标量类型相同，适配器会将列表合并为一个绑定的 `Array(T)` 参数。包含混合类型、空值或表达式的列表仍使用逐个标量绑定。
+
 ```go
 package main
 
@@ -3451,6 +3457,8 @@ DROP TABLE report_ids;
 | `AsDecodeError(err)`、`IsDecodeError(err)` | 查找错误链中的解码错误。 |
 
 `ErrorKind` 只允许 `client_validation`、`session`、`internal`、`decode`、`request_failed`、`timeout` 和 `aborted`。查看错误字段，区分本地验证失败、传输失败、服务器拒绝请求，以及收到响应后解码失败。
+
+HTTP 和 Native TCP 上的服务器拒绝错误都会对 `Error.Message` 和 `err.Error()` 做脱敏处理。错误文本会使用可用的 ClickHouse 错误码和名称或 HTTP 状态码。需要主动查看诊断信息时，HTTP 的 `Error.ResponseText` 保留长度受限的服务器响应文本，认证失败时会清空该字段。Native TCP 的 `Error.Exception` 保留大小受限的异常详情。这些诊断字段可能包含服务器返回的 SQL 或绑定值。
 
 <a name="decide-whether-to-retry"></a>
 

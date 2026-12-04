@@ -16,6 +16,14 @@ func requireValidation(t *testing.T, err error, contains string) {
 	}
 }
 
+func TestNilTableBuilder(t *testing.T) {
+	var builder *TableBuilder[Memory]
+	col := AddColumn(builder, Column("id", UInt64()))
+	runtimeWant(t, col.Name(), "id")
+	_, err := CompileCreateTable(builder.Build())
+	requireValidation(t, err, "missing table builder")
+}
+
 func TestEngineFamilies(t *testing.T) {
 	cases := []struct {
 		engine                   Engine

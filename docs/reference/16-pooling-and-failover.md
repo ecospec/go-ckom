@@ -8,6 +8,8 @@ Reuse a client to share transport connections across operations. Configure Nativ
 
 Set `Config.Pool` or pass `ckom.WithPool` when opening a DSN. Native TCP checks out a handshaken socket exclusively for one exchange. A query holds its lease while rows are open. A batch holds its lease through completion or abort. Before reusing an idle socket, the pool checks it with Ping/Pong. It retires sockets that are unhealthy, expired, or left at an unsynchronized protocol boundary.
 
+If an execution supplies no roles and its Native lease retains a client-managed role selection from earlier work, the client runs `SET ROLE DEFAULT` on that socket before sending the new statement. [Clients and transports](03-clients-and-transports.md)
+
 HTTP uses the connection pool in `http.Transport`. Consuming rows to completion or closing the response releases its resources. A custom `RoundTripper` owns its own connection policy.
 
 | `PoolConfig` field | Native TCP | Default HTTP transport |

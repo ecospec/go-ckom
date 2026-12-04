@@ -9,7 +9,7 @@ import (
 
 func TestSQLStringEscapers(t *testing.T) {
 	input := "é\\'\x00\b\f\n\r\t\v"
-	wantSingle := `é\\\'` + "\x00\b\f\n\r\t\v"
+	wantSingle := `é\\\'\0\b\f\n\r\t\v`
 	wantString := `é\\\'\0\b\f\n\r\t\v`
 	for _, tt := range []struct {
 		name, want string

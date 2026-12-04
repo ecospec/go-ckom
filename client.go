@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -19,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 	"uuid"
 
 	"github.com/MunMunMiao/go-ckom/internal/chframe"
@@ -329,7 +331,9 @@ type clientRoot struct {
 	cancel    context.CancelFunc
 	mu        sync.Mutex
 	closed    bool
-	work      sync.WaitGroup
+	work      int
+	drained   chan struct{}
+	shutdown  bool
 	close     func() error
 	slots     sessionQueue
 	next      atomic.Uint64
@@ -386,6 +390,12 @@ func normalizeConfig(c Config) (Config, error) {
 	}
 	if err := ValidateSettings(c.Settings); err != nil {
 		return Config{}, err
+	}
+	if !validPlainText(c.Application) || !validPlainText(c.QuotaKey) {
+		return Config{}, invalidConfig("invalid application or quota key")
+	}
+	if !validRoles(c.Roles) {
+		return Config{}, invalidConfig("invalid role name")
 	}
 	if c.SessionID != "" && sqllex.ValidateSessionID(c.SessionID) != nil {
 		return Config{}, invalidConfig("invalid session ID")
@@ -490,7 +500,7 @@ func Open(cfg Config) (*Client, error) {
 		if c, ok := transport.(io.Closer); ok {
 			err = c.Close()
 		}
-		root.work.Wait()
+		root.waitForWork()
 		return err
 	})
 	if cfg.Logger != nil {
@@ -516,12 +526,125 @@ func OpenDSN(dsn string, opts ...Option) (*Client, error) {
 	return Open(cfg)
 }
 
-func (c *Client) Close() error { return c.root.close() }
+func (c *Client) api() runtimeAPI {
+	if c == nil {
+		return runtimeAPI{}
+	}
+	return c.runtimeAPI
+}
+
+func (c *Client) Exec(ctx context.Context, sql string, opts ...ExecOption) error {
+	return c.api().Exec(ctx, sql, opts...)
+}
+
+func (c *Client) Command(ctx context.Context, sql string, opts ...ExecOption) error {
+	return c.api().Command(ctx, sql, opts...)
+}
+
+func (c *Client) ExecRaw(ctx context.Context, sql string, opts ...ExecOption) (ExecResult, error) {
+	return c.api().ExecRaw(ctx, sql, opts...)
+}
+
+func (c *Client) QueryRaw(ctx context.Context, sql string, opts ...ExecOption) (*RawRows, error) {
+	return c.api().QueryRaw(ctx, sql, opts...)
+}
+
+func (c *Client) RawQuery(ctx context.Context, sql string, opts ...ExecOption) (*RawRows, error) {
+	return c.api().RawQuery(ctx, sql, opts...)
+}
+
+func (c *Client) QueryColumnMetadata(ctx context.Context, sql string, opts ...ExecOption) ([]ColumnMeta, error) {
+	return c.api().QueryColumnMetadata(ctx, sql, opts...)
+}
+
+func (c *Client) ExecFragment(ctx context.Context, sql Fragment, opts ...ExecOption) error {
+	return c.api().ExecFragment(ctx, sql, opts...)
+}
+
+func (c *Client) CommandFragment(ctx context.Context, sql Fragment, opts ...ExecOption) error {
+	return c.api().CommandFragment(ctx, sql, opts...)
+}
+
+func (c *Client) RawQueryFragment(ctx context.Context, sql Fragment, opts ...ExecOption) (*RawRows, error) {
+	return c.api().RawQueryFragment(ctx, sql, opts...)
+}
+
+func (c *Client) CreateTable(ctx context.Context, table AnyTable, opts ...ExportOptions) error {
+	return c.api().CreateTable(ctx, table, opts...)
+}
+
+func (c *Client) CreateMaterializedView(ctx context.Context, mv MaterializedView, opts ...ExportOptions) error {
+	return c.api().CreateMaterializedView(ctx, mv, opts...)
+}
+
+func (c *Client) DropTable(ctx context.Context, table AnyTable, opts ...DropOptions) error {
+	return c.api().DropTable(ctx, table, opts...)
+}
+
+func (c *Client) DropTableRef(ctx context.Context, ref TableRef, opts ...DropOptions) error {
+	return c.api().DropTableRef(ctx, ref, opts...)
+}
+
+func (c *Client) Ping(ctx context.Context) error {
+	return c.api().Ping(ctx)
+}
+
+func (c *Client) HealthCheck(ctx context.Context) error {
+	return c.api().HealthCheck(ctx)
+}
+
+func (c *Client) runtimeState() runtimeAPI {
+	return c.api()
+}
+
+func (c *Client) Close() error {
+	if root := c.api().root; root != nil && root.close != nil {
+		return root.close()
+	}
+	return nil
+}
 
 func (c *Client) WithSettings(settings Settings) *Client {
+	if c == nil {
+		return &Client{}
+	}
 	child := *c
-	child.settings, child.configErr = mergeDefaults(c.settings, settings, c.configErr)
+	api := c.api()
+	child.settings, child.configErr = mergeDefaults(api.settings, settings, api.configErr)
 	return &child
+}
+
+// Called with root.mu held. Once shutdown drains, late cleanup runs inline.
+func (r *clientRoot) addWork() bool {
+	if r.shutdown {
+		return false
+	}
+	if r.work == 0 {
+		r.drained = make(chan struct{})
+	}
+	r.work++
+	return true
+}
+
+func (r *clientRoot) finishWork() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.work--
+	if r.work == 0 {
+		close(r.drained)
+	}
+}
+
+func (r *clientRoot) waitForWork() {
+	r.mu.Lock()
+	for r.work != 0 {
+		drained := r.drained
+		r.mu.Unlock()
+		<-drained
+		r.mu.Lock()
+	}
+	r.shutdown = true
+	r.mu.Unlock()
 }
 
 func mergeDefaults(prior, next Settings, priorErr error) (Settings, error) {
@@ -538,10 +661,10 @@ func mergeRequestHeaders(layers ...http.Header) (http.Header, error) {
 		seen := make(map[string]bool, len(h))
 		for key, values := range h {
 			canonical := http.CanonicalHeaderKey(key)
-			if key == "" || seen[canonical] || strings.ContainsFunc(key, func(r rune) bool {
+			if key == "" || seen[canonical] || !utf8.ValidString(key) || strings.ContainsFunc(key, func(r rune) bool {
 				return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("!#$%&'*+-.^_`|~", r))
 			}) || slices.ContainsFunc(values, func(s string) bool {
-				return strings.ContainsFunc(s, func(r rune) bool { return r < ' ' && r != '\t' || r == 127 })
+				return !utf8.ValidString(s) || strings.ContainsFunc(s, func(r rune) bool { return r < ' ' && r != '\t' || r == 127 })
 			}) {
 				return nil, invalidConfig("invalid HTTP header")
 			}
@@ -560,6 +683,9 @@ func (r runtimeAPI) transport() Transport {
 }
 
 func (r runtimeAPI) preflight(ctx context.Context, o execOptions, mode string) (TransportRequest, error) {
+	if ctx == nil {
+		return TransportRequest{}, invalidConfig("missing context")
+	}
 	if r.root == nil {
 		return TransportRequest{}, invalidConfig("missing ClickHouse client")
 	}
@@ -607,6 +733,12 @@ func (r runtimeAPI) preflight(ctx context.Context, o execOptions, mode string) (
 	}
 	if req.Roles == nil {
 		req.Roles = slices.Clone(c.Roles)
+	}
+	if !validRoles(req.Roles) {
+		return req, invalidConfig("invalid role name")
+	}
+	if !validPlainText(req.ReplicaTag) {
+		return req, invalidConfig("invalid replica tag")
 	}
 	var headers http.Header
 	if r.session != nil {
@@ -673,6 +805,10 @@ func (r runtimeAPI) preflight(ctx context.Context, o execOptions, mode string) (
 	}
 	r.destination(&req)
 	return req, nil
+}
+
+func validRoles(roles []string) bool {
+	return !slices.ContainsFunc(roles, func(role string) bool { return sqllex.ValidateIdentifier(role) != nil })
 }
 
 func (r runtimeAPI) destination(req *TransportRequest) {
@@ -848,16 +984,28 @@ func runtimeError(ctx context.Context, req TransportRequest, err error, state Ex
 			ClickHouseName: exception.Name, Exception: exception, Cause: err}
 	} else {
 		kind, message := ErrorKindRequestFailed, "ClickHouse request failed"
+		var canceled, cause error
+		if ctx != nil {
+			canceled, cause = ctx.Err(), context.Cause(ctx)
+			if canceled == nil && errors.Is(err, os.ErrDeadlineExceeded) {
+				if at, ok := ctx.Deadline(); ok && !time.Now().Before(at) {
+					canceled = context.DeadlineExceeded
+					if cause == nil && !errors.Is(err, context.DeadlineExceeded) {
+						cause = context.DeadlineExceeded
+					}
+				}
+			}
+		}
 		switch {
-		case errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded):
+		case errors.Is(canceled, context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded):
 			kind, message = ErrorKindTimeout, "request timed out"
-		case errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled):
+		case errors.Is(canceled, context.Canceled) || errors.Is(err, context.Canceled):
 			kind, message = ErrorKindAborted, "request canceled"
 		}
 		if _, unsafe := errors.AsType[*url.Error](err); unsafe {
 			err = nil
 		}
-		out = newError(kind, state, message, cmp.Or(context.Cause(ctx), err))
+		out = newError(kind, state, message, cmp.Or(cause, err))
 	}
 	fillRequestError(out, req)
 	if out.Kind == ErrorKindDecode {
@@ -893,6 +1041,9 @@ func serverException(e *tcp.Exception) *ServerException {
 }
 
 func (r runtimeAPI) rawCompiled(raw any, o execOptions) (CompiledQuery, error) {
+	if sql, ok := raw.(string); ok && (!utf8.ValidString(sql) || strings.ContainsRune(sql, 0)) {
+		return CompiledQuery{}, invalidConfig("invalid SQL text")
+	}
 	values := make(map[string]any)
 	if r.session != nil {
 		maps.Copy(values, r.session.params)
@@ -913,6 +1064,9 @@ func (r runtimeAPI) rawCompiled(raw any, o execOptions) (CompiledQuery, error) {
 	q, err := ir.NewCompiler(ir.CompilerConfig{}).CompileRaw(raw, values)
 	if err != nil {
 		return CompiledQuery{}, validationError("SQL", err)
+	}
+	if !utf8.ValidString(q.Statement) || strings.ContainsRune(q.Statement, 0) {
+		return CompiledQuery{}, invalidConfig("invalid SQL text")
 	}
 	return wrapCompiledQuery(q), nil
 }
@@ -1415,9 +1569,10 @@ func (t *nativeTransport) recoveryTransport() (*nativeTransport, error) {
 }
 
 func nativeRequest(r TransportRequest) tcp.QueryRequest {
-	req := tcp.QueryRequest{SQL: r.SQL, QueryID: r.QueryID, Info: tcp.ClientInfo{QuotaKey: r.QuotaKey, Trace: tcp.TraceContext{
+	req := tcp.QueryRequest{SQL: r.SQL, Body: r.Body, QueryID: r.QueryID, Info: tcp.ClientInfo{QuotaKey: r.QuotaKey, Trace: tcp.TraceContext{
 		TraceID: r.Trace.TraceID, SpanID: r.Trace.SpanID, TraceFlags: r.Trace.Flags, TraceState: r.Trace.State,
 	}}}
+	req.Roles, req.HasRoles = slices.Clone(r.Roles), r.Roles != nil
 	for _, key := range slices.Sorted(maps.Keys(r.Settings)) {
 		value, _ := settingText(r.Settings[key])
 		req.Settings = append(req.Settings, tcp.Setting{Name: key, Value: value})
@@ -1430,6 +1585,12 @@ func nativeRequest(r TransportRequest) tcp.QueryRequest {
 }
 
 func (t *nativeTransport) Execute(ctx context.Context, r TransportRequest) (TransportResponse, error) {
+	if ctx == nil {
+		return TransportResponse{}, invalidConfig("missing context")
+	}
+	if t.lost != nil && t.lost.Load() {
+		return TransportResponse{}, sessionError(errPinnedConnectionLost.Error(), errPinnedConnectionLost)
+	}
 	if r.Mode == "endpoint" {
 		return TransportResponse{}, t.transportError(t.tr.Ping(ctx))
 	}
@@ -1462,9 +1623,6 @@ func (t *nativeTransport) execute(ctx context.Context, r TransportRequest) (Tran
 		}
 		r.Body = string(body)
 	}
-	if r.Body != "" {
-		r.SQL += "\n" + r.Body
-	}
 	if r.Mode != "query" && r.Mode != "stream" {
 		return TransportResponse{}, t.transportError(t.tr.Exec(ctx, nativeRequest(r)))
 	}
@@ -1474,7 +1632,10 @@ func (t *nativeTransport) execute(ctx context.Context, r TransportRequest) (Tran
 func (t *nativeTransport) transportError(err error) error {
 	if err != nil && t.lost != nil && t.lost.Load() {
 		if _, server := errors.AsType[*tcp.Exception](err); !server && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			return sessionError(errPinnedConnectionLost.Error(), err)
+			if errors.Is(err, errPinnedConnectionLost) {
+				return sessionError(errPinnedConnectionLost.Error(), err)
+			}
+			return newError(ErrorKindSession, ExecutionStateUnknown, errPinnedConnectionLost.Error(), err)
 		}
 	}
 	return err

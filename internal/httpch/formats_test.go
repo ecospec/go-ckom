@@ -1,6 +1,7 @@
 package httpch
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"compress/zlib"
@@ -55,6 +56,89 @@ func TestPlainStreamingFirstRow(t *testing.T) {
 	}
 	if err := stream.Close(); err != nil || stream.Next() || stream.Err() != nil {
 		t.Fatalf("close = %v, stream error = %v", err, stream.Err())
+	}
+}
+
+func TestGzipStreamingFirstRow(t *testing.T) {
+	release := make(chan struct{})
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		gz := gzip.NewWriter(w)
+		defer gz.Close()
+		fmt.Fprintln(gz, `{"i":1}`)
+		_ = gz.Flush()
+		_ = http.NewResponseController(w).Flush()
+		select {
+		case <-release:
+			fmt.Fprintln(gz, `{"i":2}`)
+		case <-r.Context().Done():
+		}
+	}))
+	defer s.Close()
+	tr := testTransport(t, Config{Host: s.URL, Compression: CompressionGzip, RequestTimeout: 2 * time.Second})
+	rows, err := tr.QueryJSONEachRow(t.Context(), QueryRequest{SQL: "SELECT 1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if !rows.Next() || string(rows.Row()) != `{"i":1}` {
+		t.Fatalf("first row = %q, err = %v", rows.Row(), rows.Err())
+	}
+	close(release)
+	if !rows.Next() || string(rows.Row()) != `{"i":2}` || rows.Next() || rows.Err() != nil {
+		t.Fatalf("gzip stream ended after %d rows: %v", rows.DeliveredRows(), rows.Err())
+	}
+}
+
+func TestBufferedResponseLimit(t *testing.T) {
+	const limit = 128
+	for _, size := range []int{limit, limit + 1} {
+		var body bytes.Buffer
+		gz := gzip.NewWriter(&body)
+		want := strings.Repeat("a", size)
+		if _, err := io.WriteString(gz, want); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		tr := testTransport(t, Config{RoundTripper: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Encoding": {"gzip"}},
+				Body:       io.NopCloser(&body),
+			}, nil
+		})})
+		p, err := tr.prepare(t.Context(), RequestOptions{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _, err := tr.readResponse(t.Context(), p, limit)
+		if size == limit {
+			if err != nil || string(got) != want {
+				t.Fatalf("exact limit returned %d bytes: %v", len(got), err)
+			}
+		} else if e := mustError(t, err, KindDecode, StateRejected); got != nil || !strings.Contains(e.Error(), "response body exceeds 128 bytes") {
+			t.Fatalf("over limit returned %d bytes: %v", len(got), e)
+		}
+	}
+}
+
+func TestJSONEachRowLineLimit(t *testing.T) {
+	const limit = 32
+	for _, suffix := range []string{"\n", ""} {
+		input := strings.Repeat("x", limit)
+		for _, extra := range []string{"", "x"} {
+			r := bufio.NewReaderSize(strings.NewReader(input+extra+suffix), 16)
+			got, err := readLine(r, limit)
+			if extra != "" {
+				if got != nil || !errors.Is(err, errJSONEachRowLimit) {
+					t.Fatalf("over limit returned %q, %v", got, err)
+				}
+			} else if string(got) != input || suffix == "" && !errors.Is(err, io.EOF) || suffix != "" && err != nil {
+				t.Fatalf("exact limit returned %q, %v", got, err)
+			}
+		}
 	}
 }
 
@@ -237,7 +321,7 @@ func TestCommandEndpointAndSessionDisable(t *testing.T) {
 		case "/base%2Fprefix":
 			q := r.URL.Query()
 			if q.Has("session_id") || q.Has("session_timeout") || q.Has("session_check") || q.Has("wait_end_of_query") ||
-				q.Get("http_wait_end_of_query") != "0" || !reflect.DeepEqual(q["role"], []string{"default-role"}) {
+				q.Get("http_wait_end_of_query") != "0" || !reflect.DeepEqual(q["role"], []string{"default_role"}) {
 				t.Errorf("wrong command options: %v", q)
 			}
 			if q.Get("query") != "INSERT INTO events FORMAT CSV" || q.Get("param_a") != "hello&world" ||
@@ -252,7 +336,7 @@ func TestCommandEndpointAndSessionDisable(t *testing.T) {
 	}))
 	defer s.Close()
 	tr := testTransport(t, Config{
-		Endpoints: []string{s.URL + "/base%2Fprefix"}, Roles: []string{"default-role"},
+		Endpoints: []string{s.URL + "/base%2Fprefix"}, Roles: []string{"default_role"},
 		Session: SessionOptions{ID: "named", Check: true, Timeout: 4},
 	})
 	if err := tr.Ping(t.Context()); err != nil {

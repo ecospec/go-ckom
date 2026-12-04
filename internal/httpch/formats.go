@@ -8,6 +8,7 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"sync/atomic"
@@ -82,6 +83,13 @@ func (t *Transport) QueryJSON(ctx context.Context, req QueryRequest) (*JSONResul
 
 var errJSONObject = errors.New("expected a JSON object")
 
+const (
+	maxResponseBody    = 16 << 20
+	maxJSONEachRowLine = 64 << 20
+)
+
+var errJSONEachRowLimit = errors.New("JSONEachRow line exceeds size limit")
+
 type streamState struct {
 	response  *response
 	delivered int64
@@ -138,7 +146,11 @@ func (s *JSONEachRowStream) Next() bool {
 			}
 			return s.stop(s.terminal)
 		}
-		line, err := readLine(s.input)
+		line, err := readLine(s.input, maxJSONEachRowLine)
+		if errors.Is(err, errJSONEachRowLimit) {
+			message := fmt.Sprintf("JSONEachRow line exceeds %d bytes", maxJSONEachRowLine)
+			return s.stop(s.response.meta.err(KindDecode, StateRejected, message, err))
+		}
 		s.terminal = err
 		if len(line) == 0 {
 			continue
@@ -161,11 +173,19 @@ func (s *JSONEachRowStream) Next() bool {
 	}
 }
 
-func readLine(input *bufio.Reader) ([]byte, error) {
+func readLine(input *bufio.Reader, limit int) ([]byte, error) {
 	// ReadSlice searches only new bytes. Clone only fragments spanning buffers.
 	var parts [][]byte
+	size := 0
 	for {
 		chunk, err := input.ReadSlice('\n')
+		size += len(chunk)
+		if len(chunk) > 0 && chunk[len(chunk)-1] == '\n' {
+			size--
+		}
+		if size > limit {
+			return nil, errJSONEachRowLimit
+		}
 		if !errors.Is(err, bufio.ErrBufferFull) {
 			if len(parts) > 0 {
 				chunk = bytes.Join(append(parts, chunk), nil)
@@ -227,7 +247,7 @@ func (t *Transport) Command(ctx context.Context, req CommandRequest) (*CommandRe
 			return nil, err
 		}
 	}
-	body, meta, err := t.readResponse(ctx, p)
+	body, meta, err := t.readResponse(ctx, p, maxResponseBody)
 	if err != nil {
 		return nil, err
 	}
@@ -260,7 +280,7 @@ func (t *Transport) Endpoint(ctx context.Context, req EndpointRequest) (*Endpoin
 		}
 	}
 	p.applyCompression(req.Body != nil)
-	body, meta, err := t.readResponse(ctx, p)
+	body, meta, err := t.readResponse(ctx, p, maxResponseBody)
 	if err != nil {
 		return nil, err
 	}
@@ -276,12 +296,16 @@ func (t *Transport) ReplicasStatus(ctx context.Context) (*EndpointResult, error)
 	return t.Endpoint(ctx, EndpointRequest{Path: "/replicas_status"})
 }
 
-func (t *Transport) readResponse(ctx context.Context, p *requestPlan) ([]byte, ResponseMeta, error) {
+func (t *Transport) readResponse(ctx context.Context, p *requestPlan, limit int64) ([]byte, ResponseMeta, error) {
 	r, err := t.send(ctx, p)
 	if err != nil {
 		return nil, ResponseMeta{}, err
 	}
-	body, readErr := io.ReadAll(r)
+	body, readErr := io.ReadAll(io.LimitReader(r, limit+1))
+	if int64(len(body)) > limit {
+		message := fmt.Sprintf("response body exceeds %d bytes", limit)
+		readErr = r.meta.err(KindDecode, StateRejected, message, nil)
+	}
 	if err := r.finish(readErr); err != nil {
 		return nil, r.meta, err
 	}

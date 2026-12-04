@@ -402,6 +402,20 @@ func TestQueryEncoding(t *testing.T) {
 	mustOK(t, c.Ping(t.Context()))
 }
 
+func TestQueryEncodingBinaryBody(t *testing.T) {
+	req := QueryRequest{SQL: "INSERT INTO t FORMAT Values", Body: "(1,'\xff')"}
+	addr := mockServer(t, func(raw net.Conn) {
+		p := newPeer(raw)
+		p.readHello(t)
+		p.hello(t, MinRevision, "")
+		equal(t, p.query(t, MinRevision).sql, req.SQL+"\n"+req.Body)
+		p.delimiter(t, nil)
+		p.send(t, ServerCodeEndOfStream)
+	})
+	c := mockClient(t, Config{Addrs: []string{addr}})
+	mustOK(t, c.Exec(t.Context(), req))
+}
+
 func TestEncodeValidation(t *testing.T) {
 	c := &Client{cfg: Config{}}
 	conn := &Conn{server: ServerHello{EffectiveRevision: ClientRevision}}
@@ -412,6 +426,13 @@ func TestEncodeValidation(t *testing.T) {
 		{SQL: "SELECT 1", Info: ClientInfo{InitialAddress: "test"}, Params: map[string]Param{"?": {}}},
 		{SQL: "SELECT 1", Info: ClientInfo{InitialAddress: "test"}, Params: map[string]Param{"x": {chtype.MustParse("Int64"), nil}}},
 		{SQL: "SELECT 1", Info: ClientInfo{InitialAddress: "test"}, ExternalTables: []ExternalTable{{Name: "x", Block: &nativeblock.Block{}}}},
+		{SQL: "SELECT '\x00'"},
+		{SQL: "SELECT '\xff'"},
+		{SQL: "SELECT 1", Info: ClientInfo{QuotaKey: "bad\nkey"}},
+		{SQL: "SELECT 1", Info: ClientInfo{ClientName: "bad\xffname"}},
+		{SQL: "SELECT 1", Roles: []string{"bad role"}},
+		{SQL: "SELECT 1", Roles: []string{"bad\nrole"}},
+		{SQL: "SELECT 1", Roles: []string{"bad\xffrole"}},
 	} {
 		if _, err := c.encodeQuery(conn, req); err == nil {
 			t.Errorf("accepted invalid request %#v", req)
@@ -422,6 +443,14 @@ func TestEncodeValidation(t *testing.T) {
 	}
 	if _, err := New(Config{}); err == nil {
 		t.Fatal("accepted empty endpoint list")
+	}
+	for _, cfg := range []Config{
+		{Addrs: []string{"db:9000"}, ClientName: "bad\rname"},
+		{Addrs: []string{"db:9000"}, QuotaKey: "bad\xffkey"},
+	} {
+		if _, err := New(cfg); err == nil {
+			t.Fatalf("accepted invalid client metadata: %#v", cfg)
+		}
 	}
 }
 
@@ -473,10 +502,14 @@ func TestLocalValidationKeepsSocket(t *testing.T) {
 		p.hello(t, ClientRevision, "")
 		p.ping(t)
 		p.ping(t)
+		p.ping(t)
 	})
 	c := mockClient(t, Config{Addrs: []string{addr}})
 	if err := c.Exec(t.Context(), QueryRequest{SQL: "SELECT 1", QueryID: "bad/ID"}); err == nil {
 		t.Fatal("invalid query ID accepted")
+	}
+	if err := c.Exec(t.Context(), QueryRequest{SQL: "SELECT 1", Roles: []string{"invalid role"}}); err == nil {
+		t.Fatal("invalid role accepted")
 	}
 	mustOK(t, c.Ping(t.Context()))
 }

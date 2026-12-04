@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -90,16 +91,43 @@ func expired(at time.Time, limit time.Duration) bool {
 	return limit > 0 && time.Since(at) >= limit
 }
 
+// ContextError prefers caller cancellation over a socket error. The socket
+// deadline can fire before the context timer has published its error.
+func ContextError(ctx context.Context, err error) error {
+	if canceled := ctx.Err(); canceled != nil {
+		return canceled
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		if at, ok := ctx.Deadline(); ok && !time.Now().Before(at) {
+			return context.DeadlineExceeded
+		}
+	}
+	return err
+}
+
+func contextErr(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if at, ok := ctx.Deadline(); ok && !time.Now().Before(at) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 func (p *Pool) Acquire(ctx context.Context) (*Lease, error) {
+	if ctx == nil {
+		return nil, errors.New("pool: missing context")
+	}
 	for {
 		p.mu.Lock()
+		if err := contextErr(ctx); err != nil {
+			p.mu.Unlock()
+			return nil, err
+		}
 		if p.stop.Err() != nil {
 			p.mu.Unlock()
 			return nil, ErrPoolClosed
-		}
-		if err := ctx.Err(); err != nil {
-			p.mu.Unlock()
-			return nil, err
 		}
 		n := len(p.idle)
 		if n > 0 {
@@ -126,6 +154,9 @@ func (p *Pool) Acquire(ctx context.Context) (*Lease, error) {
 			s, err := p.dial(ctx)
 			if err != nil {
 				p.free()
+				if canceled := contextErr(ctx); canceled != nil {
+					return nil, canceled
+				}
 				if p.stop.Err() != nil {
 					return nil, ErrPoolClosed
 				}
@@ -138,24 +169,24 @@ func (p *Pool) Acquire(ctx context.Context) (*Lease, error) {
 		select {
 		case <-changed:
 		case <-p.stop.Done():
+			if err := contextErr(ctx); err != nil {
+				return nil, err
+			}
 			return nil, ErrPoolClosed
 		case <-ctx.Done():
-			if p.stop.Err() != nil {
-				return nil, ErrPoolClosed
-			}
 			return nil, ctx.Err()
 		}
 	}
 }
 
 func (p *Pool) lease(ctx context.Context, s *socket) (*Lease, error) {
+	if err := contextErr(ctx); err != nil {
+		p.discard(s)
+		return nil, err
+	}
 	if p.stop.Err() != nil {
 		p.discard(s)
 		return nil, ErrPoolClosed
-	}
-	if err := ctx.Err(); err != nil {
-		p.discard(s)
-		return nil, err
 	}
 	return &Lease{pool: p, socket: s}, nil
 }
@@ -177,12 +208,12 @@ func (p *Pool) operation(ctx context.Context, timeout time.Duration) (context.Co
 // Force socket I/O to wake on cancellation even if the protocol callback is
 // already blocked in a read. Wait for the deadline callback before clearing it.
 func onSocket(ctx context.Context, raw net.Conn, run func() error) error {
-	if err := ctx.Err(); err != nil {
+	if err := contextErr(ctx); err != nil {
 		return err
 	}
 	at, _ := ctx.Deadline()
 	if err := raw.SetDeadline(at); err != nil {
-		return err
+		return ContextError(ctx, err)
 	}
 	done := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
@@ -193,13 +224,11 @@ func onSocket(ctx context.Context, raw net.Conn, run func() error) error {
 	if !stop() {
 		<-done
 	}
-	if err == nil {
-		err = ctx.Err()
-	}
+	err = ContextError(ctx, err)
 	if err != nil {
 		return err
 	}
-	return raw.SetDeadline(time.Time{})
+	return ContextError(ctx, raw.SetDeadline(time.Time{}))
 }
 
 func (p *Pool) dial(ctx context.Context) (*socket, error) {
@@ -213,7 +242,7 @@ func (p *Pool) dial(ctx context.Context) (*socket, error) {
 	}
 	var errs []error
 	for i := range n {
-		if err := ctx.Err(); err != nil {
+		if err := contextErr(ctx); err != nil {
 			return nil, err
 		}
 		if p.stop.Err() != nil {
@@ -224,26 +253,34 @@ func (p *Pool) dial(ctx context.Context) (*socket, error) {
 		s, err := p.connect(attempt, addr)
 		cancel()
 		if err == nil {
+			if canceled := contextErr(ctx); canceled != nil {
+				s.conn.Close()
+				return nil, canceled
+			}
 			return s, nil
 		}
 		errs = append(errs, fmt.Errorf("pool: %s: %w", addr, err))
 	}
-	if err := ctx.Err(); err != nil {
+	if err := contextErr(ctx); err != nil {
 		return nil, err
 	}
 	return nil, errors.Join(errs...)
 }
 
 func (p *Pool) connect(ctx context.Context, addr string) (*socket, error) {
+	if err := contextErr(ctx); err != nil {
+		return nil, err
+	}
 	raw, err := p.cfg.DialContext(ctx, "tcp", addr)
+	err = ContextError(ctx, err)
 	if err != nil {
 		if raw != nil {
 			raw.Close()
 		}
-		return nil, err
+		return nil, ContextError(ctx, err)
 	}
 	if raw == nil {
-		return nil, errors.New("dial returned no connection")
+		return nil, ContextError(ctx, errors.New("dial returned no connection"))
 	}
 	var conn Conn
 	err = onSocket(ctx, raw, func() error {
@@ -275,7 +312,7 @@ func (p *Pool) connect(ctx context.Context, addr string) (*socket, error) {
 		} else {
 			raw.Close()
 		}
-		return nil, err
+		return nil, ContextError(ctx, err)
 	}
 	return &socket{conn: conn, raw: raw, addr: addr, born: time.Now()}, nil
 }

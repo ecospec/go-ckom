@@ -31,6 +31,8 @@ var (
 	ErrNilClient = errors.New("sqlcompat: nil client")
 	// ErrClosed is returned when a connector is closed.
 	ErrClosed = errors.New("sqlcompat: closed")
+
+	errNilContext = errors.New("sqlcompat: nil context")
 )
 
 type options struct {
@@ -167,6 +169,9 @@ type connector struct {
 }
 
 func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
+	if ctx == nil {
+		return nil, errNilContext
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

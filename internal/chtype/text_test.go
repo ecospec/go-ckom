@@ -12,6 +12,17 @@ import (
 
 const uuidExample = "00112233-4455-6677-8899-aabbccddeeff"
 
+func TestSignedNaN(t *testing.T) {
+	for _, input := range []string{"NaN", "+nAn", "-NAN"} {
+		for _, bits := range []int{32, 64} {
+			got, err := floatValue(input, bits)
+			if err != nil || !math.IsNaN(got) || math.Signbit(got) != strings.HasPrefix(input, "-") {
+				t.Errorf("floatValue(%q, %d) = %v (signbit %t), %v", input, bits, got, math.Signbit(got), err)
+			}
+		}
+	}
+}
+
 func TestTextEscaping(t *testing.T) {
 	for _, tc := range []struct {
 		desc              string

@@ -18,6 +18,7 @@ import (
 	"github.com/MunMunMiao/go-ckom/internal/ir"
 	"github.com/MunMunMiao/go-ckom/internal/nativeblock"
 	"github.com/MunMunMiao/go-ckom/internal/sqllex"
+	"github.com/MunMunMiao/go-ckom/internal/tcp"
 )
 
 type InsertTarget interface {
@@ -422,26 +423,45 @@ func InsertJSONEachRowStream(ctx context.Context, runner Runner, target InsertTa
 	}
 
 	next, stop := iter.Pull2(rows)
-	row, sourceErr, ok := next()
-	if !ok {
+	stopSource := func() {
+		defer func() { _ = recover() }()
 		stop()
-		return nil
 	}
-	if sourceErr != nil {
-		go stop()
-		return sourceErr
-	}
-	first, err := encode(row)
+	first, ok, err := func() (first ir.CompiledQuery, ok bool, err error) {
+		defer func() {
+			if recover() != nil {
+				stopSource()
+				err = invalidConfig("JSONEachRow source panicked")
+			}
+		}()
+		row, sourceErr, ok := next()
+		if !ok {
+			stopSource()
+			return first, false, nil
+		}
+		if sourceErr != nil {
+			go stopSource()
+			return first, false, sourceErr
+		}
+		first, err = encode(row)
+		if err != nil {
+			go stopSource()
+			return first, false, validationError("insert", err)
+		}
+		return first, true, nil
+	}()
 	if err != nil {
-		go stop()
-		return validationError("insert", err)
+		return err
+	}
+	if !ok {
+		return nil
 	}
 	reader, writer := io.Pipe()
 	defer reader.Close()
 	failure := make(chan error, 1)
 	start := func() {
 		go func() {
-			defer stop()
+			defer stopSource()
 			produceErr := error(nil)
 			defer func() {
 				if recover() != nil {
@@ -476,7 +496,7 @@ func InsertJSONEachRowStream(ctx context.Context, runner Runner, target InsertTa
 	body := &lazyInsertBody{PipeReader: reader, start: start}
 	req.Source = body
 	_, err = r.executeCommand(ctx, req)
-	body.once.Do(func() { go stop() })
+	body.once.Do(func() { go stopSource() })
 	select {
 	case e := <-failure:
 		if err == nil || !errors.Is(e, io.ErrClosedPipe) && errors.Is(err, e) {
@@ -511,12 +531,14 @@ type BatchWriter struct {
 	columns     []nativeblock.NamedColumn
 	runtime     runtimeAPI
 	req         TransportRequest
-	ctx         context.Context
 	finish      func()
 	observation *observation
 	backend     batchBackend
 	generation  uint64
 	sentRows    uint64
+	busy        bool
+	busyRows    int
+	cancel      context.CancelFunc
 	closed      bool
 	err         error
 }
@@ -572,7 +594,7 @@ func Batch[E Engine](ctx context.Context, runner Runner, table Table[E], cols ..
 		return nil, err
 	}
 	req.Format = "Native"
-	b := &BatchWriter{table: d, runtime: r, req: req, ctx: ctx}
+	b := &BatchWriter{table: d, runtime: r, req: req}
 	b.columns = make([]nativeblock.NamedColumn, len(cols))
 	for i, col := range cols {
 		c, err := nativeblock.InferColumnDesc(col.TypeInfo().desc)
@@ -589,10 +611,13 @@ func Batch[E Engine](ctx context.Context, runner Runner, table Table[E], cols ..
 }
 
 func (b *BatchWriter) AppendRow(values ...any) error {
+	if b == nil {
+		return invalidConfig("missing batch")
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.closed {
-		return invalidConfig("batch is closed")
+	if err := b.writable(); err != nil {
+		return err
 	}
 	n, err := b.alignedRows()
 	if err != nil {
@@ -653,8 +678,8 @@ func appendBatchColumn[T any](b *BatchWriter, col WriteColumn, values []T) error
 }
 
 func (b *BatchWriter) columnIndex(col WriteColumn) (int, error) {
-	if b.closed {
-		return -1, invalidConfig("batch is closed")
+	if err := b.writable(); err != nil {
+		return -1, err
 	}
 	if err := validateWriteColumn(b.table, col); err != nil {
 		return -1, err
@@ -733,10 +758,16 @@ func truncateColumn(column nativeblock.Column, n int) error {
 }
 
 func (b *BatchWriter) Rows() int {
+	if b == nil {
+		return 0
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.columns) == 0 {
+	if b.closed || len(b.columns) == 0 {
 		return 0
+	}
+	if b.busy {
+		return b.busyRows
 	}
 	n := b.columns[0].Column.Rows()
 	for _, c := range b.columns[1:] {
@@ -745,115 +776,208 @@ func (b *BatchWriter) Rows() int {
 	return n
 }
 
-func (b *BatchWriter) Flush(ctx context.Context) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+func (b *BatchWriter) writable() error {
 	if b.closed {
-		return cmp.Or[error](b.err, invalidConfig("batch is closed"))
+		return invalidConfig("batch is closed")
 	}
-	if err := ctx.Err(); err != nil {
-		return b.fail(runtimeError(ctx, b.req, err, ExecutionStateNotSent))
-	}
-	n, err := b.alignedRows()
-	if err != nil || n == 0 {
-		return err
-	}
-	if err := b.start(); err != nil {
-		return b.fail(err)
-	}
-	if err := b.flush(ctx, n); err != nil {
-		return b.fail(err)
+	if b.busy {
+		return invalidConfig("batch operation is in progress")
 	}
 	return nil
 }
 
-func (b *BatchWriter) start() error {
-	if b.backend != nil {
+func (b *BatchWriter) Flush(ctx context.Context) error { return b.run(ctx, false) }
+func (b *BatchWriter) Send(ctx context.Context) error  { return b.run(ctx, true) }
+
+func (b *BatchWriter) run(ctx context.Context, send bool) error {
+	if b == nil {
+		return invalidConfig("missing batch")
+	}
+	if ctx == nil {
+		return invalidConfig("missing context")
+	}
+	b.mu.Lock()
+	var cleanup batchCleanup
+	defer func() {
+		b.mu.Unlock()
+		cleanup.run(context.Background(), nil)
+	}()
+	if b.closed && send {
+		return b.err
+	}
+	if err := b.writable(); err != nil {
+		if b.closed {
+			return cmp.Or(b.err, err)
+		}
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		state := ExecutionStateNotSent
+		if b.backend != nil || b.sentRows > 0 {
+			state = ExecutionStateUnknown
+		}
+		err = runtimeError(ctx, b.req, err, state)
+		cleanup = b.complete(err, true)
+		return err
+	}
+	n, err := b.alignedRows()
+	if err != nil {
+		if send {
+			cleanup = b.complete(err, true)
+		}
+		return err
+	}
+	if n == 0 && (!send || b.backend == nil) {
+		if send {
+			cleanup = b.complete(nil, false)
+		}
 		return nil
 	}
-	ctx, done, obs, err := b.runtime.begin(b.ctx, &b.req)
+
+	opCtx, cancel := context.WithCancel(ctx)
+	b.busy, b.busyRows, b.cancel = true, n, cancel
+	defer func() {
+		b.busy, b.busyRows, b.cancel = false, 0, nil
+		if cancel != nil {
+			cancel()
+		}
+	}()
+	if b.backend == nil {
+		err = b.start(opCtx, cancel)
+		if b.finish != nil {
+			cancel = nil // The first operation's context belongs to the open backend.
+		}
+	}
+	if err == nil && !b.closed && n != 0 {
+		err = b.flush(opCtx, n)
+	}
+	if err == nil && !b.closed && send {
+		b.outsideLock(func() { err = b.backend.send(opCtx) })
+		err = runtimeError(opCtx, b.req, err, ExecutionStateUnknown)
+	}
+	if b.closed {
+		err = b.err
+	}
+	if err != nil || send {
+		cleanup = b.complete(err, err != nil)
+	}
+	return err
+}
+
+// The busy operation owns the backend and buffers while the lock is released.
+func (b *BatchWriter) outsideLock(run func()) {
+	b.mu.Unlock()
+	defer b.mu.Lock()
+	run()
+}
+
+func (b *BatchWriter) start(ctx context.Context, cancel context.CancelFunc) error {
+	req := b.req
+	var (
+		opCtx context.Context
+		done  func()
+		obs   *observation
+		err   error
+	)
+	b.outsideLock(func() { opCtx, done, obs, err = b.runtime.begin(ctx, &req) })
 	if err != nil {
 		return err
 	}
-	b.ctx, b.finish, b.observation = ctx, done, obs
-	b.backend, err = prepareBatch(ctx, b.runtime.transport(), b.req, b.columns)
-	return runtimeError(ctx, b.req, err, ExecutionStateUnknown)
+	b.req, b.observation = req, obs
+	b.finish = func() {
+		done()
+		cancel()
+	}
+	if b.closed {
+		return b.err
+	}
+	var backend batchBackend
+	b.outsideLock(func() { backend, err = prepareBatch(opCtx, b.runtime.transport(), req, b.columns) })
+	b.backend = backend
+	return runtimeError(opCtx, req, err, ExecutionStateUnknown)
 }
 
 func (b *BatchWriter) flush(ctx context.Context, n int) error {
-	if n == 0 {
-		return nil
-	}
 	block, err := nativeblock.NewBlock(b.columns...)
 	if err != nil {
 		return validationError("batch flush", err)
 	}
-	if err := b.backend.flush(ctx, block); err != nil {
+	b.outsideLock(func() { err = b.backend.flush(ctx, block) })
+	if err != nil {
 		return runtimeError(ctx, b.req, err, ExecutionStateUnknown)
 	}
 	b.sentRows += uint64(n)
 	b.generation++
+	b.busyRows = 0
 	for _, col := range b.columns {
 		col.Column.Reset()
 	}
 	return nil
 }
 
-func (b *BatchWriter) complete(err error) error {
+type batchCleanup struct {
+	backend     batchBackend
+	req         TransportRequest
+	finish      func()
+	observation *observation
+	sentRows    uint64
+	err         error
+}
+
+func (b *BatchWriter) complete(err error, abort bool) batchCleanup {
 	b.closed, b.err = true, err
 	b.generation++
-	b.columns = nil
-	b.observation.end(b.sentRows, true, QueryStatistics{}, err)
-	if b.finish != nil {
-		b.finish()
+	cleanup := batchCleanup{req: b.req, finish: b.finish, observation: b.observation, sentRows: b.sentRows, err: err}
+	if abort {
+		cleanup.backend = b.backend
+	}
+	b.columns, b.backend, b.finish, b.observation = nil, nil, nil, nil
+	return cleanup
+}
+
+func (c batchCleanup) run(ctx context.Context, explicitAbort *BatchWriter) error {
+	var err error
+	if c.backend != nil {
+		err = runtimeError(ctx, c.req, c.backend.abort(ctx), ExecutionStateUnknown)
+		if err != nil && explicitAbort != nil {
+			explicitAbort.mu.Lock()
+			explicitAbort.err = err
+			explicitAbort.mu.Unlock()
+			c.err = err
+		}
+	}
+	c.observation.end(c.sentRows, true, QueryStatistics{}, c.err)
+	if c.finish != nil {
+		c.finish()
 	}
 	return err
-}
-
-func (b *BatchWriter) fail(err error) error {
-	if b.backend != nil {
-		_ = b.backend.abort(context.Background())
-	}
-	return b.complete(err)
-}
-
-func (b *BatchWriter) Send(ctx context.Context) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.closed {
-		return b.err
-	}
-	if err := ctx.Err(); err != nil {
-		return b.fail(runtimeError(ctx, b.req, err, ExecutionStateNotSent))
-	}
-	n, err := b.alignedRows()
-	if err != nil {
-		return b.fail(err)
-	}
-	if b.backend == nil && n == 0 {
-		return b.complete(nil)
-	}
-	if err := b.start(); err != nil {
-		return b.fail(err)
-	}
-	if err := b.flush(ctx, n); err != nil {
-		return b.fail(err)
-	}
-	return b.complete(runtimeError(ctx, b.req, b.backend.send(ctx), ExecutionStateUnknown))
 }
 
 func (b *BatchWriter) Abort(ctx context.Context) error {
+	if b == nil {
+		return invalidConfig("missing batch")
+	}
+	var missing error
+	if ctx == nil {
+		missing = invalidConfig("missing context")
+		ctx = context.Background()
+	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if b.closed {
-		return nil
+		b.mu.Unlock()
+		return missing
 	}
-	var err error
-	if b.backend != nil {
-		err = runtimeError(ctx, b.req, b.backend.abort(ctx), ExecutionStateUnknown)
+	err := newError(ErrorKindAborted, ExecutionStateUnknown, "batch aborted", nil)
+	if b.busy {
+		b.closed, b.err = true, err
+		cancel := b.cancel
+		b.mu.Unlock()
+		cancel()
+		return missing
 	}
-	_ = b.complete(cmp.Or[error](err, newError(ErrorKindAborted, ExecutionStateUnknown, "batch aborted", nil)))
-	return err
+	cleanup := b.complete(err, true)
+	b.mu.Unlock()
+	return cmp.Or(missing, cleanup.run(ctx, b))
 }
 
 func prepareBatch(ctx context.Context, transport Transport, req TransportRequest, columns []nativeblock.NamedColumn) (batchBackend, error) {
@@ -866,6 +990,9 @@ func prepareBatch(ctx context.Context, transport Transport, req TransportRequest
 	case *recordingPin:
 		return prepareRecordedBatch(ctx, tr.parent, tr.inner, req, columns)
 	case *nativeTransport:
+		if tr.lost != nil && tr.lost.Load() {
+			return nil, sessionError(errPinnedConnectionLost.Error(), errPinnedConnectionLost)
+		}
 		batch, err := tr.tr.PrepareBatch(ctx, nativeRequest(req))
 		if err != nil {
 			return nil, tr.transportError(err)
@@ -884,7 +1011,7 @@ func prepareBatch(ctx context.Context, transport Transport, req TransportRequest
 				return nil, invalidConfig("native batch sample differs from table definition")
 			}
 		}
-		return &tcpBatch{batch}, nil
+		return &tcpBatch{batch: batch, transport: tr}, nil
 	case *httpTransport:
 		if req.endpointSet && len(tr.cfg.Endpoints) > 1 {
 			pinned, _, err := tr.pin(req.endpoint)
@@ -904,9 +1031,12 @@ func prepareBatch(ctx context.Context, transport Transport, req TransportRequest
 		}
 		batch, err := tr.PrepareBatch(ctx, req, metadata)
 		if err != nil {
+			if !isNil(batch) {
+				_ = batch.Abort(context.Background())
+			}
 			return nil, err
 		}
-		if batch == nil {
+		if isNil(batch) {
 			return nil, invalidConfig("transport returned no batch")
 		}
 		return &customBatch{batch}, nil
@@ -942,12 +1072,8 @@ func (b *recordingBatch) flush(ctx context.Context, block *nativeblock.Block) er
 }
 
 type tcpBatch struct {
-	batch interface {
-		Columns() []nativeblock.NamedColumn
-		Flush(context.Context) error
-		Send(context.Context) error
-		Abort() error
-	}
+	batch     *tcp.Batch
+	transport *nativeTransport
 }
 
 func (b *tcpBatch) flush(ctx context.Context, block *nativeblock.Block) error {
@@ -959,10 +1085,12 @@ func (b *tcpBatch) flush(ctx context.Context, block *nativeblock.Block) error {
 			}
 		}
 	}
-	return b.batch.Flush(ctx)
+	return b.transport.transportError(b.batch.Flush(ctx))
 }
-func (b *tcpBatch) send(ctx context.Context) error { return b.batch.Send(ctx) }
-func (b *tcpBatch) abort(context.Context) error    { return b.batch.Abort() }
+func (b *tcpBatch) send(ctx context.Context) error {
+	return b.transport.transportError(b.batch.Send(ctx))
+}
+func (b *tcpBatch) abort(context.Context) error { return b.batch.Abort() }
 
 type customBatch struct{ TransportBatch }
 

@@ -120,7 +120,26 @@ func headerValueOK(s string) bool {
 			return false
 		}
 	}
-	return true
+	return utf8.ValidString(s)
+}
+
+func metadataTextOK(s string) bool {
+	return headerValueOK(s) && !strings.ContainsRune(s, '\t')
+}
+
+func validateRequestMetadata(application, quotaKey string, roles []string) error {
+	if !metadataTextOK(application) {
+		return validation("invalid application name")
+	}
+	if !metadataTextOK(quotaKey) {
+		return validation("invalid quota key")
+	}
+	for _, role := range roles {
+		if sqllex.ValidateIdentifier(role) != nil {
+			return validation("invalid ClickHouse role")
+		}
+	}
+	return nil
 }
 
 func headerNameOK(s string) bool {
@@ -250,6 +269,9 @@ func (t *Transport) setAuth(ctx context.Context, p *requestPlan, override *Auth)
 }
 
 func (t *Transport) prepare(ctx context.Context, opts RequestOptions, statement bool) (*requestPlan, error) {
+	if err := validateRequestMetadata(t.cfg.Application, opts.QuotaKey, opts.Roles); err != nil {
+		return nil, err
+	}
 	p := &requestPlan{
 		method: http.MethodPost, query: make(url.Values), compression: t.cfg.Compression,
 		requestCompression: t.cfg.RequestCompression,
@@ -392,7 +414,8 @@ func settingText(value any) (string, bool) {
 	v := reflect.ValueOf(value)
 	switch v.Kind() {
 	case reflect.String:
-		return v.String(), true
+		s := v.String()
+		return s, metadataTextOK(s)
 	case reflect.Bool:
 		if v.Bool() {
 			return "1", true

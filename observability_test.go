@@ -16,6 +16,34 @@ type runtimePlugin func(context.Context, QueryStart) QueryScope
 
 func (p runtimePlugin) Start(ctx context.Context, start QueryStart) QueryScope { return p(ctx, start) }
 
+type panickingObserverValues struct{ context.Context }
+
+func (panickingObserverValues) Value(any) any { panic("observer context value") }
+
+func TestObserverContextFallsBackAfterValuePanic(t *testing.T) {
+	key := struct{}{}
+	ctx := context.WithValue(t.Context(), key, "caller value")
+	var calls int
+	c := runtimeClient(t, Config{
+		Transport: runtimeTransportFunc(func(ctx context.Context, _ TransportRequest) (TransportResponse, error) {
+			calls++
+			runtimeWant(t, ctx.Value(key), any("caller value"))
+			child, cancel := context.WithCancel(ctx)
+			defer cancel()
+			runtimeWant(t, child.Value(key), any("caller value"))
+			return TransportResponse{}, nil
+		}),
+		Plugins: []QueryPlugin{runtimePlugin(func(ctx context.Context, _ QueryStart) QueryScope {
+			return QueryScope{Context: panickingObserverValues{ctx}}
+		})},
+	})
+	runtimeMust(t, c.Exec(ctx, "SELECT 1"))
+	runtimeWant(t, calls, 1)
+	trace, ok := TraceContextFromContext(nil)
+	runtimeWant(t, trace, TraceContext{})
+	runtimeWant(t, ok, false)
+}
+
 func TestStatementHelpers(t *testing.T) {
 	const sql = " \t/* lead */\nSELECT  'one',\t42 FROM t -- tail\n "
 	runtimeWant(t, CompactStatement(sql), "/* lead */ SELECT 'one', 42 FROM t -- tail")

@@ -34,7 +34,7 @@ HTTP works with HTTP endpoints and proxies. Use Native TCP for Native protocol c
 | `DefaultHTTPFormat` | Defaults to `JSON`. Accepted values are `JSON`, `JSONEachRow`, and `Native`. Streaming uses `JSONEachRow` when the default is `JSON` and there is no explicit format override. Native TCP query results use `Native`. |
 | `Application` | Sets the default HTTP `User-Agent` or the Native client name. |
 | `QuotaKey` | Supplies the ClickHouse quota key over HTTP or Native. |
-| `Roles` | Supplies roles for HTTP statement requests. The built-in Native transport does not send them as request roles. |
+| `Roles` | Sets default roles for HTTP and Native TCP statements. Use `WithRoles` to set them when opening a DSN. |
 | `Headers` | Supplies default HTTP headers as `http.Header`. Transport-managed headers and authentication have their own configuration. |
 | `RequestTimeout` | Sets a per-request duration. Zero leaves the client request timeout unset. A context deadline can also bound time spent waiting for a session slot. |
 | `Pool`, `Failover` | Set pool limits, transport timeouts, and endpoint selection. [Pooling and failover](16-pooling-and-failover.md) |
@@ -88,11 +88,13 @@ Use dedicated APIs for reserved keys `query`, `query_id`, `database`, `session_i
 | `WithExecTimeout(time.Duration)` | Override the configured timeout with a positive duration. Zero falls back to the client default. |
 | `WithExecFormat(string)` | Request a result format supported by the transport and execution method. |
 | `WithExecHeaders(http.Header)` | Override or extend HTTP headers for the request. |
-| `WithExecRoles(...string)` | Supply HTTP request roles. |
+| `WithExecRoles(...string)` | Override the default roles for an HTTP or Native TCP execution. |
 | `WithExecAuth(Auth)` | Override credentials. The client rejects overrides when the DSN supplied credentials. |
 | `WithExecCompression(Compression)`, `WithExecRequestCompression(Compression)` | Override response or request compression. Pass `CompressionNone` to explicitly clear a default. |
 | `WithExecTrace(TraceContext)` | Set trace context explicitly. By default the runtime checks the Go context. |
 | `WithIgnoreErrorResponse(...bool)` | Omit the argument for true. For a rejected HTTP command classified as a request failure, `ExecRaw` returns the response body and status in `ExecResult`. Check the status before treating the command as successful. |
+
+HTTP sends the selected roles in the request. Native TCP applies `SET ROLE` on the leased socket before a query or batch when the requested roles change. An explicit empty role list applies `SET ROLE NONE` on Native. When a later execution supplies no roles, Native clears any prior client-managed role selection with `SET ROLE DEFAULT`. A manual `SET ROLE` on a pinned Native session persists across executions while no client-managed role override is in effect.
 
 ## Check and close the client
 

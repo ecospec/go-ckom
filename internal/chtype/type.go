@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/MunMunMiao/go-ckom/cktype"
 	"github.com/MunMunMiao/go-ckom/internal/sqllex"
@@ -460,17 +461,19 @@ func formatJSONPath(path, keyword string) string {
 	return quoted
 }
 
-// Escape decoded controls as hex so Format output obeys the input grammar too.
+// Escape decoded controls and invalid UTF-8 bytes so Format obeys the input grammar.
 func quoteTypeLiteral(s string) string {
 	var out strings.Builder
 	out.WriteByte('\'')
 	start := 0
-	for i := range len(s) {
-		if s[i] < 32 || s[i] == 127 {
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r < 32 || r == 127 || r == utf8.RuneError && size == 1 {
 			out.WriteString(sqllex.EscapeSQLSingleQuoted(s[start:i]))
 			fmt.Fprintf(&out, "\\x%02X", s[i])
 			start = i + 1
 		}
+		i += size
 	}
 	out.WriteString(sqllex.EscapeSQLSingleQuoted(s[start:]))
 	out.WriteByte('\'')

@@ -213,11 +213,36 @@ func TestHTTPErrorBoundedAndDecoded(t *testing.T) {
 			if e.ClickHouseName != tc.name || e.ClickHouseCode != tc.code || e.HTTPStatus != tc.status || e.QueryID != "server-q" {
 				t.Fatalf("error = %#v", e)
 			}
+			if tc.kind == KindRequestFailed && (e.Message != "" || strings.Contains(e.Error(), msg)) {
+				t.Errorf("server diagnostics leaked in Message or Error(): %q, %q", e.Message, e.Error())
+			}
 			if len(e.ResponseText) > maxErrorBody || tc.which == "header" &&
 				(len(e.ResponseText) != maxErrorBody || !strings.HasPrefix(e.ResponseText, msg)) {
 				t.Errorf("unexpected response text length %d", len(e.ResponseText))
 			}
 		})
+	}
+}
+
+func TestServerErrorRedaction(t *testing.T) {
+	const body = "private query details (PRIVATE_VALUE)"
+	for _, test := range []struct {
+		code, name, message, formatted string
+	}{
+		{"60", "", "", "httpch: ClickHouse error 60 (UNKNOWN_TABLE)"},
+		{"123456", "CUSTOM_EXCEPTION", "", "httpch: ClickHouse error 123456 (CUSTOM_EXCEPTION)"},
+		{"123456", "", "", "httpch: ClickHouse error 123456"},
+		{"", "CUSTOM_EXCEPTION", "", "httpch: CUSTOM_EXCEPTION (HTTP 400)"},
+		{"", "", "ClickHouse rejected the request", "httpch: request failed (HTTP 400)"},
+	} {
+		meta := ResponseMeta{HTTPStatus: http.StatusBadRequest, Headers: http.Header{
+			"X-Clickhouse-Exception-Code": {test.code},
+			"X-Clickhouse-Exception-Name": {test.name},
+		}}
+		e := meta.serverError(body, nil)
+		if e.Message != test.message || e.Error() != test.formatted || e.ResponseText != body {
+			t.Errorf("server error = %#v, formatted %q; want Message %q and Error() %q", e, e.Error(), test.message, test.formatted)
+		}
 	}
 }
 

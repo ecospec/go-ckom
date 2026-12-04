@@ -112,6 +112,9 @@ func New(cfg Config) (*Transport, error) {
 		cfg.RequestTimeout < 0 {
 		return nil, validation("invalid transport options")
 	}
+	if err := validateRequestMetadata(cfg.Application, cfg.QuotaKey, cfg.Roles); err != nil {
+		return nil, err
+	}
 	t := &Transport{
 		cfg: cfg,
 		auth: Auth{

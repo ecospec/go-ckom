@@ -31,7 +31,7 @@ func Format(tmpl string, args ...any) ckom.Fragment {
 			}
 			start = i
 		case s[0] == '#' || strings.HasPrefix(s, "--"):
-			end := strings.IndexAny(s, "\r\n")
+			end := strings.IndexByte(s, '\n')
 			if end < 0 {
 				end = len(s)
 			}
@@ -63,9 +63,14 @@ func Format(tmpl string, args ...any) ckom.Fragment {
 			} else {
 				i++
 			}
-		case wordByte(s[0]):
+		case identStartByte(s[0]):
 			i++
 			for i < len(tmpl) && (wordByte(tmpl[i]) || tmpl[i] == '$') {
+				i++
+			}
+		case s[0] >= '0' && s[0] <= '9':
+			i++
+			for i < len(tmpl) && wordByte(tmpl[i]) {
 				i++
 			}
 		default:
@@ -79,7 +84,11 @@ func Format(tmpl string, args ...any) ckom.Fragment {
 }
 
 func wordByte(c byte) bool {
-	return c == '_' || c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
+	return identStartByte(c) || c >= '0' && c <= '9'
+}
+
+func identStartByte(c byte) bool {
+	return c == '_' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
 }
 
 func blockEnd(s string) int {

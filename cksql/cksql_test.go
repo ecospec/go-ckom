@@ -215,6 +215,15 @@ func TestFormatLexicalBoundaries(t *testing.T) {
 	}
 }
 
+func TestFormatDigitHeredocsAndLineComments(t *testing.T) {
+	for _, prefix := range []string{
+		`1$q$' $q$, `, `1.5$q$' $q$, `, `12abc$q$' $q$, `,
+		"1, -- comment\r ?\n # comment\r ?\n ",
+	} {
+		compile(t, Format(prefix+"?", Raw("7")), prefix+"7")
+	}
+}
+
 func TestValidateSingleStatement(t *testing.T) {
 	got, err := ValidateSingleStatement(" SELECT ';', $$;$$ /*;*/; -- stays ")
 	if err != nil || got != "SELECT ';', $$;$$ /*;*/ -- stays" {

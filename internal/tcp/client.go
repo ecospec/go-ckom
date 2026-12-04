@@ -46,6 +46,9 @@ type Client struct {
 }
 
 func New(cfg Config) (*Client, error) {
+	if !validPlainText(cfg.ClientName) || !validPlainText(cfg.QuotaKey) {
+		return nil, errors.New("tcp: invalid client name or quota key")
+	}
 	switch cfg.Compression {
 	case 0, chframe.MethodNone, chframe.MethodLZ4, chframe.MethodZSTD:
 	default:
@@ -82,7 +85,17 @@ func New(cfg Config) (*Client, error) {
 	return &Client{cfg: cfg, pool: p}, nil
 }
 
-func (c *Client) Close() error { return c.pool.Close() }
+func (c *Client) Close() error {
+	if c == nil || c.pool == nil {
+		return nil
+	}
+	return c.pool.Close()
+}
+
+var (
+	errMissingContext = errors.New("tcp: missing context")
+	errMissingClient  = errors.New("tcp: missing client")
+)
 
 // Conn is a handshaken socket. The pool grants exclusive access to it.
 type Conn struct {
@@ -92,6 +105,9 @@ type Conn struct {
 	frWire *wire.Reader
 	fw     *chframe.FrameWriter
 	server ServerHello
+
+	rolesApplied bool
+	activeRoles  []string
 }
 
 func connect(ctx context.Context, raw net.Conn, cfg Config) (*Conn, error) {
@@ -113,6 +129,9 @@ func (c *Conn) Close() error            { return c.raw.Close() }
 func (c *Conn) ServerInfo() ServerHello { return c.server }
 
 func (c *Conn) Ping(ctx context.Context) error {
+	if ctx == nil {
+		return errMissingContext
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -138,13 +157,16 @@ func (c *Conn) Ping(ctx context.Context) error {
 	if !stop() {
 		<-done
 	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	return err
+	return pool.ContextError(ctx, err)
 }
 
 func (c *Client) Ping(ctx context.Context) error {
+	if ctx == nil {
+		return errMissingContext
+	}
+	if c == nil || c.pool == nil {
+		return errMissingClient
+	}
 	lease, err := c.pool.Acquire(ctx)
 	if err != nil {
 		return err
@@ -200,6 +222,10 @@ type Rows struct {
 
 func (r *Rows) Next(ctx context.Context) bool {
 	r.block = nil
+	if ctx == nil {
+		r.x.finish(errMissingContext, true)
+		return false
+	}
 	unwatch := r.x.watch(ctx)
 	defer unwatch()
 	block, err := r.x.next(ctx)

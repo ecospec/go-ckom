@@ -49,7 +49,7 @@ func TestQuoteBacktick(t *testing.T) {
 			t.Errorf("quoted identifier %q failed SQL lexing: %q, %v", got, normalized, err)
 		}
 	}
-	for _, name := range []string{"", "before\x00after"} {
+	for _, name := range []string{"", "before\x00after", "a\rb", "a\nb", "a\tb", "a\x1fb", "a\x7fb", "a\xffb"} {
 		if got, err := QuoteBacktick(name); err == nil || got != "" {
 			t.Errorf("QuoteBacktick(%q) = %q, %v; want an error", name, got, err)
 		}

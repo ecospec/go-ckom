@@ -8,6 +8,10 @@ import (
 )
 
 func TestJSONDoc(t *testing.T) {
+	empty, err := ParseJSONDoc([]byte("{}"), nil)
+	requireOK(t, err)
+	equalTo(t, empty.String(), "{}")
+
 	const original = ` { "other": [5,{}], "nest":{"null":null,"a.b":1e+03,"x":-0.00,"b":"text"}, "big":9007199254740993 } `
 	raw := []byte(original)
 	d := MustParseJSONDoc(raw)

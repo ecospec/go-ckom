@@ -2,7 +2,7 @@
 
 用 `sqlcompat` 接入需要标准 `*sql.DB` 的迁移工具或应用接口。这个适配器封装 go-ckom 客户端，支持 DDL、非事务迁移、命令和标量查询。需要带类型的 ClickHouse 列、批处理、会话或协议元数据时，用主客户端。
 
-<!-- src:docs/src/en/17-sqlcompat-database-sql.md:8d068faf -->
+<!-- src:docs/src/en/17-sqlcompat-database-sql.md:7a540163 -->
 
 ## go-ckom 为什么提供列式 API
 
@@ -35,6 +35,8 @@
 ## 绑定参数与扫描结果
 
 用 `sql.Named("id", value)` 搭配 `{id:UInt64}`，绑定参数时显式指定 ClickHouse 类型。适配器也接受 `@name`、`?` 和 `$1` 占位符，并从输入值推断类型。一条语句只能使用命名参数或位置参数中的一种。参数带着类型经底层传输发送。如果值为 nil，要显式使用 `Nullable(T)` 占位符，例如传入 `cktype.Null[T]()`。`cktype.Option[T]` 有值时绑定内部值，未设置时返回错误。
+
+对于 `IN (...)` 和 `NOT IN (...)`，如果列表由至少两个独立占位符组成，例如 `IN (?, ?)` 或 `NOT IN ($1, $2)`，且绑定值均非 nil、推断出的标量类型相同，适配器会将列表合并为一个绑定的 `Array(T)` 参数。包含混合类型、空值或表达式的列表仍使用逐个标量绑定。
 
 ```go id="ch17-named-parameter" kind="program"
 package main

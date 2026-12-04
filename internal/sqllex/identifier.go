@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 func isDigit(c byte) bool {
@@ -62,10 +63,15 @@ func QuoteIdentifier(name string) (string, error) {
 
 var backtickEscaper = strings.NewReplacer(`\`, `\\`, "`", "``")
 
-// QuoteBacktick quotes a nonempty identifier that contains no NUL byte.
+// QuoteBacktick quotes a nonempty UTF-8 identifier without ASCII controls.
 func QuoteBacktick(name string) (string, error) {
-	if name == "" || strings.ContainsRune(name, 0) {
-		return "", errors.New("backtick identifier must be nonempty and contain no NUL bytes")
+	if name == "" || !utf8.ValidString(name) {
+		return "", errors.New("backtick identifier must be nonempty and valid UTF-8")
+	}
+	for i := range len(name) {
+		if b := name[i]; b < 0x20 || b == 0x7f {
+			return "", errors.New("backtick identifier contains an ASCII control byte")
+		}
 	}
 	return "`" + backtickEscaper.Replace(name) + "`", nil
 }

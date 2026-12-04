@@ -55,7 +55,7 @@ The table lists direct project imports in topological order for the core and too
 | `cmd/docgen` | — | Standard library reference generation, example capture, and translation checks |
 | `e2e/proxy` | — | Local forward CONNECT and reverse proxy for transport tests |
 
-The 18 example commands use the public packages `ckom`, `cktype`, `fn`, `cksql`, and `otel` as needed. The tagged E2E tests exercise the client and transport behavior against a live server.
+The 18 example commands use the public packages `ckom`, `cktype`, `fn`, `cksql`, and `otel` as needed. The tagged E2E tests exercise the client and transport behavior against a live server through public APIs.
 
 `contrib/otel/go.mod` isolates the optional OpenTelemetry SDK v1.47.0 bridge. `e2e/bench/go.mod` isolates the comparative benchmarks and their pinned `clickhouse-go/v2` v2.52.0 dependency. Both modules import go-ckom through their own module graphs. Run their checks with `GOWORK=off` to verify them independently of the root graph.
 
@@ -73,6 +73,8 @@ Native TCP and HTTP Native share scalar and column codecs. HTTP RowBinary field 
 - **Packet state** Packet IDs are unsigned varints. The audited server enum describes client codes `0..14` and server codes `0..18`. The client implements the baseline subset and treats an unexpected packet as a protocol failure. An exchange begins with Hello (`0` in each direction). The client sends Query (`1`), optional external Data (`2`), and a zero-column, zero-row Data delimiter. For inserts, it consumes the server's Data (`1`) sample schema and `TableColumns` (`11`) metadata as applicable before sending typed input. A zero-row block with columns still conveys schema. An empty Data delimiter ends insert input. `EndOfStream` (`5`) or a terminal `Exception` (`2`) ends the response. Premature EOF surfaces as an error.
 - **Blocks and side channels** At the baseline, the TCP Data envelope carries a temporary/external table name outside compression. The Native block starts with `BlockInfo`, then the column count and row count. `BlockInfo` has overflow flag tag `1`, signed bucket tag `2`, and terminator `0`. Each column has name and type followed by `has_custom_serialization` at `>=54454`. The writer emits a zero marker, and the reader rejects unsupported custom layouts. Recursive type state prefixes, including dictionary and advanced-type state, are independent of that marker. The client consumes `Progress` (`3`) with elapsed nanoseconds at `54460`, `ProfileInfo` (`6`), `Totals` (`7`), `Extremes` (`8`), `Log` (`10`), and `ProfileEvents` (`14`) even when observers are absent. Totals and extremes have separate result accessors. Baseline Log and ProfileEvents blocks are uncompressed. `Exception` carries the code, name, message, stack, and nested flag. The typed error preserves the server code.
 - **ClientInfo and parameters** ClientInfo encodes the revision-gated initial identity, timestamp, client metadata, quota key, distributed depth, trace information, and replica fields. W3C tracing uses a presence byte, 16 trace-ID bytes, 8 span-ID bytes, trace-state String, and a flags byte. The wire encoding reverses bytes within each 64-bit ID word and preserves word order. The client sends typed settings and revision `54459+` query parameters. Native binding applies ClickHouse escaped-text encoding followed by quoted Field dump escaping (`fieldDumpEscaper`).
+- **Statement bodies** For inline formats such as `INSERT ... FORMAT Values`, the client validates the SQL statement as UTF-8 with no NUL bytes and appends the format payload as raw bytes when encoding the length-prefixed query string.
+- **Roles** `Roles` and `WithExecRoles` work over HTTP and Native TCP. HTTP sends the roles as request parameters. Native applies `SET ROLE` or `SET ROLE NONE` on the leased socket before a query or batch when the requested roles change. A later execution without roles runs `SET ROLE DEFAULT` if the socket retains a client-managed selection. Manual `SET ROLE` on a pinned session persists while no client-managed override is in effect.
 - **Lease and cancellation** The pool leases a socket to one query owner at a time. It uses `net.Dialer.DialContext` and `tls.Client.HandshakeContext` under a finite budget and checks idle leases with `Ping` and `Pong` (`4` in both directions). Cancellation sends `ClientCancel` (`3`) through the serialized writer at a safe packet boundary under a short deadline. If blocked I/O prevents a safe write, the socket deadline interrupts it and the pool retires the connection. Early stream close follows the same ownership rules. A socket returns to the pool only at a synchronized packet and decompressor boundary with a known terminal state. Failover rotates endpoints for safe establishment failures and preserves the original error on retirement.
 
 ### HTTP(S)
@@ -155,6 +157,8 @@ The primary API owns typed columns, batches, protocol metadata, cancellation, po
 
 The adapter implements `driver.ExecerContext`, `driver.QueryerContext`, `driver.Pinger`, `driver.Validator`, `driver.SessionResetter`, and `driver.NamedValueChecker` alongside the required connection and rows interfaces. Rows expose database type names, scan types, nullability, lengths, and Decimal precision and scale. The adapter accepts scalar `sql.Named` bindings and returns exact text for values such as wide integers and Decimals. `UInt64` uses `int64` when it fits and decimal text otherwise, with `sqlcompat.WithUInt64OverflowError` available for strict callers.
 
+For `IN (...)` and `NOT IN (...)`, lists of at least two plain placeholders such as `?` or `$1` collapse into one bound `Array(T)` when all values are non-nil and share an inferred scalar type. Mixed types, nulls, and expressions keep their scalar bindings.
+
 Transaction requests return `sqlcompat.ErrTransactionsUnsupported`. The live suite exercises Goose-style DDL and version-table queries over both transports. Use Goose's ClickHouse dialect and mark SQL migrations with `-- +goose NO TRANSACTION`. The adapter exposes `driver.ErrBadConn` only at safe retry points. Once a request may have reached ClickHouse, it preserves the original failure and suppresses automatic replay. [Live benchmark results](#6-verification-and-zero-rot-documentation)
 
 ## 4. Go 1.27 type system and dual-path query and write architecture
@@ -212,7 +216,9 @@ The session validates and registers temporary names before creation, deduplicate
 
 ### Closed errors and telemetry
 
-Error kinds are `client_validation`, `session`, `internal`, `decode`, `request_failed`, `timeout`, and `aborted`. Errors carry safe operation and transport metadata where applicable, including query ID, server code, and decoded field or row location. `ServerException` carries the server code and available exception detail. Errors preserve causes for `errors.Is` and `errors.As` where safe. `ExecutionState` records what the exchange established independently of error kind.
+Error kinds are `client_validation`, `session`, `internal`, `decode`, `request_failed`, `timeout`, and `aborted`. Errors carry safe operation and transport metadata where applicable, including query ID, server code, and decoded field or row location. Errors preserve causes for `errors.Is` and `errors.As` where safe. `ExecutionState` records what the exchange established independently of error kind.
+
+For server rejections, both HTTP and Native TCP keep `Error.Message` and `err.Error()` sanitized. The rendered error uses the server code and name or HTTP status where available. Callers can inspect bounded diagnostics explicitly in HTTP's `Error.ResponseText`, which is empty on authentication failures, or Native TCP's `Error.Exception`. Those fields can contain SQL and parameter values echoed by ClickHouse.
 
 | State | Meaning |
 | --- | --- |
@@ -252,7 +258,7 @@ The exporter orders relation dependencies topologically, breaking ties by qualif
 
 ## 6. Verification and zero-rot documentation
 
-The go-ckom live snapshot used `clickhouse/clickhouse-server:26.3`, reporting version `26.3.76.2` and Native revision `54583`. The harness probes HTTP and Native independently, records server settings and capabilities, seeds shared fixtures, and exercises wire behavior, error completion, backpressure, session recovery, and failover. Its industry suites cover FinTech, AI/APM, metering, CDC, clickstream, social JSON, and IoT with deterministic data and independent result checks. [E2E guide](../e2e/README.md)
+The recorded go-ckom live snapshot below used `clickhouse/clickhouse-server:26.3`, reporting version `26.3.76.2` and Native revision `54583`. The harness probes HTTP and Native independently, records server settings and capabilities, seeds shared fixtures, and exercises wire behavior, error completion, backpressure, session recovery, and failover. Its industry suites cover FinTech, AI/APM, metering, CDC, clickstream, social JSON, and IoT with deterministic data and independent result checks. The RealWorld and Adversarial suites also cover binary insert payloads, multiple Native dictionaries, compressed mid-stream HTTP exceptions, and writes with lost acknowledgments. [E2E guide](../e2e/README.md)
 
 | Suite | Recorded result |
 | --- | --- |

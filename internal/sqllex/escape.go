@@ -8,8 +8,7 @@ import (
 )
 
 var (
-	singleQuotedEscaper = strings.NewReplacer(`\`, `\\`, `'`, `\'`)
-	sqlStringEscaper    = strings.NewReplacer(
+	sqlStringEscaper = strings.NewReplacer(
 		`\`, `\\`, `'`, `\'`, "\x00", `\0`, "\b", `\b`, "\f", `\f`,
 		"\n", `\n`, "\r", `\r`, "\t", `\t`, "\v", `\v`,
 	)
@@ -18,8 +17,8 @@ var (
 	fieldDumpEscaper = strings.NewReplacer(`\`, `\\`, `'`, `\'`, "\n", `\n`, "\r", `\r`, "\t", `\t`, "\x00", `\0`)
 )
 
-// EscapeSQLSingleQuoted escapes apostrophes and backslashes in a literal body.
-func EscapeSQLSingleQuoted(s string) string { return singleQuotedEscaper.Replace(s) }
+// EscapeSQLSingleQuoted escapes a single-quoted SQL literal body.
+func EscapeSQLSingleQuoted(s string) string { return EscapeSQLString(s) }
 
 // QuoteSQLSingleQuoted escapes and wraps a literal in single quotes.
 func QuoteSQLSingleQuoted(s string) string { return "'" + EscapeSQLSingleQuoted(s) + "'" }

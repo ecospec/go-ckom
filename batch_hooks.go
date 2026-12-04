@@ -53,8 +53,8 @@ func (c BatchColumn[T]) AppendSlice(values []T) error {
 	}
 	c.writer.mu.Lock()
 	defer c.writer.mu.Unlock()
-	if c.writer.closed {
-		return invalidConfig("batch is closed")
+	if err := c.writer.writable(); err != nil {
+		return err
 	}
 	if c.direct != nil {
 		*c.direct = append(*c.direct, values...)
@@ -76,7 +76,7 @@ func (b *TypedBatch) Checkpoint() BatchCheckpoint {
 	w := b.writer
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.closed {
+	if w.closed || w.busy {
 		return BatchCheckpoint{}
 	}
 	point := BatchCheckpoint{w, w.generation, make([]int, len(w.columns))}
@@ -111,20 +111,26 @@ func (b *TypedBatch) Rollback(point BatchCheckpoint) error {
 	}
 	w := b.writer
 	w.mu.Lock()
-	defer w.mu.Unlock()
+	var cleanup batchCleanup
+	defer func() {
+		w.mu.Unlock()
+		cleanup.run(context.Background(), nil)
+	}()
 	if err := w.validateCheckpoint(point); err != nil {
 		return err
 	}
 	for i, c := range w.columns {
 		if err := truncateColumn(c.Column, point.lengths[i]); err != nil {
-			return w.fail(validationError("batch rollback", err))
+			err = validationError("batch rollback", err)
+			cleanup = w.complete(err, true)
+			return err
 		}
 	}
 	return nil
 }
 
 func (b *BatchWriter) validateCheckpoint(point BatchCheckpoint) error {
-	if b.closed || point.writer != b || point.generation != b.generation || len(point.lengths) == 0 || len(point.lengths) != len(b.columns) {
+	if b.closed || b.busy || point.writer != b || point.generation != b.generation || len(point.lengths) == 0 || len(point.lengths) != len(b.columns) {
 		return invalidConfig("stale or foreign batch checkpoint")
 	}
 	for i, c := range b.columns {
@@ -135,7 +141,30 @@ func (b *BatchWriter) validateCheckpoint(point BatchCheckpoint) error {
 	return nil
 }
 
-func (b *TypedBatch) Rows() int                       { return b.writer.Rows() }
-func (b *TypedBatch) Flush(ctx context.Context) error { return b.writer.Flush(ctx) }
-func (b *TypedBatch) Send(ctx context.Context) error  { return b.writer.Send(ctx) }
-func (b *TypedBatch) Abort(ctx context.Context) error { return b.writer.Abort(ctx) }
+func (b *TypedBatch) Rows() int {
+	if b == nil || b.writer == nil {
+		return 0
+	}
+	return b.writer.Rows()
+}
+
+func (b *TypedBatch) Flush(ctx context.Context) error {
+	if b == nil || b.writer == nil {
+		return invalidConfig("missing typed batch")
+	}
+	return b.writer.Flush(ctx)
+}
+
+func (b *TypedBatch) Send(ctx context.Context) error {
+	if b == nil || b.writer == nil {
+		return invalidConfig("missing typed batch")
+	}
+	return b.writer.Send(ctx)
+}
+
+func (b *TypedBatch) Abort(ctx context.Context) error {
+	if b == nil || b.writer == nil {
+		return invalidConfig("missing typed batch")
+	}
+	return b.writer.Abort(ctx)
+}

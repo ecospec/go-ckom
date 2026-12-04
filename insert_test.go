@@ -24,6 +24,9 @@ func TestRuntimeNativeTypedBatch(t *testing.T) {
 		t.Run(start, func(t *testing.T) {
 			dial := runtimeNativeDial(t, func(peer runtimeTCPPeer) {
 				_, sql, _ := peer.query(t)
+				runtimeWant(t, sql, "SET ROLE `batch_writer`")
+				peer.packet(t, tcp.ServerCodeEndOfStream)
+				_, sql, _ = peer.query(t)
 				runtimeWant(t, sql, "INSERT INTO `typed_batch` (`id`) FORMAT Native")
 				peer.block(t, tcp.ServerCodeData, "id")
 				block := peer.data(t)
@@ -32,10 +35,12 @@ func TestRuntimeNativeTypedBatch(t *testing.T) {
 				runtimeWant(t, peer.data(t).Rows, 0)
 				peer.packet(t, tcp.ServerCodeEndOfStream)
 			})
-			c := runtimeClient(t, Config{Addrs: []string{"native:9000"}, DialContext: dial})
+			c := runtimeClient(t, Config{Addrs: []string{"native:9000"}, DialContext: dial, Roles: []string{"batch_writer"}})
 			id := Column("id", UInt64())
 			table := NewTable("typed_batch", Memory{}, TableOptions{Columns: []AnyColumn{id}})
-			b, err := NewTypedBatch(t.Context(), c, table)
+			creationCtx, cancel := context.WithCancel(t.Context())
+			b, err := NewTypedBatch(creationCtx, c, table)
+			cancel()
 			runtimeMust(t, err)
 			col, err := BindBatchColumn(b, id)
 			runtimeMust(t, err)
@@ -45,6 +50,147 @@ func TestRuntimeNativeTypedBatch(t *testing.T) {
 			}
 			runtimeMust(t, b.Send(t.Context()))
 		})
+	}
+}
+
+func TestRuntimeBatchObserverReentry(t *testing.T) {
+	for _, abortAtStart := range []bool{false, true} {
+		t.Run(map[bool]string{false: "finish", true: "start"}[abortAtStart], func(t *testing.T) {
+			var b *BatchWriter
+			rec := NewRecordingTransport(nil)
+			finished := make(chan QueryEnd, 1)
+			c := runtimeClient(t, Config{Transport: rec, Plugins: []QueryPlugin{runtimePlugin(func(ctx context.Context, _ QueryStart) QueryScope {
+				runtimeWant(t, b.Rows(), 1)
+				if abortAtStart {
+					runtimeMust(t, b.Abort(ctx))
+				}
+				return QueryScope{Finish: func(e QueryEnd) {
+					runtimeWant(t, b.Rows(), 0)
+					runtimeMust(t, b.Abort(ctx))
+					finished <- e
+				}}
+			})}})
+			table := NewTable("observed_batch", Memory{}, TableOptions{Columns: []AnyColumn{Column("id", UInt64())}})
+			var err error
+			b, err = Batch(t.Context(), c, table)
+			runtimeMust(t, err)
+			runtimeMust(t, b.AppendRow(uint64(1)))
+			result := make(chan error, 1)
+			go func() { result <- b.Send(t.Context()) }()
+			select {
+			case err := <-result:
+				if abortAtStart {
+					requireKind(t, err, ErrorKindAborted)
+				} else {
+					runtimeMust(t, err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("observer callback deadlocked")
+			}
+			select {
+			case e := <-finished:
+				if abortAtStart {
+					runtimeWant(t, e.ErrorKind, ErrorKindAborted)
+				} else {
+					runtimeWant(t, e.ErrorKind, ErrorKind(""))
+				}
+			default:
+				t.Fatal("missing Finish callback")
+			}
+			runtimeWant(t, len(rec.Requests()) == 0, abortAtStart)
+		})
+	}
+}
+
+type runtimePrepareBatchFunc func(context.Context, TransportRequest, []TransportColumn) (TransportBatch, error)
+
+func (fn runtimePrepareBatchFunc) PrepareBatch(ctx context.Context, req TransportRequest, cols []TransportColumn) (TransportBatch, error) {
+	return fn(ctx, req, cols)
+}
+
+func (runtimePrepareBatchFunc) Execute(context.Context, TransportRequest) (TransportResponse, error) {
+	return TransportResponse{}, errors.New("unexpected Execute")
+}
+
+func TestRuntimeBatchAbortDuringPrepare(t *testing.T) {
+	preparing := make(chan struct{})
+	inner := new(runtimeTestBatch)
+	c := runtimeClient(t, Config{Transport: runtimePrepareBatchFunc(func(ctx context.Context, _ TransportRequest, _ []TransportColumn) (TransportBatch, error) {
+		close(preparing)
+		<-ctx.Done()
+		// Custom transports can return a backend even after cancellation.
+		return inner, nil
+	})})
+	table := NewTable("aborting_batch", Memory{}, TableOptions{Columns: []AnyColumn{Column("id", UInt64())}})
+	b, err := Batch(t.Context(), c, table)
+	runtimeMust(t, err)
+	runtimeMust(t, b.AppendRow(uint64(1)))
+	result := make(chan error, 1)
+	go func() { result <- b.Flush(t.Context()) }()
+	select {
+	case <-preparing:
+	case <-time.After(time.Second):
+		t.Fatal("batch did not start preparing")
+	}
+	requireKind(t, b.Abort(nil), ErrorKindClientValidation)
+	select {
+	case err := <-result:
+		requireKind(t, err, ErrorKindAborted)
+	case <-time.After(time.Second):
+		t.Fatal("prepare did not stop after Abort")
+	}
+	runtimeWant(t, inner.aborts, 1)
+	runtimeWant(t, len(inner.blocks), 0)
+	runtimeWant(t, inner.sends, 0)
+}
+
+func TestRuntimeBatchCanceledExecutionState(t *testing.T) {
+	for _, started := range []bool{false, true} {
+		for _, send := range []bool{false, true} {
+			inner := new(runtimeTestBatch)
+			c := runtimeClient(t, Config{Transport: &runtimeBatchTransport{runtimeTestBatch: inner}})
+			table := NewTable("state_batch", Memory{}, TableOptions{Columns: []AnyColumn{Column("id", UInt64())}})
+			b, err := Batch(t.Context(), c, table)
+			runtimeMust(t, err)
+			runtimeMust(t, b.AppendRow(uint64(1)))
+			want, aborts := ExecutionStateNotSent, 0
+			if started {
+				runtimeMust(t, b.Flush(t.Context()))
+				want, aborts = ExecutionStateUnknown, 1
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			if send {
+				err = b.Send(ctx)
+			} else {
+				err = b.Flush(ctx)
+			}
+			runtimeWant(t, requireKind(t, err, ErrorKindAborted).ExecutionState, want)
+			runtimeWant(t, errors.Is(err, context.Canceled), true)
+			runtimeWant(t, inner.aborts, aborts)
+		}
+	}
+}
+
+type panickingInsertValue struct{}
+
+func (panickingInsertValue) MarshalJSON() ([]byte, error) { panic("encode first row") }
+
+func TestRuntimeJSONEachRowFirstRowPanic(t *testing.T) {
+	for _, encode := range []bool{false, true} {
+		rec := NewRecordingTransport(nil)
+		c := runtimeClient(t, Config{Transport: rec})
+		stopped := false
+		err := InsertJSONEachRowStream(t.Context(), c, TableRef{Name: "events"}, func(yield func(map[string]any, error) bool) {
+			defer func() { stopped = true }()
+			if !encode {
+				panic("produce first row")
+			}
+			yield(map[string]any{"id": panickingInsertValue{}}, nil)
+		})
+		runtimeWant(t, requireKind(t, err, ErrorKindClientValidation).Message, "JSONEachRow source panicked")
+		runtimeWant(t, stopped, true)
+		runtimeWant(t, len(rec.Requests()), 0)
 	}
 }
 

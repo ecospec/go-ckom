@@ -38,6 +38,9 @@ func (c *conn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
 func (c *conn) IsValid() bool { return !c.closed.Load() && !c.broken.Load() }
 
 func (c *conn) ResetSession(ctx context.Context) error {
+	if ctx == nil {
+		return errNilContext
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}

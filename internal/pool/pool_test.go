@@ -12,6 +12,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"os"
 	"reflect"
 	"slices"
 	"sync"
@@ -612,15 +613,13 @@ func TestSocketDeadlineAndInFlightCleanup(t *testing.T) {
 		l := acquire(t, p)
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		want := error(context.Canceled)
 		if closed {
 			check(t, p.Close())
-			want = ErrPoolClosed
 		}
 		// Complete a dial or borrow after cancellation/close but before
 		// handing the socket to the caller.
 		_, err := p.lease(ctx, l.socket)
-		requireError(t, err, want)
+		requireError(t, err, context.Canceled)
 		state(t, p, 0, 0)
 		if closed {
 			_, err = p.dial(t.Context())
@@ -646,6 +645,48 @@ func TestSocketDeadlineAndInFlightCleanup(t *testing.T) {
 		})
 		_, err := p.Acquire(ctx)
 		requireError(t, err, context.Canceled)
+		state(t, p, 0, 0)
+	})
+}
+
+type deadlineOnlyContext struct {
+	context.Context
+	at time.Time
+}
+
+func (c deadlineOnlyContext) Deadline() (time.Time, bool) { return c.at, true }
+
+func TestSocketDeadlineBeforeContextTimer(t *testing.T) {
+	t.Run("socket", func(t *testing.T) {
+		raw, peer := net.Pipe()
+		defer raw.Close()
+		defer peer.Close()
+		ctx := deadlineOnlyContext{t.Context(), time.Now().Add(25 * time.Millisecond)}
+		err := onSocket(ctx, raw, func() error {
+			var b [1]byte
+			_, err := raw.Read(b[:])
+			return err
+		})
+		check(t, ctx.Err())
+		requireError(t, err, context.DeadlineExceeded)
+	})
+	t.Run("dial", func(t *testing.T) {
+		ctx := deadlineOnlyContext{t.Context(), time.Now().Add(100 * time.Millisecond)}
+		attempts := 0
+		p := testPool(t, func(cfg *Config) {
+			cfg.Addrs = []string{"a:1", "b:2"}
+			cfg.DialContext = func(context.Context, string, string) (net.Conn, error) {
+				attempts++
+				<-time.After(time.Until(ctx.at))
+				return nil, os.ErrDeadlineExceeded
+			}
+		})
+		_, err := p.Acquire(ctx)
+		check(t, ctx.Err())
+		requireError(t, err, context.DeadlineExceeded)
+		if attempts != 1 {
+			t.Fatalf("dial attempts = %d, want 1", attempts)
+		}
 		state(t, p, 0, 0)
 	})
 }

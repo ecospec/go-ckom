@@ -8,17 +8,20 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/netip"
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/MunMunMiao/go-ckom/cktype"
 	"github.com/MunMunMiao/go-ckom/internal/httpch"
 	"github.com/MunMunMiao/go-ckom/internal/nativeblock"
+	"github.com/MunMunMiao/go-ckom/internal/tcp"
 )
 
 type runtimeStream struct {
@@ -40,6 +43,96 @@ func (s *runtimeStream) Next() bool {
 func (s *runtimeStream) Row() []any   { return s.rows[s.i-1] }
 func (s *runtimeStream) Err() error   { return s.err }
 func (s *runtimeStream) Close() error { s.closed++; return s.closeErr }
+
+type stalledRuntimeBody struct {
+	read, closed chan struct{}
+}
+
+func (b *stalledRuntimeBody) Read([]byte) (int, error) {
+	close(b.read)
+	<-b.closed
+	return 0, io.ErrClosedPipe
+}
+
+func (b *stalledRuntimeBody) Close() error { close(b.closed); return nil }
+
+type runtimeReadConn struct {
+	net.Conn
+	notify func()
+}
+
+func (c runtimeReadConn) Read(p []byte) (int, error) {
+	c.notify()
+	return c.Conn.Read(p)
+}
+
+func TestRuntimeRawRowsCloseInterruptsNext(t *testing.T) {
+	check := func(t *testing.T, rows *RawRows, reading <-chan struct{}) {
+		t.Helper()
+		defer rows.Close()
+		next := make(chan bool, 1)
+		go func() { next <- rows.Next() }()
+		select {
+		case <-reading:
+		case <-time.After(time.Second):
+			t.Fatal("Next did not start reading")
+		}
+		runtimeMust(t, rows.Close())
+		select {
+		case ok := <-next:
+			runtimeWant(t, ok, false)
+		case <-time.After(time.Second):
+			t.Fatal("Close did not interrupt Next")
+		}
+		runtimeMust(t, rows.Err())
+		runtimeWant(t, rows.exhausted.Load(), false)
+	}
+	t.Run("HTTP", func(t *testing.T) {
+		body := &stalledRuntimeBody{make(chan struct{}), make(chan struct{})}
+		c := runtimeClient(t, Config{RoundTripper: runtimeRoundTrip(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: body}, nil
+		})})
+		rows, err := c.QueryRaw(t.Context(), "SELECT 1", WithExecFormat("JSONEachRow"))
+		runtimeMust(t, err)
+		check(t, rows, body.read)
+	})
+	t.Run("Native", func(t *testing.T) {
+		dial := runtimeNativeDial(t, func(peer runtimeTCPPeer) {
+			_, _, _ = peer.query(t)
+			peer.packet(t, tcp.ServerCodeProgress, 9, 8, 7, 6, 5)
+			runtimeWant(t, runtimeRead(t, peer.r.ReadUVarInt), uint64(tcp.ClientCodeCancel))
+		})
+		var armed atomic.Bool
+		var reads atomic.Int32
+		reading := make(chan struct{})
+		c := runtimeClient(t, Config{Addrs: []string{"native:9000"}, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			raw, err := dial(ctx, network, address)
+			return runtimeReadConn{raw, func() {
+				if armed.Load() && reads.Add(1) == 2 {
+					close(reading)
+				}
+			}}, err
+		}})
+		rows, err := c.QueryRaw(t.Context(), "SELECT 1")
+		runtimeMust(t, err)
+		armed.Store(true)
+		check(t, rows, reading)
+		runtimeWant(t, rows.Statistics().RowsRead, uint64(9))
+	})
+}
+
+func TestRuntimeRawRowsObservationDoesNotAllocatePerRow(t *testing.T) {
+	rows := &RawRows{
+		ctx: t.Context(), done: func() {}, observation: &observation{},
+		res: TransportResponse{Rows: [][]any{{uint64(1)}}},
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		rows.bufferIndex = 0
+		rows.Next()
+	})
+	runtimeWant(t, allocs, 0.0)
+	runtimeWant(t, rows.observedRows.Load() > 0, true)
+}
 
 func typedRuntimeClient(t *testing.T, cols []ColumnMeta, rows ...[]any) *Client {
 	t.Helper()
@@ -660,4 +753,38 @@ func TestRuntimeHTTPFloat32Boundary(t *testing.T) {
 	got, err := Select().Select1(As(Literal(Float32(), 0), "f")).One(t.Context(), client)
 	runtimeMust(t, err)
 	runtimeWant(t, math.Float32bits(got), math.Float32bits(-math.MaxFloat32))
+}
+
+func TestRuntimeHTTPQuotedSpecialFloats(t *testing.T) {
+	type jsonPayload struct {
+		F float64 `json:"f"`
+	}
+	cols := []ColumnMeta{
+		{"f32", Float32().TypeInfo()},
+		{"f64", Float64().TypeInfo()},
+		{"bf", BFloat16().TypeInfo()},
+		{"doc", JSON(JSONHintPath("f", Float64())).TypeInfo()},
+	}
+	for _, token := range []string{"-nan", "+nan", "nan", "-inf", "+inf"} {
+		cells := []any{jsontext.Value(`"` + token + `"`), jsontext.Value(`"` + token + `"`), jsontext.Value(`"` + token + `"`), jsontext.Value(`{"f":"` + token + `"}`)}
+		var f32 float32
+		var f64 float64
+		var bf cktype.BFloat16
+		var doc jsonPayload
+		runtimeMust(t, scanCells(cells, cols, 0, []any{&f32, &f64, &bf, &doc}))
+		wantNaN := strings.Contains(strings.ToLower(token), "nan")
+		if wantNaN {
+			if !math.IsNaN(float64(f32)) || !math.IsNaN(f64) || !math.IsNaN(float64(bf.Float32())) || !math.IsNaN(doc.F) {
+				t.Fatalf("%s decoded non-NaN: %v %v %v %v", token, f32, f64, bf.Float32(), doc.F)
+			}
+			continue
+		}
+		wantInf := 1
+		if strings.HasPrefix(token, "-") {
+			wantInf = -1
+		}
+		if !math.IsInf(float64(f32), wantInf) || !math.IsInf(f64, wantInf) || !math.IsInf(float64(bf.Float32()), wantInf) || !math.IsInf(doc.F, wantInf) {
+			t.Fatalf("%s decoded wrong Inf: %v %v %v %v", token, f32, f64, bf.Float32(), doc.F)
+		}
+	}
 }

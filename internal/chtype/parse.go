@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/MunMunMiao/go-ckom/internal/sqllex"
 )
@@ -82,6 +83,11 @@ type parser struct {
 
 func newParser(s string) *parser {
 	p := &parser{input: s}
+	if !utf8.ValidString(s) {
+		p.token.kind = badToken
+		p.err = fmt.Errorf("chtype: type expression must be valid UTF-8")
+		return p
+	}
 	if i := strings.IndexFunc(s, func(r rune) bool { return r < 32 || r == 127 }); i >= 0 {
 		p.token = token{kind: badToken, pos: i}
 		p.err = p.fail("control character in type expression")
@@ -171,8 +177,6 @@ func (p *parser) quoted(quote byte) (string, error) {
 				n, _ := strconv.ParseUint(p.input[p.pos:p.pos+2], 16, 8)
 				c = byte(n)
 				p.pos += 2
-			} else if c == 'N' {
-				continue
 			} else if decoded, ok := escapeBytes[c]; ok {
 				c = decoded
 			} else if !strings.ContainsRune("\\'\"`/=", rune(c)) {
@@ -267,7 +271,7 @@ func (p *parser) arguments(n *typeNode, name string, aliasPrecision, depth int) 
 	var err error
 	switch n.kind {
 	case FixedString:
-		n.number, err = p.integer(1, math.MaxInt)
+		n.number, err = p.integer(1, 1<<20)
 	case Decimal:
 		precision := aliasPrecision
 		if precision == 0 {
@@ -389,7 +393,7 @@ func (p *parser) container(n *typeNode, depth int) error {
 		if n.kind == QBit {
 			switch elem.Kind() {
 			case Float32, Float64, BFloat16:
-				n.number, err = p.integer(1, math.MaxInt)
+				n.number, err = p.integer(1, 1<<20)
 				return err
 			default:
 				return p.fail("unsupported QBit element " + elem.Kind().String())
@@ -487,7 +491,7 @@ func (p *parser) json(n *typeNode, depth int) error {
 					return p.fail("duplicate JSON max_dynamic_paths")
 				}
 				n.hasDynamicPath = true
-				n.dynamicPaths, err = p.integer(0, math.MaxInt)
+				n.dynamicPaths, err = p.integer(0, 1<<20)
 			case "max_dynamic_types":
 				if n.dynamicTypes != 0 {
 					return p.fail("duplicate JSON max_dynamic_types")
@@ -558,7 +562,7 @@ func validateUnquotedJSONPath(path string) error {
 
 func addJSONPath(p *parser, paths map[string]bool, path string, quoted bool) error {
 	if quoted {
-		if path == "" || strings.IndexFunc(path, func(r rune) bool { return r < 32 || r == 127 }) >= 0 {
+		if path == "" || !utf8.ValidString(path) || strings.IndexFunc(path, func(r rune) bool { return r < 32 || r == 127 }) >= 0 {
 			return p.fail("invalid quoted JSON path")
 		}
 	} else if err := validateUnquotedJSONPath(path); err != nil {

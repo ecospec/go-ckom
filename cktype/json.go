@@ -40,7 +40,9 @@ type JSONDoc struct {
 func ParseJSONDoc(raw []byte, opts ...JSONDocOption) (JSONDoc, error) {
 	cfg := jsonDocOptions{size: DefaultMaxJSONDocBytes, depth: DefaultMaxJSONDocDepth}
 	for _, opt := range opts {
-		opt(&cfg)
+		if opt != nil {
+			opt(&cfg)
+		}
 	}
 	if cfg.size < 1 || cfg.depth < 1 {
 		return JSONDoc{}, fmt.Errorf("cktype: JSONDoc limits must be positive")

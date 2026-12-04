@@ -2,23 +2,28 @@ package tcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/MunMunMiao/go-ckom/internal/nativeblock"
 	"github.com/MunMunMiao/go-ckom/internal/pool"
+	"github.com/MunMunMiao/go-ckom/internal/sqllex"
 	"github.com/MunMunMiao/go-ckom/internal/wire"
 )
 
 const cancelWriteTimeout = time.Second
 
 type exchange struct {
-	ctx   context.Context
-	lease *pool.Lease
-	conn  *Conn
-	stop  func() bool
+	ctx       context.Context
+	lease     *pool.Lease
+	conn      *Conn
+	stop      func() bool
+	keepLease bool
 
 	mu   sync.Mutex
 	done bool
@@ -33,6 +38,12 @@ type exchange struct {
 }
 
 func (c *Client) start(ctx context.Context, req QueryRequest) (*exchange, error) {
+	if ctx == nil {
+		return nil, errMissingContext
+	}
+	if c == nil || c.pool == nil {
+		return nil, errMissingClient
+	}
 	lease, err := c.pool.Acquire(ctx)
 	if err != nil {
 		return nil, err
@@ -40,24 +51,72 @@ func (c *Client) start(ctx context.Context, req QueryRequest) (*exchange, error)
 	conn := lease.Conn().(*Conn)
 	header, err := c.encodeQuery(conn, req)
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, lease.Retire(ctx.Err())
-		}
 		lease.Release()
-		return nil, err
+		return nil, pool.ContextError(ctx, err)
+	}
+	hasRoles := req.HasRoles || req.Roles != nil
+	if hasRoles != conn.rolesApplied || hasRoles && !slices.Equal(req.Roles, conn.activeRoles) {
+		if err := c.applyRoles(ctx, lease, conn, req.Roles, hasRoles); err != nil {
+			return nil, err
+		}
+		conn.rolesApplied, conn.activeRoles = hasRoles, slices.Clone(req.Roles)
 	}
 	x := &exchange{ctx: ctx, lease: lease, conn: conn, handlers: req.Handlers}
 	x.mu.Lock()
 	x.stop = context.AfterFunc(ctx, func() { x.finish(ctx.Err(), true) })
 	x.mu.Unlock()
 
-	err = x.write(func() error {
-		_, err := wire.WriteFull(conn.raw, header)
+	if err := x.sendQuery(header, req.ExternalTables); err != nil {
+		return nil, x.finishOperation(ctx, err)
+	}
+	if done, err := x.status(); done {
+		return nil, err
+	}
+	return x, nil
+}
+
+func (c *Client) applyRoles(ctx context.Context, lease *pool.Lease, conn *Conn, roles []string, hasRoles bool) error {
+	sql := "SET ROLE DEFAULT"
+	if hasRoles {
+		sql = "SET ROLE NONE"
+		if len(roles) > 0 {
+			quoted := make([]string, len(roles))
+			for i, role := range roles {
+				var err error
+				quoted[i], err = sqllex.QuoteIdentifier(role)
+				if err != nil {
+					return lease.Retire(err)
+				}
+			}
+			sql = "SET ROLE " + strings.Join(quoted, ", ")
+		}
+	}
+	header, err := c.encodeQuery(conn, QueryRequest{SQL: sql})
+	if err != nil {
+		return lease.Retire(err)
+	}
+	x := &exchange{ctx: ctx, lease: lease, conn: conn, keepLease: true}
+	unwatch := x.watch(ctx)
+	defer unwatch()
+	if err := x.sendQuery(header, nil); err != nil {
+		return x.finishOperation(ctx, err)
+	}
+	for {
+		block, err := x.next(ctx)
+		if err != nil || block == nil {
+			return x.finishOperation(ctx, err)
+		}
+	}
+}
+
+func (x *exchange) sendQuery(header []byte, tables []ExternalTable) error {
+	err := x.write(func() error {
+		_, err := wire.WriteFull(x.conn.raw, header)
 		x.started = err == nil
 		return err
 	})
 	if err == nil {
-		for _, table := range req.ExternalTables {
+		for _, table := range tables {
 			err = x.sendData(table.Name, table.Block)
 			if err != nil {
 				break
@@ -68,12 +127,9 @@ func (c *Client) start(ctx context.Context, req QueryRequest) (*exchange, error)
 		err = x.sendData("", &nativeblock.Block{})
 	}
 	if err != nil {
-		return nil, x.finishOperation(ctx, fmt.Errorf("tcp: send query: %w", err))
+		return fmt.Errorf("tcp: send query: %w", err)
 	}
-	if done, err := x.status(); done {
-		return nil, err
-	}
-	return x, nil
+	return nil
 }
 
 func (x *exchange) status() (bool, error) {
@@ -146,10 +202,8 @@ func (x *exchange) watch(ctx context.Context) func() {
 }
 
 func (x *exchange) finishOperation(ctx context.Context, err error) error {
-	if ctx.Err() != nil {
-		return x.finish(ctx.Err(), true)
-	}
-	return x.finish(err, false)
+	err = pool.ContextError(ctx, err)
+	return x.finish(err, errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
 }
 
 func (x *exchange) finish(err error, cancel bool) error {
@@ -158,13 +212,16 @@ func (x *exchange) finish(err error, cancel bool) error {
 	if x.done {
 		return x.err
 	}
-	if x.ctx.Err() != nil {
-		err, cancel = x.ctx.Err(), true
-	}
+	err = pool.ContextError(x.ctx, err)
+	cancel = cancel || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 	x.done, x.err = true, err
-	x.stop()
+	if x.stop != nil {
+		x.stop()
+	}
 	if err == nil {
-		x.lease.Release()
+		if !x.keepLease {
+			x.lease.Release()
+		}
 		return nil
 	}
 	if cancel {

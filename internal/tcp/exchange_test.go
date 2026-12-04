@@ -49,6 +49,129 @@ func testBlock(t *testing.T, v ...uint64) *nativeblock.Block {
 	return b
 }
 
+func TestQueryRoleSynchronization(t *testing.T) {
+	steps := []struct {
+		req QueryRequest
+		set string
+	}{
+		{QueryRequest{Roles: []string{"reader", "audit"}}, "SET ROLE `reader`, `audit`"},
+		{QueryRequest{Roles: []string{"reader", "audit"}, HasRoles: true}, ""},
+		{QueryRequest{Roles: []string{}}, "SET ROLE NONE"},
+		{QueryRequest{HasRoles: true}, ""},
+		{QueryRequest{}, "SET ROLE DEFAULT"},
+		{QueryRequest{}, ""},
+		{QueryRequest{HasRoles: true}, "SET ROLE NONE"},
+	}
+	addr := mockServer(t, func(raw net.Conn) {
+		p := newPeer(raw)
+		p.readHello(t)
+		p.hello(t, ClientRevision, "")
+		ids := make(map[string]bool)
+		for i, step := range steps {
+			if i > 0 {
+				p.ping(t)
+			}
+			if step.set != "" {
+				packet := p.query(t, ClientRevision)
+				equal(t, packet.sql, step.set)
+				equal(t, ids[packet.id], false)
+				ids[packet.id] = true
+				p.delimiter(t, nil)
+				p.send(t, ServerCodeEndOfStream)
+			}
+			packet := p.query(t, ClientRevision)
+			equal(t, packet.sql, "SELECT 1")
+			equal(t, packet.id, fmt.Sprintf("user_%d", i))
+			equal(t, ids[packet.id], false)
+			ids[packet.id] = true
+			p.delimiter(t, nil)
+			p.send(t, ServerCodeEndOfStream)
+		}
+	})
+	c := mockClient(t, Config{Addrs: []string{addr}})
+	for i, step := range steps {
+		step.req.SQL = "SELECT 1"
+		step.req.QueryID = fmt.Sprintf("user_%d", i)
+		mustOK(t, c.Exec(t.Context(), step.req))
+	}
+}
+
+func TestFailedRoleChangeStopsTheUserQuery(t *testing.T) {
+	for _, mode := range []string{"exception", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			addr := mockServer(t, func(raw net.Conn) {
+				p := newPeer(raw)
+				p.readHello(t)
+				p.hello(t, ClientRevision, "")
+				equal(t, p.query(t, ClientRevision).sql, "SET ROLE `reader`")
+				p.delimiter(t, nil)
+				if mode == "cancel" {
+					cancel()
+					equal(t, get(t, p.ReadUVarInt), ClientCodeCancel)
+				} else {
+					p.exception(t, 497)
+				}
+				p.awaitRetire(t)
+			}, func(raw net.Conn) {
+				p := queryPeer(t, raw, ClientRevision, nil)
+				p.send(t, ServerCodeEndOfStream)
+			})
+			c := mockClient(t, Config{Addrs: []string{addr}})
+			err := c.Exec(ctx, QueryRequest{SQL: "SELECT 1", Roles: []string{"reader"}})
+			if mode == "cancel" {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("expected cancellation, got %v", err)
+				}
+			} else if exception, ok := errors.AsType[*Exception](err); !ok || exception.Code != 497 {
+				t.Fatalf("expected exception 497, got %v", err)
+			}
+			mustOK(t, c.Exec(t.Context(), QueryRequest{SQL: "SELECT 1"}))
+		})
+	}
+}
+
+type deadlineOnlyContext struct {
+	context.Context
+	at time.Time
+}
+
+func (c deadlineOnlyContext) Deadline() (time.Time, bool) { return c.at, true }
+
+func TestNativeDeadlineBeforeContextTimer(t *testing.T) {
+	t.Run("ping", func(t *testing.T) {
+		raw, peer := net.Pipe()
+		defer raw.Close()
+		defer peer.Close()
+		ctx := deadlineOnlyContext{t.Context(), time.Now().Add(25 * time.Millisecond)}
+		mustOK(t, raw.SetWriteDeadline(ctx.at))
+		err := (&Conn{raw: raw}).Ping(ctx)
+		mustOK(t, ctx.Err())
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected deadline, got %v", err)
+		}
+	})
+	t.Run("next", func(t *testing.T) {
+		addr := mockServer(t, func(raw net.Conn) {
+			p := queryPeer(t, raw, ClientRevision, nil)
+			equal(t, get(t, p.ReadUVarInt), ClientCodeCancel)
+			p.awaitRetire(t)
+		})
+		c := mockClient(t, Config{Addrs: []string{addr}})
+		rows, err := c.QueryRows(t.Context(), QueryRequest{SQL: "SELECT 1"})
+		mustOK(t, err)
+		defer rows.Close()
+		ctx := deadlineOnlyContext{t.Context(), time.Now().Add(25 * time.Millisecond)}
+		mustOK(t, rows.x.conn.raw.SetReadDeadline(ctx.at))
+		equal(t, rows.Next(ctx), false)
+		mustOK(t, ctx.Err())
+		if !errors.Is(rows.Err(), context.DeadlineExceeded) {
+			t.Fatalf("expected deadline, got %v", rows.Err())
+		}
+	})
+}
+
 func TestQueryPackets(t *testing.T) {
 	for _, rev := range []uint64{MinRevision, ClientRevision} {
 		t.Run(fmt.Sprint(rev), func(t *testing.T) {

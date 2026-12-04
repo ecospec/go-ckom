@@ -83,6 +83,30 @@ func TestRuntimeDSN(t *testing.T) {
 	}
 }
 
+func TestRuntimeConfigMetadataValidation(t *testing.T) {
+	type namedString string
+	for _, bad := range []string{"invalid\r\ntext", "invalid\x00text", "invalid\x7ftext", "invalid\xfftext"} {
+		for _, opt := range []Option{WithApplication(bad), WithQuotaKey(bad), WithRoles(bad), WithHeaders(map[string][]string{"X-Value": {bad}})} {
+			cfg := Config{}
+			opt(&cfg)
+			_, err := Open(cfg)
+			requireKind(t, err, ErrorKindClientValidation)
+		}
+		text, ok := settingText(namedString(bad))
+		runtimeWant(t, text, "")
+		runtimeWant(t, ok, false)
+		requireKind(t, ValidateSettings(Settings{"custom_setting": bad}), ErrorKindClientValidation)
+	}
+	_, err := Open(Config{Roles: []string{"invalid role"}})
+	requireKind(t, err, ErrorKindClientValidation)
+	c := runtimeClient(t, Config{
+		Application: "agent ü", QuotaKey: "quota ü", Roles: []string{"read_only"},
+		Headers: map[string][]string{"X-Value": {"valid\tvalue ü"}},
+	})
+	runtimeWant(t, c.cfg.Headers.Get("X-Value"), "valid\tvalue ü")
+	runtimeMust(t, ValidateSettings(Settings{"custom_setting": "valid text ü"}))
+}
+
 func TestRuntimeSettings(t *testing.T) {
 	type small int8
 	original := Settings{"MAX_THREADS": small(2), "wait_for_async_insert": false}
