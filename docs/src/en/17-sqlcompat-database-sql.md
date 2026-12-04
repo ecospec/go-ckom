@@ -1,6 +1,6 @@
 # sqlcompat and database/sql
 
-Use `sqlcompat` when a migration tool or application interface needs a standard `*sql.DB`. It wraps the go-ckom client for DDL, non-transactional migrations, commands, and scalar queries. Use the primary client for typed ClickHouse columns, batches, sessions, and protocol metadata.
+Use `sqlcompat` when a migration tool or application interface needs a standard `*sql.DB`. It wraps the go-ckom client for DDL, non-transactional migrations, commands, scalar queries, and Native insert batches. Use the primary client for typed ClickHouse columns, incremental batch flushing, sessions, and protocol metadata.
 
 ## Why go-ckom has a columnar API
 
@@ -86,6 +86,12 @@ Set `CKOM_DSN` to an HTTP or Native DSN for your server. The query prints `42`. 
 
 `RowsAffected()` uses `written_rows` from HTTP's `X-ClickHouse-Summary` when present. Otherwise it uses a positive row count from the client's result statistics. Native has no HTTP summary and often has no usable affected-row count. In that case `RowsAffected()` returns an error matching `errors.ErrUnsupported`. `LastInsertId()` is unsupported.
 
+## Batch prepared inserts over Native TCP
+
+Begin with `db.BeginTx(ctx, nil)` and prepare a single-row placeholder statement such as `INSERT INTO events (id, label) VALUES (?, ?)`. Each statement execution buffers one row. The adapter uses the schema returned by ClickHouse, including when the statement omits the column list. Commit sends the batch. Rollback or closing the driver connection discards buffered rows. Closing the prepared statement leaves its buffered rows available to commit.
+
+A batch scope accepts one prepared INSERT shape over Native TCP with default transaction options. Queries, raw execution, and additional INSERT shapes return `ErrTransactionsUnsupported` inside this scope. ClickHouse applies its normal INSERT guarantees when the batch reaches the server. A failed commit can report an unknown outcome, so use the error's execution state when deciding whether to retry.
+
 ## Run non-transactional migrations
 
 Use the ClickHouse dialect in goose with a `*sql.DB` from the adapter. Put `-- +goose NO TRANSACTION` at the top of each SQL migration so both directions run without `Begin`. Give goose separate statements to execute, and account for changes already applied if a later statement fails. [Goose SQL migrations](https://github.com/pressly/goose#sql-migrations)
@@ -101,7 +107,7 @@ DROP TABLE report_ids;
 
 | Sentinel | Meaning |
 | --- | --- |
-| `ErrTransactionsUnsupported` | A transaction was requested. |
+| `ErrTransactionsUnsupported` | An operation is outside the Native insert batch contract. |
 | `ErrUnsupportedValue` | A value cannot be bound or represented. |
 | `ErrNilClient` | A constructor that wraps an existing client received nil. |
 | `ErrClosed` | The connector is closed. A closed prepared statement also returns this error. |

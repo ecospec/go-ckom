@@ -100,6 +100,27 @@ func (b *Batch) flush(ctx context.Context) error {
 	return nil
 }
 
+// FlushBlock sends a caller-owned block without copying it into the sample.
+func (b *Batch) FlushBlock(ctx context.Context, block *nativeblock.Block) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if done, err := b.x.status(); done {
+		return cmp.Or(err, errBatchDone)
+	}
+	if err := ctx.Err(); err != nil {
+		return b.x.finishOperation(ctx, err)
+	}
+	unwatch := b.x.watch(ctx)
+	defer unwatch()
+	if err := b.x.sendData("", block); err != nil {
+		return b.x.finishOperation(ctx, fmt.Errorf("tcp: flush batch: %w", err))
+	}
+	if done, err := b.x.status(); done {
+		return err
+	}
+	return nil
+}
+
 // Send finishes the batch and returns the previously recorded outcome on repeat calls.
 func (b *Batch) Send(ctx context.Context) error {
 	if ctx == nil {

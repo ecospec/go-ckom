@@ -89,7 +89,7 @@ func NewBlock(columns ...NamedColumn) (*Block, error) {
 		}
 		b.Rows = columns[0].Column.Rows()
 	}
-	return b, b.validate()
+	return b, b.Validate()
 }
 
 func checkRevision(revision int) error {
@@ -136,7 +136,8 @@ func validateColumnTree(c Column, depth int) error {
 	return columnChildren(c, func(child Column) error { return validateColumnTree(child, depth+1) })
 }
 
-func (b *Block) validate() error {
+// Validate checks the block shape and type declarations.
+func (b *Block) Validate() error {
 	if err := checkCount(len(b.Columns), maxColumns); err != nil {
 		return err
 	}
@@ -199,7 +200,7 @@ func (b *Block) preflight(revision int) error {
 	if err := checkRevision(revision); err != nil {
 		return err
 	}
-	if err := b.validate(); err != nil {
+	if err := b.Validate(); err != nil {
 		return err
 	}
 	scratch := pool.WireWriter(io.Discard)
@@ -238,6 +239,20 @@ func (b *Block) EncodeTo(dst io.Writer, revision int) error {
 		return err
 	}
 	return w.Flush()
+}
+
+// EncodeUnsent stages a block in memory. Discard the staged bytes if it fails.
+func (b *Block) EncodeUnsent(w *wire.Writer, revision int) error {
+	if err := checkRevision(revision); err != nil {
+		return err
+	}
+	if err := b.Validate(); err != nil {
+		return err
+	}
+	if b.Rows == 0 {
+		return b.Encode(w, revision)
+	}
+	return b.encode(output{Writer: w}, revision)
 }
 
 // EncodeFramed writes one block followed by a frame boundary.

@@ -2,7 +2,7 @@
 
 可以根据表或物化视图的定义编译或执行一条 DDL 语句。把相关对象注册到 `Schema`，就能为迁移工具导出内容和顺序都固定的目标状态 SQL。对现有表的改动和迁移历史由迁移工具跟踪。
 
-<!-- src:docs/src/en/12-ddl-and-migrations.md:62d50fa3 -->
+<!-- src:docs/src/en/12-ddl-and-migrations.md:4b96aeae -->
 
 ## 编译或执行单条语句
 
@@ -110,4 +110,4 @@ atlas migrate diff initial --to file://schema.sql --dev-url "$CKOM_ATLAS_DEV_URL
 
 ### 用 `database/sql` 运行 Goose
 
-用 `sqlcompat.OpenDB(client)` 获取 `*sql.DB`，传给使用 ClickHouse 方言的 Goose。在 SQL 迁移文件中加上 `-- +goose NO TRANSACTION`，让 Goose 在事务外执行语句。用 `-- +goose Up` 和按需添加的 `-- +goose Down` 标出正向和回滚迁移的边界。适配器每次调用只执行一条语句，收到事务请求时会返回 `sqlcompat.ErrTransactionsUnsupported`。后续语句执行失败时，之前的迁移语句可能已经生效。[SQL 兼容性](17-sqlcompat-database-sql.md) · [Goose 的 SQL 注解](https://pressly.github.io/goose/documentation/annotations/)
+用 `sqlcompat.OpenDB(client)` 获取 `*sql.DB`，传给使用 ClickHouse 方言的 Goose。在 SQL 迁移文件中加上 `-- +goose NO TRANSACTION`，让 Goose 在事务外执行语句。用 `-- +goose Up` 和按需添加的 `-- +goose Down` 标出正向和回滚迁移的边界。适配器每次调用只执行一条语句，在 Native INSERT 批次内执行 DDL 时会返回 `sqlcompat.ErrTransactionsUnsupported`。后续语句执行失败时，之前的迁移语句可能已经生效。[SQL 兼容性](17-sqlcompat-database-sql.md) · [Goose 的 SQL 注解](https://pressly.github.io/goose/documentation/annotations/)

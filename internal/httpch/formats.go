@@ -31,16 +31,19 @@ type JSONStatistics struct {
 	BytesRead uint64  `json:"bytes_read"`
 }
 
-type JSONResult struct {
-	Meta                   []JSONMetaColumn            `json:"meta"`
-	Data                   []map[string]jsontext.Value `json:"data"`
-	Rows                   int64                       `json:"rows"`
-	RowsBeforeLimitAtLeast *int64                      `json:"rows_before_limit_at_least"`
-	Statistics             *JSONStatistics             `json:"statistics"`
-	Totals                 jsontext.Value              `json:"totals"`
-	Extremes               jsontext.Value              `json:"extremes"`
-	MetaHeaders            ResponseMeta                `json:"-"`
+type jsonResult[Data any] struct {
+	Meta                   []JSONMetaColumn `json:"meta"`
+	Data                   Data             `json:"data"`
+	Rows                   int64            `json:"rows"`
+	RowsBeforeLimitAtLeast *int64           `json:"rows_before_limit_at_least"`
+	Statistics             *JSONStatistics  `json:"statistics"`
+	Totals                 jsontext.Value   `json:"totals"`
+	Extremes               jsontext.Value   `json:"extremes"`
+	MetaHeaders            ResponseMeta     `json:"-"`
 }
+
+type JSONResult = jsonResult[[]map[string]jsontext.Value]
+type JSONRawResult = jsonResult[jsontext.Value]
 
 var jsonEnvelopeNumbers = json.WithUnmarshalers(json.JoinUnmarshalers(
 	json.UnmarshalFromFunc(unmarshalNumber[int64]),
@@ -56,6 +59,14 @@ func unmarshalNumber[T int64 | uint64 | float64](dec *jsontext.Decoder, out *T) 
 }
 
 func (t *Transport) QueryJSON(ctx context.Context, req QueryRequest) (*JSONResult, error) {
+	return queryJSON[[]map[string]jsontext.Value](t, ctx, req)
+}
+
+func (t *Transport) QueryJSONRaw(ctx context.Context, req QueryRequest) (*JSONRawResult, error) {
+	return queryJSON[jsontext.Value](t, ctx, req)
+}
+
+func queryJSON[Data any](t *Transport, ctx context.Context, req QueryRequest) (*jsonResult[Data], error) {
 	p, err := t.statement(ctx, req, "JSON", false, true, false)
 	if err != nil {
 		return nil, err
@@ -65,7 +76,7 @@ func (t *Transport) QueryJSON(ctx context.Context, req QueryRequest) (*JSONResul
 		return nil, err
 	}
 	var doc *struct {
-		JSONResult
+		jsonResult[Data]
 		Exception jsontext.Value `json:"exception"`
 	}
 	if err := json.UnmarshalRead(r, &doc, jsonEnvelopeNumbers); err != nil {
@@ -87,7 +98,7 @@ func (t *Transport) QueryJSON(ctx context.Context, req QueryRequest) (*JSONResul
 		return nil, err
 	}
 	doc.MetaHeaders = r.meta
-	return &doc.JSONResult, nil
+	return &doc.jsonResult, nil
 }
 
 var errJSONObject = errors.New("expected a JSON object")

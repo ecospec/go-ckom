@@ -121,8 +121,14 @@ func Parse(typeExpr string) (TypeDesc, error) {
 	if err != nil {
 		return TypeDesc{}, err
 	}
-	if cacheable && d.String() == typeExpr {
-		d = parseCache.store(typeExpr, d)
+	if cacheable {
+		formatted := d.String()
+		if d.typeNode != &bareTypes[d.Kind()] {
+			d.formatted = formatted
+		}
+		if formatted == typeExpr {
+			d = parseCache.store(typeExpr, d)
+		}
 	}
 	return d, nil
 }

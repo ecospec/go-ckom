@@ -1,6 +1,10 @@
 package ckom
 
-import "context"
+import (
+	"context"
+
+	"github.com/MunMunMiao/go-ckom/internal/nativeblock"
+)
 
 // TypedBatch exposes typed column buffers and row checkpoints for a batch.
 type TypedBatch struct{ writer *BatchWriter }
@@ -18,29 +22,28 @@ func WrapBatch(writer *BatchWriter) *TypedBatch { return &TypedBatch{writer: wri
 type BatchColumn[T any] struct {
 	writer *BatchWriter
 	index  int
-	direct *[]T
 }
 
 func BindBatchColumn[T any](batch *TypedBatch, col WritableCol[T]) (BatchColumn[T], error) {
-	return bindBatchColumn[T](batch, col)
+	return bindBatchColumn[T](batch, col.columnStateValue())
 }
 
 func BindBatchEphemeralColumn[T any](batch *TypedBatch, col EphemeralCol[T]) (BatchColumn[T], error) {
-	return bindBatchColumn[T](batch, col)
+	return bindBatchColumn[T](batch, col.columnStateValue())
 }
 
-func bindBatchColumn[T any](batch *TypedBatch, col WriteColumn) (BatchColumn[T], error) {
+func bindBatchColumn[T any](batch *TypedBatch, col columnState) (BatchColumn[T], error) {
 	if batch == nil || batch.writer == nil {
 		return BatchColumn[T]{}, invalidConfig("missing typed batch")
 	}
 	writer := batch.writer
 	writer.mu.Lock()
 	defer writer.mu.Unlock()
-	index, err := writer.columnIndex(col)
+	index, err := writer.columnStateIndex(col)
 	if err != nil {
 		return BatchColumn[T]{}, err
 	}
-	return BatchColumn[T]{writer, index, batchDirectColumn[T](writer.columns[index].Column)}, nil
+	return BatchColumn[T]{writer, index}, nil
 }
 
 func (c BatchColumn[T]) Append(value T) error {
@@ -56,10 +59,7 @@ func (c BatchColumn[T]) AppendSlice(values []T) error {
 	if err := c.writer.writable(); err != nil {
 		return err
 	}
-	if c.direct != nil {
-		*c.direct = append(*c.direct, values...)
-		return nil
-	}
+
 	return batchAppend(c.writer, c.index, values)
 }
 
@@ -67,6 +67,7 @@ type BatchCheckpoint struct {
 	writer     *BatchWriter
 	generation uint64
 	lengths    []int
+	rows, cols int
 }
 
 func (b *TypedBatch) Checkpoint() BatchCheckpoint {
@@ -76,12 +77,21 @@ func (b *TypedBatch) Checkpoint() BatchCheckpoint {
 	w := b.writer
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.closed || w.busy {
+	if w.closed || w.busy || len(w.columns) == 0 {
 		return BatchCheckpoint{}
 	}
-	point := BatchCheckpoint{w, w.generation, make([]int, len(w.columns))}
+	point := BatchCheckpoint{writer: w, generation: w.generation, rows: w.columns[0].Column.Rows(), cols: len(w.columns)}
 	for i, c := range w.columns {
-		point.lengths[i] = c.Column.Rows()
+		n := c.Column.Rows()
+		if point.lengths == nil && n != point.rows {
+			point.lengths = make([]int, point.cols)
+			for j := range i {
+				point.lengths[j] = point.rows
+			}
+		}
+		if point.lengths != nil {
+			point.lengths[i] = n
+		}
 	}
 	return point
 }
@@ -96,9 +106,9 @@ func (b *TypedBatch) CommitRow(point BatchCheckpoint) error {
 	if err := w.validateCheckpoint(point); err != nil {
 		return err
 	}
-	n := point.lengths[0]
+	n := point.rows
 	for i, c := range w.columns {
-		if point.lengths[i] != n || c.Column.Rows() != n+1 {
+		if point.rowsAt(i) != n || c.Column.Rows() != n+1 {
 			return invalidConfig("committing a row requires exactly one value in every column")
 		}
 	}
@@ -111,30 +121,29 @@ func (b *TypedBatch) Rollback(point BatchCheckpoint) error {
 	}
 	w := b.writer
 	w.mu.Lock()
-	var cleanup batchCleanup
-	defer func() {
-		w.mu.Unlock()
-		cleanup.run(context.Background(), nil)
-	}()
+	defer w.mu.Unlock()
 	if err := w.validateCheckpoint(point); err != nil {
 		return err
 	}
 	for i, c := range w.columns {
-		if err := truncateColumn(c.Column, point.lengths[i]); err != nil {
-			err = validationError("batch rollback", err)
-			cleanup = w.complete(err, true)
-			return err
-		}
+		nativeblock.Truncate(c.Column, point.rowsAt(i))
 	}
 	return nil
 }
 
+func (p BatchCheckpoint) rowsAt(i int) int {
+	if p.lengths != nil {
+		return p.lengths[i]
+	}
+	return p.rows
+}
+
 func (b *BatchWriter) validateCheckpoint(point BatchCheckpoint) error {
-	if b.closed || b.busy || point.writer != b || point.generation != b.generation || len(point.lengths) == 0 || len(point.lengths) != len(b.columns) {
+	if b.closed || b.busy || point.writer != b || point.generation != b.generation || point.cols == 0 || point.cols != len(b.columns) {
 		return invalidConfig("stale or foreign batch checkpoint")
 	}
 	for i, c := range b.columns {
-		if point.lengths[i] > c.Column.Rows() {
+		if point.rowsAt(i) > c.Column.Rows() {
 			return invalidConfig("batch checkpoint is ahead of the buffer")
 		}
 	}

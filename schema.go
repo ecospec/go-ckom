@@ -505,6 +505,8 @@ type TableSource[E Engine] interface {
 type Table[E Engine] struct {
 	engine  E
 	def     ir.TableDef
+	source  *ir.TableSource
+	batch   *defaultBatch
 	columns []AnyColumn
 	err     error
 }
@@ -589,6 +591,9 @@ func (t Table[E]) irTable() (ir.TableDef, error) {
 }
 
 func (t Table[E]) relationSource() (ir.TableSource, error) {
+	if t.source != nil {
+		return *t.source, t.err
+	}
 	d, err := t.irTable()
 	return ir.TableSource{Table: new(d), SourceID: d.SourceID}, err
 }
@@ -700,6 +705,7 @@ func (t Table[E]) WithOptions(opts TableOptions) Table[E] {
 	}
 	t.err = cmp.Or(t.err, validateDDLRefs(refs, d.SourceID, names))
 	t.def = d
+	t.source, t.batch = &ir.TableSource{Table: &d, SourceID: d.SourceID}, new(defaultBatch)
 	return t
 }
 

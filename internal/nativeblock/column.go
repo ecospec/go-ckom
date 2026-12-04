@@ -231,6 +231,9 @@ func appendDefault(c Column) error {
 	return c.AppendAny(nil)
 }
 
+// Truncate rolls a column back to a previously valid row count.
+func Truncate(c Column, n int) { truncate(c, n) }
+
 func truncate(c Column, n int) {
 	if c.Rows() <= n {
 		return
@@ -249,6 +252,30 @@ func truncate(c Column, n int) {
 		if err := c.AppendAny(v); err != nil {
 			panic(fmt.Sprintf("nativeblock: cannot restore custom column %s: %v", c.Type(), err))
 		}
+	}
+}
+
+// ReusableColumns bounds the retained memory for pooled batch columns.
+func ReusableColumns(cols []NamedColumn) bool {
+	if len(cols) > 32 {
+		return false
+	}
+	for _, col := range cols {
+		if !reusableColumn(col.Column) {
+			return false
+		}
+	}
+	return true
+}
+
+func reusableColumn(col Column) bool {
+	switch c := col.(type) {
+	case *ColArray:
+		return cap(c.Offsets) <= 16384 && reusableColumn(c.Values)
+	case interface{ capacity() int }:
+		return c.capacity() <= 32768
+	default:
+		return false
 	}
 }
 
@@ -292,6 +319,8 @@ type values[T any] struct{ Data []T }
 // Values returns the typed backing slice, valid until the column is modified.
 func (v *values[T]) Values() []T  { return v.Data }
 func (v *values[T]) At(row int) T { return v.Data[row] }
+
+func (v *values[T]) capacity() int { return cap(v.Data) }
 
 func (v *values[T]) Rows() int          { return len(v.Data) }
 func (v *values[T]) Reset()             { v.truncate(0) }

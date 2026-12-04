@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"slices"
 	"strconv"
+	"sync"
 
 	"github.com/MunMunMiao/go-ckom/internal/chtype"
 	"github.com/MunMunMiao/go-ckom/internal/sqllex"
@@ -28,12 +29,24 @@ type sourceScope struct {
 	sources []sourceBinding
 }
 
-func (r *renderer) lower(q *SelectPlan) *sourceScope {
-	s := &sourceScope{
-		parent:  r.scope,
-		ctes:    make([]cteBinding, 0, len(q.With)),
-		sources: make([]sourceBinding, 0, len(q.Joins)+1),
+var sourceScopes = sync.Pool{New: func() any { return new(sourceScope) }}
+
+func releaseScope(s *sourceScope) {
+	s.parent, s.byName, s.byID = nil, nil, nil
+	if cap(s.ctes) > 32 || cap(s.sources) > 32 {
+		return
 	}
+	clear(s.ctes)
+	clear(s.sources)
+	s.ctes, s.sources = s.ctes[:0], s.sources[:0]
+	sourceScopes.Put(s)
+}
+
+func (r *renderer) lower(q *SelectPlan) *sourceScope {
+	s := sourceScopes.Get().(*sourceScope)
+	s.parent = r.scope
+	s.ctes = slices.Grow(s.ctes, len(q.With))
+	s.sources = slices.Grow(s.sources, len(q.Joins)+1)
 	if len(q.Joins) > 8 {
 		s.byName, s.byID = make(map[string]sourceBinding), make(map[uint64][]sourceBinding)
 	}

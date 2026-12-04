@@ -927,7 +927,6 @@ func TestColumnConfigAndMalformedBodies(t *testing.T) {
 		&ColFixedString{Size: 2, Data: []string{"x"}}, &ColEnum8{Data: []int8{99}},
 		&ColDateTime64{Precision: 255, Data: []cktype.DateTime64{{}}},
 		&ColTime64{Precision: 255, Data: []cktype.Time64{{}}},
-		&ColDateTime{Data: []time.Time{time.Unix(-1, 0)}},
 		&ColIPv4{Data: []netip.Addr{netip.IPv6Unspecified()}},
 		&ColIPv6{Data: []netip.Addr{netip.IPv4Unspecified()}},
 		&ColTime{Data: []cktype.Time{math.MaxInt32}},

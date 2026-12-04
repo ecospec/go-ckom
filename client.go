@@ -164,6 +164,7 @@ type TransportRequest struct {
 	ServerPort                                                int
 	endpoint                                                  int
 	endpointSet                                               bool
+	typedRows                                                 bool
 	Source                                                    io.Reader
 }
 
@@ -726,8 +727,11 @@ func (r runtimeAPI) preflight(ctx context.Context, o execOptions, mode string) (
 	if req.Timeout < 0 {
 		return req, invalidConfig("invalid request timeout")
 	}
-	req.Compression = cmp.Or(req.Compression, new(c.Compression))
-	req.RequestCompression = cmp.Or(req.RequestCompression, new(c.RequestCompression))
+	if req.Compression == nil || req.RequestCompression == nil {
+		compression := struct{ response, request Compression }{c.Compression, c.RequestCompression}
+		req.Compression = cmp.Or(req.Compression, &compression.response)
+		req.RequestCompression = cmp.Or(req.RequestCompression, &compression.request)
+	}
 	if err := c.validateCompression(*req.Compression, *req.RequestCompression); err != nil {
 		return req, err
 	}
@@ -931,13 +935,21 @@ func enforceHTTPSettings(req *TransportRequest, mode string) error {
 }
 
 func (r runtimeAPI) begin(ctx context.Context, req *TransportRequest) (context.Context, func(), *observation, error) {
-	queueCtx, cancelQueue := context.WithCancel(ctx)
-	stopQueue := context.AfterFunc(r.root.ctx, cancelQueue)
-	release, err := r.root.slots.acquire(queueCtx, req.SessionID, r.root.client.cfg.SessionMaxConcurrentRequests)
-	stopQueue()
-	cancelQueue()
-	if err != nil {
-		return ctx, nil, nil, runtimeError(ctx, *req, err, ExecutionStateNotSent)
+	release := func() {}
+	if req.SessionID == "" {
+		if err := ctx.Err(); err != nil {
+			return ctx, nil, nil, runtimeError(ctx, *req, err, ExecutionStateNotSent)
+		}
+	} else {
+		queueCtx, cancelQueue := context.WithCancel(ctx)
+		stopQueue := context.AfterFunc(r.root.ctx, cancelQueue)
+		var err error
+		release, err = r.root.slots.acquire(queueCtx, req.SessionID, r.root.client.cfg.SessionMaxConcurrentRequests)
+		stopQueue()
+		cancelQueue()
+		if err != nil {
+			return ctx, nil, nil, runtimeError(ctx, *req, err, ExecutionStateNotSent)
+		}
 	}
 	if r.root.ctx.Err() != nil {
 		release()
@@ -1146,7 +1158,7 @@ func (r runtimeAPI) queryStatement(ctx context.Context, raw any, opts []ExecOpti
 	if err != nil {
 		return nil, err
 	}
-	return r.openRows(ctx, o, q, "query")
+	return r.openRows(ctx, o, q, "query", false)
 }
 
 func (r runtimeAPI) QueryColumnMetadata(ctx context.Context, sql string, opts ...ExecOption) ([]ColumnMeta, error) {

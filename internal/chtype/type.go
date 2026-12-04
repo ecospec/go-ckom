@@ -178,6 +178,7 @@ type TypeDesc struct{ *typeNode }
 
 type typeNode struct {
 	kind           Kind
+	formatted      string
 	decimalAlias   string
 	precision      uint8
 	scale          uint8
@@ -222,7 +223,7 @@ func (d TypeDesc) CanonicalDecimal() TypeDesc {
 		return d
 	}
 	n := *d.typeNode
-	n.decimalAlias = ""
+	n.decimalAlias, n.formatted = "", ""
 	return TypeDesc{&n}
 }
 
@@ -350,6 +351,9 @@ func (d TypeDesc) formatString(canonical bool) string {
 	k := d.Kind()
 	if d.typeNode == &bareTypes[k] {
 		return k.String()
+	}
+	if !canonical && d.node().formatted != "" {
+		return d.formatted
 	}
 	var out strings.Builder
 	d.format(&out, canonical)

@@ -22,3 +22,6 @@ func fixedBytes[T fixedValue](data []T) []byte {
 func arenaString(data []byte) string {
 	return unsafe.String(unsafe.SliceData(data), len(data))
 }
+
+// ImmutableString views data that will never be modified.
+func ImmutableString(data []byte) string { return arenaString(data) }

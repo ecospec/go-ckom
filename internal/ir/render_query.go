@@ -25,9 +25,13 @@ func (r *renderer) writeSelect(w sqlWriter, q *SelectPlan, root bool) {
 		return
 	}
 	oldScope, oldQual := r.scope, r.unqualified
+	var scope *sourceScope
 	defer func() {
 		r.depth--
 		r.scope, r.unqualified = oldScope, oldQual
+		if scope != nil {
+			releaseScope(scope)
+		}
 	}()
 	if q == nil {
 		r.fail("missing SELECT plan")
@@ -38,7 +42,7 @@ func (r *renderer) writeSelect(w sqlWriter, q *SelectPlan, root bool) {
 		return
 	}
 	r.unqualified = oldQual && q.From == nil
-	scope := r.lower(q)
+	scope = r.lower(q)
 	r.scope = scope
 	r.withSettings(q.Settings)
 	if len(q.Unions) != 0 {

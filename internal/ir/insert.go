@@ -1,6 +1,7 @@
 package ir
 
 import (
+	"bytes"
 	"encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
@@ -424,13 +425,53 @@ func (c Compiler) CompileInsertJSONEachRow(plan *InsertJSONEachRowPlan) (Compile
 	return r.result(ModeInsert, stmt.String(), body.String())
 }
 
+type JSONEachRowEncoder struct {
+	renderer renderer
+	target   insertTarget
+	keys     []string
+	out      map[string]any
+	seen     map[string]bool
+}
+
+func NewJSONEachRowEncoder(table *TableDef, database, name string) *JSONEachRowEncoder {
+	e := &JSONEachRowEncoder{renderer: renderer{maxDepth: 128}, out: make(map[string]any), seen: make(map[string]bool)}
+	e.target = e.renderer.insertTarget(table, database, name)
+	return e
+}
+
+// Encode stages a record in dst. Discard the buffer if it fails.
+func (e *JSONEachRowEncoder) Encode(dst *bytes.Buffer, row map[string]any) error {
+	if e.renderer.err != nil {
+		return e.renderer.err
+	}
+	e.keys = slices.AppendSeq(e.keys[:0], maps.Keys(row))
+	slices.Sort(e.keys)
+	e.renderer.fillJSONRow(e.target, row, e.keys, e.out, e.seen)
+	defer func() {
+		clear(e.out)
+		clear(e.seen)
+		clear(e.keys)
+	}()
+	if e.renderer.err != nil {
+		return e.renderer.err
+	}
+	if err := jsonv2.MarshalWrite(dst, e.out, jsonv2.Deterministic(true)); err != nil {
+		return err
+	}
+	return dst.WriteByte('\n')
+}
+
 func (r *renderer) jsonRow(target insertTarget, row map[string]any) map[string]any {
+	out := make(map[string]any, len(row))
+	r.fillJSONRow(target, row, slices.Sorted(maps.Keys(row)), out, make(map[string]bool))
+	return out
+}
+
+func (r *renderer) fillJSONRow(target insertTarget, row map[string]any, keys []string, out map[string]any, seen map[string]bool) {
 	if row == nil {
 		r.fail("JSONEachRow requires a non-nil record")
 	}
-	out := make(map[string]any, len(row))
-	seen := make(map[string]bool)
-	for _, key := range slices.Sorted(maps.Keys(row)) {
+	for _, key := range keys {
 		col := ColumnDef{Name: key}
 		if _, ok := target.byName[key]; ok {
 			col = r.targetColumn(target, key)
@@ -468,7 +509,6 @@ func (r *renderer) jsonRow(target insertTarget, row map[string]any) map[string]a
 			r.jsonField(out, col.Name+"."+fields[i].Name, typ, values)
 		}
 	}
-	return out
 }
 
 func (r *renderer) jsonField(out map[string]any, name string, typ chtype.TypeDesc, value any) {

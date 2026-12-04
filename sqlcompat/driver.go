@@ -1,5 +1,5 @@
 // Package sqlcompat adapts a ckom client to database/sql for scalar queries,
-// commands and non-transactional migrations. To use sql.Open, explicitly call
+// commands, Native insert batches and non-transactional migrations. To use sql.Open, explicitly call
 // sql.Register("ckom", sqlcompat.Driver{}) before opening the DSN.
 //
 // Wide integers, decimals, UUIDs, IP addresses and clock times use exact
@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	// ErrTransactionsUnsupported is returned for every transaction request.
+	// ErrTransactionsUnsupported indicates an operation outside the Native insert batch contract.
 	ErrTransactionsUnsupported = errors.New("sqlcompat: transactions are unsupported")
 	// ErrUnsupportedValue identifies a value that cannot be bound or represented.
 	ErrUnsupportedValue = errors.New("sqlcompat: unsupported value")

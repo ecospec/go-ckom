@@ -20,7 +20,22 @@ const (
 )
 
 func FormatHTTPParam(desc TypeDesc, val any) (string, error) {
+	if d := UnwrapValueType(desc); d.Kind() == Decimal {
+		if value, ok := val.(cktype.Decimal); ok {
+			return decimalText(d, value)
+		}
+	}
 	return formatText(desc, val, httpText)
+}
+
+func decimalText(d TypeDesc, value cktype.Decimal) (string, error) {
+	var buf [32]byte
+	spec := d.DecimalSpec()
+	if _, err := spec.AppendBinary(buf[:0], value); err != nil {
+		return "", err
+	}
+	aligned, err := value.Quantize(int32(spec.Scale), cktype.RoundExact)
+	return aligned.String(), err
 }
 
 func FormatNativeParam(desc TypeDesc, val any) (string, error) {
@@ -192,13 +207,7 @@ func scalarText(d TypeDesc, val any, mode textFormat) (string, error) {
 	case cktype.BFloat16:
 		return floatText(float64(x.Float32()), 32, mode), nil
 	case cktype.Decimal:
-		var buf [32]byte
-		spec := d.DecimalSpec()
-		if _, err := spec.AppendBinary(buf[:0], x); err != nil {
-			return "", err
-		}
-		aligned, err := x.Quantize(int32(spec.Scale), cktype.RoundExact)
-		return aligned.String(), err
+		return decimalText(d, x)
 	case cktype.Int128, cktype.Int256, cktype.UInt128, cktype.UInt256:
 		return integerText(x), nil
 	case string:

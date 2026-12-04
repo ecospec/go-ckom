@@ -100,6 +100,20 @@ type AnyDataType interface {
 	typeError() error
 }
 
+// ConvertNativeParameter validates a parameter and converts compatible scalar values to their Native representation.
+func (t TypeInfo) ConvertNativeParameter(value any) (any, error) {
+	value = normalizeIRValue(t.desc, value)
+	if _, err := chtype.FormatNativeParam(t.desc, value); err != nil {
+		return nil, validationError("parameter", err)
+	}
+	if value != nil {
+		if converted, ok := batchScalar(t.desc, value); ok {
+			return converted, nil
+		}
+	}
+	return value, nil
+}
+
 // DataType couples a ClickHouse type with its Go value type. An invalid
 // declaration is reported when used to build a query or DDL statement.
 type DataType[T any] struct {
@@ -196,7 +210,7 @@ func Time64(precision uint8) DataType[cktype.Time64] {
 }
 
 func Decimal(precision, scale uint8) DataType[cktype.Decimal] {
-	return parseDataType[cktype.Decimal](fmt.Sprintf("Decimal(%d, %d)", precision, scale))
+	return parseDataType[cktype.Decimal]("Decimal(" + strconv.Itoa(int(precision)) + ", " + strconv.Itoa(int(scale)) + ")")
 }
 
 func Decimal32(scale uint8) DataType[cktype.Decimal] {
@@ -408,6 +422,7 @@ type ColExpr[T any] interface {
 type columnState struct {
 	def                     ir.ColumnDef
 	ref                     ir.ColumnRef
+	read                    *expressionData
 	owner                   uint64
 	err, keyErr             error
 	codec, ttl, defaultExpr expressionData
@@ -425,9 +440,18 @@ func (c Col[T]) columnRef() ir.ColumnRef {
 	ref.Ephemeral = c.def.Role == ir.ColumnEphemeral
 	return ref
 }
-func (c Col[T]) irExpr() ir.ExprNode       { return c.columnRef() }
-func (c Col[T]) exprType() chtype.TypeDesc { return c.def.Type }
+func (c Col[T]) irExpr() ir.ExprNode {
+	if c.read != nil {
+		return c.read.node
+	}
+	return c.columnRef()
+}
+func (c Col[T]) exprType() chtype.TypeDesc       { return c.def.Type }
+func (c Col[T]) cachedExprData() *expressionData { return c.read }
 func (c Col[T]) exprData() expressionData {
+	if c.read != nil {
+		return *c.read
+	}
 	ref := c.columnRef()
 	return expressionData{node: ref, typ: c.def.Type, err: cmp.Or(c.err, c.keyErr), refs: []ir.ColumnRef{ref}}
 }
@@ -436,6 +460,8 @@ func (c Col[T]) irColumnDef() ir.ColumnDef     { return c.def }
 func (c Col[T]) columnStateValue() columnState { return c.columnState }
 func (c Col[T]) bound(owner, source uint64, name, alias string) Col[T] {
 	c.owner, c.ref.SourceID, c.ref.SourceName, c.ref.SourceAlias = owner, source, name, alias
+	c.read = nil
+	c.read = new(c.exprData())
 	return c
 }
 
@@ -478,6 +504,7 @@ func Column[T any](name string, typ DataType[T]) WritableCol[T] {
 
 func (c WritableCol[T]) setDefault(mode ir.DefaultMode, role ir.ColumnRole, value any, e AnyExpr) Col[T] {
 	c.def.DefaultMode, c.def.Role, c.def.DefaultValue = mode, role, value
+	c.read = nil
 	c.def.DefaultExpr, c.defaultExpr = nil, expressionData{}
 	if e != nil || mode == ir.DefaultExpr || mode == ir.DefaultMaterialized || mode == ir.DefaultAlias {
 		c.defaultExpr = dataOf(e)
@@ -539,6 +566,7 @@ func (c Col[T]) withTTL(expr AnyExpr) Col[T] {
 
 func (c Col[T]) withKey(key string) Col[T] {
 	c.def.Key, c.keyErr = key, ValidateIdentifier(key)
+	c.read = nil
 	return c
 }
 

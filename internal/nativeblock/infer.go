@@ -74,7 +74,7 @@ func InferColumnDesc(d chtype.TypeDesc) (Column, error) {
 		return c, c.size()
 	case chtype.DateTime:
 		loc, err := descriptorLocation(d)
-		return &ColDateTime{Location: loc, zone: d.Timezone()}, err
+		return &ColDateTime{Location: loc, decl: d.String()}, err
 	case chtype.DateTime64:
 		loc, err := descriptorLocation(d)
 		return &ColDateTime64{Precision: d.Precision(), Location: loc, zone: d.Timezone()}, err
@@ -120,7 +120,7 @@ func InferColumnDesc(d chtype.TypeDesc) (Column, error) {
 		case chtype.LowCardinality:
 			return &ColLowCardinality{Dictionary: inner, Nullable: nullableDict}, nil
 		default:
-			return &ColArray{Values: inner}, nil
+			return &ColArray{Values: inner, decl: d.String()}, nil
 		}
 	case chtype.Tuple:
 		return inferTuple(d.TupleFields())

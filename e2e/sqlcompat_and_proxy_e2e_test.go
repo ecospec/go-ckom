@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"net"
@@ -128,17 +129,25 @@ func TestSQLCompatParametersAndColumnTypes(t *testing.T) {
 }
 
 func TestSQLCompatGooseStyleMigrations(t *testing.T) {
-	forEachTransport(t, func(t *testing.T, _ ckom.Protocol, client *ckom.Client) {
+	forEachTransport(t, func(t *testing.T, protocol ckom.Protocol, client *ckom.Client) {
 		ctx := t.Context()
 		db := sqlcp_openDB(t, client)
 		versions := uniqueTempName("sqlcp_schema_migrations")
 		table := uniqueTempName("sqlcp_migrated")
 		sqlcp_dropWithDB(t, db, versions)
 		sqlcp_dropWithDB(t, db, table)
-		if tx, err := db.BeginTx(ctx, nil); !errors.Is(err, sqlcompat.ErrTransactionsUnsupported) {
-			if tx != nil {
-				_ = tx.Rollback()
+		tx, err := db.BeginTx(ctx, nil)
+		if protocol == ckom.ProtocolNative {
+			if err != nil {
+				t.Fatal(err)
 			}
+			if _, err := tx.ExecContext(ctx, "CREATE TABLE ignored (id UInt64) ENGINE = Memory"); !errors.Is(err, sqlcompat.ErrTransactionsUnsupported) {
+				t.Fatalf("transactional DDL = %v", err)
+			}
+			if err := tx.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+		} else if !errors.Is(err, sqlcompat.ErrTransactionsUnsupported) {
 			t.Fatalf("BeginTx = %v, want sqlcompat.ErrTransactionsUnsupported", err)
 		}
 		if _, err := db.ExecContext(ctx, "CREATE TABLE "+versions+" (version_id Int64, is_applied UInt8) ENGINE = MergeTree ORDER BY version_id"); err != nil {
@@ -387,4 +396,91 @@ func TestProxyAndTLSClientStripsSpoofedAuth(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSQLCompatNativeInsertBatch(t *testing.T) {
+	forEachTransport(t, func(t *testing.T, protocol ckom.Protocol, client *ckom.Client) {
+		if protocol != ckom.ProtocolNative {
+			return
+		}
+		ctx := t.Context()
+		db := sqlcp_openDB(t, client)
+		name := uniqueTempName("sqlcp_batch")
+		sqlcp_dropWithDB(t, db, name)
+		if _, err := db.ExecContext(ctx, "CREATE TABLE "+name+" (id UInt64, label Nullable(String)) ENGINE = Memory"); err != nil {
+			t.Fatal(err)
+		}
+		count := func(want uint64) {
+			t.Helper()
+			var got uint64
+			if err := db.QueryRowContext(ctx, "SELECT count() FROM "+name).Scan(&got); err != nil || got != want {
+				t.Fatalf("count = %d, %v, want %d", got, err, want)
+			}
+		}
+		for _, commit := range []bool{false, true} {
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			insert := "INSERT INTO " + name + " VALUES ($2, $1)"
+			args := func(id any, label any) []any { return []any{label, id} }
+			if commit {
+				insert = "INSERT INTO " + name + " (label, id) VALUES (@label, {id:UInt64})"
+				args = func(id any, label any) []any { return []any{sql.Named("id", id), sql.Named("label", label)} }
+			}
+			stmt, err := tx.PrepareContext(ctx, insert)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range []uint64{1, 2, 3} {
+				result, err := stmt.ExecContext(ctx, args(id, nil)...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if n, err := result.RowsAffected(); n != 1 || err != nil {
+					t.Fatalf("RowsAffected = %d, %v", n, err)
+				}
+			}
+			if _, err := stmt.ExecContext(ctx, args(-1, "invalid")...); err == nil {
+				t.Fatal("negative id accepted")
+			}
+			if err := stmt.Close(); err != nil {
+				t.Fatal(err)
+			}
+			count(0)
+			if commit {
+				if err := tx.Commit(); err != nil {
+					t.Fatal(err)
+				}
+				count(3)
+			} else if err := tx.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		connector, err := sqlcompat.NewConnector(client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn, err := connector.Connect(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if _, err := conn.(driver.ConnBeginTx).BeginTx(ctx, driver.TxOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		stmt, err := conn.(driver.ConnPrepareContext).PrepareContext(ctx, "INSERT INTO "+name+" (id) VALUES (?)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stmt.Close()
+		if _, err := stmt.Exec([]driver.Value{uint64(4)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		count(3)
+	})
 }

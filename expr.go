@@ -103,13 +103,42 @@ func nodes[E AnyExpr](exprs []E) []ir.ExprNode {
 	return out
 }
 
+func concatRefs(a, b []ir.ColumnRef) []ir.ColumnRef {
+	if len(a) == 0 {
+		return b
+	}
+	if len(b) == 0 || len(b) == 1 && slices.Contains(a, b[0]) {
+		return a
+	}
+	return slices.Concat(a, b)
+}
+
+type refList struct {
+	values []ir.ColumnRef
+	owned  bool
+}
+
+func (r *refList) add(refs []ir.ColumnRef) {
+	switch {
+	case len(refs) == 0:
+	case r.owned:
+		r.values = append(r.values, refs...)
+	case len(r.values) == 0:
+		r.values = refs
+	default:
+		r.values, r.owned = slices.Concat(r.values, refs), true
+	}
+}
+
 func makeExpr[T any](n ir.ExprNode, typ TypeInfo, children ...AnyExpr) expression[T] {
 	d := expressionData{node: n, typ: typ.desc}
+	var refs refList
 	for _, child := range children {
 		c := dataOf(child)
 		d.err = cmp.Or(d.err, c.err)
-		d.refs = append(d.refs, c.refs...)
+		refs.add(c.refs)
 	}
+	d.refs = refs.values
 	return expression[T]{d}
 }
 
@@ -185,7 +214,8 @@ func asWindow[T any](e Expr[T]) WindowExpr[T] {
 
 // FuncWindowExpr builds a window-capable function call.
 func FuncWindowExpr[T any](name string, args ...AnyExpr) WindowExpr[T] {
-	return asWindow(FuncExpr[T](name, args...))
+	d := makeExpr[T](ir.FuncCall{Name: name, Args: nodes(args)}, TypeInfo{}, args...)
+	return windowExpr[T]{d, windowData{call: d.node}}
 }
 
 // DistinctWindowExpr builds a window-capable DISTINCT call.
@@ -206,7 +236,9 @@ func CastWindow[T any](w WindowExpr[T], target TypeInfo) WindowExpr[T] {
 	}
 	d := w.windowData()
 	d.casts = append(slices.Clone(d.casts), target.desc)
-	return windowExpr[T]{expression[T]{dataOf(CastToTypeInfo[T](w, target))}, d}
+	e := dataOf(w)
+	e.node, e.typ = ir.Cast{Expr: e.node, TargetType: target.desc}, target.desc
+	return windowExpr[T]{expression[T]{e}, d}
 }
 
 // Order describes an ORDER BY item.
@@ -472,11 +504,13 @@ func CastToTypeInfo[T any](expr AnyExpr, target TypeInfo) Expr[T] {
 
 // As assigns a projection alias while preserving the Go result type.
 func As[T any](expr Expr[T], alias string) Expr[T] {
-	return expression[T]{dataOf(AsAny(expr, alias))}
+	return expression[T]{aliasData(expr, alias)}
 }
 
 // AsAny assigns a projection alias to a heterogeneous expression.
-func AsAny(expr AnyExpr, alias string) AnyExpr {
+func AsAny(expr AnyExpr, alias string) AnyExpr { return aliasData(expr, alias) }
+
+func aliasData(expr AnyExpr, alias string) expressionData {
 	d := dataOf(expr)
 	d.err = cmp.Or(d.err, ValidateIdentifier(alias))
 	d.node = ir.Alias{Expr: d.node, Alias: alias}
@@ -647,21 +681,30 @@ func TupleExpr[T any](typ TypeInfo, elems ...AnyExpr) Expr[T] {
 }
 
 func compare(op ir.BinaryOp, left, right AnyExpr) BoolExpr {
-	e := makeExpr[bool](ir.Binary{Op: op, Left: node(left), Right: node(right)}, Bool().TypeInfo(), left, right)
-	if op != ir.BinaryNullSafeEq && (dataOf(left).null || dataOf(right).null) {
-		e.err = cmp.Or(e.err, fmt.Errorf("comparison with NULL requires IsNull, IsNotNull, or NullSafeEq"))
-	}
-	return e
+	return compareData(op, dataOf(left), dataOf(right))
 }
+
+func compareData(op ir.BinaryOp, left, right expressionData) BoolExpr {
+	d := expressionData{
+		node: ir.Binary{Op: op, Left: left.node, Right: right.node},
+		typ:  Bool().desc, err: cmp.Or(left.err, right.err), refs: concatRefs(left.refs, right.refs),
+	}
+	if op != ir.BinaryNullSafeEq && (left.null || right.null) {
+		d.err = cmp.Or(d.err, fmt.Errorf("comparison with NULL requires IsNull, IsNotNull, or NullSafeEq"))
+	}
+	return expression[bool]{d}
+}
+
 func compareValue[T any](op ir.BinaryOp, left Expr[T], right T) BoolExpr {
-	typ := TypeInfo{dataOf(left).typ}
-	if isNullValue(right) && op == ir.BinaryNullSafeEq {
+	d := dataOf(left)
+	if op == ir.BinaryNullSafeEq && isNullValue(right) {
 		if isUnsetOption(right) {
 			return invalidExpr[bool](fmt.Errorf("comparison requires a value or explicit NULL"))
 		}
-		return compare(op, left, NullLiteral[T]())
+		return compareData(op, d, dataOf(NullLiteral[T]()))
 	}
-	return compare(op, left, valueExpr[T](typ.UnwrapStorage(), right, false))
+	typ := TypeInfo{d.typ}.UnwrapStorage()
+	return compareData(op, d, valueExpr[T](typ, right, false).expressionData)
 }
 func isUnsetOption(v any) bool {
 	return !isNil(v) && isOption(reflect.ValueOf(v)) && v.(interface{ State() cktype.OptionState }).State() == cktype.Unset

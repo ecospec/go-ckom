@@ -506,3 +506,51 @@ func scanRows(b *testing.B, rows interface {
 	check(b, rows.Err())
 	checkCount(b, count, liveRows)
 }
+
+// BenchmarkLiveSQLCompatInsert compares a 100,000-row batch with a bounded sample
+// of single-row executions of the same prepared INSERT.
+func BenchmarkLiveSQLCompatInsert(b *testing.B) {
+	env := getLiveEndpoints(b)
+	input := newInputs(liveRows)
+	for _, batch := range []bool{true, false} {
+		name := "SingleRow"
+		if batch {
+			name = "TxBatch"
+		}
+		b.Run(name, func(b *testing.B) {
+			client := env.ckomClient(b, ckom.ProtocolNative, true)
+			db := openSQLCompat(b, client)
+			table := createWriteTable(b, func(ctx context.Context, query string) error {
+				_, err := db.ExecContext(ctx, query)
+				return err
+			})
+			ctx := b.Context()
+			insert := "INSERT INTO " + table.table.Name() + " (id, label) VALUES (?, ?)"
+			if batch {
+				measureRows(b, liveRows, func() {
+					tx, err := db.BeginTx(ctx, nil)
+					check(b, err)
+					defer tx.Rollback()
+					stmt, err := tx.PrepareContext(ctx, insert)
+					check(b, err)
+					for i, id := range input.id {
+						_, err := stmt.ExecContext(ctx, id, input.label[i])
+						check(b, err)
+					}
+					check(b, tx.Commit())
+				})
+			} else {
+				stmt, err := db.PrepareContext(ctx, insert)
+				check(b, err)
+				defer stmt.Close()
+				const sampleRows = 200
+				measureRows(b, sampleRows, func() {
+					for i, id := range input.id[:sampleRows] {
+						_, err := stmt.ExecContext(ctx, id, input.label[i])
+						check(b, err)
+					}
+				})
+			}
+		})
+	}
+}

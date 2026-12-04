@@ -796,3 +796,44 @@ func TestRuntimeHTTPQuotedSpecialFloats(t *testing.T) {
 		}
 	}
 }
+
+func TestRuntimeTypedJSONBindings(t *testing.T) {
+	const envelope = `{"meta":[{"name":"id","type":"UInt64"},{"name":"flags","type":"Array(UInt8)"}],"data":[{"flags":[255, 2],"\u0069d":"1"},{"id":2,"flags":["3"]}],"rows":2}`
+	client := runtimeClient(t, Config{RoundTripper: runtimeRoundTrip(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(envelope)), Request: r}, nil
+	})})
+	table := NewTableBuilder("binder_test", NewNullEngine())
+	id := AddColumn(table, Column("id", UInt64()))
+	flags := AddColumn(table, Column("flags", Array(UInt8())))
+	type row struct {
+		ID    uint64 `ch:"id"`
+		Flags []byte `ch:"flags"`
+		Calls int
+	}
+	q := From(table.Build())
+	calls := 0
+	query := q.SelectRow(func(b *RowBinder, out *row) {
+		calls++
+		out.Calls = calls
+		b.Bind(id, &out.ID)
+		b.Bind(flags, &out.Flags)
+	})
+	got, err := query.All(t.Context(), client)
+	runtimeMust(t, err)
+	runtimeWant(t, reflect.DeepEqual(got, []row{{1, []byte{255, 2}, 3}, {2, []byte{3}, 4}}), true)
+
+	calls = 0
+	dynamic := q.SelectRow(func(b *RowBinder, out *row) {
+		calls++
+		b.Bind(id, &out.ID)
+		if calls <= 2 {
+			b.Bind(flags, &out.Flags)
+		}
+	})
+	_, err = dynamic.All(t.Context(), client)
+	requireKind(t, err, ErrorKindClientValidation)
+
+	got, err = q.ScanStructs[row](id, flags).All(t.Context(), client)
+	runtimeMust(t, err)
+	runtimeWant(t, reflect.DeepEqual(got, []row{{1, []byte{255, 2}, 0}, {2, []byte{3}, 0}}), true)
+}

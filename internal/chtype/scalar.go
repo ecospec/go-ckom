@@ -192,6 +192,31 @@ func exactOrParse[T any](val any, parse func(string) (T, error)) (T, error) {
 }
 
 // scalarValue normalizes input into the exact Go carrier for the declared type.
+// ConvertScalar converts a compatible Go value to the exact Native column type.
+func ConvertScalar(d TypeDesc, val any) (any, error) {
+	v, err := scalarValue(d, val)
+	if err != nil {
+		return nil, err
+	}
+	switch d.Kind() {
+	case Int8:
+		v = int8(v.(int64))
+	case Int16:
+		v = int16(v.(int64))
+	case Int32:
+		v = int32(v.(int64))
+	case UInt8:
+		v = uint8(v.(uint64))
+	case UInt16:
+		v = uint16(v.(uint64))
+	case UInt32:
+		v = uint32(v.(uint64))
+	case Enum8, Enum16:
+		v = v.(EnumMember).Name
+	}
+	return v, nil
+}
+
 func scalarValue(d TypeDesc, val any) (any, error) {
 	k := d.Kind()
 	if k >= Int8 && k <= UInt64 && k != Int128 && k != Int256 {

@@ -67,6 +67,14 @@ func (w *Writer) reserve(n, prefix int) error {
 	return nil
 }
 
+// Grow reserves room for the next append without changing the buffered length.
+func (w *Writer) Grow(n int) error {
+	if n < 0 {
+		return w.fail(ErrNegativeLength)
+	}
+	return w.reserve(n, 0)
+}
+
 func varintSize(v uint64) int { return max(1, (bits.Len64(v)+6)/7) }
 
 func (w *Writer) WriteUVarInt(v uint64) error {
@@ -96,6 +104,31 @@ func (w *Writer) WriteString(s string) error {
 		return err
 	}
 	w.buf = AppendString(w.buf, s)
+	return nil
+}
+
+// WriteStrings buffers length-prefixed strings after validating the whole slice.
+func (w *Writer) WriteStrings(values []string) error {
+	free := w.maxBufferLen - len(w.buf)
+	size := 0
+	for _, s := range values {
+		if len(s) > w.limits.maxStringLen {
+			return w.fail(ErrSizeLimitExceeded)
+		}
+		prefix := varintSize(uint64(len(s)))
+		if prefix > free-size || len(s) > free-size-prefix {
+			return w.fail(ErrBufferLimitExceeded)
+		}
+		size += prefix + len(s)
+	}
+	if err := w.reserve(size, 0); err != nil {
+		return err
+	}
+	buf := w.buf
+	for _, s := range values {
+		buf = AppendString(buf, s)
+	}
+	w.buf = buf
 	return nil
 }
 

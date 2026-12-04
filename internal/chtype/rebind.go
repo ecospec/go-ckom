@@ -67,6 +67,7 @@ func IsNumeric(d TypeDesc) bool {
 
 func replaceArg(d TypeDesc, i int, child TypeDesc) TypeDesc {
 	n := *d.typeNode
+	n.formatted = ""
 	n.args = slices.Clone(n.args)
 	n.args[i] = child
 	return TypeDesc{&n}
@@ -79,6 +80,7 @@ func RebindInstantUTC(d TypeDesc, hasSubSecond bool) TypeDesc {
 		return replaceArg(d, 0, RebindInstantUTC(d.Elem(), hasSubSecond))
 	case DateTime, DateTime64:
 		n := *d.typeNode
+		n.formatted = ""
 		n.setTimezone("UTC")
 		if hasSubSecond {
 			n.kind = DateTime64
@@ -198,6 +200,7 @@ func rebind(d TypeDesc, vals []any, budget *int) (TypeDesc, datetimeEvidence, er
 		return d, evidence, nil
 	}
 	n := *d.typeNode
+	n.formatted = ""
 	n.fields = slices.Clone(n.fields)
 	n.args = slices.Clone(n.args)
 	for i, group := range groups {

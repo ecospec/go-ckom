@@ -43,6 +43,10 @@ type fixedValue interface {
 
 type fixed[T fixedValue] struct{ values[T] }
 
+func (c *fixed[T]) Reset() { c.Data = c.Data[:0] }
+
+func (c *fixed[T]) AppendSlice(src []T) { c.Data = append(c.Data, src...) }
+
 func (c *fixed[T]) encode(w output) error { return writeFixed(w, c.Data) }
 func (c *fixed[T]) DecodeColumn(r *wire.Reader, rows int) error {
 	if width := fixedWidth[T](); width > 8 && !r.AllowsAllocation(width) && rows > 0 {
@@ -134,14 +138,40 @@ func (c *ColString) AppendStrings(src []string) error {
 	return nil
 }
 
-func (c *ColString) encode(w output) error { return encodeValues(w, c.Data, output.str) }
+func (c *ColString) encode(w output) error {
+	if w.validating {
+		for _, s := range c.Data {
+			if len(s) > wire.DefaultMaxStringLen {
+				return wire.ErrSizeLimitExceeded
+			}
+		}
+		return w.Err()
+	}
+	if !w.stream {
+		return w.WriteStrings(c.Data)
+	}
+	for _, s := range c.Data {
+		if len(s) > flushSize {
+			if err := w.str(s); err != nil {
+				return err
+			}
+		} else if err := w.WriteString(s); err != nil {
+			return err
+		}
+		if err := w.progress(); err != nil {
+			return err
+		}
+	}
+	return w.Err()
+}
 func (c *ColString) DecodeColumn(r *wire.Reader, rows int) error {
 	if err := checkCount(rows, maxItems); err != nil {
 		return err
 	}
 	c.Reset()
-	var arena []byte
-	ends := make([]int, 0, min(rows, 256))
+	capacity := min(rows, 4096)
+	arena := make([]byte, 0, capacity*16)
+	ends := make([]int, 0, capacity)
 	for range rows {
 		next, err := r.ReadStringAppend(arena)
 		if err != nil {
@@ -235,6 +265,9 @@ func (c *ColFixedString) DecodeColumn(r *wire.Reader, rows int) error {
 type ColUUID struct {
 	fieldColumn[cktype.UUID, uuidCodec]
 }
+
+func (c *ColUUID) AppendSlice(src []cktype.UUID) { c.Data = append(c.Data, src...) }
+
 type uuidCodec struct{}
 
 func (uuidCodec) name() string { return "UUID" }
@@ -305,45 +338,52 @@ func (c *ColIPv4) appendDefault() error { return c.AppendAny(netip.IPv4Unspecifi
 func (c *ColIPv6) appendDefault() error { return c.AppendAny(netip.IPv6Unspecified()) }
 
 type ColDateTime struct {
-	values[time.Time]
+	ticks    fixed[uint32]
 	Location *time.Location
-	zone     string
+	decl     string
 }
 
 func (c *ColDateTime) Type() string {
-	return temporalType("DateTime", "", c.zone, c.Location)
+	if c.decl != "" {
+		return c.decl
+	}
+	return temporalType("DateTime", "", "", c.Location)
 }
-func (c *ColDateTime) appendDefault() error { return c.AppendAny(time.Unix(0, 0).UTC()) }
+func (c *ColDateTime) Rows() int        { return c.ticks.Rows() }
+func (c *ColDateTime) capacity() int    { return c.ticks.capacity() }
+func (c *ColDateTime) Reset()           { c.ticks.Reset() }
+func (c *ColDateTime) truncate(n int)   { c.ticks.Data = c.ticks.Data[:n] }
+func (c *ColDateTime) RowAny(i int) any { return c.At(i) }
+func (c *ColDateTime) At(i int) time.Time {
+	return time.Unix(int64(c.ticks.At(i)), 0).In(location(c.Location))
+}
+func (c *ColDateTime) appendDefault() error {
+	c.ticks.Data = append(c.ticks.Data, 0)
+	return nil
+}
 func (c *ColDateTime) AppendAny(v any) error {
 	t, ok := v.(time.Time)
 	if !ok {
 		return badValue(c.Type(), v)
 	}
-	return c.appendTime(t)
-}
-func (c *ColDateTime) appendTime(t time.Time) error {
-	if n := t.Unix(); n < 0 || n > math.MaxUint32 {
-		return badValue(c.Type(), t)
-	}
-	c.Data = append(c.Data, time.Unix(t.Unix(), 0).In(location(c.Location)))
-	return nil
+	return c.AppendTimes([]time.Time{t})
 }
 func (c *ColDateTime) AppendTimes(times []time.Time) error {
-	return appendTimes(&c.values, times, c.appendTime)
-}
-func (c *ColDateTime) encode(w output) error {
-	return encodeBinaryValues(w, c.Data, 4, func(b []byte, t time.Time) ([]byte, error) {
-		if n := t.Unix(); n >= 0 && n <= math.MaxUint32 {
-			return binary.LittleEndian.AppendUint32(b, uint32(n)), nil
+	start := c.Rows()
+	data := slices.Grow(c.ticks.Data, len(times))[:start+len(times)]
+	for i, t := range times {
+		n := t.Unix()
+		if n < 0 || n > math.MaxUint32 {
+			return badValue(c.Type(), t)
 		}
-		return b, badValue(c.Type(), t)
-	})
+		data[start+i] = uint32(n)
+	}
+	c.ticks.Data = data
+	return nil
 }
+func (c *ColDateTime) encode(w output) error { return c.ticks.encode(w) }
 func (c *ColDateTime) DecodeColumn(r *wire.Reader, rows int) error {
-	loc := location(c.Location)
-	return decodeFixedFields(&c.values, r, rows, 4, func(b []byte) (time.Time, int, error) {
-		return time.Unix(int64(binary.LittleEndian.Uint32(b)), 0).In(loc), 4, nil
-	})
+	return c.ticks.DecodeColumn(r, rows)
 }
 
 func location(loc *time.Location) *time.Location {

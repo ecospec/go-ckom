@@ -40,7 +40,7 @@ func TestRuntimeTypedBatchRollback(t *testing.T) {
 	p := b.Checkpoint()
 	id, err := BindBatchColumn(b, n)
 	runtimeMust(t, err)
-	if id.direct == nil {
+	if _, ok := b.writer.columns[id.index].Column.(interface{ AppendSlice([]uint64) }); !ok {
 		t.Fatal("UInt64 buffer does not have a typed fast path")
 	}
 	values, err := BindBatchColumn(b, lists)

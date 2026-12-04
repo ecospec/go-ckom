@@ -1,24 +1,28 @@
 package ckom
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"iter"
 	"maps"
-	"reflect"
+	"math"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/MunMunMiao/go-ckom/cktype"
+	"github.com/MunMunMiao/go-ckom/internal/chtype"
 	"github.com/MunMunMiao/go-ckom/internal/httpch"
 	"github.com/MunMunMiao/go-ckom/internal/ir"
 	"github.com/MunMunMiao/go-ckom/internal/nativeblock"
+	"github.com/MunMunMiao/go-ckom/internal/pool"
 	"github.com/MunMunMiao/go-ckom/internal/sqllex"
 	"github.com/MunMunMiao/go-ckom/internal/tcp"
+	"github.com/MunMunMiao/go-ckom/internal/wire"
 )
 
 type InsertTarget interface {
@@ -203,12 +207,15 @@ func validateWriteColumn(table ir.TableDef, col WriteColumn) error {
 	if isNil(col) {
 		return invalidConfig("missing writable column")
 	}
-	state := col.columnStateValue()
+	return validateWriteState(table, col.columnStateValue())
+}
+
+func validateWriteState(table ir.TableDef, state columnState) error {
 	if state.err != nil || state.keyErr != nil || (state.owner != 0 && state.owner != table.SourceID) {
 		return invalidConfig("writable column does not belong to the target table")
 	}
 	for _, c := range table.Columns {
-		if c.Name == col.Name() && c.Type.Equal(col.TypeInfo().desc) && c.Role == col.irWriteColumn().Role &&
+		if c.Name == state.def.Name && c.Type.Equal(state.def.Type) && c.Role == state.def.Role &&
 			c.Role != ir.ColumnAlias && c.Role != ir.ColumnMaterialized {
 			return nil
 		}
@@ -324,6 +331,9 @@ func (r runtimeAPI) compilerSettings(request Settings) (ToSQLOption, error) {
 	if r.session != nil {
 		defaults = r.session.settings
 	}
+	if len(r.root.client.cfg.Settings)+len(defaults)+len(r.settings)+len(request) == 0 {
+		return nil, nil
+	}
 	settings, err := mergeSettingLayers(r.root.client.cfg.Settings, defaults, r.settings, request)
 	if err != nil {
 		return nil, err
@@ -395,13 +405,7 @@ func InsertJSONEachRowStream(ctx context.Context, runner Runner, target InsertTa
 	if rows == nil {
 		return invalidConfig("missing JSONEachRow source")
 	}
-	plan := ir.InsertJSONEachRowPlan{Table: table, Database: ref.Database, TableName: ref.Name}
-	compiler := ir.NewCompiler(ir.CompilerConfig{})
-	encode := func(row map[string]any) (ir.CompiledQuery, error) {
-		input := plan
-		input.Rows = []map[string]any{row}
-		return compiler.CompileInsertJSONEachRow(&input)
-	}
+	encoder := ir.NewJSONEachRowEncoder(table, ref.Database, ref.Name)
 	qualified, err := quoteTable(ref)
 	if err != nil {
 		return validationError("insert", err)
@@ -427,7 +431,8 @@ func InsertJSONEachRowStream(ctx context.Context, runner Runner, target InsertTa
 		defer func() { _ = recover() }()
 		stop()
 	}
-	first, ok, err := func() (first ir.CompiledQuery, ok bool, err error) {
+	first := pool.Buffer()
+	ok, err := func() (ok bool, err error) {
 		defer func() {
 			if recover() != nil {
 				stopSource()
@@ -437,24 +442,22 @@ func InsertJSONEachRowStream(ctx context.Context, runner Runner, target InsertTa
 		row, sourceErr, ok := next()
 		if !ok {
 			stopSource()
-			return first, false, nil
+			return false, nil
 		}
 		if sourceErr != nil {
 			go stopSource()
-			return first, false, sourceErr
+			return false, sourceErr
 		}
-		first, err = encode(row)
+		err = encoder.Encode(first, row)
 		if err != nil {
 			go stopSource()
-			return first, false, validationError("insert", err)
+			return false, validationError("insert", err)
 		}
-		return first, true, nil
+		return true, nil
 	}()
-	if err != nil {
+	if err != nil || !ok {
+		pool.PutBuffer(first)
 		return err
-	}
-	if !ok {
-		return nil
 	}
 	reader, writer := io.Pipe()
 	defer reader.Close()
@@ -462,6 +465,7 @@ func InsertJSONEachRowStream(ctx context.Context, runner Runner, target InsertTa
 	start := func() {
 		go func() {
 			defer stopSource()
+			defer pool.PutBuffer(first)
 			produceErr := error(nil)
 			defer func() {
 				if recover() != nil {
@@ -470,7 +474,7 @@ func InsertJSONEachRowStream(ctx context.Context, runner Runner, target InsertTa
 				failure <- produceErr
 				_ = writer.CloseWithError(produceErr)
 			}()
-			if _, produceErr = io.WriteString(writer, first.Body); produceErr != nil {
+			if _, produceErr = first.WriteTo(writer); produceErr != nil {
 				return
 			}
 			for {
@@ -482,12 +486,13 @@ func InsertJSONEachRowStream(ctx context.Context, runner Runner, target InsertTa
 					produceErr = sourceErr
 					return
 				}
-				q, encodeErr := encode(row)
+				first.Reset()
+				encodeErr := encoder.Encode(first, row)
 				if encodeErr != nil {
 					produceErr = validationError("insert", encodeErr)
 					return
 				}
-				if _, produceErr = io.WriteString(writer, q.Body); produceErr != nil {
+				if _, produceErr = first.WriteTo(writer); produceErr != nil {
 					return
 				}
 			}
@@ -496,7 +501,10 @@ func InsertJSONEachRowStream(ctx context.Context, runner Runner, target InsertTa
 	body := &lazyInsertBody{PipeReader: reader, start: start}
 	req.Source = body
 	_, err = r.executeCommand(ctx, req)
-	body.once.Do(func() { go stopSource() })
+	body.once.Do(func() {
+		pool.PutBuffer(first)
+		go stopSource()
+	})
 	select {
 	case e := <-failure:
 		if err == nil || !errors.Is(e, io.ErrClosedPipe) && errors.Is(err, e) {
@@ -529,6 +537,9 @@ type BatchWriter struct {
 	mu          sync.Mutex
 	table       ir.TableDef
 	columns     []nativeblock.NamedColumn
+	types       []chtype.TypeDesc
+	layout      *defaultBatch
+	buffer      *[]nativeblock.NamedColumn
 	runtime     runtimeAPI
 	req         TransportRequest
 	finish      func()
@@ -536,6 +547,7 @@ type BatchWriter struct {
 	backend     batchBackend
 	generation  uint64
 	sentRows    uint64
+	convert     bool
 	busy        bool
 	busyRows    int
 	cancel      context.CancelFunc
@@ -558,8 +570,39 @@ func Batch[E Engine](ctx context.Context, runner Runner, table Table[E], cols ..
 	if err != nil {
 		return nil, validationError("batch", err)
 	}
+	if len(cols) == 0 && table.batch != nil {
+		plan := table.batch
+		plan.once.Do(func() {
+			plan.layout, plan.err = compileBatchLayout(d, table.columns, nil)
+		})
+		if plan.err != nil {
+			return nil, plan.err
+		}
+		return plan.layout.writer(ctx, r, d, plan)
+	}
+	layout, err := compileBatchLayout(d, table.columns, cols)
+	if err != nil {
+		return nil, err
+	}
+	return layout.writer(ctx, r, d, nil)
+}
+
+type batchLayout struct {
+	sql   string
+	names []string
+	types []chtype.TypeDesc
+}
+
+type defaultBatch struct {
+	once   sync.Once
+	layout batchLayout
+	err    error
+	idle   sync.Pool
+}
+
+func compileBatchLayout(d ir.TableDef, all []AnyColumn, cols []WriteColumn) (batchLayout, error) {
 	if len(cols) == 0 {
-		for _, col := range table.columns {
+		for _, col := range all {
 			if writable, ok := col.(WriteColumn); ok {
 				cols = append(cols, writable)
 			}
@@ -567,45 +610,61 @@ func Batch[E Engine](ctx context.Context, runner Runner, table Table[E], cols ..
 	}
 	names, err := writeColumnNames(d, cols)
 	if err != nil {
-		return nil, err
+		return batchLayout{}, err
 	}
 	if len(names) == 0 {
-		return nil, invalidConfig("batch has no writable columns")
+		return batchLayout{}, invalidConfig("batch has no writable columns")
 	}
 	for _, col := range d.Columns {
 		if col.RequiredOnInsert && !slices.Contains(names, col.Name) {
-			return nil, invalidConfig("batch omits a required column")
+			return batchLayout{}, invalidConfig("batch omits a required column")
 		}
 	}
-	qualified, err := quoteTable(table.Ref())
+	qualified, err := quoteTable(TableRef{Database: d.Database, Name: d.Name})
 	if err != nil {
-		return nil, validationError("batch", err)
+		return batchLayout{}, validationError("batch", err)
 	}
 	quoted := make([]string, len(names))
 	for i, name := range names {
 		quoted[i], err = sqllex.QuoteIdentifier(name)
 		if err != nil {
-			return nil, validationError("batch", err)
+			return batchLayout{}, validationError("batch", err)
 		}
 	}
-	sql := "INSERT INTO " + qualified + " (" + strings.Join(quoted, ", ") + ")"
-	req, err := r.request(ctx, execOptions{}, CompiledQuery{Statement: sql, Metadata: QueryMetadata{TableName: d.Name}}, "insert")
+	layout := batchLayout{
+		sql:   "INSERT INTO " + qualified + " (" + strings.Join(quoted, ", ") + ")",
+		names: names, types: make([]chtype.TypeDesc, len(cols)),
+	}
+	for i, c := range cols {
+		layout.types[i] = c.TypeInfo().desc
+	}
+	return layout, nil
+}
+
+func (l batchLayout) writer(ctx context.Context, r runtimeAPI, d ir.TableDef, plan *defaultBatch) (*BatchWriter, error) {
+	req, err := r.request(ctx, execOptions{}, CompiledQuery{Statement: l.sql, Metadata: QueryMetadata{TableName: d.Name}}, "insert")
 	if err != nil {
 		return nil, err
 	}
 	req.Format = "Native"
-	b := &BatchWriter{table: d, runtime: r, req: req}
-	b.columns = make([]nativeblock.NamedColumn, len(cols))
-	for i, col := range cols {
-		c, err := nativeblock.InferColumnDesc(col.TypeInfo().desc)
+	b := &BatchWriter{table: d, runtime: r, req: req, types: l.types, layout: plan}
+	if plan != nil {
+		if cached := plan.idle.Get(); cached != nil {
+			b.columns = *cached.(*[]nativeblock.NamedColumn)
+			b.buffer = cached.(*[]nativeblock.NamedColumn)
+			return b, nil
+		}
+	}
+	b.columns = make([]nativeblock.NamedColumn, len(l.names))
+	for i, name := range l.names {
+		c, err := nativeblock.InferColumnDesc(l.types[i])
 		if err != nil {
 			return nil, validationError("batch", err)
 		}
-		data := reflect.ValueOf(c).Elem().FieldByName("Data")
-		if data.IsValid() && data.CanSet() && data.Kind() == reflect.Slice && data.IsNil() {
-			data.Set(reflect.MakeSlice(data.Type(), 0, 32))
-		}
-		b.columns[i] = nativeblock.NamedColumn{Name: col.Name(), Column: c}
+		b.columns[i] = nativeblock.NamedColumn{Name: name, Column: c}
+	}
+	if plan != nil {
+		b.buffer = new(b.columns)
 	}
 	return b, nil
 }
@@ -626,19 +685,111 @@ func (b *BatchWriter) AppendRow(values ...any) error {
 	if len(values) != len(b.columns) {
 		return invalidConfig("incorrect batch row width")
 	}
-	row := make([]any, len(values))
 	for i, value := range values {
-		typ, _ := ParseTypeInfo(b.columns[i].Column.Type())
-		row[i] = normalizeIRValue(typ.desc, value)
-	}
-	tuple := nativeblock.ColTuple{Fields: b.columns}
-	if err := tuple.AppendAny(row); err != nil {
-		return validationError("batch append row", err)
-	}
-	if tuple.Rows() != n+1 {
-		return invalidConfig("incorrect batch append row count")
+		col := b.columns[i].Column
+		value = normalizeIRValue(b.types[i], value)
+		err := col.AppendAny(value)
+		if err != nil && b.convert && value != nil {
+			if converted, ok := batchScalar(b.types[i], value); ok {
+				err = col.AppendAny(converted)
+			}
+		}
+		if err != nil {
+			for _, appended := range b.columns[:i+1] {
+				nativeblock.Truncate(appended.Column, n)
+			}
+			return validationError("batch append row", fmt.Errorf("nativeblock: tuple field %d: %w", i, err))
+		}
 	}
 	return nil
+}
+
+// SupportsNativeBatch reports whether the client can discover an INSERT schema over Native TCP.
+func (c *Client) SupportsNativeBatch() bool {
+	if c == nil || c.root == nil {
+		return false
+	}
+	_, ok := c.transport().(*nativeTransport)
+	return ok
+}
+
+// PrepareNativeBatch opens a Native INSERT and uses the column schema returned by ClickHouse.
+// Call Send to write the buffered rows or Abort to discard them. An empty column list
+// uses ClickHouse's default insertable columns.
+func (c *Client) PrepareNativeBatch(ctx context.Context, table TableRef, columns []string, opts ...ExecOption) (*BatchWriter, error) {
+	if !c.SupportsNativeBatch() {
+		return nil, invalidConfig("Native TCP batch preparation is unavailable")
+	}
+	qualified, err := quoteTable(table)
+	if err != nil {
+		return nil, validationError("batch", err)
+	}
+	stmt := "INSERT INTO " + qualified
+	if len(columns) != 0 {
+		quoted := make([]string, len(columns))
+		for i, name := range columns {
+			quoted[i], err = quoteColumnPath(name)
+			if err != nil {
+				return nil, validationError("batch", err)
+			}
+		}
+		stmt += " (" + strings.Join(quoted, ", ") + ")"
+	}
+	q := CompiledQuery{Statement: stmt, Metadata: QueryMetadata{TableName: table.Name}}
+	o := executionOptions(opts)
+	if o.request.Format != "" && o.request.Format != "Native" {
+		return nil, invalidConfig("insert format conflicts with Native batch")
+	}
+	o.request.Format = "Native"
+	if err := c.addRequestParams(&q, o); err != nil {
+		return nil, err
+	}
+	req, err := c.request(ctx, o, q, "insert")
+	if err != nil {
+		return nil, err
+	}
+	opCtx, done, obs, err := c.begin(ctx, &req)
+	if err != nil {
+		return nil, err
+	}
+	tr := c.transport().(*nativeTransport)
+	batch, err := tr.tr.PrepareBatch(opCtx, nativeRequest(req))
+	if err != nil {
+		err = runtimeError(opCtx, req, tr.transportError(err), ExecutionStateUnknown)
+		obs.end(0, false, QueryStatistics{}, err)
+		done()
+		return nil, err
+	}
+	b := &BatchWriter{
+		runtime: c.runtimeAPI, req: req, finish: done, observation: obs,
+		backend: &tcpBatch{batch: batch, transport: tr}, columns: batch.Columns(), convert: true,
+	}
+	for _, col := range b.columns {
+		typ, err := chtype.Parse(col.Column.Type())
+		if err != nil {
+			_ = b.Abort(ctx)
+			return nil, validationError("batch", err)
+		}
+		b.types = append(b.types, typ)
+	}
+	return b, nil
+}
+
+func quoteColumnPath(name string) (string, error) {
+	if err := validatePath(name); err != nil {
+		return "", err
+	}
+	return sqllex.QuoteBacktick(name)
+}
+
+func batchScalar(typ chtype.TypeDesc, value any) (any, bool) {
+	typ = chtype.UnwrapValueType(typ)
+	if text, ok := value.(string); ok && typ.Kind() == chtype.DateTime {
+		v, err := parseInstant(text, TypeInfo{typ})
+		return v, err == nil
+	}
+	v, err := chtype.ConvertScalar(typ, value)
+	return v, err == nil
 }
 
 func (b *BatchWriter) alignedRows() (int, error) {
@@ -678,13 +829,20 @@ func appendBatchColumn[T any](b *BatchWriter, col WriteColumn, values []T) error
 }
 
 func (b *BatchWriter) columnIndex(col WriteColumn) (int, error) {
+	if isNil(col) {
+		return -1, invalidConfig("missing writable column")
+	}
+	return b.columnStateIndex(col.columnStateValue())
+}
+
+func (b *BatchWriter) columnStateIndex(state columnState) (int, error) {
 	if err := b.writable(); err != nil {
 		return -1, err
 	}
-	if err := validateWriteColumn(b.table, col); err != nil {
+	if err := validateWriteState(b.table, state); err != nil {
 		return -1, err
 	}
-	i := slices.IndexFunc(b.columns, func(c nativeblock.NamedColumn) bool { return c.Name == col.Name() })
+	i := slices.IndexFunc(b.columns, func(c nativeblock.NamedColumn) bool { return c.Name == state.def.Name })
 	if i < 0 {
 		return -1, invalidConfig("column was excluded from the batch")
 	}
@@ -694,65 +852,48 @@ func (b *BatchWriter) columnIndex(col WriteColumn) (int, error) {
 func batchAppend[T any](b *BatchWriter, index int, values []T) error {
 	col := b.columns[index].Column
 	start := col.Rows()
-	if dst := batchDirectColumn[T](col); dst != nil {
-		*dst = append(*dst, values...)
+	var err error
+	switch dst := col.(type) {
+	case interface{ AppendSlice([]T) }:
+		dst.AppendSlice(values)
 		return nil
+	case *nativeblock.ColString:
+		if src, ok := any(values).([]string); ok {
+			return batchBulkError(dst.AppendStrings(src))
+		}
+	case *nativeblock.ColArray:
+		if src, ok := any(values).([][]byte); ok {
+			if _, _, direct := dst.ByteValues(); direct {
+				return batchBulkError(dst.AppendByteSlices(src))
+			}
+		}
+	case interface{ AppendTimes([]time.Time) error }:
+		if src, ok := any(values).([]time.Time); ok {
+			return batchBulkError(dst.AppendTimes(src))
+		}
+	case interface{ AppendDecimals([]cktype.Decimal) error }:
+		if src, ok := any(values).([]cktype.Decimal); ok {
+			return batchBulkError(dst.AppendDecimals(src))
+		}
 	}
-	typ, err := ParseTypeInfo(col.Type())
-	if err != nil {
-		return validationError("batch column", err)
-	}
+	typ := b.types[index]
 	for _, v := range values {
 		if value, ok := any(v).(interface{ IsUnset() bool }); ok && value.IsUnset() {
 			err = errors.New("Native blocks require a value or NULL for each selected column")
 		} else {
-			err = col.AppendAny(normalizeIRValue(typ.desc, v))
+			err = col.AppendAny(normalizeIRValue(typ, v))
 		}
 		if err != nil {
-			return validationError("batch append column", errors.Join(err, truncateColumn(col, start)))
+			nativeblock.Truncate(col, start)
+			return validationError("batch append column", err)
 		}
 	}
 	return nil
 }
 
-func batchDirectColumn[T any](column nativeblock.Column) *[]T {
-	switch column.(type) {
-	case *nativeblock.ColInt8, *nativeblock.ColInt16, *nativeblock.ColInt32, *nativeblock.ColInt64,
-		*nativeblock.ColUInt8, *nativeblock.ColUInt16, *nativeblock.ColUInt32, *nativeblock.ColUInt64,
-		*nativeblock.ColFloat32, *nativeblock.ColFloat64, *nativeblock.ColBool, *nativeblock.ColString,
-		*nativeblock.ColInt128, *nativeblock.ColInt256, *nativeblock.ColUInt128, *nativeblock.ColUInt256,
-		*nativeblock.ColBFloat16, *nativeblock.ColUUID:
-		dst, _ := reflect.ValueOf(column).Elem().FieldByName("Data").Addr().Interface().(*[]T)
-		return dst
-	default:
-		return nil
-	}
-}
-
-func truncateColumn(column nativeblock.Column, n int) error {
-	if column.Rows() == n {
-		return nil
-	}
-	if n == 0 {
-		column.Reset()
-		return nil
-	}
-	if field := reflect.ValueOf(column).Elem().FieldByName("Data"); field.IsValid() && field.CanSet() &&
-		field.Kind() == reflect.Slice && field.Len() == column.Rows() {
-		field.Slice(n, field.Len()).Clear()
-		field.SetLen(n)
-		return nil
-	}
-	// shortcut: composite rollback replays only the retained prefix, upgrade when the codec exposes truncation.
-	rows := make([]any, n)
-	for i := range rows {
-		rows[i] = column.RowAny(i)
-	}
-	column.Reset()
-	for _, value := range rows {
-		if err := column.AppendAny(value); err != nil {
-			return err
-		}
+func batchBulkError(err error) error {
+	if err != nil {
+		return validationError("batch append column", err)
 	}
 	return nil
 }
@@ -898,11 +1039,12 @@ func (b *BatchWriter) start(ctx context.Context, cancel context.CancelFunc) erro
 }
 
 func (b *BatchWriter) flush(ctx context.Context, n int) error {
-	block, err := nativeblock.NewBlock(b.columns...)
-	if err != nil {
+	block := nativeblock.Block{Rows: n, Columns: b.columns}
+	if err := block.Validate(); err != nil {
 		return validationError("batch flush", err)
 	}
-	b.outsideLock(func() { err = b.backend.flush(ctx, block) })
+	var err error
+	b.outsideLock(func() { err = b.backend.flush(ctx, &block) })
 	if err != nil {
 		return runtimeError(ctx, b.req, err, ExecutionStateUnknown)
 	}
@@ -931,6 +1073,13 @@ func (b *BatchWriter) complete(err error, abort bool) batchCleanup {
 	if abort {
 		cleanup.backend = b.backend
 	}
+	if !abort && b.buffer != nil && nativeblock.ReusableColumns(b.columns) {
+		for _, col := range b.columns {
+			col.Column.Reset()
+		}
+		b.layout.idle.Put(b.buffer)
+	}
+	b.buffer = nil
 	b.columns, b.backend, b.finish, b.observation = nil, nil, nil, nil
 	return cleanup
 }
@@ -1077,15 +1226,7 @@ type tcpBatch struct {
 }
 
 func (b *tcpBatch) flush(ctx context.Context, block *nativeblock.Block) error {
-	for i, col := range b.batch.Columns() {
-		src := block.Columns[i].Column
-		for j := range block.Rows {
-			if err := col.Column.AppendAny(src.RowAny(j)); err != nil {
-				return err
-			}
-		}
-	}
-	return b.transport.transportError(b.batch.Flush(ctx))
+	return b.transport.transportError(b.batch.FlushBlock(ctx, block))
 }
 func (b *tcpBatch) send(ctx context.Context) error {
 	return b.transport.transportError(b.batch.Send(ctx))
@@ -1110,19 +1251,35 @@ func (b *customBatch) abort(ctx context.Context) error { return b.Abort(ctx) }
 type wireBatch struct {
 	transport Transport
 	req       TransportRequest
-	body      bytes.Buffer
+	body      *wire.Writer
 }
 
 func (b *wireBatch) flush(_ context.Context, block *nativeblock.Block) error {
-	return block.EncodeTo(&b.body, nativeblock.RevisionHTTP)
+	if b.body == nil {
+		b.body = wire.NewWriter(nil, wire.WithMaxBufferLen(math.MaxInt))
+		if err := b.body.Grow(min(block.Rows, 16384) * 48); err != nil {
+			return err
+		}
+	}
+	return block.EncodeUnsent(b.body, nativeblock.RevisionHTTP)
 }
+
 func (b *wireBatch) send(ctx context.Context) error {
 	b.req.SQL = sqllex.NativeBatchSQL(b.req.SQL)
-	b.req.Body = b.body.String()
+	b.req.Body = ""
+	if b.body != nil {
+		b.req.Body = nativeblock.ImmutableString(b.body.Bytes())
+		// The transport can retain Body, so the staged bytes are never reused.
+		b.body = nil
+	}
 	_, err := b.transport.Execute(ctx, b.req)
 	return err
 }
-func (b *wireBatch) abort(context.Context) error { b.body.Reset(); return nil }
+
+func (b *wireBatch) abort(context.Context) error {
+	b.body = nil
+	return nil
+}
 
 type batchBlock struct {
 	block *nativeblock.Block

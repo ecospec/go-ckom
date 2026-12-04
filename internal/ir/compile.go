@@ -173,6 +173,11 @@ func (r *renderer) canBind() bool {
 	return r.err == nil
 }
 
+var smallParameterNames = [...]string{
+	"", "orm_param1", "orm_param2", "orm_param3", "orm_param4",
+	"orm_param5", "orm_param6", "orm_param7", "orm_param8",
+}
+
 func (r *renderer) writeReboundParam(w sqlWriter, typ chtype.TypeDesc, value any) {
 	if !r.canBind() {
 		return
@@ -183,7 +188,12 @@ func (r *renderer) writeReboundParam(w sqlWriter, typ chtype.TypeDesc, value any
 		return
 	}
 	r.next++
-	name := "orm_param" + strconv.Itoa(r.next)
+	var name string
+	if r.next < len(smallParameterNames) {
+		name = smallParameterNames[r.next]
+	} else {
+		name = "orm_param" + strconv.Itoa(r.next)
+	}
 	r.check(r.add(name, typ, value, wire))
 	// Keep authored placeholders distinguishable until the final lexical check.
 	w.write("{\x00", name, ":", typ.String(), "}")

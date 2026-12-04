@@ -113,7 +113,12 @@ func fromRelation[E Engine](rel Relation) Query[E] {
 	return Query[E]{plan: ir.SelectPlan{From: new(src)}, err: err}
 }
 
-func From[E Engine](src TableSource[E]) Query[E] { return fromRelation[E](src) }
+func From[E Engine](src TableSource[E]) Query[E] {
+	if t, ok := src.(Table[E]); ok && t.source != nil {
+		return Query[E]{plan: ir.SelectPlan{From: t.source}, err: t.err}
+	}
+	return fromRelation[E](src)
+}
 
 func Select(exprs ...AnyExpr) Query[Engine] { return (Query[Engine]{}).Select(exprs...) }
 
@@ -129,7 +134,7 @@ func FromCTE(cte CTE, alias ...string) Query[Engine] {
 		cte.err = cmp.Or(cte.err, fmt.Errorf("expected at most one CTE alias"))
 	}
 	q := fromRelation[Engine](cte)
-	q.autoCTE = new(cte.def)
+	q.autoCTE = cte.def
 	return q
 }
 
@@ -174,7 +179,7 @@ func (s Subquery) irPlan() (*ir.SelectPlan, error) {
 }
 
 type CTE struct {
-	def   ir.CTE
+	def   *ir.CTE
 	alias string
 	id    uint64
 	err   error
@@ -189,7 +194,7 @@ func newCTE(name string, q AnyQuery, anonymous bool) CTE {
 		err = cmp.Or(err, ValidateIdentifier(name))
 	}
 	id := nextSourceID()
-	return CTE{def: ir.CTE{SourceID: id, Name: name, Anonymous: anonymous, Query: p}, id: id, err: err}
+	return CTE{def: &ir.CTE{SourceID: id, Name: name, Anonymous: anonymous, Query: p}, id: id, err: err}
 }
 
 func (c CTE) As(alias string) CTE {
@@ -203,7 +208,7 @@ func (c CTE) relationSource() (ir.TableSource, error) {
 	if c.id == 0 {
 		err = fmt.Errorf("missing CTE definition")
 	}
-	return ir.TableSource{CTE: new(c.def), Alias: c.alias, SourceID: c.id}, err
+	return ir.TableSource{CTE: c.def, Alias: c.alias, SourceID: c.id}, err
 }
 
 type TableFunction struct {
@@ -335,7 +340,7 @@ func derivedColumn[T any](rel Relation, name string, typ chtype.TypeDesc, err er
 
 func (q Query[E]) addData(d expressionData) Query[E] {
 	q.err = cmp.Or(q.err, d.err)
-	q.refs = slices.Concat(q.refs, d.refs)
+	q.refs = concatRefs(q.refs, d.refs)
 	return q
 }
 
@@ -343,69 +348,72 @@ func (q Query[E]) addExprs(exprs ...AnyExpr) (Query[E], []ir.ExprNode) {
 	var refs []ir.ColumnRef
 	nodes, err := ddlExprs(exprs, &refs)
 	q.err = cmp.Or(q.err, err)
-	q.refs = slices.Concat(q.refs, refs)
+	q.refs = concatRefs(q.refs, refs)
 	return q, nodes
 }
 
 func (q Query[E]) Select(exprs ...AnyExpr) Query[E] {
 	// SELECT can be replaced. Track projection references separately from clauses.
 	q.plan.Projections = make([]ir.Projection, len(exprs))
-	var refs []ir.ColumnRef
+	var refs refList
 	var err error
 	for i, expr := range exprs {
 		d := dataOf(expr)
 		err = cmp.Or(err, d.err)
-		refs = append(refs, d.refs...)
+		refs.add(d.refs)
 		q.plan.Projections[i] = ir.Projection{Expr: d.node, Type: d.typ}
 	}
-	q.projectionRefs, q.projectionErr = refs, err
+	q.projectionRefs, q.projectionErr = refs.values, err
 	return q
 }
 
 func (q Query[E]) Distinct() Query[E] { q.plan.Distinct = true; return q }
 
-func (q Query[E]) predicates(predicates []BoolExpr) (Query[E], []ir.ExprNode) {
-	var nodes []ir.ExprNode
-	var refs []ir.ColumnRef
+func (q Query[E]) predicates(dst []ir.ExprNode, predicates []BoolExpr) (Query[E], []ir.ExprNode) {
+	dst = dst[:len(dst):len(dst)]
+	var refs refList
 	for _, predicate := range predicates {
-		if !isOmitted(predicate) {
-			d := dataOf(predicate)
+		d := dataOf(predicate)
+		if _, omitted := d.node.(ir.OmittedSentinel); !omitted {
 			q.err = cmp.Or(q.err, d.err)
-			refs = append(refs, d.refs...)
-			nodes = append(nodes, d.node)
+			refs.add(d.refs)
+			dst = append(dst, d.node)
 		}
 	}
-	q.refs = slices.Concat(q.refs, refs)
-	return q, nodes
+	q.refs = concatRefs(q.refs, refs.values)
+	return q, dst
 }
 
 func (q Query[E]) Where(predicates ...BoolExpr) Query[E] {
-	q, nodes := q.predicates(predicates)
-	q.plan.Where = slices.Concat(q.plan.Where, nodes)
+	q, q.plan.Where = q.predicates(q.plan.Where, predicates)
 	return q
 }
 
 func (q Query[E]) GroupBy(exprs ...AnyExpr) Query[E] {
-	q, nodes := q.addExprs(exprs...)
-	q.plan.GroupBy = slices.Concat(q.plan.GroupBy, nodes)
+	dst := slices.Grow(q.plan.GroupBy[:len(q.plan.GroupBy):len(q.plan.GroupBy)], len(exprs))
+	for _, expr := range exprs {
+		d := dataOf(expr)
+		q = q.addData(d)
+		dst = append(dst, d.node)
+	}
+	q.plan.GroupBy = dst
 	return q
 }
 
 func (q Query[E]) WithTotals() Query[E] { q.plan.WithTotals = true; return q }
 
 func (q Query[E]) Having(predicates ...BoolExpr) Query[E] {
-	q, nodes := q.predicates(predicates)
-	q.plan.Having = slices.Concat(q.plan.Having, nodes)
+	q, q.plan.Having = q.predicates(q.plan.Having, predicates)
 	return q
 }
 
 func (q Query[E]) OrderBy(orders ...Order) Query[E] {
-	out := make([]ir.OrderExpr, len(orders))
-	for i, o := range orders {
-		out[i] = o.node
+	out := slices.Grow(q.plan.OrderBy[:len(q.plan.OrderBy):len(q.plan.OrderBy)], len(orders))
+	for _, o := range orders {
+		out = append(out, o.node)
 		q = q.addData(dataOf(o.expr))
 	}
-	q.plan.OrderBy = slices.Concat(q.plan.OrderBy, out)
+	q.plan.OrderBy = out
 	return q
 }
 
@@ -445,19 +453,22 @@ func (q Query[E]) Settings(settings ...Setting) Query[E] {
 	var refs []ir.ColumnRef
 	lowered, err := lowerSettings(settings, &refs)
 	q.err = cmp.Or(q.err, err)
-	q.refs = slices.Concat(q.refs, refs)
+	q.refs = concatRefs(q.refs, refs)
 	q.plan.Settings = slices.Concat(q.plan.Settings, lowered)
 	return q
 }
 
 func (q Query[E]) With(ctes ...CTE) Query[E] {
-	lowered := make([]ir.CTE, len(ctes))
-	for i, c := range ctes {
-		lowered[i] = c.def
-		_, err := c.relationSource()
-		q.err = cmp.Or(q.err, err)
+	out := slices.Grow(q.plan.With[:len(q.plan.With):len(q.plan.With)], len(ctes))
+	for _, c := range ctes {
+		if c.def == nil {
+			q.err = cmp.Or(q.err, fmt.Errorf("missing CTE definition"))
+		} else {
+			q.err = cmp.Or(q.err, c.err)
+			out = append(out, *c.def)
+		}
 	}
-	q.plan.With = slices.Concat(q.plan.With, lowered)
+	q.plan.With = out
 	return q
 }
 
@@ -489,8 +500,7 @@ func Final[E FinalizableEngine](q Query[E]) Query[E] {
 }
 
 func Prewhere[E MergeTreeFamily](q Query[E], predicates ...BoolExpr) Query[E] {
-	q, nodes := q.predicates(predicates)
-	q.plan.Prewhere = slices.Concat(q.plan.Prewhere, nodes)
+	q, q.plan.Prewhere = q.predicates(q.plan.Prewhere, predicates)
 	return q
 }
 
@@ -778,24 +788,28 @@ func validateJoinProjections(p *ir.SelectPlan) error {
 	if len(p.Joins) == 0 || p.From == nil {
 		return nil
 	}
-	nullable := make(map[uint64]bool)
-	sources := []uint64{p.From.SourceID}
-	for _, j := range p.Joins {
+	var small [8]uint64
+	nullable := small[:0]
+	lastRight := -1
+	for i, j := range p.Joins {
 		switch j.Kind {
 		case ir.JoinRight, ir.JoinFull:
-			for _, source := range sources {
-				nullable[source] = true
-			}
+			lastRight = i
 		}
 		switch j.Kind {
 		case ir.JoinLeft, ir.JoinFull, ir.JoinAsofLeft:
-			nullable[j.Source.SourceID] = true
+			nullable = append(nullable, j.Source.SourceID)
 		}
-		sources = append(sources, j.Source.SourceID)
+	}
+	if lastRight >= 0 {
+		nullable = append(nullable, p.From.SourceID)
+		for _, j := range p.Joins[:lastRight] {
+			nullable = append(nullable, j.Source.SourceID)
+		}
 	}
 	for _, proj := range planProjections(p) {
 		ref, ok := directColumn(proj.Expr)
-		if !ok || !nullable[ref.SourceID] || ref.Nullable || chtype.IsNullable(ref.Type) {
+		if !ok || !slices.Contains(nullable, ref.SourceID) || ref.Nullable || chtype.IsNullable(ref.Type) {
 			continue
 		}
 		t, err := nullableType(ref.Type)
@@ -923,7 +937,7 @@ func (q Query[E]) ToSQL(opts ...ToSQLOption) (CompiledQuery, error) {
 
 func wrapCompiledQuery(q ir.CompiledQuery) CompiledQuery {
 	out := CompiledQuery{
-		Statement: q.Statement, Body: q.Body, Params: make(map[string]any, len(q.Params)), HTTPParams: q.HTTPParams, mode: q.Mode,
+		Statement: q.Statement, Body: q.Body, Params: q.Params, HTTPParams: q.HTTPParams, mode: q.Mode,
 		ForcedSettings: q.ForcedSettings, DefaultSettings: q.DefaultSettings,
 		ParamTypes: make(map[string]TypeInfo, len(q.ParamTypes)),
 	}
@@ -935,6 +949,12 @@ func wrapCompiledQuery(q ir.CompiledQuery) CompiledQuery {
 	}
 	m := q.Metadata
 	out.Metadata = QueryMetadata{RootSourceName: m.RootSourceName, TableName: m.TableName, JoinCount: m.JoinCount, WithTotals: m.WithTotals}
+	if len(m.Joins) != 0 {
+		out.Metadata.Joins = make([]JoinInfo, 0, len(m.Joins))
+	}
+	if len(m.Projections) != 0 {
+		out.Metadata.Projections = make([]ProjectionInfo, 0, len(m.Projections))
+	}
 	for _, j := range m.Joins {
 		out.Metadata.Joins = append(out.Metadata.Joins, JoinInfo(j))
 	}

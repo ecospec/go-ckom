@@ -10,6 +10,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	ckom "github.com/MunMunMiao/go-ckom"
@@ -20,19 +21,41 @@ type conn struct {
 	closeResource func() error
 	closed        atomic.Bool
 	broken        atomic.Bool
+	txMu          sync.Mutex
+	tx            *batchTx
 }
 
 func (c *conn) Close() error {
 	if c.closed.Swap(true) {
 		return nil
 	}
-	return c.closeResource()
+	c.txMu.Lock()
+	var err error
+	if c.tx != nil {
+		err = c.tx.finishLocked(false)
+	}
+	c.txMu.Unlock()
+	return errors.Join(err, c.closeResource())
 }
 
-func (c *conn) Begin() (driver.Tx, error) { return nil, ErrTransactionsUnsupported }
+func (c *conn) Begin() (driver.Tx, error) {
+	return c.BeginTx(context.Background(), driver.TxOptions{})
+}
 
-func (c *conn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
-	return c.Begin()
+func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	if err := c.ResetSession(ctx); err != nil {
+		return nil, err
+	}
+	c.txMu.Lock()
+	defer c.txMu.Unlock()
+	if !c.IsValid() {
+		return nil, driver.ErrBadConn
+	}
+	if opts.ReadOnly || opts.Isolation != 0 || c.tx != nil || !c.connector.client.SupportsNativeBatch() {
+		return nil, ErrTransactionsUnsupported
+	}
+	c.tx = &batchTx{conn: c, ctx: ctx}
+	return c.tx, nil
 }
 
 func (c *conn) IsValid() bool { return !c.closed.Load() && !c.broken.Load() }
@@ -62,7 +85,7 @@ func (c *conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, e
 	if err != nil {
 		return nil, err
 	}
-	return &stmt{conn: c, statement: p}, nil
+	return &stmt{conn: c, statement: p, insert: batchInsert(p)}, nil
 }
 
 func (c *conn) CheckNamedValue(v *driver.NamedValue) error { return checkNamedValue(v) }
@@ -94,6 +117,12 @@ func (c *conn) exec(ctx context.Context, p statement, args []driver.NamedValue) 
 	if err := c.ResetSession(ctx); err != nil {
 		return nil, err
 	}
+	c.txMu.Lock()
+	inBatch := c.tx != nil
+	c.txMu.Unlock()
+	if inBatch {
+		return nil, ErrTransactionsUnsupported
+	}
 	query, opts, err := p.bind(args, c.connector.options.execOpts)
 	if err != nil {
 		return nil, err
@@ -108,6 +137,12 @@ func (c *conn) exec(ctx context.Context, p statement, args []driver.NamedValue) 
 func (c *conn) query(ctx context.Context, p statement, args []driver.NamedValue) (driver.Rows, error) {
 	if err := c.ResetSession(ctx); err != nil {
 		return nil, err
+	}
+	c.txMu.Lock()
+	inBatch := c.tx != nil
+	c.txMu.Unlock()
+	if inBatch {
+		return nil, ErrTransactionsUnsupported
 	}
 	query, opts, err := p.bind(args, c.connector.options.execOpts)
 	if err != nil {
@@ -165,6 +200,7 @@ func suppressBadConn(err error) error {
 type stmt struct {
 	conn      *conn
 	statement statement
+	insert    *insertBatch
 	closed    atomic.Bool
 }
 
@@ -178,7 +214,13 @@ func (s *stmt) NumInput() int { return -1 }
 func (s *stmt) CheckNamedValue(v *driver.NamedValue) error { return checkNamedValue(v) }
 
 func (s *stmt) Exec(args []driver.Value) (driver.Result, error) {
-	return s.ExecContext(context.Background(), legacyArgs(args))
+	values := legacyArgs(args)
+	for i := range values {
+		if err := checkNamedValue(&values[i]); err != nil {
+			return nil, err
+		}
+	}
+	return s.ExecContext(context.Background(), values)
 }
 
 func (s *stmt) Query(args []driver.Value) (driver.Rows, error) {
@@ -189,6 +231,15 @@ func (s *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (drive
 	if s.closed.Load() {
 		return nil, ErrClosed
 	}
+	if err := s.conn.ResetSession(ctx); err != nil {
+		return nil, err
+	}
+	s.conn.txMu.Lock()
+	if tx := s.conn.tx; tx != nil {
+		defer s.conn.txMu.Unlock()
+		return tx.append(ctx, s, args)
+	}
+	s.conn.txMu.Unlock()
 	return s.conn.exec(ctx, s.statement, args)
 }
 

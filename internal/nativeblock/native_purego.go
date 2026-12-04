@@ -14,3 +14,6 @@ func fixedWidth[T fixedValue]() int {
 func fixedBytes[T fixedValue]([]T) []byte { panic("nativeblock: native byte view is disabled") }
 
 func arenaString(data []byte) string { return string(data) }
+
+// ImmutableString views data that will never be modified.
+func ImmutableString(data []byte) string { return arenaString(data) }

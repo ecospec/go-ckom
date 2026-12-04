@@ -76,6 +76,9 @@ type ColDate32 struct{ fixed[cktype.Date32] }
 func (*ColDate32) Type() string { return "Date32" }
 
 type ColBool struct{ fieldColumn[bool, boolCodec] }
+
+func (c *ColBool) AppendSlice(src []bool) { c.Data = append(c.Data, src...) }
+
 type boolCodec struct{}
 
 func (boolCodec) name() string { return "Bool" }

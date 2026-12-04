@@ -48,6 +48,7 @@ type RawRows struct {
 	bufferIndex, rowIndex int
 	row                   []any
 	primed, deferEOF      bool
+	typed                 bool
 	stopped, exhausted    atomic.Bool
 	err                   atomic.Pointer[error]
 	closeErr              error
@@ -56,7 +57,7 @@ type RawRows struct {
 
 type missingColumn struct{}
 
-func (r runtimeAPI) openRows(ctx context.Context, o execOptions, q CompiledQuery, mode string) (*RawRows, error) {
+func (r runtimeAPI) openRows(ctx context.Context, o execOptions, q CompiledQuery, mode string, typed bool) (*RawRows, error) {
 	req, err := r.request(ctx, o, q, mode)
 	if err != nil {
 		return nil, err
@@ -65,6 +66,7 @@ func (r runtimeAPI) openRows(ctx context.Context, o execOptions, q CompiledQuery
 	if err != nil {
 		return nil, err
 	}
+	req.typedRows = typed
 	res, err := r.transport().Execute(ctx, req)
 	if err != nil {
 		if res.Stream != nil {
@@ -79,7 +81,7 @@ func (r runtimeAPI) openRows(ctx context.Context, o execOptions, q CompiledQuery
 		}
 		return nil, err
 	}
-	return &RawRows{runtime: r, ctx: ctx, req: req, res: res, done: done, observation: obs, rowIndex: -1}, nil
+	return &RawRows{runtime: r, ctx: ctx, req: req, res: res, done: done, observation: obs, rowIndex: -1, typed: typed && typedStream(res.Stream)}, nil
 }
 
 func (r *RawRows) initialized() bool { return r != nil && r.ctx != nil && r.done != nil }
@@ -121,7 +123,9 @@ func (r *RawRows) advance() bool {
 		r.row = r.res.Rows[r.bufferIndex]
 		r.bufferIndex++
 	case r.res.Stream != nil && r.res.Stream.Next():
-		r.row = r.res.Stream.Row()
+		if !r.typed {
+			r.row = r.res.Stream.Row()
+		}
 		r.res.Columns = r.res.Stream.Columns()
 	default:
 		var err error
@@ -291,7 +295,8 @@ func (r *RawRows) finish(err error) {
 			r.err.Store(new(err))
 		}
 		r.observation.end(r.observedRows.Load(), true, r.Statistics(), err)
-		if !exhausted && r.res.Stream != nil && r.req.SessionID != "" {
+		_, buffered := r.res.Stream.(*jsonEnvelopeRows)
+		if !exhausted && !buffered && r.res.Stream != nil && r.req.SessionID != "" {
 			r.runtime.recoverSession(r.req, r.done)
 		} else {
 			r.done()
@@ -328,6 +333,13 @@ func (t *httpTransport) execute(ctx context.Context, r TransportRequest) (Transp
 	}
 	switch r.Format {
 	case "", "JSON":
+		if r.typedRows {
+			out, err := t.tr.QueryJSONRaw(ctx, req)
+			if err != nil {
+				return TransportResponse{}, err
+			}
+			return rawJSONResponse(out)
+		}
 		out, err := t.tr.QueryJSON(ctx, req)
 		if err != nil {
 			return TransportResponse{}, err
@@ -355,14 +367,8 @@ func httpResponse(body []byte, m httpch.ResponseMeta) TransportResponse {
 
 func jsonResponse(result *httpch.JSONResult) (TransportResponse, error) {
 	out := httpResponse(nil, result.MetaHeaders)
-	seen := make(map[string]bool, len(result.Meta))
-	for _, col := range result.Meta {
-		typ, err := ParseTypeInfo(col.Type)
-		if err != nil || col.Name == "" || seen[col.Name] {
-			return out, newDecodeError("", col.Name, col.Type, -1, nil, cmp.Or(err, errors.New("invalid JSON column metadata")))
-		}
-		seen[col.Name] = true
-		out.Columns = append(out.Columns, ColumnMeta{col.Name, typ})
+	if err := jsonResponseMetadata(&out, result.Meta); err != nil {
+		return out, err
 	}
 	if len(out.Columns) == 0 && len(result.Data) != 0 {
 		out.Columns = objectColumns(result.Data[0])
@@ -371,28 +377,46 @@ func jsonResponse(result *httpch.JSONResult) (TransportResponse, error) {
 	for i, row := range result.Data {
 		out.Rows[i] = objectCells(row, out.Columns)
 	}
-	if raw := result.Totals; raw != nil && raw.Kind() != 'n' {
+	err := jsonResponseDetails(&out, result.Totals, result.Extremes, result.Rows, result.RowsBeforeLimitAtLeast, result.Statistics)
+	return out, err
+}
+
+func jsonResponseMetadata(out *TransportResponse, meta []httpch.JSONMetaColumn) error {
+	seen := make(map[string]bool, len(meta))
+	for _, col := range meta {
+		typ, err := ParseTypeInfo(col.Type)
+		if err != nil || col.Name == "" || seen[col.Name] {
+			return newDecodeError("", col.Name, col.Type, -1, nil, cmp.Or(err, errors.New("invalid JSON column metadata")))
+		}
+		seen[col.Name] = true
+		out.Columns = append(out.Columns, ColumnMeta{col.Name, typ})
+	}
+	return nil
+}
+
+func jsonResponseDetails(out *TransportResponse, totals, extremes jsontext.Value, rows int64, beforeLimit *int64, stats *httpch.JSONStatistics) error {
+	if raw := totals; raw != nil && raw.Kind() != 'n' {
 		var totals map[string]jsontext.Value
 		if err := json.Unmarshal(raw, &totals); err != nil {
-			return out, newDecodeError("totals", "", "", -1, nil, err)
+			return newDecodeError("totals", "", "", -1, nil, err)
 		}
 		out.Totals = objectCells(totals, out.Columns)
 	}
-	if raw := result.Extremes; raw != nil && raw.Kind() != 'n' {
+	if raw := extremes; raw != nil && raw.Kind() != 'n' {
 		var extremes struct{ Min, Max map[string]jsontext.Value }
 		if err := json.Unmarshal(raw, &extremes, json.MatchCaseInsensitiveNames(true)); err != nil {
-			return out, newDecodeError("extremes", "", "", -1, nil, err)
+			return newDecodeError("extremes", "", "", -1, nil, err)
 		}
 		out.Extremes = [][]any{objectCells(extremes.Min, out.Columns), objectCells(extremes.Max, out.Columns)}
 	}
-	out.Statistics.Rows = uint64(max(result.Rows, 0))
-	if n := result.RowsBeforeLimitAtLeast; n != nil && *n >= 0 {
+	out.Statistics.Rows = uint64(max(rows, 0))
+	if n := beforeLimit; n != nil && *n >= 0 {
 		out.Statistics.RowsBeforeLimitAtLeast, out.Statistics.HasRowsBeforeLimit = uint64(*n), true
 	}
-	if s := result.Statistics; s != nil {
+	if s := stats; s != nil {
 		out.Statistics.Elapsed, out.Statistics.RowsRead, out.Statistics.BytesRead = time.Duration(s.Elapsed*float64(time.Second)), s.RowsRead, s.BytesRead
 	}
-	return out, nil
+	return nil
 }
 
 func objectColumns(row map[string]jsontext.Value) []ColumnMeta {
@@ -622,39 +646,46 @@ type TotalsResult[T any] struct {
 type QueryRows[T any] struct {
 	compile func(...ToSQLOption) (CompiledQuery, error)
 	targets func(*T, []ProjectionInfo) ([]any, error)
+	binding *rowBinding[T]
 }
 
 func (q Query[E]) Select1[T any](a Expr[T]) QueryRows[T] {
-	return QueryRows[T]{q.Select(a).ToSQL, func(row *T, _ []ProjectionInfo) ([]any, error) { return []any{row}, nil }}
+	return QueryRows[T]{q.Select(a).ToSQL, func(row *T, _ []ProjectionInfo) ([]any, error) { return []any{row}, nil }, nil}
 }
 func (q Query[E]) Select2[A, B any](a Expr[A], b Expr[B]) QueryRows[Row2[A, B]] {
 	return QueryRows[Row2[A, B]]{q.Select(a, b).ToSQL, func(row *Row2[A, B], _ []ProjectionInfo) ([]any, error) {
 		return []any{&row.V1, &row.V2}, nil
-	}}
+	}, nil}
 }
 func (q Query[E]) Select3[A, B, C any](a Expr[A], b Expr[B], c Expr[C]) QueryRows[Row3[A, B, C]] {
 	return QueryRows[Row3[A, B, C]]{q.Select(a, b, c).ToSQL, func(row *Row3[A, B, C], _ []ProjectionInfo) ([]any, error) {
 		return []any{&row.V1, &row.V2, &row.V3}, nil
-	}}
+	}, nil}
 }
 func (q Query[E]) Select4[A, B, C, D any](a Expr[A], b Expr[B], c Expr[C], d Expr[D]) QueryRows[Row4[A, B, C, D]] {
 	return QueryRows[Row4[A, B, C, D]]{q.Select(a, b, c, d).ToSQL, func(row *Row4[A, B, C, D], _ []ProjectionInfo) ([]any, error) {
 		return []any{&row.V1, &row.V2, &row.V3, &row.V4}, nil
-	}}
+	}, nil}
 }
 func (q Query[E]) Select5[A, B, C, D, F any](a Expr[A], b Expr[B], c Expr[C], d Expr[D], f Expr[F]) QueryRows[Row5[A, B, C, D, F]] {
 	return QueryRows[Row5[A, B, C, D, F]]{q.Select(a, b, c, d, f).ToSQL, func(row *Row5[A, B, C, D, F], _ []ProjectionInfo) ([]any, error) {
 		return []any{&row.V1, &row.V2, &row.V3, &row.V4, &row.V5}, nil
-	}}
+	}, nil}
 }
 
 type RowBinder struct {
 	exprs   []AnyExpr
 	targets []any
 	err     error
+	shape   *rowBindingShape
+	base    uintptr
 }
 
 func (b *RowBinder) Bind[T any](expr Expr[T], dst *T) {
+	if b.shape != nil {
+		b.bindField(expr, dst, reflect.TypeFor[*T](), reflect.ValueOf(dst).Pointer())
+		return
+	}
 	if isNil(expr) || dst == nil {
 		b.err = invalidConfig("row binding requires a non-nil expression and field")
 		return
@@ -735,6 +766,7 @@ func (q Query[E]) SelectRow[R any](bind func(*RowBinder, *R)) QueryRows[R] {
 	if !sameBindings(a, b) || !slices.Equal(offsets, bindingOffsets(&second, b)) || slices.ContainsFunc(a.targets, func(p any) bool { return slices.Contains(b.targets, p) }) {
 		return invalidRows[R](invalidConfig("row binder changed its binding shape"))
 	}
+	binding := makeRowBinding(bind, a, offsets)
 	a.targets = nil
 	return QueryRows[R]{q.Select(a.exprs...).ToSQL, func(row *R, _ []ProjectionInfo) ([]any, error) {
 		current := runBinder(bind, row)
@@ -750,7 +782,7 @@ func (q Query[E]) SelectRow[R any](bind func(*RowBinder, *R)) QueryRows[R] {
 			}
 		}
 		return current.targets, nil
-	}}
+	}, binding}
 }
 
 func invalidRows[T any](err error) QueryRows[T] {
@@ -850,40 +882,46 @@ func (q Query[E]) ScanStructs[R any](cols ...AnyExpr) QueryRows[R] {
 		}
 		return out, nil
 	}
+	targets := func(row *R, projections []ProjectionInfo) ([]any, error) {
+		indices, err := paths(projections)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]any, len(indices))
+		return out, structTargets(row, indices, out)
+	}
+	binding := &rowBinding[R]{structPaths: paths}
 	return QueryRows[R]{func(opts ...ToSQLOption) (CompiledQuery, error) {
 		compiled, err := q.ToSQL(opts...)
 		if err == nil {
 			_, err = paths(compiled.Metadata.Projections)
 		}
 		return compiled, err
-	}, func(row *R, projections []ProjectionInfo) ([]any, error) {
-		indices, err := paths(projections)
-		if err != nil {
-			return nil, err
-		}
-		value := reflect.ValueOf(row).Elem()
-		out := make([]any, len(indices))
-		for i, path := range indices {
-			field := value
-			for _, index := range path {
-				if field.Kind() == reflect.Pointer {
-					if field.IsNil() {
-						if !field.CanSet() {
-							return nil, invalidConfig("cannot initialize unexported embedded struct pointer")
-						}
-						field.Set(reflect.New(field.Type().Elem()))
+	}, targets, binding}
+}
+
+func structTargets[R any](row *R, indices [][]int, out []any) error {
+	value := reflect.ValueOf(row).Elem()
+	for i, path := range indices {
+		field := value
+		for _, index := range path {
+			if field.Kind() == reflect.Pointer {
+				if field.IsNil() {
+					if !field.CanSet() {
+						return invalidConfig("cannot initialize unexported embedded struct pointer")
 					}
-					field = field.Elem()
+					field.Set(reflect.New(field.Type().Elem()))
 				}
-				field = field.Field(index)
+				field = field.Elem()
 			}
-			if !field.Addr().CanInterface() {
-				return nil, invalidConfig("cannot scan an unexported struct field")
-			}
-			out[i] = field.Addr().Interface()
+			field = field.Field(index)
 		}
-		return out, nil
-	}}
+		if !field.Addr().CanInterface() {
+			return invalidConfig("cannot scan an unexported struct field")
+		}
+		out[i] = field.Addr().Interface()
+	}
+	return nil
 }
 
 func countTargets(row *uint64, _ []ProjectionInfo) ([]any, error) { return []any{row}, nil }
@@ -895,7 +933,7 @@ func (q Query[E]) CountRows() QueryRows[uint64] {
 	q.plan.OrderBy, q.plan.LimitBy, q.plan.Limit, q.plan.Offset = nil, nil, nil, nil
 	q.limitByRefs, q.limitByErr, q.limitData, q.offsetData = nil, nil, expressionData{}, expressionData{}
 	q = q.Select(As(RawExpr[uint64](RawFragment("count()"), UInt64()), "count"))
-	return QueryRows[uint64]{q.ToSQL, countTargets}
+	return QueryRows[uint64]{q.ToSQL, countTargets, nil}
 }
 
 func (q Query[E]) CountQuery() QueryRows[uint64] {
@@ -918,7 +956,7 @@ func (q Query[E]) CountQuery() QueryRows[uint64] {
 			c.Statement = prettySQL(c.Statement)
 		}
 		return wrapCompiledQuery(c), nil
-	}, countTargets}
+	}, countTargets, nil}
 }
 
 func (r QueryRows[T]) ToSQL(opts ...ToSQLOption) (CompiledQuery, error) {
@@ -928,7 +966,7 @@ func (r QueryRows[T]) ToSQL(opts ...ToSQLOption) (CompiledQuery, error) {
 	return r.compile(opts...)
 }
 
-func (r QueryRows[T]) start(ctx context.Context, runner Runner, mode string, options []ExecOption) (*RawRows, []ProjectionInfo, error) {
+func (r QueryRows[T]) start(ctx context.Context, runner Runner, mode string, options []ExecOption, typed bool) (*RawRows, []ProjectionInfo, error) {
 	rt, err := runnerAPI(runner)
 	if err != nil {
 		return nil, nil, err
@@ -938,14 +976,21 @@ func (r QueryRows[T]) start(ctx context.Context, runner Runner, mode string, opt
 	if err != nil {
 		return nil, nil, err
 	}
-	q, err := r.ToSQL(settings)
+	var q CompiledQuery
+	if typed && r.binding != nil && settings == nil && rt.session == nil && len(o.request.Params) == 0 && typedQueryCacheable(rt.transport()) {
+		q, err = r.binding.compile(r.compile)
+	} else if settings == nil {
+		q, err = r.ToSQL()
+	} else {
+		q, err = r.ToSQL(settings)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
 	if err := rt.addRequestParams(&q, o); err != nil {
 		return nil, nil, err
 	}
-	rows, err := rt.openRows(ctx, o, q, mode)
+	rows, err := rt.openRows(ctx, o, q, mode, typed)
 	return rows, q.Metadata.Projections, err
 }
 
@@ -962,13 +1007,7 @@ func (r QueryRows[T]) decode(cells []any, cols []ColumnMeta, rowIndex int, p []P
 			expected[i] = ColumnMeta{Name: name, Type: projection.Type}
 			index := i
 			if name != "" && len(cols) != 0 {
-				index = slices.IndexFunc(cols, func(c ColumnMeta) bool { return c.Name == name })
-				// ClickHouse can qualify an implicitly named projection when a join
-				// has another source with the same column name.
-				if c := projection.Column; index < 0 && c != nil && c.SourceAlias != "" && name == c.Name {
-					qualified := c.SourceAlias + "." + c.Name
-					index = slices.IndexFunc(cols, func(c ColumnMeta) bool { return c.Name == qualified })
-				}
+				index = projectionIndex(projection, cols)
 			}
 			if index >= 0 && index < len(cells) {
 				reordered[i] = cells[index]
@@ -991,19 +1030,27 @@ func (r QueryRows[T]) All(ctx context.Context, runner Runner, opts ...ExecOption
 
 func (r QueryRows[T]) AllWithTotals(ctx context.Context, runner Runner, opts ...ExecOption) (TotalsResult[T], error) {
 	var result TotalsResult[T]
-	raw, proj, err := r.start(ctx, runner, "query", opts)
+	raw, proj, err := r.start(ctx, runner, "query", opts, r.binding != nil)
 	if err != nil {
 		return result, err
 	}
 	defer raw.Close()
 	raw.deferEOF = true
-	for raw.Next() {
-		row, err := r.decode(raw.row, raw.res.Columns, raw.rowIndex, proj)
+	if raw.typed {
+		result.Rows, err = r.binding.read(raw, proj)
 		if err != nil {
 			raw.finish(err)
 			return result, raw.Err()
 		}
-		result.Rows = append(result.Rows, row)
+	} else {
+		for raw.Next() {
+			row, err := r.decode(raw.row, raw.res.Columns, raw.rowIndex, proj)
+			if err != nil {
+				raw.finish(err)
+				return result, raw.Err()
+			}
+			result.Rows = append(result.Rows, row)
+		}
 	}
 	if err := raw.Err(); err != nil {
 		return result, err
@@ -1018,7 +1065,7 @@ func (r QueryRows[T]) AllWithTotals(ctx context.Context, runner Runner, opts ...
 }
 
 func (r QueryRows[T]) One(ctx context.Context, runner Runner, opts ...ExecOption) (row T, err error) {
-	raw, proj, err := r.start(ctx, runner, "query", opts)
+	raw, proj, err := r.start(ctx, runner, "query", opts, false)
 	if err != nil {
 		return row, err
 	}
@@ -1041,7 +1088,7 @@ func (r QueryRows[T]) One(ctx context.Context, runner Runner, opts ...ExecOption
 func (r QueryRows[T]) Stream(ctx context.Context, runner Runner, opts ...ExecOption) iter.Seq2[T, error] {
 	return func(yield func(T, error) bool) {
 		var zero T
-		raw, proj, err := r.start(ctx, runner, "stream", opts)
+		raw, proj, err := r.start(ctx, runner, "stream", opts, false)
 		if err != nil {
 			yield(zero, err)
 			return

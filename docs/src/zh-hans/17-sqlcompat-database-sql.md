@@ -1,8 +1,8 @@
 # sqlcompat 与 database/sql
 
-用 `sqlcompat` 接入需要标准 `*sql.DB` 的迁移工具或应用接口。这个适配器封装 go-ckom 客户端，支持 DDL、非事务迁移、命令和标量查询。需要带类型的 ClickHouse 列、批处理、会话或协议元数据时，用主客户端。
+用 `sqlcompat` 接入需要标准 `*sql.DB` 的迁移工具或应用接口。这个适配器封装 go-ckom 客户端，支持 DDL、非事务迁移、命令、标量查询和 Native INSERT 批次。需要带类型的 ClickHouse 列、增量发送批次、会话或协议元数据时，用主客户端。
 
-<!-- src:docs/src/en/17-sqlcompat-database-sql.md:7a540163 -->
+<!-- src:docs/src/en/17-sqlcompat-database-sql.md:1b4be286 -->
 
 ## go-ckom 为什么提供列式 API
 
@@ -88,6 +88,12 @@ func main() {
 
 HTTP 响应提供写入摘要时，`RowsAffected()` 使用 `written_rows`，字段来自 `X-ClickHouse-Summary` 响应头。否则，使用客户端结果统计中的正数行数。Native 没有 HTTP 摘要，而且往往没有可用的受影响行数。这时 `RowsAffected()` 返回与 `errors.ErrUnsupported` 匹配的错误。适配器不支持 `LastInsertId()`。
 
+## 使用 Native TCP 批量执行预编译 INSERT
+
+通过 `db.BeginTx(ctx, nil)` 开启批次，再预编译 `INSERT INTO events (id, label) VALUES (?, ?)` 这类单行占位符语句。每次执行语句时缓冲一行。适配器使用 ClickHouse 返回的列定义，省略列名时同样适用。提交会发送批次，回滚或关闭驱动连接会丢弃已缓冲的行。关闭预编译语句后，已缓冲的行仍可提交。
+
+批次仅支持 Native TCP、默认事务选项和一种预编译 INSERT 语句。批次内的查询、直接执行 SQL 或不同的 INSERT 语句会返回 `ErrTransactionsUnsupported`。批次到达服务端后遵循 ClickHouse 的 INSERT 写入保证。提交失败时，结果可能未知，重试前请检查错误中的执行状态。
+
 ## 运行非事务迁移
 
 在 goose 中选择 ClickHouse 方言，并使用适配器提供的 `*sql.DB`。在每个 SQL 迁移文件开头加上 `-- +goose NO TRANSACTION`，这样正向和反向迁移都无需调用 `Begin`。把要执行的语句逐条交给 goose，并考虑后续语句失败时已经生效的改动。[Goose SQL 迁移](https://github.com/pressly/goose#sql-migrations)
@@ -103,7 +109,7 @@ DROP TABLE report_ids;
 
 | 哨兵错误 | 含义 |
 | --- | --- |
-| `ErrTransactionsUnsupported` | 调用方请求了事务。 |
+| `ErrTransactionsUnsupported` | 操作超出 Native INSERT 批次支持的范围。 |
 | `ErrUnsupportedValue` | 值无法绑定或表示。 |
 | `ErrNilClient` | 用于封装现有客户端的构造函数收到了 nil。 |
 | `ErrClosed` | 连接器已关闭。已关闭的预处理语句也会返回这个错误。 |
