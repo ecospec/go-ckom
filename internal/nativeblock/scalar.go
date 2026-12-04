@@ -27,7 +27,6 @@ func (*fieldColumn[T, C]) Type() string {
 	var codec C
 	return codec.name()
 }
-func (c *fieldColumn[T, C]) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
 func (c *fieldColumn[T, C]) encode(w output) error {
 	var codec C
 	return encodeBinaryValues(w, c.Data, codec.width(), codec.appendField)
@@ -44,8 +43,7 @@ type fixedValue interface {
 
 type fixed[T fixedValue] struct{ values[T] }
 
-func (c *fixed[T]) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
-func (c *fixed[T]) encode(w output) error             { return writeFixed(w, c.Data) }
+func (c *fixed[T]) encode(w output) error { return writeFixed(w, c.Data) }
 func (c *fixed[T]) DecodeColumn(r *wire.Reader, rows int) error {
 	if width := fixedWidth[T](); width > 8 && !r.AllowsAllocation(width) && rows > 0 {
 		return wire.ErrSizeLimitExceeded
@@ -136,8 +134,7 @@ func (c *ColString) AppendStrings(src []string) error {
 	return nil
 }
 
-func (c *ColString) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
-func (c *ColString) encode(w output) error             { return encodeValues(w, c.Data, output.str) }
+func (c *ColString) encode(w output) error { return encodeValues(w, c.Data, output.str) }
 func (c *ColString) DecodeColumn(r *wire.Reader, rows int) error {
 	if err := checkCount(rows, maxItems); err != nil {
 		return err
@@ -198,8 +195,7 @@ func (c *ColFixedString) AppendAny(v any) error {
 	c.Data = append(c.Data, s)
 	return nil
 }
-func (c *ColFixedString) appendDefault() error              { return c.AppendAny("") }
-func (c *ColFixedString) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
+func (c *ColFixedString) appendDefault() error { return c.AppendAny("") }
 func (c *ColFixedString) encode(w output) error {
 	if err := c.size(); err != nil {
 		return err
@@ -335,7 +331,6 @@ func (c *ColDateTime) appendTime(t time.Time) error {
 func (c *ColDateTime) AppendTimes(times []time.Time) error {
 	return appendTimes(&c.values, times, c.appendTime)
 }
-func (c *ColDateTime) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
 func (c *ColDateTime) encode(w output) error {
 	return encodeBinaryValues(w, c.Data, 4, func(b []byte, t time.Time) ([]byte, error) {
 		if n := t.Unix(); n >= 0 && n <= math.MaxUint32 {
@@ -420,8 +415,7 @@ func appendTimes[T any](dst *values[T], times []time.Time, appendTime func(time.
 	return nil
 }
 
-func (c *ColDateTime64) appendDefault() error              { return c.AppendAny(cktype.DateTime64{}) }
-func (c *ColDateTime64) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
+func (c *ColDateTime64) appendDefault() error { return c.AppendAny(cktype.DateTime64{}) }
 func (c *ColDateTime64) encode(w output) error {
 	return encodeBinaryValues(w, c.Data, 8, c.spec().AppendBinary)
 }
@@ -443,8 +437,7 @@ func (c *ColTime64) AppendAny(v any) error {
 	}
 	return appendConverted(&c.values, t, c.spec().AppendBinary, c.spec().ReadBinary)
 }
-func (c *ColTime64) appendDefault() error              { return c.AppendAny(cktype.Time64{}) }
-func (c *ColTime64) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
+func (c *ColTime64) appendDefault() error { return c.AppendAny(cktype.Time64{}) }
 func (c *ColTime64) encode(w output) error {
 	return encodeBinaryValues(w, c.Data, 8, c.spec().AppendBinary)
 }
@@ -529,7 +522,6 @@ func (c *ColNothing) AppendAny(v any) error {
 	}
 	return c.appendDefault()
 }
-func (c *ColNothing) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
 func (c *ColNothing) encode(w output) error {
 	var buf [4096]byte
 	for left := c.rows; left > 0; left -= len(buf) {

@@ -153,7 +153,6 @@ func (c *decimalColumn[T]) AppendAny(v any) error {
 	}
 	return nil
 }
-func (c *decimalColumn[T]) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
 
 var decimalBounds = func() [77][2]cktype.Int256 {
 	var bounds [77][2]cktype.Int256
@@ -274,7 +273,6 @@ func (c *enumColumn[T]) AppendAny(v any) error {
 	c.Data = append(c.Data, code)
 	return nil
 }
-func (c *enumColumn[T]) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
 func (c *enumColumn[T]) check(data []T) error {
 	for _, v := range data {
 		if _, ok := c.labels[v]; !ok {

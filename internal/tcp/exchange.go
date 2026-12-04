@@ -38,13 +38,7 @@ type exchange struct {
 }
 
 func (c *Client) start(ctx context.Context, req QueryRequest) (*exchange, error) {
-	if ctx == nil {
-		return nil, errMissingContext
-	}
-	if c == nil || c.pool == nil {
-		return nil, errMissingClient
-	}
-	lease, err := c.pool.Acquire(ctx)
+	lease, err := c.acquire(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -124,23 +118,25 @@ func (x *exchange) drain(ctx context.Context) error {
 	}
 }
 
-func (x *exchange) sendQuery(header []byte, tables []ExternalTable) error {
+func (x *exchange) sendQuery(header []byte, tables []ExternalTable) (err error) {
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("tcp: send query: %w", err)
+		}
+	}()
 	if err := x.write(func() error {
 		_, err := wire.WriteFull(x.conn.raw, header)
 		x.started = err == nil
 		return err
 	}); err != nil {
-		return fmt.Errorf("tcp: send query: %w", err)
+		return err
 	}
 	for _, table := range tables {
 		if err := x.sendData(table.Name, table.Block); err != nil {
-			return fmt.Errorf("tcp: send query: %w", err)
+			return err
 		}
 	}
-	if err := x.sendData("", &nativeblock.Block{}); err != nil {
-		return fmt.Errorf("tcp: send query: %w", err)
-	}
-	return nil
+	return x.sendData("", &nativeblock.Block{})
 }
 
 func (x *exchange) status() (bool, error) {

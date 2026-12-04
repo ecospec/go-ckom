@@ -51,15 +51,28 @@ var numericLiteral = regexp.MustCompile(
 		`0[bB][01_]+|(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9][0-9_]*)(?:[eE][+-]?[0-9_]+)?)`,
 )
 
+func numericEnd(s string) int {
+	i := 0
+	for i < len(s) && (isDigit(s[i]) || s[i] == '_') {
+		i++
+	}
+	if i < len(s) && strings.ContainsRune(".eExXbB", rune(s[i])) {
+		return len(numericLiteral.FindString(s))
+	}
+	return i
+}
+
 func (l *lexer) next() token {
 	s := l.sql[l.pos:]
 	if s == "" {
 		return token{kind: endOfSQL}
 	}
-	if trimmed := strings.TrimLeftFunc(s, isSpace); len(trimmed) < len(s) {
-		return l.take(space, len(s)-len(trimmed))
-	}
 	c := s[0]
+	if c <= ' ' || c >= utf8.RuneSelf {
+		if trimmed := strings.TrimLeftFunc(s, isSpace); len(trimmed) < len(s) {
+			return l.take(space, len(s)-len(trimmed))
+		}
+	}
 	switch {
 	case c == '#' || strings.HasPrefix(s, "--"):
 		end := strings.IndexByte(s, '\n')
@@ -82,7 +95,7 @@ func (l *lexer) next() token {
 		}
 	}
 	if isDigit(c) || c == '.' && len(s) > 1 && isDigit(s[1]) {
-		end := len(numericLiteral.FindString(s))
+		end := numericEnd(s)
 		if end > 0 && (end == len(s) || !isWordByte(s[end])) {
 			if c == '.' && l.pos > 0 && isWordByte(l.sql[l.pos-1]) {
 				// Keep tuple field syntax such as tuple_column.1 intact.

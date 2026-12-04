@@ -695,11 +695,22 @@ func sameBindings(a, b RowBinder) bool {
 		return false
 	}
 	for i := range a.targets {
-		if !reflect.DeepEqual(dataOf(a.exprs[i]), dataOf(b.exprs[i])) || reflect.TypeOf(a.targets[i]) != reflect.TypeOf(b.targets[i]) {
+		if !sameBindingExpression(a.exprs[i], b.exprs[i]) || reflect.TypeOf(a.targets[i]) != reflect.TypeOf(b.targets[i]) {
 			return false
 		}
 	}
 	return true
+}
+
+func sameBindingExpression(a, b AnyExpr) bool {
+	left, right := dataOf(a), dataOf(b)
+	if col, ok := left.node.(ir.ColumnRef); ok && left.err == nil && right.err == nil &&
+		left.typ == right.typ && left.null == right.null && (left.refs == nil) == (right.refs == nil) {
+		if other, ok := right.node.(ir.ColumnRef); ok && col == other && slices.Equal(left.refs, right.refs) {
+			return true
+		}
+	}
+	return reflect.DeepEqual(left, right)
 }
 
 func bindingOffsets[R any](row *R, b RowBinder) []uintptr {
@@ -734,7 +745,7 @@ func (q Query[E]) SelectRow[R any](bind func(*RowBinder, *R)) QueryRows[R] {
 			return nil, invalidConfig("row binder changed its binding shape")
 		}
 		for i, expr := range current.exprs {
-			if !reflect.DeepEqual(dataOf(expr), dataOf(a.exprs[i])) {
+			if !sameBindingExpression(expr, a.exprs[i]) {
 				return nil, invalidConfig("row binder changed its expression")
 			}
 		}

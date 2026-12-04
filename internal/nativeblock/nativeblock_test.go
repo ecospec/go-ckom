@@ -85,7 +85,7 @@ func assertRows(t *testing.T, c Column, rows ...any) {
 func body(t *testing.T, c Column) []byte {
 	t.Helper()
 	w := wire.NewWriter(nil)
-	ok(t, c.EncodeColumn(w))
+	ok(t, writeColumn(output{Writer: w}, c))
 	return w.Bytes()
 }
 func fromHex(t *testing.T, s string) []byte {
@@ -371,7 +371,7 @@ func TestComposites(t *testing.T) {
 func expectState(t *testing.T, c Column, hex string) {
 	t.Helper()
 	w := wire.NewWriter(nil)
-	ok(t, c.(StateEncoder).EncodeState(w))
+	ok(t, encodeStates(output{Writer: w}, c))
 	if want := fromHex(t, hex); !bytes.Equal(w.Bytes(), want) {
 		t.Fatalf("%s state = %x want %x", c.Type(), w.Bytes(), want)
 	}
@@ -379,15 +379,15 @@ func expectState(t *testing.T, c Column, hex string) {
 func stateAndBody(t *testing.T, c Column) []byte {
 	t.Helper()
 	w := wire.NewWriter(nil)
-	ok(t, c.(StateEncoder).EncodeState(w))
-	ok(t, c.EncodeColumn(w))
+	ok(t, encodeStates(output{Writer: w}, c))
+	ok(t, writeColumn(output{Writer: w}, c))
 	return w.Bytes()
 }
 func decodeStateAndBody(t *testing.T, c Column, b []byte, n int) error {
 	t.Helper()
 	r := bytes.NewReader(b)
 	w := wire.NewReader(r)
-	if err := c.(StateDecoder).DecodeState(w); err != nil {
+	if err := decodeStates(w, 0, c); err != nil {
 		return err
 	}
 	if err := c.DecodeColumn(w, n); err != nil {
@@ -439,8 +439,8 @@ func TestLowCardinalityGoldens(t *testing.T) {
 		mustFail(t, col(t, c.Type()).DecodeColumn(reader(bad), 5))
 	}
 	mustFail(t, col(t, c.Type()).DecodeColumn(reader(raw[:len(raw)-1]), 5))
-	mustFail(t, c.(StateDecoder).DecodeState(reader(make([]byte, 8))))
-	mustFail(t, c.(StateDecoder).DecodeState(reader(nil)))
+	mustFail(t, decodeStates(reader(make([]byte, 8)), 0, c))
+	mustFail(t, decodeStates(reader(nil), 0, c))
 	f := col(t, "LowCardinality(Float64)")
 	appendRows(t, f, float64(0), math.Copysign(0, -1), math.Float64frombits(0x7ff8000000000001), math.Float64frombits(0x7ff8000000000001))
 	if f.(*ColLowCardinality).Dictionary.Rows() != 3 {
@@ -459,7 +459,7 @@ func TestTaggedGoldens(t *testing.T) {
 	wireBytes(t, v, "01ff0000 01610161 0b00000000000000")
 	mustFail(t, v.AppendAny(variant(t, "Float64", 1.5)))
 	mustFail(t, v.AppendAny(variant(t, "Int64", int64(1))))
-	mustFail(t, v.(StateDecoder).DecodeState(reader(wire.AppendUInt64(nil, 1))))
+	mustFail(t, decodeStates(reader(wire.AppendUInt64(nil, 1)), 0, v))
 	mustFail(t, col(t, v.Type()).DecodeColumn(reader([]byte{2}), 1))
 	mustFail(t, col(t, v.Type()).DecodeColumn(reader([]byte{1}), 1))
 	ok(t, decodeStateAndBody(t, col(t, v.Type()), stateAndBody(t, v), 4))
@@ -493,7 +493,7 @@ func TestTaggedGoldens(t *testing.T) {
 	appendRows(t, d, dynamic(t, "UInt8", uint8(1)))
 	mustFail(t, d.AppendAny(dynamic(t, "String", "a")))
 	mustFail(t, d.AppendAny(dynamic(t, "NoType", 1)))
-	mustFail(t, d.DecodeState(reader(wire.AppendUInt64(nil, 2))))
+	mustFail(t, decodeStates(reader(wire.AppendUInt64(nil, 2)), 0, d))
 	w := wire.NewWriter(nil)
 	w.WriteUInt64(3)
 	w.WriteLen(256)
@@ -569,17 +569,17 @@ func TestJSONLayouts(t *testing.T) {
 	assertRows(t, legacy, cktype.JSONDoc{})
 	legacy.Mode = 2
 	mustFail(t, legacy.AppendAny(`{}`))
-	mustFail(t, legacy.EncodeState(wire.NewWriter(nil)))
-	mustFail(t, legacy.EncodeColumn(wire.NewWriter(nil)))
+	mustFail(t, encodeStates(output{Writer: wire.NewWriter(nil)}, legacy))
+	mustFail(t, writeColumn(output{Writer: wire.NewWriter(nil)}, legacy))
 	mustFail(t, legacy.DecodeColumn(reader(nil), 0))
-	mustFail(t, legacy.DecodeState(reader(wire.AppendUInt64(nil, 2))))
+	mustFail(t, decodeStates(reader(wire.AppendUInt64(nil, 2)), 0, legacy))
 	for _, bad := range []string{
 		"0300000000000000 02 0178 0178",
 		"0000000000000000 0001 0178",
 		"0300000000000000 01 02",
 		"0300000000000000 01 0178",
 	} {
-		mustFail(t, (&ColJSON{}).DecodeState(reader(fromHex(t, bad))))
+		mustFail(t, decodeStates(reader(fromHex(t, bad)), 0, &ColJSON{}))
 	}
 }
 
@@ -835,9 +835,9 @@ func TestRecursiveStateTruncationAndShortWrites(t *testing.T) {
 			}
 			for i := range len(good) {
 				w := wire.NewWriter(nil, wire.WithMaxBufferLen(i))
-				err := c.(StateEncoder).EncodeState(w)
+				err := encodeStates(output{Writer: w}, c)
 				if err == nil {
-					err = c.EncodeColumn(w)
+					err = writeColumn(output{Writer: w}, c)
 				}
 				requireNativeError(t, err, wire.ErrBufferLimitExceeded)
 			}
@@ -851,9 +851,9 @@ func TestRecursiveStateTruncationAndShortWrites(t *testing.T) {
 		for i := range len(good) {
 			mustFail(t, decodeStateAndBody(t, col(t, c.Type()), good[:i], 2))
 			w := wire.NewWriter(nil, wire.WithMaxBufferLen(i))
-			err := c.EncodeState(w)
+			err := encodeStates(output{Writer: w}, c)
 			if err == nil {
-				err = c.EncodeColumn(w)
+				err = writeColumn(output{Writer: w}, c)
 			}
 			requireNativeError(t, err, wire.ErrBufferLimitExceeded)
 		}
@@ -942,7 +942,7 @@ func TestColumnConfigAndMalformedBodies(t *testing.T) {
 		&ColQBit{Element: chtype.Float64, Dim: 2, rows: 1},
 		&ColQBit{Element: chtype.BFloat16, Dim: 2, rows: 1, planes: make([][]byte, 16)},
 	} {
-		mustFail(t, c.EncodeColumn(wire.NewWriter(nil)))
+		mustFail(t, writeColumn(output{Writer: wire.NewWriter(nil)}, c))
 	}
 	c := &ColFixedString{Size: wire.DefaultMaxStringLen}
 	mustFail(t, c.DecodeColumn(reader(nil), 3))
@@ -1002,7 +1002,7 @@ func (c *adapterColumn) EncodeColumn(w *wire.Writer) error {
 	if c.bodyErr != nil {
 		return c.bodyErr
 	}
-	return c.Column.EncodeColumn(w)
+	return writeColumn(output{Writer: w}, c.Column)
 }
 
 func TestCustomColumnsAndFailurePropagation(t *testing.T) {
@@ -1013,7 +1013,7 @@ func TestCustomColumnsAndFailurePropagation(t *testing.T) {
 	raw := stateAndBody(t, nullable)
 	other := &ColNullable{Inner: &adapterColumn{Column: &ColUInt8{}}}
 	ok(t, decodeStateAndBody(t, other, raw, 2))
-	mustFail(t, other.DecodeState(reader(nil)))
+	mustFail(t, decodeStates(reader(nil), 0, other))
 	mustFail(t, decodeStates(reader(nil), chtype.MaxNestingDepth+1, child))
 	tuple := &ColTuple{Fields: []NamedColumn{{Column: child}, {Column: &ColString{Data: []string{"a", "b"}}}}}
 	mustFail(t, tuple.AppendAny([]any{uint8(7), false}))
@@ -1058,7 +1058,7 @@ func TestMalformedTaggedAndRegistryRollback(t *testing.T) {
 		for _, s := range types {
 			w.WriteString(s)
 		}
-		mustFail(t, (&ColDynamic{}).DecodeState(reader(w.Bytes())))
+		mustFail(t, decodeStates(reader(w.Bytes()), 0, &ColDynamic{}))
 	}
 	d := &ColDynamic{Mode: DynamicLegacy, MaxTypes: 1}
 	v := dynamic(t, "UInt8", uint8(12))
@@ -1069,7 +1069,7 @@ func TestMalformedTaggedAndRegistryRollback(t *testing.T) {
 	mustFail(t, tuple.AppendAny([]any{v, false}))
 	appendRows(t, tuple, []any{dynamic(t, "String", "now fits"), "ok"})
 	for _, bad := range []*ColDynamic{{Mode: 2}, {Mode: DynamicLegacy, MaxTypes: 256}} {
-		mustFail(t, bad.EncodeState(wire.NewWriter(nil)))
+		mustFail(t, encodeStates(output{Writer: wire.NewWriter(nil)}, bad))
 	}
 	null := col(t, "Variant(UInt8,String)")
 	appendRows(t, null, cktype.NullVariant())
@@ -1124,11 +1124,11 @@ func TestStructuredJSONEdgeValues(t *testing.T) {
 		t.Fatal(doc)
 	}
 	j.Mode = JSONString
-	mustFail(t, j.EncodeColumn(wire.NewWriter(nil)))
+	mustFail(t, writeColumn(output{Writer: wire.NewWriter(nil)}, j))
 	s := &ColJSON{Mode: JSONString}
 	appendRows(t, s, `{}`)
 	s.Mode = JSONFlattened
-	mustFail(t, s.EncodeColumn(wire.NewWriter(nil)))
+	mustFail(t, writeColumn(output{Writer: wire.NewWriter(nil)}, s))
 	if _, err := jsonValue(&adapterColumn{Column: &ColUInt8{}}, []byte("42")); err == nil {
 		t.Fatal("no JSON conversion for custom column")
 	}
@@ -1190,15 +1190,15 @@ func TestLocalDictionaryAndScalarBoundaryErrors(t *testing.T) {
 	mustFail(t, (&ColQBit{Element: chtype.BFloat16, Dim: 0}).AppendAny([]cktype.BFloat16{}))
 	q := &ColQBit{Element: chtype.BFloat16, Dim: 1}
 	appendRows(t, q, []cktype.BFloat16{1})
-	mustFail(t, q.EncodeColumn(wire.NewWriter(nil, wire.WithMaxBufferLen(0))))
+	mustFail(t, writeColumn(output{Writer: wire.NewWriter(nil, wire.WithMaxBufferLen(0))}, q))
 	mustFail(t, (&ColQBit{}).DecodeColumn(reader(nil), 0))
 	mustFail(t, (&ColNothing{}).DecodeColumn(reader(nil), -1))
 	n := &ColNothing{}
 	appendRows(t, n, nil)
-	mustFail(t, n.EncodeColumn(wire.NewWriter(nil, wire.WithMaxBufferLen(0))))
+	mustFail(t, writeColumn(output{Writer: wire.NewWriter(nil, wire.WithMaxBufferLen(0))}, n))
 	x := &ColFixedString{Size: 1}
 	appendRows(t, x, "x")
-	mustFail(t, x.EncodeColumn(wire.NewWriter(nil, wire.WithMaxBufferLen(0))))
+	mustFail(t, writeColumn(output{Writer: wire.NewWriter(nil, wire.WithMaxBufferLen(0))}, x))
 	mustFail(t, (&ColTime{}).AppendAny(cktype.Time(math.MaxInt32)))
 	mustFail(t, (&ColTime{}).DecodeColumn(reader(nil), 1))
 	if got := (&ColDateTime{Location: time.UTC}).Type(); got != "DateTime('UTC')" {

@@ -40,7 +40,7 @@ func (s *NativeStream) Next() bool {
 	}
 	if _, err := s.input.Peek(1); err != nil {
 		if err == io.EOF {
-			return s.stop(nil)
+			err = nil
 		}
 		return s.stop(err)
 	}

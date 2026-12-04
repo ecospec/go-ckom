@@ -80,14 +80,16 @@ func (t *Transport) openResponse(ctx context.Context, p *requestPlan, res *http.
 		legacyOnEOF: p.legacyOnEOF, upload: up,
 	}
 	var decoder io.Closer
-	var frameInput *bufio.Reader
+	var framed *frameBody
 	r.close = sync.OnceValue(func() error {
 		cancel()
 		bodyErr := res.Body.Close()
 		r.mu.Lock()
 		r.closed = true
-		if frameInput != nil {
-			pool.PutBufferedReader(frameInput)
+		if framed != nil {
+			framed.data = nil
+			pool.PutFrameReader(framed.frames)
+			pool.PutBufferedReader(framed.buffer)
 		}
 		if decoder != nil {
 			bodyErr = cmp.Or(bodyErr, decoder.Close())
@@ -113,9 +115,10 @@ func (t *Transport) openResponse(ctx context.Context, p *requestPlan, res *http.
 	if !ok {
 		text, readErr := io.ReadAll(io.LimitReader(body, maxErrorBody))
 		if p.compression == CompressionLZ4 && len(text) != 0 {
-			frames := chframe.NewFrameReader(bytes.NewReader(text), chframe.WithZSTD(nil, t.cfg.ZSTDDecoder),
+			frames := pool.FrameReader(bytes.NewReader(text), chframe.WithZSTD(nil, t.cfg.ZSTDDecoder),
 				chframe.WithMaxCompressedSize(maxErrorBody), chframe.WithMaxUncompressedSize(chframe.DefaultMaxChunkSize))
 			decoded, err := io.ReadAll(io.LimitReader(frames, maxErrorBody))
+			pool.PutFrameReader(frames)
 			if err == nil || len(decoded) != 0 {
 				text, readErr = decoded, cmp.Or(readErr, err)
 			}
@@ -125,9 +128,10 @@ func (t *Transport) openResponse(ctx context.Context, p *requestPlan, res *http.
 	}
 	if p.compression == CompressionLZ4 {
 		raw := &capturingReader{src: body}
-		frameInput = pool.BufferedReader(raw)
-		frames := chframe.NewFrameReader(frameInput, chframe.WithZSTD(nil, t.cfg.ZSTDDecoder))
-		body = &frameBody{frames: frames, buffer: frameInput, raw: raw, meta: meta, tag: r.tag}
+		input := pool.BufferedReader(raw)
+		frames := pool.FrameReader(input, chframe.WithZSTD(nil, t.cfg.ZSTDDecoder))
+		framed = &frameBody{frames: frames, buffer: input, raw: raw, meta: meta, tag: r.tag}
+		body = framed
 	}
 	r.tail = &capturingReader{src: body}
 	r.reader = r.tail

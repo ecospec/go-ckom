@@ -1,7 +1,6 @@
 package ir
 
 import (
-	"bytes"
 	"cmp"
 	"slices"
 	"strconv"
@@ -40,13 +39,12 @@ func (r *renderer) lower(q *SelectPlan) *sourceScope {
 	}
 	reserved := make(map[string]bool)
 	cteIDs := make(map[uint64]bool)
-	cteNames := make(map[string]bool)
 	for _, c := range q.With {
 		if !c.Anonymous && c.Name != "" {
-			if cteNames[c.Name] {
+			if reserved[c.Name] {
 				r.fail("duplicate CTE %q", c.Name)
 			}
-			cteNames[c.Name], reserved[c.Name] = true, true
+			reserved[c.Name] = true
 		}
 		if c.SourceID != 0 {
 			if cteIDs[c.SourceID] {
@@ -167,7 +165,7 @@ func (s *sourceScope) findCTE(ref *CTE) (cteBinding, bool) {
 	return cteBinding{}, false
 }
 
-func sourceName(s TableSource) string {
+func sourceName(s *TableSource) string {
 	switch {
 	case s.Alias != "":
 		return s.Alias
@@ -191,13 +189,13 @@ func tableRef(t *TableDef) TableRef {
 	return TableRef{Database: t.Database, Name: name}
 }
 
-func (q *SelectPlan) sources() func(func(int, TableSource) bool) {
-	return func(yield func(int, TableSource) bool) {
-		if q.From != nil && !yield(0, *q.From) {
+func (q *SelectPlan) sources() func(func(int, *TableSource) bool) {
+	return func(yield func(int, *TableSource) bool) {
+		if q.From != nil && !yield(0, q.From) {
 			return
 		}
-		for i, j := range q.Joins {
-			if !yield(i+1, j.Source) {
+		for i := range q.Joins {
+			if !yield(i+1, &q.Joins[i].Source) {
 				return
 			}
 		}
@@ -308,16 +306,14 @@ func (r *renderer) withSettings(settings []Setting) {
 	r.settings = append(r.settings, settings...)
 }
 
-func (r *renderer) writeCTEs(w *bytes.Buffer, s *sourceScope) {
+func (r *renderer) writeCTEs(w sqlWriter, s *sourceScope) {
 	if len(s.ctes) == 0 {
 		return
 	}
 	w.WriteString("WITH ")
 	// ClickHouse exposes only earlier CTE declarations in each definition.
 	for i, c := range s.ctes {
-		if i > 0 {
-			w.WriteString(", ")
-		}
+		w.separator(i)
 		r.scope = &sourceScope{parent: s.parent, ctes: s.ctes[:i]}
 		r.writeIdent(w, c.name)
 		w.WriteString(" AS ")
@@ -342,7 +338,7 @@ func effectiveProjections(q *SelectPlan) []Projection {
 			continue
 		}
 		out = append(out, Projection{Expr: ColumnRef{
-			SourceID: id, SourceName: tableRef(t).Name, SourceAlias: sourceName(*q.From),
+			SourceID: id, SourceName: tableRef(t).Name, SourceAlias: sourceName(q.From),
 			Name: c.Name, Key: c.Key, Type: c.Type, Computed: c.generated(),
 		}})
 	}
@@ -350,16 +346,10 @@ func effectiveProjections(q *SelectPlan) []Projection {
 }
 
 func sortedSettings(settings []Setting) []Setting {
+	if len(settings) < 2 {
+		return settings
+	}
 	out := slices.Clone(settings)
-	slices.SortStableFunc(out, func(a, b Setting) int {
-		switch {
-		case a.Key < b.Key:
-			return -1
-		case a.Key > b.Key:
-			return 1
-		default:
-			return 0
-		}
-	})
+	slices.SortStableFunc(out, func(a, b Setting) int { return cmp.Compare(a.Key, b.Key) })
 	return out
 }

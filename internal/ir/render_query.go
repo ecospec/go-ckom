@@ -1,7 +1,6 @@
 package ir
 
 import (
-	"bytes"
 	"fmt"
 	"math"
 	"reflect"
@@ -9,20 +8,19 @@ import (
 	"strings"
 
 	"github.com/MunMunMiao/go-ckom/internal/chtype"
-	"github.com/MunMunMiao/go-ckom/internal/pool"
 	"github.com/MunMunMiao/go-ckom/internal/sqllex"
 )
 
 func joinComma(parts []string) string { return strings.Join(parts, ", ") }
 
 func (r *renderer) selectSQL(q *SelectPlan, root bool) string {
-	w := pool.Buffer()
-	defer pool.PutBuffer(w)
+	w := borrowSQL()
+	defer w.release()
 	r.writeSelect(w, q, root)
 	return w.String()
 }
 
-func (r *renderer) writeSelect(w *bytes.Buffer, q *SelectPlan, root bool) {
+func (r *renderer) writeSelect(w sqlWriter, q *SelectPlan, root bool) {
 	if !r.enter() {
 		return
 	}
@@ -117,21 +115,21 @@ func (r *renderer) writeSelect(w *bytes.Buffer, q *SelectPlan, root bool) {
 			r.fail("LIMIT BY requires expressions")
 			return
 		}
-		writeSQL(w, " LIMIT ", r.limit(l.Limit))
+		r.writeLimit(w, " LIMIT ", l.Limit)
 		if l.Offset != nil {
-			writeSQL(w, " OFFSET ", r.limit(l.Offset))
+			r.writeLimit(w, " OFFSET ", l.Offset)
 		}
 		w.WriteString(" BY ")
 		r.writeList(w, l.By)
 	}
 	if q.Limit != nil {
-		writeSQL(w, " LIMIT ", r.limit(q.Limit))
+		r.writeLimit(w, " LIMIT ", q.Limit)
 	}
 	if q.Offset != nil {
-		writeSQL(w, " OFFSET ", r.limit(q.Offset))
+		r.writeLimit(w, " OFFSET ", q.Offset)
 	}
 	if len(q.Settings) != 0 {
-		writeSQL(w, " SETTINGS ", r.renderSettings(q.Settings))
+		r.writeSettings(w, " SETTINGS ", q.Settings)
 	}
 
 	if len(q.Unions) == 0 {
@@ -163,7 +161,7 @@ func (r *renderer) writeSelect(w *bytes.Buffer, q *SelectPlan, root bool) {
 	}
 }
 
-func (r *renderer) writePredicateClause(w *bytes.Buffer, prefix string, nodes []ExprNode) bool {
+func (r *renderer) writePredicateClause(w sqlWriter, prefix string, nodes []ExprNode) bool {
 	if len(nodes) == 0 {
 		return false
 	}
@@ -177,7 +175,7 @@ func (r *renderer) writePredicateClause(w *bytes.Buffer, prefix string, nodes []
 	return true
 }
 
-func (r *renderer) writeProjections(w *bytes.Buffer, projections []Projection, root bool) {
+func (r *renderer) writeProjections(w sqlWriter, projections []Projection, root bool) {
 	if len(projections) == 0 {
 		if r.scope != nil && len(r.scope.sources) != 0 {
 			w.WriteByte('*')
@@ -191,9 +189,7 @@ func (r *renderer) writeProjections(w *bytes.Buffer, projections []Projection, r
 	}
 	keys, aliases := make(map[string]bool), make(map[string]bool)
 	for i, p := range projections {
-		if i > 0 {
-			w.WriteString(", ")
-		}
+		w.separator(i)
 		key, alias := projectionName(p)
 		if alias != "" {
 			if aliases[alias] || keys[key] {
@@ -210,7 +206,7 @@ func (r *renderer) writeProjections(w *bytes.Buffer, projections []Projection, r
 		r.writeRequired(w, node)
 		if c, ok := nodeValue(node).(ColumnRef); alias != "" && (!ok || c.Name != alias || p.Alias != "") {
 			r.check(validatePath(alias))
-			writeSQL(w, " AS `", alias, "`")
+			w.write(" AS `", alias, "`")
 		}
 		if root && r.err == nil {
 			r.metadata.Projections = append(r.metadata.Projections, r.projectionMetadata(p, key, alias))
@@ -218,13 +214,15 @@ func (r *renderer) writeProjections(w *bytes.Buffer, projections []Projection, r
 	}
 }
 
-func (r *renderer) limit(n ExprNode) string {
+func (r *renderer) writeLimit(w sqlWriter, prefix string, n ExprNode) {
 	if l, ok := nodeValue(n).(Literal); ok {
 		if l.IsNull || !nonnegativeInteger(l.Value) {
-			return r.fail("limit or offset requires a nonnegative integer")
+			r.fail("limit or offset requires a nonnegative integer")
+			return
 		}
 	}
-	return r.required(n)
+	w.WriteString(prefix)
+	r.writeRequired(w, n)
 }
 
 func nonnegativeInteger(v any) bool {
@@ -243,18 +241,9 @@ func nonnegativeInteger(v any) bool {
 	return err == nil
 }
 
-func (r *renderer) order(items []OrderExpr) string {
-	w := pool.Buffer()
-	defer pool.PutBuffer(w)
-	r.writeOrder(w, items)
-	return w.String()
-}
-
-func (r *renderer) writeOrder(w *bytes.Buffer, items []OrderExpr) {
+func (r *renderer) writeOrder(w sqlWriter, items []OrderExpr) {
 	for i, item := range items {
-		if i > 0 {
-			w.WriteString(", ")
-		}
+		w.separator(i)
 		var direction string
 		switch item.Direction {
 		case OrderAsc:
@@ -270,7 +259,7 @@ func (r *renderer) writeOrder(w *bytes.Buffer, items []OrderExpr) {
 	}
 }
 
-func (r *renderer) writeSource(w *bytes.Buffer, s TableSource, b sourceBinding, marker string) {
+func (r *renderer) writeSource(w sqlWriter, s TableSource, b sourceBinding, marker string) {
 	kinds := 0
 	for _, set := range []bool{s.Table != nil, s.TableRef != (TableRef{}), s.CTE != nil, s.Subquery != nil, s.TableFunc != nil} {
 		if set {
@@ -286,7 +275,7 @@ func (r *renderer) writeSource(w *bytes.Buffer, s TableSource, b sourceBinding, 
 		return
 	}
 	if marker != "" {
-		writeSQL(w, "(SELECT *, toUInt8(1) AS `", marker, "` FROM ")
+		w.write("(SELECT *, toUInt8(1) AS `", marker, "` FROM ")
 	}
 	var natural string
 	query := s.Subquery
@@ -365,7 +354,7 @@ func (r *renderer) writeSource(w *bytes.Buffer, s TableSource, b sourceBinding, 
 	}
 }
 
-func (r *renderer) writeJoin(w *bytes.Buffer, j JoinClause, b sourceBinding) {
+func (r *renderer) writeJoin(w sqlWriter, j JoinClause, b sourceBinding) {
 	if j.Kind > JoinAsofLeft || j.Strictness > StrictnessAll {
 		r.fail("invalid JOIN kind or strictness")
 		return
@@ -382,7 +371,7 @@ func (r *renderer) writeJoin(w *bytes.Buffer, j JoinClause, b sourceBinding) {
 	if j.Global {
 		w.WriteString("GLOBAL ")
 	}
-	writeSQL(w, [...]string{"INNER", "LEFT", "RIGHT", "FULL", "CROSS", "ASOF", "LEFT ASOF"}[j.Kind],
+	w.write([...]string{"INNER", "LEFT", "RIGHT", "FULL", "CROSS", "ASOF", "LEFT ASOF"}[j.Kind],
 		[...]string{"", " ANY", " ALL"}[j.Strictness], " JOIN ")
 	r.writeSource(w, j.Source, b, j.MatchMarker)
 	if j.Kind == JoinCross {
@@ -422,26 +411,25 @@ func settingValue(value any) (string, error) {
 	return "", fmt.Errorf("ir: unsupported setting value %T", value)
 }
 
-func (r *renderer) renderSettings(settings []Setting) string {
-	parts := make([]string, 0, len(settings))
-	seen := make(map[string]bool)
-	for _, s := range sortedSettings(settings) {
-		if seen[s.Key] {
-			return r.fail("duplicate setting %q", s.Key)
+func (r *renderer) writeSettings(w sqlWriter, prefix string, settings []Setting) {
+	w.WriteString(prefix)
+	sorted := sortedSettings(settings)
+	for i, s := range sorted {
+		if i > 0 && sorted[i-1].Key == s.Key {
+			r.fail("duplicate setting %q", s.Key)
+			return
 		}
-		seen[s.Key] = true
 		r.check(sqllex.ValidateIdentifierRole(s.Key, "setting"))
-		var v string
+		w.separator(i)
+		w.write(s.Key, " = ")
 		if s.Expr != nil {
-			v = r.required(s.Expr)
+			r.writeRequired(w, s.Expr)
 		} else {
-			var err error
-			v, err = settingValue(s.Value)
+			v, err := settingValue(s.Value)
 			r.check(err)
+			w.WriteString(v)
 		}
-		parts = append(parts, s.Key+" = "+v)
 	}
-	return joinComma(parts)
 }
 
 func tableEngine(table TableDef) EngineDef {

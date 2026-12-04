@@ -26,7 +26,6 @@ func (c *ColPoint) AppendAny(v any) error {
 	return c.values.AppendAny(p)
 }
 
-func (c *ColPoint) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
 func (c *ColPoint) encode(w output) error {
 	for _, p := range c.Data {
 		if err := p.Validate(); err != nil {
@@ -74,21 +73,11 @@ func (c *ColPoint) DecodeColumn(r *wire.Reader, rows int) error {
 	return nil
 }
 
-type ColRing struct {
-	geoArray[cktype.Ring, cktype.Point, ColPoint]
-}
-type ColLineString struct {
-	geoArray[cktype.LineString, cktype.Point, ColPoint]
-}
-type ColMultiLineString struct {
-	geoArray[cktype.MultiLineString, cktype.LineString, ColLineString]
-}
-type ColPolygon struct {
-	geoArray[cktype.Polygon, cktype.Ring, ColRing]
-}
-type ColMultiPolygon struct {
-	geoArray[cktype.MultiPolygon, cktype.Polygon, ColPolygon]
-}
+type ColRing = geoArray[cktype.Ring, cktype.Point, ColPoint]
+type ColLineString = geoArray[cktype.LineString, cktype.Point, ColPoint]
+type ColMultiLineString = geoArray[cktype.MultiLineString, cktype.LineString, ColLineString]
+type ColPolygon = geoArray[cktype.Polygon, cktype.Ring, ColRing]
+type ColMultiPolygon = geoArray[cktype.MultiPolygon, cktype.Polygon, ColPolygon]
 
 // Geo rows share the Array wire layout and use typed elements at the row API.
 type geoArray[G ~[]E, E any, C any] struct {
@@ -150,8 +139,7 @@ func (c *geoArray[G, E, C]) RowAny(row int) any {
 	}
 	return out
 }
-func (c *geoArray[G, E, C]) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
-func (c *geoArray[G, E, C]) encode(w output) error             { c.init(); return c.arr.encode(w) }
+func (c *geoArray[G, E, C]) encode(w output) error { c.init(); return c.arr.encode(w) }
 func (c *geoArray[G, E, C]) DecodeColumn(r *wire.Reader, rows int) error {
 	c.init()
 	return c.arr.DecodeColumn(r, rows)

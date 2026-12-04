@@ -310,7 +310,8 @@ func TestEmptyRolesFailBeforeHTTP(t *testing.T) {
 			}))
 			_, err = tr.Endpoint(ctx, EndpointRequest{Path: "/ping", Roles: []string{}})
 			check(err)
-			check(tr.statementSettings(&requestPlan{query: make(url.Values)}, q.RequestOptions, false, false))
+			_, err = tr.prepare(ctx, q.RequestOptions, true)
+			check(err)
 			if len(paths) != 0 || uploads.Load() != 0 {
 				t.Fatalf("validation reached HTTP or an upload: paths=%v, uploads=%d", paths, uploads.Load())
 			}

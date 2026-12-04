@@ -146,46 +146,47 @@ func (r *renderer) enter() bool {
 	return true
 }
 
-func (r *renderer) bind(typ chtype.TypeDesc, value any) string {
-	if r.err != nil {
-		return ""
-	}
-	if r.persisted {
-		return r.fail("bound parameters are forbidden in persisted DDL")
+func (r *renderer) writeParam(w sqlWriter, typ chtype.TypeDesc, value any) {
+	if !r.canBind() {
+		return
 	}
 	var err error
 	if typ.Kind() == chtype.Invalid {
 		typ, err = InferType(value)
 		if err != nil {
 			r.check(err)
-			return ""
+			return
 		}
 	}
 	typ, err = chtype.RebindParameterType(typ, value)
 	if err != nil {
 		r.check(err)
-		return ""
+		return
 	}
-	return r.bindRebound(typ, value)
+	r.writeReboundParam(w, typ, value)
 }
 
-func (r *renderer) bindRebound(typ chtype.TypeDesc, value any) string {
-	if r.err != nil {
-		return ""
-	}
+func (r *renderer) canBind() bool {
 	if r.persisted {
-		return r.fail("bound parameters are forbidden in persisted DDL")
+		r.fail("bound parameters are forbidden in persisted DDL")
+	}
+	return r.err == nil
+}
+
+func (r *renderer) writeReboundParam(w sqlWriter, typ chtype.TypeDesc, value any) {
+	if !r.canBind() {
+		return
 	}
 	wire, err := chtype.FormatHTTPParam(typ, paramValue(value))
 	if err != nil {
 		r.check(err)
-		return ""
+		return
 	}
 	r.next++
 	name := "orm_param" + strconv.Itoa(r.next)
 	r.check(r.add(name, typ, value, wire))
 	// Keep authored placeholders distinguishable until the final lexical check.
-	return "{\x00" + name + ":" + typ.String() + "}"
+	w.write("{\x00", name, ":", typ.String(), "}")
 }
 
 func (r *renderer) force(key string, value any) {
@@ -256,8 +257,12 @@ func (c Compiler) CompileSelect(plan *SelectPlan) (CompiledQuery, error) {
 // CompileCount counts the rows produced by the complete plan.
 func (c Compiler) CompileCount(plan *SelectPlan) (CompiledQuery, error) {
 	r := c.renderer()
-	stmt := r.selectSQL(plan, false)
-	return r.result(ModeQuery, "SELECT count() AS `__orm_count` FROM ("+stmt+") AS `__ck_inner`", "")
+	w := borrowSQL()
+	defer w.release()
+	w.WriteString("SELECT count() AS `__orm_count` FROM ")
+	r.writeSubquery(w, plan)
+	w.WriteString(" AS `__ck_inner`")
+	return r.result(ModeQuery, w.String(), "")
 }
 
 // CompileInsert dispatches a sealed insert plan to its wire format.
@@ -405,10 +410,6 @@ func exprType(n ExprNode) chtype.TypeDesc {
 	if a, ok := nodeValue(n).(Alias); ok {
 		n = a.Expr
 	}
-	return exprTypeWithoutAlias(n)
-}
-
-func exprTypeWithoutAlias(n ExprNode) chtype.TypeDesc {
 	switch e := nodeValue(n).(type) {
 	case ColumnRef:
 		return e.Type

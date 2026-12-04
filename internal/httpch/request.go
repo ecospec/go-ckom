@@ -270,20 +270,13 @@ func (t *Transport) setAuth(ctx context.Context, p *requestPlan, override *Auth)
 
 const EmptyRoleSetMessage = "HTTP transport cannot enforce an empty role set (SET ROLE NONE); specify explicit roles or use ProtocolNative"
 
-func validateEffectiveRoles(opts RequestOptions, defaultRoles []string, statement bool) ([]string, error) {
+func (t *Transport) prepare(ctx context.Context, opts RequestOptions, statement bool) (*requestPlan, error) {
 	roles := opts.Roles
 	if statement && roles == nil {
-		roles = defaultRoles
+		roles = t.cfg.Roles
 	}
 	if roles != nil && len(roles) == 0 {
 		return nil, validation(EmptyRoleSetMessage)
-	}
-	return roles, nil
-}
-
-func (t *Transport) prepare(ctx context.Context, opts RequestOptions, statement bool) (*requestPlan, error) {
-	if _, err := validateEffectiveRoles(opts, t.cfg.Roles, statement); err != nil {
-		return nil, err
 	}
 	if err := validateRequestMetadata(t.cfg.Application, opts.QuotaKey, opts.Roles); err != nil {
 		return nil, err
@@ -314,6 +307,9 @@ func (t *Transport) prepare(ctx context.Context, opts RequestOptions, statement 
 		p.query.Set("query_id", opts.QueryID)
 	}
 	if statement {
+		for _, role := range roles {
+			p.query.Add("role", role)
+		}
 		if err := t.applySession(p, opts); err != nil {
 			return nil, err
 		}
@@ -464,10 +460,6 @@ func settingFlag(settings Settings, key string) (bool, bool) {
 }
 
 func (t *Transport) statementSettings(p *requestPlan, opts RequestOptions, streaming, eager bool) error {
-	roles, err := validateEffectiveRoles(opts, t.cfg.Roles, true)
-	if err != nil {
-		return err
-	}
 	settings, err := mergeSettings(t.cfg.Settings, t.cfg.Session.Settings, opts.Session.Settings, opts.Settings, opts.ForcedSettings)
 	if err != nil {
 		return err
@@ -505,9 +497,6 @@ func (t *Transport) statementSettings(p *requestPlan, opts RequestOptions, strea
 	if db := cmp.Or(opts.Database, t.cfg.Database); db != "" &&
 		(db != "default" || opts.Database == "default" && t.cfg.Database != "" && t.cfg.Database != "default") {
 		p.query.Set("database", db)
-	}
-	for _, role := range roles {
-		p.query.Add("role", role)
 	}
 	if quota := cmp.Or(opts.QuotaKey, t.cfg.QuotaKey); quota != "" {
 		p.query.Set("quota_key", quota)
@@ -657,26 +646,32 @@ func (p *requestPlan) applyCompression(body bool) {
 	// These two URL flags control framing rather than ClickHouse settings.
 	p.query.Del("compress")
 	p.query.Del("decompress")
-	switch p.compression {
-	case CompressionGzip:
-		p.headers.Set("Accept-Encoding", "gzip")
-	case CompressionDeflate:
-		p.headers.Set("Accept-Encoding", "deflate")
-	case CompressionLZ4:
+	if encoding := httpEncoding(p.compression); encoding != "" {
+		p.headers.Set("Accept-Encoding", encoding)
+	} else if p.compression == CompressionLZ4 {
 		p.query.Set("compress", "1")
 		if !p.query.Has("network_compression_method") {
 			p.query.Set("network_compression_method", "LZ4")
 		}
 	}
-	if body {
-		switch p.requestCompression {
-		case CompressionGzip:
-			p.headers.Set("Content-Encoding", "gzip")
-		case CompressionDeflate:
-			p.headers.Set("Content-Encoding", "deflate")
-		case CompressionLZ4:
-			p.query.Set("decompress", "1")
-		}
+	if !body {
+		return
+	}
+	if encoding := httpEncoding(p.requestCompression); encoding != "" {
+		p.headers.Set("Content-Encoding", encoding)
+	} else if p.requestCompression == CompressionLZ4 {
+		p.query.Set("decompress", "1")
+	}
+}
+
+func httpEncoding(c Compression) string {
+	switch c {
+	case CompressionGzip:
+		return "gzip"
+	case CompressionDeflate:
+		return "deflate"
+	default:
+		return ""
 	}
 }
 

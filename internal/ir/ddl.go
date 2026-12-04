@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/MunMunMiao/go-ckom/internal/chtype"
-	"github.com/MunMunMiao/go-ckom/internal/pool"
 	"github.com/MunMunMiao/go-ckom/internal/sqllex"
 )
 
@@ -108,8 +107,8 @@ func (r *renderer) createTable(table TableDef, opts ExportOptions) string {
 		return r.fail("table clauses require a MergeTree engine")
 	}
 
-	w := pool.Buffer()
-	defer pool.PutBuffer(w)
+	w := borrowSQL()
+	defer w.release()
 	w.WriteString("CREATE ")
 	if table.Temporary {
 		w.WriteString("TEMPORARY ")
@@ -137,7 +136,7 @@ func (r *renderer) createTable(table TableDef, opts ExportOptions) string {
 			return r.fail("duplicate column %q", c.Name)
 		}
 		seen[c.Name] = true
-		w.WriteString(r.columnDDL(c))
+		r.writeColumnDDL(w, c)
 	}
 	for _, c := range table.Columns {
 		for _, f := range nestedFields(c) {
@@ -154,14 +153,12 @@ func (r *renderer) createTable(table TableDef, opts ExportOptions) string {
 		if i > 0 && indices[i-1].Name == idx.Name || idx.Granularity == 0 {
 			return r.fail("duplicate index or invalid granularity for %q", idx.Name)
 		}
-		kind := idx.Type
-		r.check(sqllex.ValidateIdentifierRole(kind, "index type"))
-		if len(idx.Args) != 0 {
-			kind += "(" + r.list(idx.Args) + ")"
-		}
-		writeSQL(w, ",\n  INDEX ", r.ident(idx.Name), " ")
+		r.check(sqllex.ValidateIdentifierRole(idx.Type, "index type"))
+		w.write(",\n  INDEX ", r.ident(idx.Name), " ")
 		r.writeRequired(w, idx.Expr)
-		writeSQL(w, " TYPE ", kind, " GRANULARITY ", strconv.FormatUint(idx.Granularity, 10))
+		w.write(" TYPE ", idx.Type)
+		r.writeArguments(w, idx.Args)
+		w.write(" GRANULARITY ", strconv.FormatUint(idx.Granularity, 10))
 	}
 	projections := slices.Clone(table.Projections)
 	slices.SortFunc(projections, func(a, b ProjectionDef) int { return cmp.Compare(a.Name, b.Name) })
@@ -169,11 +166,11 @@ func (r *renderer) createTable(table TableDef, opts ExportOptions) string {
 		if i > 0 && projections[i-1].Name == p.Name {
 			return r.fail("duplicate table projection %q", p.Name)
 		}
-		writeSQL(w, ",\n  PROJECTION ", r.ident(p.Name), " ")
+		w.write(",\n  PROJECTION ", r.ident(p.Name), " ")
 		r.writeSubquery(w, p.Select)
 	}
 
-	writeSQL(w, "\n)\nENGINE = ", r.engine(engine))
+	w.write("\n)\nENGINE = ", r.engine(engine))
 	for _, clause := range []struct {
 		name  string
 		exprs []ExprNode
@@ -188,7 +185,7 @@ func (r *renderer) createTable(table TableDef, opts ExportOptions) string {
 			}
 			continue
 		}
-		writeSQL(w, "\n", clause.name, " ")
+		w.write("\n", clause.name, " ")
 		if len(clause.exprs) > 1 {
 			w.WriteByte('(')
 		}
@@ -206,19 +203,20 @@ func (r *renderer) createTable(table TableDef, opts ExportOptions) string {
 		r.writeList(w, table.TTL)
 	}
 	if len(table.Settings) != 0 {
-		writeSQL(w, "\nSETTINGS ", r.renderSettings(table.Settings))
+		r.writeSettings(w, "\nSETTINGS ", table.Settings)
 	}
 	if table.Comment != "" {
-		writeSQL(w, "\nCOMMENT ", sqllex.QuoteSQLString(table.Comment))
+		w.write("\nCOMMENT ", sqllex.QuoteSQLString(table.Comment))
 	}
 	return w.String()
 }
 
-func (r *renderer) columnDDL(c ColumnDef) string {
+func (r *renderer) writeColumnDDL(w sqlWriter, c ColumnDef) {
 	typ := c.Type
 	if len(c.Nested) != 0 {
 		if typ.Kind() != chtype.Invalid && typ.Kind() != chtype.Nested {
-			return r.fail("column %q has inconsistent Nested metadata", c.Name)
+			r.fail("column %q has inconsistent Nested metadata", c.Name)
+			return
 		}
 		fields := make([]string, 0, len(c.Nested))
 		for _, f := range c.Nested {
@@ -229,60 +227,65 @@ func (r *renderer) columnDDL(c ColumnDef) string {
 		nested, err := chtype.Parse("Nested(" + joinComma(fields) + ")")
 		r.check(err)
 		if typ.Kind() != chtype.Invalid && !typ.Equal(nested) {
-			return r.fail("column %q has inconsistent Nested types", c.Name)
+			r.fail("column %q has inconsistent Nested types", c.Name)
+			return
 		}
 		typ = nested
 	}
-	sql := r.physical(c.Name) + " " + r.typ(typ)
+	w.write(r.physical(c.Name), " ", r.typ(typ))
 	mode := c.DefaultMode
 	if c.Role > ColumnEphemeral || mode > DefaultEphemeral {
-		return r.fail("invalid role or default mode for column %q", c.Name)
+		r.fail("invalid role or default mode for column %q", c.Name)
+		return
 	}
 	roleMode := [...]DefaultMode{DefaultNone, DefaultMaterialized, DefaultAlias, DefaultEphemeral}[c.Role]
 	if roleMode != DefaultNone {
 		if mode != DefaultNone && mode != roleMode {
-			return r.fail("role conflicts with default mode for column %q", c.Name)
+			r.fail("role conflicts with default mode for column %q", c.Name)
+			return
 		}
 		mode = roleMode
 	}
 	switch mode {
 	case DefaultNone:
 		if c.DefaultExpr != nil || c.DefaultValue != nil {
-			return r.fail("column %q has a default without a mode", c.Name)
+			r.fail("column %q has a default without a mode", c.Name)
+			return
 		}
 	case DefaultValue:
 		if c.DefaultExpr != nil {
-			return r.fail("column %q has both default value and expression", c.Name)
+			r.fail("column %q has both default value and expression", c.Name)
+			return
 		}
-		sql += " DEFAULT " + r.literal(typ, c.DefaultValue)
+		w.write(" DEFAULT ", r.literal(typ, c.DefaultValue))
 	default:
 		if c.DefaultValue != nil {
-			return r.fail("column %q has both default value and expression", c.Name)
+			r.fail("column %q has both default value and expression", c.Name)
+			return
 		}
-		sql += [...]string{DefaultExpr: " DEFAULT", DefaultMaterialized: " MATERIALIZED", DefaultAlias: " ALIAS", DefaultEphemeral: " EPHEMERAL"}[mode]
+		w.WriteString([...]string{DefaultExpr: " DEFAULT", DefaultMaterialized: " MATERIALIZED", DefaultAlias: " ALIAS", DefaultEphemeral: " EPHEMERAL"}[mode])
 		if c.DefaultExpr != nil || mode != DefaultEphemeral {
-			sql += " " + r.required(c.DefaultExpr)
+			w.WriteByte(' ')
+			r.writeRequired(w, c.DefaultExpr)
 		}
 	}
 	if c.HasComment || c.Comment != "" {
-		sql += " COMMENT " + sqllex.QuoteSQLString(c.Comment)
+		w.write(" COMMENT ", sqllex.QuoteSQLString(c.Comment))
 	}
 	if len(c.Codecs) != 0 {
-		parts := make([]string, 0, len(c.Codecs))
-		for _, codec := range c.Codecs {
+		w.WriteString(" CODEC(")
+		for i, codec := range c.Codecs {
 			r.check(sqllex.ValidateIdentifierRole(codec.Name, "codec"))
-			name := codec.Name
-			if len(codec.Args) != 0 {
-				name = r.function(name, codec.Args, false)
-			}
-			parts = append(parts, name)
+			w.separator(i)
+			w.WriteString(codec.Name)
+			r.writeArguments(w, codec.Args)
 		}
-		sql += " CODEC(" + joinComma(parts) + ")"
+		w.WriteByte(')')
 	}
 	if c.TTL != nil {
-		sql += " TTL " + r.required(c.TTL)
+		w.WriteString(" TTL ")
+		r.writeRequired(w, c.TTL)
 	}
-	return sql
 }
 
 func (r *renderer) engine(e EngineDef) string {
@@ -407,7 +410,11 @@ func (r *renderer) createView(view MaterializedViewDef, opts ExportOptions) stri
 	}
 	if len(settings) != 0 {
 		// An outer SELECT gives view-level settings their own scope.
-		selectSQL = "SELECT * FROM (" + selectSQL + ") AS `__ck_inner` SETTINGS " + r.renderSettings(settings)
+		w := borrowSQL()
+		defer w.release()
+		w.write("SELECT * FROM (", selectSQL, ") AS `__ck_inner`")
+		r.writeSettings(w, " SETTINGS ", settings)
+		selectSQL = w.String()
 	}
 	sql += "\nAS " + selectSQL
 	if view.Comment != "" {

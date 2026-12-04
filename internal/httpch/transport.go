@@ -391,7 +391,7 @@ func (t *Transport) send(ctx context.Context, p *requestPlan) (*response, error)
 		_ = release()
 		return nil, exchangeError(ctx, p.meta, StateNotSent, err)
 	}
-	start := t.startEndpoint()
+	start, query := t.startEndpoint(), p.query.Encode()
 	for offset := range len(t.endpoints) {
 		u := t.endpoints[(start+offset)%len(t.endpoints)].Clone()
 		if p.useTLS {
@@ -401,7 +401,7 @@ func (t *Transport) send(ctx context.Context, p *requestPlan) (*response, error)
 			u.RawPath = strings.TrimRight(u.EscapedPath(), "/") + "/" + strings.TrimLeft(p.path.EscapedPath(), "/")
 			u.Path = strings.TrimRight(u.Path, "/") + "/" + strings.TrimLeft(p.path.Path, "/")
 		}
-		u.RawQuery = p.query.Encode()
+		u.RawQuery = query
 		a := &attempt{upload: up}
 		req := &http.Request{
 			Method: p.method, URL: u, Header: p.headers.Clone(), Body: a,

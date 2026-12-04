@@ -21,7 +21,6 @@ import (
 
 	"github.com/MunMunMiao/go-ckom/internal/chtype"
 	"github.com/MunMunMiao/go-ckom/internal/nativeblock"
-	"github.com/MunMunMiao/go-ckom/internal/pool"
 	"github.com/MunMunMiao/go-ckom/internal/sqllex"
 	"github.com/MunMunMiao/go-ckom/internal/wire"
 )
@@ -123,15 +122,6 @@ type QueryRequest struct {
 
 func validPlainText(s string) bool {
 	return utf8.ValidString(s) && !strings.ContainsFunc(s, func(r rune) bool { return r < ' ' || r == 127 })
-}
-
-func (c *Client) encodeQuery(conn *Conn, req QueryRequest) ([]byte, error) {
-	w := pool.WireWriter(nil)
-	defer pool.PutWireWriter(w)
-	if err := c.writeQuery(w, conn, req); err != nil {
-		return nil, err
-	}
-	return slices.Clone(w.Bytes()), nil
 }
 
 func (c *Client) writeQuery(w *wire.Writer, conn *Conn, req QueryRequest) error {

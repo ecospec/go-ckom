@@ -48,13 +48,10 @@ type FrameReader struct {
 
 func NewFrameReader(r io.Reader, opts ...ReaderOption) *FrameReader {
 	out := &FrameReader{
-		src:                 r,
 		maxCompressedSize:   DefaultMaxCompressedSize,
 		maxUncompressedSize: DefaultMaxUncompressedSize,
 	}
-	for _, opt := range opts {
-		opt.applyReader(out)
-	}
+	out.ResetWithOptions(r, opts...)
 	return out
 }
 
@@ -63,6 +60,31 @@ func (r *FrameReader) Reset(src io.Reader) {
 	r.src = src
 	r.pos = 0
 	r.data = nil
+}
+
+// ResetWithOptions switches the source and applies options to the reader.
+func (r *FrameReader) ResetWithOptions(src io.Reader, opts ...ReaderOption) {
+	r.Reset(src)
+	for _, opt := range opts {
+		opt.applyReader(r)
+	}
+}
+
+// Recycle clears the previous source, configuration and payload before reuse.
+func (r *FrameReader) Recycle(retain int) {
+	r.Reset(nil)
+	clear(r.header[:])
+	clear(r.codecs)
+	r.maxCompressedSize = DefaultMaxCompressedSize
+	r.maxUncompressedSize = DefaultMaxUncompressedSize
+	for _, buf := range []*[]byte{&r.raw, &r.decoded, &r.codecScratch} {
+		if cap(*buf) > retain {
+			*buf = nil
+		} else {
+			clear((*buf)[:cap(*buf)])
+			*buf = (*buf)[:0]
+		}
+	}
 }
 
 // Buffered returns the unread bytes in the current frame.

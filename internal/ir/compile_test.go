@@ -422,7 +422,9 @@ func TestSettingsAndParameterCollectorErrors(t *testing.T) {
 	requireError(t, r.err, "conflicting forced")
 	r = compiler.renderer()
 	r.persisted = true
-	r.bindRebound(intType, 1)
+	w := borrowSQL()
+	defer w.release()
+	r.writeReboundParam(w, intType, 1)
 	requireError(t, r.err, "forbidden")
 	for _, s := range []Setting{{Key: "invalid key", Value: 1}, {Key: "setting", Value: math.NaN()}, {Key: "setting", Value: struct{}{}}} {
 		p := selectOf(one)

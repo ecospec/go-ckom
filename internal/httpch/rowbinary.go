@@ -100,10 +100,7 @@ func (s *RowBinaryStream) Next() bool {
 	}
 	defer s.end()
 	if _, err := s.input.Peek(1); err != nil {
-		if errors.Is(err, io.EOF) {
-			return s.stop(nil)
-		}
-		return s.stop(err)
+		return s.stopAtBoundary(err)
 	}
 	start := s.pos.total - int64(s.input.Buffered())
 	row := make([]any, len(s.columns))

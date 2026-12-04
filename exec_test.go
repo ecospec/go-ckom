@@ -255,6 +255,14 @@ func TestRuntimeRowBinder(t *testing.T) {
 	requireKind(t, err, ErrorKindClientValidation)
 }
 
+func TestRowBinderColumnComparison(t *testing.T) {
+	a := Column("a", Int32())
+	b := Column("b", Int32())
+	if !sameBindingExpression(a, a) || sameBindingExpression(a, b) {
+		t.Fatal("row binder must distinguish different column references")
+	}
+}
+
 func TestRuntimeStructScan(t *testing.T) {
 	type Embedded struct {
 		Name string `ch:"name"`

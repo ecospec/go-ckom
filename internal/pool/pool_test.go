@@ -52,7 +52,7 @@ func requireError(t *testing.T, got, want error) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
 }
-func testPool(t *testing.T, mod func(*Config)) *Pool {
+func testPool(t *testing.T, mod func(*Config)) *ConnPool {
 	t.Helper()
 	cfg := Config{
 		Addrs:        []string{"db:9000"},
@@ -72,7 +72,7 @@ func testPool(t *testing.T, mod func(*Config)) *Pool {
 	t.Cleanup(func() { p.Close() })
 	return p
 }
-func acquire(t *testing.T, p *Pool) *Lease {
+func acquire(t *testing.T, p *ConnPool) *Lease {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
@@ -80,7 +80,7 @@ func acquire(t *testing.T, p *Pool) *Lease {
 	check(t, err)
 	return l
 }
-func state(t *testing.T, p *Pool, open, idle int) {
+func state(t *testing.T, p *ConnPool, open, idle int) {
 	t.Helper()
 	p.mu.Lock()
 	defer p.mu.Unlock()

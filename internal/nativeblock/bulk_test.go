@@ -28,7 +28,7 @@ func TestBulkFixedWireOrder(t *testing.T) {
 			}
 		}
 		w := wire.NewWriter(nil)
-		if err := tt.col.EncodeColumn(w); err != nil {
+		if err := writeColumn(output{Writer: w}, tt.col); err != nil {
 			t.Fatal(err)
 		}
 		if want := bytes.Repeat(tt.wire, 3); !bytes.Equal(w.Bytes(), want) {

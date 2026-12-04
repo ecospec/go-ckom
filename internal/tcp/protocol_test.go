@@ -431,7 +431,7 @@ func TestEncodeQueryBoundaries(t *testing.T) {
 		{"NUL in body", "INSERT INTO t FORMAT Values", "(1, '\x00')", "contains a NUL byte"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			packet, err := c.encodeQuery(conn, QueryRequest{SQL: test.sql, Body: test.body, Info: ClientInfo{InitialAddress: "test"}})
+			packet, err := encodeQuery(c, conn, QueryRequest{SQL: test.sql, Body: test.body, Info: ClientInfo{InitialAddress: "test"}})
 			if len(packet) != 0 || err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("got %d encoded bytes, error %v, want error containing %q", len(packet), err, test.want)
 			}
@@ -457,7 +457,7 @@ func TestEncodeValidation(t *testing.T) {
 		{SQL: "SELECT 1", Roles: []string{"bad\nrole"}},
 		{SQL: "SELECT 1", Roles: []string{"bad\xffrole"}},
 	} {
-		if _, err := c.encodeQuery(conn, req); err == nil {
+		if _, err := encodeQuery(c, conn, req); err == nil {
 			t.Errorf("accepted invalid request %#v", req)
 		}
 	}
@@ -535,4 +535,12 @@ func TestLocalValidationKeepsSocket(t *testing.T) {
 		t.Fatal("invalid role accepted")
 	}
 	mustOK(t, c.Ping(t.Context()))
+}
+
+func encodeQuery(c *Client, conn *Conn, req QueryRequest) ([]byte, error) {
+	w := wire.NewWriter(nil)
+	if err := c.writeQuery(w, conn, req); err != nil {
+		return nil, err
+	}
+	return w.Bytes(), nil
 }

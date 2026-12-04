@@ -25,7 +25,6 @@ type Column interface {
 	Type() string
 	Rows() int
 	Reset()
-	EncodeColumn(*wire.Writer) error
 	DecodeColumn(r *wire.Reader, rows int) error
 	AppendAny(any) error
 	RowAny(row int) any
@@ -91,7 +90,11 @@ func writeColumn(w output, c Column) error {
 	if x, ok := c.(interface{ encode(output) error }); ok {
 		return x.encode(w)
 	}
-	if err := c.EncodeColumn(w.Writer); err != nil {
+	encoder, ok := c.(interface{ EncodeColumn(*wire.Writer) error })
+	if !ok {
+		return fmt.Errorf("nativeblock: column %s has no encoder", c.Type())
+	}
+	if err := encoder.EncodeColumn(w.Writer); err != nil {
 		return err
 	}
 	return w.progress()
@@ -126,6 +129,31 @@ func decodeStates(r *wire.Reader, depth int, cols ...Column) error {
 			}
 		} else if x, ok := c.(StateDecoder); ok {
 			if err := x.DecodeState(r); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func encodeStateMode(w output, mode uint64, cols ...Column) error {
+	if err := w.WriteUInt64(mode); err != nil {
+		return err
+	}
+	return encodeStates(w, cols...)
+}
+
+func decodeStateMode(r *wire.Reader, depth int, kind string, mode uint64, cols ...Column) error {
+	if err := readStateMode(r, kind, mode); err != nil {
+		return err
+	}
+	return decodeStates(r, depth, cols...)
+}
+
+func visitNamedColumns(visit func(Column) error, groups ...[]NamedColumn) error {
+	for _, fields := range groups {
+		for _, field := range fields {
+			if err := visit(field.Column); err != nil {
 				return err
 			}
 		}

@@ -54,6 +54,13 @@ func InferType(value any) (chtype.TypeDesc, error) {
 	return chtype.Parse(name)
 }
 
+var primitiveTypeNames = [...]string{
+	reflect.Bool: "Bool", reflect.String: "String",
+	reflect.Int: "Int64", reflect.Int8: "Int8", reflect.Int16: "Int16", reflect.Int32: "Int32", reflect.Int64: "Int64",
+	reflect.Uint: "UInt64", reflect.Uint8: "UInt8", reflect.Uint16: "UInt16", reflect.Uint32: "UInt32", reflect.Uint64: "UInt64",
+	reflect.Float32: "Float32", reflect.Float64: "Float64",
+}
+
 func inferType(value any, depth int) (string, error) {
 	if depth > chtype.MaxNestingDepth {
 		return "", fmt.Errorf("ir: parameter type inference nesting exceeds %d", chtype.MaxNestingDepth)
@@ -77,8 +84,9 @@ func inferType(value any, depth int) (string, error) {
 	case cktype.UInt256:
 		return "UInt256", nil
 	case big.Int:
+		text := v.String()
 		for _, kind := range []string{"Int64", "UInt64", "Int128", "UInt128", "Int256", "UInt256"} {
-			if _, err := chtype.FormatHTTPParam(chtype.MustParse(kind), v.String()); err == nil {
+			if _, err := chtype.FormatHTTPParam(chtype.MustParse(kind), text); err == nil {
 				return kind, nil
 			}
 		}
@@ -119,19 +127,10 @@ func inferType(value any, depth int) (string, error) {
 		return "String", nil
 	default:
 		rv := reflect.ValueOf(value)
+		if kind := int(rv.Kind()); kind < len(primitiveTypeNames) && primitiveTypeNames[kind] != "" {
+			return primitiveTypeNames[kind], nil
+		}
 		switch rv.Kind() {
-		case reflect.String, reflect.Bool:
-			name := rv.Kind().String()
-			return strings.ToUpper(name[:1]) + name[1:], nil
-		case reflect.Int:
-			return "Int64", nil
-		case reflect.Uint:
-			return "UInt64", nil
-		case reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-			reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Float32, reflect.Float64:
-			name := rv.Kind().String()
-			name = strings.Replace(name, "uint", "UInt", 1)
-			return strings.ToUpper(name[:1]) + name[1:], nil
 		case reflect.Array, reflect.Slice, reflect.Map:
 			kind, key := "Array", ""
 			if rv.Kind() == reflect.Map {
@@ -142,27 +141,13 @@ func inferType(value any, depth int) (string, error) {
 			}
 			elem := ""
 			mixed := false
-			merge := func(item reflect.Value) error {
+			for _, item := range rv.Seq2() {
 				t, err := inferType(item.Interface(), depth+1)
-				if elem != "" && elem != t {
-					mixed = true
-				} else {
-					elem = t
+				if err != nil {
+					return "", err
 				}
-				return err
-			}
-			if rv.Kind() == reflect.Map {
-				for _, item := range rv.Seq2() {
-					if err := merge(item); err != nil {
-						return "", err
-					}
-				}
-			} else {
-				for i := range rv.Len() {
-					if err := merge(rv.Index(i)); err != nil {
-						return "", err
-					}
-				}
+				mixed = mixed || elem != "" && elem != t
+				elem = t
 			}
 			if elem == "" || mixed {
 				elem = "String"

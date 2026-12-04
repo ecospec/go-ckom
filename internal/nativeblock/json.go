@@ -40,7 +40,7 @@ type jsonRow struct {
 }
 
 // ColJSON supports the Native object and String layouts. Inference defaults
-// to String for inserts, while DecodeState selects the incoming layout.
+// to String for inserts, while decoding the state selects the incoming layout.
 type ColJSON struct {
 	Mode            uint64
 	MaxDynamicPaths int
@@ -417,42 +417,45 @@ func jsonTuple(c *ColTuple, raw jsontext.Value) (any, error) {
 }
 func jsonMap(c *ColMap, raw jsontext.Value) (any, error) {
 	var entries []cktype.MapEntry[any, any]
+	add := func(key any, raw jsontext.Value) error {
+		value, err := jsonValue(c.Values, raw)
+		if err == nil {
+			entries = append(entries, cktype.MapEntry[any, any]{Key: key, Value: value})
+		}
+		return err
+	}
 	if raw.Kind() == '{' {
 		var m map[string]jsontext.Value
 		if err := json.Unmarshal(raw, &m); err != nil {
 			return nil, err
 		}
 		for _, s := range slices.Sorted(maps.Keys(m)) {
-			k, _ := json.Marshal(s)
-			key, err := jsonValue(c.Keys, k)
+			quoted, _ := json.Marshal(s)
+			key, err := jsonValue(c.Keys, quoted)
 			if err != nil {
 				key, err = jsonValue(c.Keys, jsontext.Value(s))
-				if err != nil {
-					return nil, err
-				}
 			}
-			v, err := jsonValue(c.Values, m[s])
 			if err != nil {
 				return nil, err
 			}
-			entries = append(entries, cktype.MapEntry[any, any]{Key: key, Value: v})
+			if err := add(key, m[s]); err != nil {
+				return nil, err
+			}
 		}
-		return entries, nil
-	}
-	var a [][2]jsontext.Value
-	if err := json.Unmarshal(raw, &a); err != nil {
-		return nil, err
-	}
-	for _, p := range a {
-		k, err := jsonValue(c.Keys, p[0])
-		if err != nil {
+	} else {
+		var pairs [][2]jsontext.Value
+		if err := json.Unmarshal(raw, &pairs); err != nil {
 			return nil, err
 		}
-		v, err := jsonValue(c.Values, p[1])
-		if err != nil {
-			return nil, err
+		for _, p := range pairs {
+			key, err := jsonValue(c.Keys, p[0])
+			if err != nil {
+				return nil, err
+			}
+			if err := add(key, p[1]); err != nil {
+				return nil, err
+			}
 		}
-		entries = append(entries, cktype.MapEntry[any, any]{Key: k, Value: v})
 	}
 	return entries, nil
 }
@@ -588,7 +591,6 @@ func projectJSON(v any) any {
 	return v
 }
 
-func (c *ColJSON) EncodeState(w *wire.Writer) error { return c.encodeState(output{Writer: w}) }
 func (c *ColJSON) encodeState(w output) error {
 	if c.Mode != JSONLegacy && c.Mode != JSONString && c.Mode != JSONFlattened {
 		return fmt.Errorf("nativeblock: unsupported JSON mode %d", c.Mode)
@@ -615,16 +617,8 @@ func (c *ColJSON) encodeState(w output) error {
 			return err
 		}
 	}
-	for _, paths := range [][]NamedColumn{c.typed, c.dynamic} {
-		for _, p := range paths {
-			if err := encodeStates(w, p.Column); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return visitNamedColumns(func(col Column) error { return encodeStates(w, col) }, c.typed, c.dynamic)
 }
-func (c *ColJSON) DecodeState(r *wire.Reader) error { return c.decodeState(r, 0) }
 func (c *ColJSON) decodeState(r *wire.Reader, depth int) error {
 	mode, err := r.ReadUInt64()
 	if err != nil {
@@ -667,16 +661,8 @@ func (c *ColJSON) decodeState(r *wire.Reader, depth int) error {
 		c.dynamic = append(c.dynamic, NamedColumn{Name: name, Column: c.newDynamic()})
 		c.dynamicBirth = append(c.dynamicBirth, -1)
 	}
-	for _, paths := range [][]NamedColumn{c.typed, c.dynamic} {
-		for _, p := range paths {
-			if err := decodeStates(r, depth, p.Column); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return visitNamedColumns(func(col Column) error { return decodeStates(r, depth, col) }, c.typed, c.dynamic)
 }
-func (c *ColJSON) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
 func (c *ColJSON) encode(w output) error {
 	switch c.Mode {
 	case JSONString:
@@ -693,15 +679,13 @@ func (c *ColJSON) encode(w output) error {
 		if c.strings.Rows() != 0 {
 			return fmt.Errorf("nativeblock: JSON mode changed after append")
 		}
-		for _, paths := range [][]NamedColumn{c.typed, c.dynamic} {
-			for _, p := range paths {
-				if err := checkChildren(c.rows, p.Column); err != nil {
-					return err
-				}
-				if err := writeColumn(w, p.Column); err != nil {
-					return err
-				}
+		if err := visitNamedColumns(func(col Column) error {
+			if err := checkChildren(c.rows, col); err != nil {
+				return err
 			}
+			return writeColumn(w, col)
+		}, c.typed, c.dynamic); err != nil {
+			return err
 		}
 		if c.Mode == JSONLegacy {
 			for range c.rows {
@@ -739,12 +723,8 @@ func (c *ColJSON) DecodeColumn(r *wire.Reader, rows int) error {
 			return err
 		}
 	case JSONLegacy, JSONFlattened:
-		for _, paths := range [][]NamedColumn{c.typed, c.dynamic} {
-			for _, p := range paths {
-				if err := p.Column.DecodeColumn(r, rows); err != nil {
-					return err
-				}
-			}
+		if err := visitNamedColumns(func(col Column) error { return col.DecodeColumn(r, rows) }, c.typed, c.dynamic); err != nil {
+			return err
 		}
 		if c.Mode == JSONLegacy {
 			for range rows {

@@ -76,20 +76,24 @@ func (r *renderer) validateParameterTokens(statement string) error {
 	return nil
 }
 
-func writeSQL(w *bytes.Buffer, parts ...string) {
+type sqlWriter struct{ *bytes.Buffer }
+
+func borrowSQL() sqlWriter   { return sqlWriter{pool.Buffer()} }
+func (w sqlWriter) release() { pool.PutBuffer(w.Buffer) }
+
+func (w sqlWriter) write(parts ...string) {
 	for _, part := range parts {
 		w.WriteString(part)
 	}
 }
 
-func (r *renderer) required(n ExprNode) string {
-	w := pool.Buffer()
-	defer pool.PutBuffer(w)
-	r.writeRequired(w, n)
-	return w.String()
+func (w sqlWriter) separator(i int) {
+	if i > 0 {
+		w.WriteString(", ")
+	}
 }
 
-func (r *renderer) writeRequired(w *bytes.Buffer, n ExprNode) {
+func (r *renderer) writeRequired(w sqlWriter, n ExprNode) {
 	start := w.Len()
 	r.writeExpr(w, n)
 	if w.Len() == start {
@@ -97,23 +101,14 @@ func (r *renderer) writeRequired(w *bytes.Buffer, n ExprNode) {
 	}
 }
 
-func (r *renderer) list(nodes []ExprNode) string {
-	w := pool.Buffer()
-	defer pool.PutBuffer(w)
-	r.writeList(w, nodes)
-	return w.String()
-}
-
-func (r *renderer) writeList(w *bytes.Buffer, nodes []ExprNode) {
+func (r *renderer) writeList(w sqlWriter, nodes []ExprNode) {
 	for i, n := range nodes {
-		if i > 0 {
-			w.WriteString(", ")
-		}
+		w.separator(i)
 		r.writeRequired(w, n)
 	}
 }
 
-func (r *renderer) writePredicate(w *bytes.Buffer, nodes []ExprNode, op string) {
+func (r *renderer) writePredicate(w sqlWriter, nodes []ExprNode, op string) {
 	if len(nodes) <= 1 {
 		for _, n := range nodes {
 			r.writeExpr(w, n)
@@ -146,7 +141,7 @@ func (r *renderer) writePredicate(w *bytes.Buffer, nodes []ExprNode, op string) 
 	}
 }
 
-func (r *renderer) writeInfix(w *bytes.Buffer, left ExprNode, op string, right ExprNode) {
+func (r *renderer) writeInfix(w sqlWriter, left ExprNode, op string, right ExprNode) {
 	w.WriteByte('(')
 	r.writeRequired(w, left)
 	w.WriteString(op)
@@ -154,7 +149,7 @@ func (r *renderer) writeInfix(w *bytes.Buffer, left ExprNode, op string, right E
 	w.WriteByte(')')
 }
 
-func (r *renderer) writeExpr(w *bytes.Buffer, n ExprNode) {
+func (r *renderer) writeExpr(w sqlWriter, n ExprNode) {
 	if !r.enter() {
 		return
 	}
@@ -167,7 +162,7 @@ func (r *renderer) writeExpr(w *bytes.Buffer, n ExprNode) {
 		w.WriteString(" AS ")
 		r.writeIdent(w, e.Alias)
 	case Param:
-		w.WriteString(r.bind(e.Type, e.Value))
+		r.writeParam(w, e.Type, e.Value)
 	case Literal:
 		if e.IsNull {
 			w.WriteString("NULL")
@@ -177,7 +172,7 @@ func (r *renderer) writeExpr(w *bytes.Buffer, n ExprNode) {
 	case Unary:
 		switch e.Op {
 		case UnaryNegate, UnaryPlus, UnaryBitNot:
-			writeSQL(w, string(e.Op), "(")
+			w.write(string(e.Op), "(")
 			r.writeRequired(w, e.Expr)
 			w.WriteByte(')')
 		default:
@@ -201,9 +196,9 @@ func (r *renderer) writeExpr(w *bytes.Buffer, n ExprNode) {
 	case Cast:
 		w.WriteString("CAST(")
 		r.writeRequired(w, e.Expr)
-		writeSQL(w, " AS ", r.typ(e.TargetType), ")")
+		w.write(" AS ", r.typ(e.TargetType), ")")
 	case WindowCall:
-		w.WriteString(r.window(e.Call, e.Spec))
+		r.writeWindow(w, e.Call, e.Spec)
 	case RawFragment:
 		start := w.Len()
 		for _, part := range e.Parts {
@@ -243,20 +238,24 @@ func (r *renderer) writeExpr(w *bytes.Buffer, n ExprNode) {
 			} else if e.Mode == JSONPathArray {
 				suffix = "[]"
 			}
-			writeSQL(w, r.jsonPath(e.Column, e.Path, prefix), suffix)
+			r.writeJSONPath(w, e.Column, e.Path, prefix)
+			w.WriteString(suffix)
 		default:
 			r.fail("invalid JSON path mode")
 		}
 	case JSONHintCast:
-		w.WriteString(r.cast(r.jsonPath(e.Column, e.Path, ""), e.TargetType))
+		w.WriteString("CAST(")
+		r.writeJSONPath(w, e.Column, e.Path, "")
+		w.write(" AS ", r.typ(e.TargetType), ")")
 	case JSONDynamicCast:
-		writeSQL(w, r.jsonPath(e.Column, e.Path, ""), ".:", r.typ(e.TargetType))
+		r.writeJSONPath(w, e.Column, e.Path, "")
+		w.write(".:", r.typ(e.TargetType))
 	case JSONSubobject:
-		w.WriteString(r.jsonPath(e.Column, e.Path, "^"))
+		r.writeJSONPath(w, e.Column, e.Path, "^")
 	case InValues:
-		w.WriteString(r.inValues(e, false))
+		r.writeInValues(w, e, false)
 	case NotInValues:
-		w.WriteString(r.inValues(InValues(e), true))
+		r.writeInValues(w, InValues(e), true)
 	case InSubquery:
 		r.writeInSubquery(w, e.Left, " IN ", e.Query)
 	case NotInSubquery:
@@ -270,25 +269,25 @@ func (r *renderer) writeExpr(w *bytes.Buffer, n ExprNode) {
 		r.writeRequired(w, e.High)
 		w.WriteByte(')')
 	case Like:
-		w.WriteString(r.like(e, " LIKE "))
+		r.writeLike(w, e, " LIKE ")
 	case ILike:
-		w.WriteString(r.like(Like(e), " ILIKE "))
+		r.writeLike(w, Like(e), " ILIKE ")
 	case NotLike:
-		w.WriteString(r.like(Like(e), " NOT LIKE "))
+		r.writeLike(w, Like(e), " NOT LIKE ")
 	case NotILike:
-		w.WriteString(r.like(Like(e), " NOT ILIKE "))
+		r.writeLike(w, Like(e), " NOT ILIKE ")
 	case Contains:
-		w.WriteString(r.like(Like{Expr: e.Expr, Pattern: sqllex.LikeContainsPattern(e.Text)}, " LIKE "))
+		r.writeLike(w, Like{Expr: e.Expr, Pattern: sqllex.LikeContainsPattern(e.Text)}, " LIKE ")
 	case ContainsIgnoreCase:
-		w.WriteString(r.like(Like{Expr: e.Expr, Pattern: sqllex.LikeContainsPattern(e.Text)}, " ILIKE "))
+		r.writeLike(w, Like{Expr: e.Expr, Pattern: sqllex.LikeContainsPattern(e.Text)}, " ILIKE ")
 	case StartsWith:
-		w.WriteString(r.like(Like{Expr: e.Expr, Pattern: sqllex.LikeStartsWithPattern(e.Text)}, " LIKE "))
+		r.writeLike(w, Like{Expr: e.Expr, Pattern: sqllex.LikeStartsWithPattern(e.Text)}, " LIKE ")
 	case StartsWithIgnoreCase:
-		w.WriteString(r.like(Like{Expr: e.Expr, Pattern: sqllex.LikeStartsWithPattern(e.Text)}, " ILIKE "))
+		r.writeLike(w, Like{Expr: e.Expr, Pattern: sqllex.LikeStartsWithPattern(e.Text)}, " ILIKE ")
 	case EndsWith:
-		w.WriteString(r.like(Like{Expr: e.Expr, Pattern: sqllex.LikeEndsWithPattern(e.Text)}, " LIKE "))
+		r.writeLike(w, Like{Expr: e.Expr, Pattern: sqllex.LikeEndsWithPattern(e.Text)}, " LIKE ")
 	case EndsWithIgnoreCase:
-		w.WriteString(r.like(Like{Expr: e.Expr, Pattern: sqllex.LikeEndsWithPattern(e.Text)}, " ILIKE "))
+		r.writeLike(w, Like{Expr: e.Expr, Pattern: sqllex.LikeEndsWithPattern(e.Text)}, " ILIKE ")
 	case IsNull:
 		r.writeNullTest(w, e.Expr, " IS NULL)")
 	case IsNotNull:
@@ -327,7 +326,7 @@ func (r *renderer) writeExpr(w *bytes.Buffer, n ExprNode) {
 	}
 }
 
-func (r *renderer) writeInSubquery(w *bytes.Buffer, left ExprNode, op string, query *SelectPlan) {
+func (r *renderer) writeInSubquery(w sqlWriter, left ExprNode, op string, query *SelectPlan) {
 	w.WriteByte('(')
 	r.writeRequired(w, left)
 	w.WriteString(op)
@@ -335,18 +334,18 @@ func (r *renderer) writeInSubquery(w *bytes.Buffer, left ExprNode, op string, qu
 	w.WriteByte(')')
 }
 
-func (r *renderer) writeNullTest(w *bytes.Buffer, expr ExprNode, tail string) {
+func (r *renderer) writeNullTest(w sqlWriter, expr ExprNode, tail string) {
 	w.WriteByte('(')
 	r.writeRequired(w, expr)
 	w.WriteString(tail)
 }
 
-func (r *renderer) writeIdent(w *bytes.Buffer, name string) {
+func (r *renderer) writeIdent(w sqlWriter, name string) {
 	r.check(sqllex.ValidateIdentifier(name))
-	writeSQL(w, "`", name, "`")
+	w.write("`", name, "`")
 }
 
-func (r *renderer) writeColumn(w *bytes.Buffer, c ColumnRef) {
+func (r *renderer) writeColumn(w sqlWriter, c ColumnRef) {
 	r.check(validatePath(c.Name))
 	if !r.unqualified {
 		name := c.SourceName
@@ -361,19 +360,27 @@ func (r *renderer) writeColumn(w *bytes.Buffer, c ColumnRef) {
 			w.WriteByte('.')
 		}
 	}
-	writeSQL(w, "`", c.Name, "`")
+	w.write("`", c.Name, "`")
 }
 
-func (r *renderer) function(name string, args []ExprNode, distinct bool) string {
-	w := pool.Buffer()
-	defer pool.PutBuffer(w)
-	r.writeFunction(w, name, args, distinct)
+func (r *renderer) writeArguments(w sqlWriter, args []ExprNode) {
+	if len(args) != 0 {
+		w.WriteByte('(')
+		r.writeList(w, args)
+		w.WriteByte(')')
+	}
+}
+
+func (r *renderer) required(n ExprNode) string {
+	w := borrowSQL()
+	defer w.release()
+	r.writeRequired(w, n)
 	return w.String()
 }
 
-func (r *renderer) writeFunction(w *bytes.Buffer, name string, args []ExprNode, distinct bool) {
+func (r *renderer) writeFunction(w sqlWriter, name string, args []ExprNode, distinct bool) {
 	r.check(sqllex.ValidateIdentifierRole(name, "function"))
-	writeSQL(w, name, "(")
+	w.write(name, "(")
 	if distinct {
 		if len(args) == 0 {
 			r.fail("DISTINCT requires arguments")
@@ -384,64 +391,66 @@ func (r *renderer) writeFunction(w *bytes.Buffer, name string, args []ExprNode, 
 	w.WriteByte(')')
 }
 
-func (r *renderer) cast(expr string, target chtype.TypeDesc) string {
-	return "CAST(" + expr + " AS " + r.typ(target) + ")"
-}
-
-func (r *renderer) jsonPath(column ExprNode, path, prefix string) string {
+func (r *renderer) writeJSONPath(w sqlWriter, column ExprNode, path, prefix string) {
 	r.check(validatePath(path))
-	return r.required(column) + "." + prefix + path
+	r.writeRequired(w, column)
+	w.write(".", prefix, path)
 }
 
-func (r *renderer) like(e Like, op string) string {
-	left := r.required(e.Expr)
-	var pattern string
+func (r *renderer) writeLike(w sqlWriter, e Like, op string) {
+	w.WriteByte('(')
+	r.writeRequired(w, e.Expr)
+	w.WriteString(op)
 	if e.PatternExpr != nil {
-		pattern = r.required(e.PatternExpr)
+		r.writeRequired(w, e.PatternExpr)
 	} else {
-		pattern = r.bind(stringType, e.Pattern)
+		r.writeParam(w, stringType, e.Pattern)
 	}
-	return "(" + left + op + pattern + ")"
+	w.WriteByte(')')
 }
 
-func (r *renderer) subquery(q *SelectPlan) string {
-	w := pool.Buffer()
-	defer pool.PutBuffer(w)
-	r.writeSubquery(w, q)
-	return w.String()
-}
-
-func (r *renderer) writeSubquery(w *bytes.Buffer, q *SelectPlan) {
+func (r *renderer) writeSubquery(w sqlWriter, q *SelectPlan) {
 	w.WriteByte('(')
 	r.writeSelect(w, q, false)
 	w.WriteByte(')')
 }
 
-func (r *renderer) window(call ExprNode, spec WindowSpec) string {
+func (r *renderer) writeWindow(w sqlWriter, call ExprNode, spec WindowSpec) {
 	switch e := nodeValue(call).(type) {
 	case Cast:
-		if !r.enter() {
-			return ""
+		if r.enter() {
+			w.WriteString("CAST(")
+			r.writeWindow(w, e.Expr, spec)
+			w.write(" AS ", r.typ(e.TargetType), ")")
+			r.depth--
 		}
-		defer func() { r.depth-- }()
-		return r.cast(r.window(e.Expr, spec), e.TargetType)
+		return
 	case FuncCall, ParametricFuncCall:
-		// Render the call before its clause expressions to preserve bind order.
 	default:
-		return r.fail("OVER requires a function call")
+		r.fail("OVER requires a function call")
+		return
 	}
-	fn := r.required(call)
-	var parts []string
+	r.writeRequired(w, call)
+	w.WriteString(" OVER (")
+	start := w.Len()
 	if len(spec.PartitionBy) != 0 {
-		parts = append(parts, "PARTITION BY "+r.list(spec.PartitionBy))
+		w.WriteString("PARTITION BY ")
+		r.writeList(w, spec.PartitionBy)
 	}
 	if len(spec.OrderBy) != 0 {
-		parts = append(parts, "ORDER BY "+r.order(spec.OrderBy))
+		if w.Len() != start {
+			w.WriteByte(' ')
+		}
+		w.WriteString("ORDER BY ")
+		r.writeOrder(w, spec.OrderBy)
 	}
 	if spec.Frame != nil {
-		parts = append(parts, r.frame(*spec.Frame))
+		if w.Len() != start {
+			w.WriteByte(' ')
+		}
+		w.WriteString(r.frame(*spec.Frame))
 	}
-	return fn + " OVER (" + strings.Join(parts, " ") + ")"
+	w.WriteByte(')')
 }
 
 func (r *renderer) frame(f WindowFrame) string {
@@ -486,23 +495,31 @@ func (r *renderer) bound(b WindowBound) string {
 	return r.fail("invalid window bound")
 }
 
-func (r *renderer) inValues(e InValues, negated bool) string {
+func (r *renderer) writeInValues(w sqlWriter, e InValues, negated bool) {
 	if len(e.Values) == 0 && len(e.Exprs) == 0 {
 		if negated {
-			return "(1 = 1)"
+			w.WriteString("(1 = 1)")
+			return
 		}
-		return "(0 = 1)"
+		w.WriteString("(0 = 1)")
+		return
 	}
 	op := " IN "
 	if negated {
 		op = " NOT IN "
 	}
-	left := r.required(e.Left)
+	w.WriteByte('(')
+	r.writeRequired(w, e.Left)
+	w.WriteString(op)
 	if len(e.Exprs) != 0 {
 		if len(e.Values) != 0 {
-			return r.fail("IN accepts either values or expressions")
+			r.fail("IN accepts either values or expressions")
+			return
 		}
-		return "(" + left + op + "(" + r.list(e.Exprs) + "))"
+		w.WriteByte('(')
+		r.writeList(w, e.Exprs)
+		w.WriteString("))")
+		return
 	}
 	elem := e.ElemType
 	if elem.Kind() == chtype.Invalid {
@@ -513,33 +530,34 @@ func (r *renderer) inValues(e InValues, negated bool) string {
 		elem, err = InferType(e.Values[0])
 		if err != nil {
 			r.check(err)
-			return ""
+			return
 		}
-		var params []ExprNode
 		for _, v := range e.Values[1:] {
 			typ, err := InferType(v)
 			if err != nil {
 				r.check(err)
-				return ""
+				return
 			}
 			if !typ.Equal(elem) {
-				for _, value := range e.Values {
-					params = append(params, Param{Value: value})
+				w.WriteByte('(')
+				for j, value := range e.Values {
+					w.separator(j)
+					r.writeRequired(w, Param{Value: value})
 				}
-				return "(" + left + op + "(" + r.list(params) + "))"
+				w.WriteString("))")
+				return
 			}
 		}
 	}
 	elem = chtype.UnwrapStorage(elem)
-	array, err := chtype.Parse("Array(" + elem.String() + ")")
+	array, err := arrayOf(elem)
 	if err == nil {
 		array, err = chtype.RebindParameterType(array, e.Values)
 	}
 	if err != nil {
 		r.check(err)
-		return ""
+		return
 	}
-	var chunks []string
 	const budget = 40000
 	start, size := 0, 1
 	for i, value := range e.Values {
@@ -547,23 +565,27 @@ func (r *renderer) inValues(e InValues, negated bool) string {
 		wire, err := chtype.FormatHTTPParam(array, []any{value})
 		if err != nil {
 			r.check(err)
-			return ""
+			return
 		}
 		cost := utf16Size(wire[1:len(wire)-1]) + 1
 		if i > start && size+cost > budget {
-			chunks = append(chunks, r.bindRebound(array, e.Values[start:i]))
-			if r.err != nil {
-				return ""
+			if start == 0 {
+				w.WriteString("arrayConcat(")
 			}
+			r.writeReboundParam(w, array, e.Values[start:i])
+			if r.err != nil {
+				return
+			}
+			w.WriteString(", ")
 			start, size = i, 1
 		}
 		size += cost
 	}
-	chunks = append(chunks, r.bindRebound(array, e.Values[start:]))
-	if len(chunks) == 1 {
-		return "(" + left + op + chunks[0] + ")"
+	r.writeReboundParam(w, array, e.Values[start:])
+	if start != 0 {
+		w.WriteByte(')')
 	}
-	return "(" + left + op + "arrayConcat(" + strings.Join(chunks, ", ") + "))"
+	w.WriteByte(')')
 }
 
 func utf16Size(s string) int {

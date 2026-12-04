@@ -65,21 +65,23 @@ func (r *renderer) targetColumn(t insertTarget, key string) ColumnDef {
 	return c
 }
 
-func (r *renderer) insertHeader(t insertTarget, columns []string) string {
-	sql := "INSERT INTO " + r.relation(t.ref)
-	if len(columns) != 0 {
-		quoted := make([]string, 0, len(columns))
-		seen := make(map[string]bool)
-		for _, name := range columns {
-			if seen[name] {
-				return r.fail("duplicate insert column %q", name)
-			}
-			seen[name] = true
-			quoted = append(quoted, r.physical(name))
-		}
-		return sql + " (" + joinComma(quoted) + ")"
+func (r *renderer) writeInsertHeader(w sqlWriter, t insertTarget, columns []string) {
+	w.write("INSERT INTO ", r.relation(t.ref))
+	if len(columns) == 0 {
+		return
 	}
-	return sql
+	w.WriteString(" (")
+	seen := make(map[string]bool, len(columns))
+	for i, name := range columns {
+		if seen[name] {
+			r.fail("duplicate insert column %q", name)
+			return
+		}
+		seen[name] = true
+		w.separator(i)
+		w.WriteString(r.physical(name))
+	}
+	w.WriteByte(')')
 }
 
 func nestedFields(c ColumnDef) []ColumnDef {
@@ -184,8 +186,11 @@ func (c Compiler) CompileInsertValues(plan *InsertValuesPlan) (CompiledQuery, er
 			r.fail("missing required insert column %q", col.Name)
 		}
 	}
-	stmt := r.insertHeader(target, names) + " FORMAT Values"
-	var body strings.Builder
+	stmt, body := borrowSQL(), borrowSQL()
+	defer stmt.release()
+	defer body.release()
+	r.writeInsertHeader(stmt, target, names)
+	stmt.WriteString(" FORMAT Values")
 	width := len(columns)
 	if width == 0 {
 		width = len(plan.Rows[0])
@@ -198,78 +203,78 @@ func (c Compiler) CompileInsertValues(plan *InsertValuesPlan) (CompiledQuery, er
 			r.fail("VALUES row %d has %d cells, want %d", rowIndex, len(row), width)
 			break
 		}
-		var items []string
+		body.separator(rowIndex)
+		body.WriteByte('(')
 		for i, cell := range row {
+			body.separator(i)
 			var col ColumnDef
 			var nested []ColumnDef
 			if len(columns) != 0 {
 				col, nested = columns[i], fields[i]
 			}
-			items = append(items, r.insertCell(cell, col, nested)...)
+			r.writeInsertCell(body, cell, col, nested)
 		}
-		if rowIndex > 0 {
-			body.WriteString(", ")
-		}
-		body.WriteString("(" + joinComma(items) + ")")
+		body.WriteByte(')')
 	}
 	r.force("input_format_values_interpret_expressions", 0)
 	r.force("input_format_values_deduce_templates_of_expressions", 0)
-	return r.result(ModeInsert, stmt, body.String())
+	return r.result(ModeInsert, stmt.String(), body.String())
 }
 
-func (r *renderer) insertCell(cell InsertCell, col ColumnDef, fields []ColumnDef) []string {
+func (r *renderer) writeInsertCell(w sqlWriter, cell InsertCell, col ColumnDef, fields []ColumnDef) {
 	if cell.State > CellValue || cell.State != CellValue && cell.Value != nil {
-		return []string{r.fail("invalid insert cell state")}
+		r.fail("invalid insert cell state")
+		return
 	}
 	value, omitted, err := unwrap(cell.Value)
 	if err != nil {
 		r.check(err)
-		return nil
+		return
 	}
 	if cell.State == CellDefault || omitted {
 		if col.RequiredOnInsert {
 			r.fail("column %q is required on insert", col.Name)
 		}
-		out := make([]string, max(1, len(fields)))
-		for i := range out {
-			out[i] = "DEFAULT"
+		for i := range max(1, len(fields)) {
+			w.separator(i)
+			w.WriteString("DEFAULT")
 		}
-		return out
+	} else if len(fields) == 0 {
+		r.writeValuesLiteral(w, col.Type, value)
+	} else if value == nil {
+		r.fail("Nested column %q does not accept NULL", col.Name)
+	} else {
+		for i, values := range r.fanOut(value, fields) {
+			w.separator(i)
+			typ, err := arrayOf(fields[i].Type)
+			r.check(err)
+			r.writeValuesLiteral(w, typ, values)
+		}
 	}
-	if len(fields) == 0 {
-		return []string{r.valuesLiteral(col.Type, value)}
-	}
-	if value == nil {
-		return []string{r.fail("Nested column %q does not accept NULL", col.Name)}
-	}
-	values := r.fanOut(value, fields)
-	out := make([]string, 0, len(values))
-	for i, values := range values {
-		typ, err := arrayOf(fields[i].Type)
-		r.check(err)
-		out = append(out, r.valuesLiteral(typ, values))
-	}
-	return out
 }
 
-func (r *renderer) valuesLiteral(d chtype.TypeDesc, value any) string {
+func (r *renderer) writeValuesLiteral(w sqlWriter, d chtype.TypeDesc, value any) {
 	if !r.enter() {
-		return ""
+		return
 	}
 	defer func() { r.depth-- }()
 	if _, ok := value.(ExprNode); ok {
-		return r.fail("VALUES cells require data values")
+		r.fail("VALUES cells require data values")
+		return
 	}
 	value, omitted, err := unwrap(value)
 	if err != nil || omitted {
 		r.check(err)
-		return r.fail("invalid nested VALUES value")
+		r.fail("invalid nested VALUES value")
+		return
 	}
 	if value == nil {
 		if d.Kind() != chtype.Invalid && !chtype.IsNullable(d) {
-			return r.fail("%s does not accept NULL", d)
+			r.fail("%s does not accept NULL", d)
+			return
 		}
-		return "NULL"
+		w.WriteString("NULL")
+		return
 	}
 	base := chtype.UnwrapValueType(d)
 	switch base.Kind() {
@@ -277,21 +282,24 @@ func (r *renderer) valuesLiteral(d chtype.TypeDesc, value any) string {
 		ticks, instant, err := instantTicks(base, value)
 		r.check(err)
 		if instant {
-			return strconv.FormatInt(ticks, 10)
+			w.WriteString(strconv.FormatInt(ticks, 10))
+			return
 		}
 		v := reflect.ValueOf(value)
 		switch v.Kind() {
 		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-			return sqllex.QuoteSQLString(strconv.FormatInt(v.Int(), 10))
+			w.WriteString(sqllex.QuoteSQLString(strconv.FormatInt(v.Int(), 10)))
+			return
 		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-			return sqllex.QuoteSQLString(strconv.FormatUint(v.Uint(), 10))
+			w.WriteString(sqllex.QuoteSQLString(strconv.FormatUint(v.Uint(), 10)))
+			return
 		}
 	case chtype.JSON, chtype.Object:
 		if _, ok := value.(cktype.JSONDoc); !ok {
 			data, err := jsonv2.Marshal(value, jsonv2.Deterministic(true))
 			if err != nil {
 				r.check(err)
-				return ""
+				return
 			}
 			value, err = cktype.ParseJSONDoc(data)
 			r.check(err)
@@ -300,20 +308,24 @@ func (r *renderer) valuesLiteral(d chtype.TypeDesc, value any) string {
 		v := reflect.ValueOf(value)
 		f := base.TupleFields()
 		if v.Kind() != reflect.Array && v.Kind() != reflect.Slice || base.Kind() == chtype.Tuple && v.Len() != len(f) {
-			return r.fail("invalid %s value", base.Kind())
+			r.fail("invalid %s value", base.Kind())
+			return
 		}
-		parts := make([]string, 0, v.Len())
+		open, close := byte('['), byte(']')
+		if base.Kind() == chtype.Tuple {
+			open, close = '(', ')'
+		}
+		w.WriteByte(open)
 		for i := range v.Len() {
+			w.separator(i)
 			child := base.Elem()
 			if base.Kind() == chtype.Tuple {
 				child = f[i].Type
 			}
-			parts = append(parts, r.valuesLiteral(child, v.Index(i).Interface()))
+			r.writeValuesLiteral(w, child, v.Index(i).Interface())
 		}
-		if base.Kind() == chtype.Tuple {
-			return "(" + joinComma(parts) + ")"
-		}
-		return "[" + joinComma(parts) + "]"
+		w.WriteByte(close)
+		return
 	case chtype.Dynamic, chtype.Variant, chtype.Invalid:
 		if tagged, ok := value.(interface {
 			Type() string
@@ -323,12 +335,14 @@ func (r *renderer) valuesLiteral(d chtype.TypeDesc, value any) string {
 			switch value.(type) {
 			case cktype.Dynamic, cktype.Variant:
 				if tagged.IsNull() {
-					return "NULL"
+					w.WriteString("NULL")
+					return
 				}
 				typ, err := chtype.Parse(tagged.Type())
 				r.check(err)
 				if base.Kind() == chtype.Variant && !slices.ContainsFunc(base.Variants(), typ.Equal) {
-					return r.fail("tag %s is not a member of %s", typ, base)
+					r.fail("tag %s is not a member of %s", typ, base)
+					return
 				}
 				payload := tagged.Value()
 				if raw, ok := payload.(jsontext.Value); ok {
@@ -336,19 +350,21 @@ func (r *renderer) valuesLiteral(d chtype.TypeDesc, value any) string {
 					decoder.UseNumber()
 					if err := decoder.Decode(&payload); err != nil {
 						r.check(err)
-						return ""
+						return
 					}
 				}
-				return r.valuesLiteral(typ, payload)
+				r.writeValuesLiteral(w, typ, payload)
+				return
 			}
 		}
 		if base.Kind() == chtype.Dynamic || base.Kind() == chtype.Variant {
 			inferred, err := InferType(value)
 			r.check(err)
-			return r.valuesLiteral(inferred, value)
+			r.writeValuesLiteral(w, inferred, value)
+			return
 		}
 	}
-	return r.literal(d, paramValue(value))
+	w.WriteString(r.literal(d, paramValue(value)))
 }
 
 func instantTicks(d chtype.TypeDesc, value any) (int64, bool, error) {
@@ -390,8 +406,11 @@ func (c Compiler) CompileInsertJSONEachRow(plan *InsertJSONEachRowPlan) (Compile
 	if plan.Table == nil {
 		r.defaults["date_time_input_format"] = "best_effort"
 	}
-	stmt := r.insertHeader(target, nil) + " FORMAT JSONEachRow"
+	stmt := borrowSQL()
+	defer stmt.release()
 	var body strings.Builder
+	r.writeInsertHeader(stmt, target, nil)
+	stmt.WriteString(" FORMAT JSONEachRow")
 	for _, row := range plan.Rows {
 		if r.err != nil {
 			break
@@ -402,7 +421,7 @@ func (c Compiler) CompileInsertJSONEachRow(plan *InsertJSONEachRowPlan) (Compile
 		body.Write(data)
 		body.WriteByte('\n')
 	}
-	return r.result(ModeInsert, stmt, body.String())
+	return r.result(ModeInsert, stmt.String(), body.String())
 }
 
 func (r *renderer) jsonRow(target insertTarget, row map[string]any) map[string]any {
@@ -582,18 +601,27 @@ func (c Compiler) CompileInsertFromSelect(plan *InsertFromSelectPlan) (CompiledQ
 			r.fail("INSERT SELECT is missing required column %q", col.Name)
 		}
 	}
-	stmt := r.insertHeader(target, names)
-	selectSQL := r.selectSQL(plan.Select, false)
+	stmt := borrowSQL()
+	defer stmt.release()
+	r.writeInsertHeader(stmt, target, names)
+	stmt.WriteByte(' ')
 	if fanOut {
 		const alias = "`__ck_inner`"
+		stmt.WriteString("SELECT ")
 		for i, part := range inner {
+			stmt.separator(i)
 			name, field, nested := strings.Cut(part, "\x00")
-			inner[i] = alias + "." + r.physical(name)
+			stmt.write(alias, ".", r.physical(name))
 			if nested {
-				inner[i] += "." + r.ident(field)
+				stmt.WriteByte('.')
+				r.writeIdent(stmt, field)
 			}
 		}
-		selectSQL = "SELECT " + joinComma(inner) + " FROM (" + selectSQL + ") AS " + alias
+		stmt.WriteString(" FROM ")
+		r.writeSubquery(stmt, plan.Select)
+		stmt.write(" AS ", alias)
+	} else {
+		r.writeSelect(stmt, plan.Select, false)
 	}
-	return r.result(ModeInsert, stmt+" "+selectSQL, "")
+	return r.result(ModeInsert, stmt.String(), "")
 }

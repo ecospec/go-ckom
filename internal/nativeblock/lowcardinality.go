@@ -179,23 +179,12 @@ func readIndex(r *wire.Reader, width uint64) (uint64, error) {
 		return r.ReadUInt64()
 	}
 }
-func (c *ColLowCardinality) EncodeState(w *wire.Writer) error {
-	return c.encodeState(output{Writer: w})
-}
 func (c *ColLowCardinality) encodeState(w output) error {
-	if err := w.WriteUInt64(1); err != nil {
-		return err
-	}
-	return encodeStates(w, c.Dictionary)
+	return encodeStateMode(w, 1, c.Dictionary)
 }
-func (c *ColLowCardinality) DecodeState(r *wire.Reader) error { return c.decodeState(r, 0) }
 func (c *ColLowCardinality) decodeState(r *wire.Reader, depth int) error {
-	if err := readStateMode(r, "LowCardinality", 1); err != nil {
-		return err
-	}
-	return decodeStates(r, depth, c.Dictionary)
+	return decodeStateMode(r, depth, "LowCardinality", 1, c.Dictionary)
 }
-func (c *ColLowCardinality) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
 func (c *ColLowCardinality) encode(w output) error {
 	if c.Rows() == 0 {
 		return w.Err()

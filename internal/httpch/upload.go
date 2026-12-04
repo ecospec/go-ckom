@@ -19,7 +19,7 @@ type plainWriter struct{ io.Writer }
 
 func (plainWriter) Close() error { return nil }
 
-var lz4Writers = pool.NewBounded(4, func() *chframe.FrameWriter {
+var lz4Writers = pool.NewPool(4, func() *chframe.FrameWriter {
 	return chframe.NewFrameWriter(chframe.MethodLZ4)
 })
 

@@ -11,6 +11,7 @@ package nativeblock
 import (
 	"fmt"
 	"io"
+	"slices"
 
 	"github.com/MunMunMiao/go-ckom/internal/chframe"
 	"github.com/MunMunMiao/go-ckom/internal/chtype"
@@ -81,7 +82,7 @@ type Block struct {
 }
 
 func NewBlock(columns ...NamedColumn) (*Block, error) {
-	b := &Block{Columns: append([]NamedColumn(nil), columns...)}
+	b := &Block{Columns: slices.Clone(columns)}
 	if len(columns) > 0 {
 		if err := validateColumnTree(columns[0].Column, 0); err != nil {
 			return nil, err
@@ -112,23 +113,13 @@ func columnChildren(c Column, visit func(Column) error) error {
 	case *ColSimpleAggregate:
 		children = []Column{x.Inner}
 	case *ColTuple:
-		for _, f := range x.Fields {
-			if err := visit(f.Column); err != nil {
-				return err
-			}
-		}
+		return visitNamedColumns(visit, x.Fields)
 	case *ColVariant:
 		children = x.columns
 	case *ColDynamic:
 		children = x.columns
 	case *ColJSON:
-		for _, paths := range [][]NamedColumn{x.typed, x.dynamic} {
-			for _, p := range paths {
-				if err := visit(p.Column); err != nil {
-					return err
-				}
-			}
-		}
+		return visitNamedColumns(visit, x.typed, x.dynamic)
 	}
 	for _, child := range children {
 		if err := visit(child); err != nil {
@@ -159,10 +150,11 @@ func (b *Block) validate() error {
 		if err := checkChildren(b.Rows, col.Column); err != nil {
 			return fmt.Errorf("nativeblock: column %q: %w", col.Name, err)
 		}
-		if len(col.Name) > maxPathLen || len(col.Column.Type()) > maxTypeLen {
+		typ := col.Column.Type()
+		if len(col.Name) > maxPathLen || len(typ) > maxTypeLen {
 			return wire.ErrSizeLimitExceeded
 		}
-		if _, err := chtype.Parse(col.Column.Type()); err != nil {
+		if _, err := chtype.Parse(typ); err != nil {
 			return fmt.Errorf("nativeblock: column %q: %w", col.Name, err)
 		}
 	}
@@ -259,7 +251,7 @@ func (b *Block) EncodeFramed(dst *chframe.FrameWriter, revision int) error {
 // EncodeCompressed writes checksummed frames of at most 1 MiB each.
 // MethodNone emits framed uncompressed payloads. EncodeTo emits plain Native.
 func (b *Block) EncodeCompressed(dst io.Writer, revision int, method chframe.Method, opts ...chframe.WriterOption) error {
-	opts = append(append([]chframe.WriterOption(nil), opts...), chframe.WithWriter(dst), chframe.WithMaxChunkSize(chframe.DefaultMaxChunkSize))
+	opts = append(slices.Clone(opts), chframe.WithWriter(dst), chframe.WithMaxChunkSize(chframe.DefaultMaxChunkSize))
 	return b.EncodeFramed(chframe.NewFrameWriter(method, opts...), revision)
 }
 

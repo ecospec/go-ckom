@@ -145,6 +145,13 @@ func (s *streamState) Close() error {
 	return err
 }
 
+func (s *streamState) stopAtBoundary(err error) bool {
+	if errors.Is(err, io.EOF) {
+		err = nil
+	}
+	return s.stop(err)
+}
+
 func (s *streamState) Err() error           { return s.err }
 func (s *streamState) DeliveredRows() int64 { return s.delivered }
 func (s *streamState) Meta() ResponseMeta   { return s.response.meta }
@@ -185,10 +192,7 @@ func (s *JSONEachRowStream) Next() bool {
 	defer s.end()
 	for {
 		if s.terminal != nil {
-			if errors.Is(s.terminal, io.EOF) {
-				return s.stop(nil)
-			}
-			return s.stop(s.terminal)
+			return s.stopAtBoundary(s.terminal)
 		}
 		raw, err := readLine(s.input, s.scratch[:0], maxJSONEachRowLine)
 		s.scratch = raw

@@ -14,6 +14,7 @@ import (
 	"cmp"
 	"encoding/json/jsontext"
 	"fmt"
+	"iter"
 	"slices"
 	"strings"
 
@@ -99,6 +100,24 @@ type denseLayout struct {
 	null, width uint64
 }
 
+func (l denseLayout) members(count int) iter.Seq[int] {
+	return func(yield func(int) bool) {
+		if l.order == nil {
+			for i := range count {
+				if !yield(i) {
+					return
+				}
+			}
+		} else {
+			for _, i := range l.order {
+				if i >= 0 && !yield(i) {
+					return
+				}
+			}
+		}
+	}
+}
+
 func variantLayout() denseLayout   { return denseLayout{null: variantNull} }
 func flatLayout(n int) denseLayout { return denseLayout{null: uint64(n), width: indexWidth(uint64(n))} }
 
@@ -138,8 +157,8 @@ func (d *denseColumns) encodeBody(w output, l denseLayout) error {
 	}); err != nil {
 		return err
 	}
-	for _, c := range d.sortedColumns(l) {
-		if err := writeColumn(w, c); err != nil {
+	for i := range l.members(len(d.columns)) {
+		if err := writeColumn(w, d.columns[i]); err != nil {
 			return err
 		}
 	}
@@ -178,34 +197,12 @@ func (d *denseColumns) decodeBody(r *wire.Reader, rows int, l denseLayout) error
 		d.refs = append(d.refs, denseRef{member: int32(i), row: int32(counts[i])})
 		counts[i]++
 	}
-	if l.order == nil {
-		for i, c := range d.columns {
-			if err := c.DecodeColumn(r, counts[i]); err != nil {
-				return err
-			}
-		}
-	} else {
-		for _, i := range l.order {
-			if i >= 0 {
-				if err := d.columns[i].DecodeColumn(r, counts[i]); err != nil {
-					return err
-				}
-			}
+	for i := range l.members(n) {
+		if err := d.columns[i].DecodeColumn(r, counts[i]); err != nil {
+			return err
 		}
 	}
 	return nil
-}
-func (d *denseColumns) sortedColumns(l denseLayout) []Column {
-	if l.order == nil {
-		return d.columns
-	}
-	cols := make([]Column, 0, len(d.columns))
-	for _, i := range l.order {
-		if i >= 0 {
-			cols = append(cols, d.columns[i])
-		}
-	}
-	return cols
 }
 
 type ColVariant struct {
@@ -250,24 +247,15 @@ func (c *ColVariant) RowAny(row int) any {
 	result, _ := cktype.NewVariant(t, v)
 	return result
 }
-func (c *ColVariant) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
-func (c *ColVariant) encode(w output) error             { return c.encodeBody(w, variantLayout()) }
+func (c *ColVariant) encode(w output) error { return c.encodeBody(w, variantLayout()) }
 func (c *ColVariant) DecodeColumn(r *wire.Reader, rows int) error {
 	return c.decodeBody(r, rows, variantLayout())
 }
-func (c *ColVariant) EncodeState(w *wire.Writer) error { return c.encodeState(output{Writer: w}) }
 func (c *ColVariant) encodeState(w output) error {
-	if err := w.WriteUInt64(0); err != nil {
-		return err
-	}
-	return encodeStates(w, c.columns...)
+	return encodeStateMode(w, 0, c.columns...)
 }
-func (c *ColVariant) DecodeState(r *wire.Reader) error { return c.decodeState(r, 0) }
 func (c *ColVariant) decodeState(r *wire.Reader, depth int) error {
-	if err := readStateMode(r, "Variant", 0); err != nil {
-		return err
-	}
-	return decodeStates(r, depth, c.columns...)
+	return decodeStateMode(r, depth, "Variant", 0, c.columns...)
 }
 
 // A legacy container may introduce Dynamic descendants through a runtime
@@ -385,12 +373,10 @@ func (c *ColDynamic) layout() denseLayout {
 	}
 	return flatLayout(len(c.columns))
 }
-func (c *ColDynamic) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
-func (c *ColDynamic) encode(w output) error             { return c.encodeBody(w, c.layout()) }
+func (c *ColDynamic) encode(w output) error { return c.encodeBody(w, c.layout()) }
 func (c *ColDynamic) DecodeColumn(r *wire.Reader, rows int) error {
 	return c.decodeBody(r, rows, c.layout())
 }
-func (c *ColDynamic) EncodeState(w *wire.Writer) error { return c.encodeState(output{Writer: w}) }
 func (c *ColDynamic) encodeState(w output) error {
 	mode := c.mode()
 	if mode != DynamicLegacy && mode != DynamicFlattened {
@@ -412,17 +398,8 @@ func (c *ColDynamic) encodeState(w output) error {
 	if err := w.WriteLen(len(c.names)); err != nil {
 		return err
 	}
-	names := c.names
-	if layout.order != nil {
-		names = make([]string, 0, len(c.names))
-		for _, i := range layout.order {
-			if i >= 0 {
-				names = append(names, c.names[i])
-			}
-		}
-	}
-	for _, name := range names {
-		if err := w.str(name); err != nil {
+	for i := range layout.members(len(c.names)) {
+		if err := w.str(c.names[i]); err != nil {
 			return err
 		}
 	}
@@ -432,9 +409,13 @@ func (c *ColDynamic) encodeState(w output) error {
 			return err
 		}
 	}
-	return encodeStates(w, c.sortedColumns(layout)...)
+	for i := range layout.members(len(c.columns)) {
+		if err := encodeStates(w, c.columns[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
-func (c *ColDynamic) DecodeState(r *wire.Reader) error { return c.decodeState(r, 0) }
 func (c *ColDynamic) decodeState(r *wire.Reader, depth int) error {
 	mode, err := r.ReadUInt64()
 	if err != nil {
@@ -491,5 +472,13 @@ func (c *ColDynamic) decodeState(r *wire.Reader, depth int) error {
 			return err
 		}
 	}
-	return decodeStates(r, depth, c.sortedColumns(c.layout())...)
+	if len(c.columns) == 0 {
+		return decodeStates(r, depth)
+	}
+	for i := range c.layout().members(len(c.columns)) {
+		if err := decodeStates(r, depth, c.columns[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }

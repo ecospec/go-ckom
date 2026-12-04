@@ -141,7 +141,6 @@ func (c *ColQBit) RowAny(row int) any {
 		return v
 	}
 }
-func (c *ColQBit) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
 func (c *ColQBit) encode(w output) error {
 	width, size, err := c.shape()
 	if err != nil {

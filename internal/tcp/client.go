@@ -44,7 +44,7 @@ type Config struct {
 
 type Client struct {
 	cfg  Config
-	pool *pool.Pool
+	pool *pool.ConnPool
 }
 
 func New(cfg Config) (*Client, error) {
@@ -155,13 +155,7 @@ func (c *Conn) Ping(ctx context.Context) error {
 }
 
 func (c *Client) Ping(ctx context.Context) error {
-	if ctx == nil {
-		return errMissingContext
-	}
-	if c == nil || c.pool == nil {
-		return errMissingClient
-	}
-	lease, err := c.pool.Acquire(ctx)
+	lease, err := c.acquire(ctx)
 	if err != nil {
 		return err
 	}
@@ -175,6 +169,16 @@ func (c *Client) Ping(ctx context.Context) error {
 	}
 	lease.Release()
 	return nil
+}
+
+func (c *Client) acquire(ctx context.Context) (*pool.Lease, error) {
+	if ctx == nil {
+		return nil, errMissingContext
+	}
+	if c == nil || c.pool == nil {
+		return nil, errMissingClient
+	}
+	return c.pool.Acquire(ctx)
 }
 
 func (c *Client) Exec(ctx context.Context, req QueryRequest) error {
