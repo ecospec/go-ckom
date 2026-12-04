@@ -11,7 +11,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
+	"sync"
 	"sync/atomic"
+
+	"github.com/MunMunMiao/go-ckom/internal/nativeblock"
+	"github.com/MunMunMiao/go-ckom/internal/pool"
+	"github.com/MunMunMiao/go-ckom/internal/wire"
 )
 
 type JSONMetaColumn struct {
@@ -37,13 +43,16 @@ type JSONResult struct {
 }
 
 var jsonEnvelopeNumbers = json.WithUnmarshalers(json.JoinUnmarshalers(
-	json.UnmarshalFunc(unmarshalNumber[int64]),
-	json.UnmarshalFunc(unmarshalNumber[uint64]),
-	json.UnmarshalFunc(unmarshalNumber[float64]),
+	json.UnmarshalFromFunc(unmarshalNumber[int64]),
+	json.UnmarshalFromFunc(unmarshalNumber[uint64]),
+	json.UnmarshalFromFunc(unmarshalNumber[float64]),
 ))
 
-func unmarshalNumber[T int64 | uint64 | float64](data []byte, out *T) error {
-	return json.Unmarshal(data, out, json.StringifyNumbers(jsontext.Value(data).Kind() == '"'))
+func unmarshalNumber[T int64 | uint64 | float64](dec *jsontext.Decoder, out *T) error {
+	if dec.PeekKind() != '"' {
+		return errors.ErrUnsupported
+	}
+	return json.UnmarshalDecode(dec, out, json.WithUnmarshalers(nil), json.StringifyNumbers(true))
 }
 
 func (t *Transport) QueryJSON(ctx context.Context, req QueryRequest) (*JSONResult, error) {
@@ -92,6 +101,9 @@ var errJSONEachRowLimit = errors.New("JSONEachRow line exceeds size limit")
 
 type streamState struct {
 	response  *response
+	input     *bufio.Reader
+	wire      *wire.Reader
+	mu        sync.Mutex
 	delivered int64
 	err       error
 	stopped   atomic.Bool
@@ -104,41 +116,73 @@ func (s *streamState) stop(err error) bool {
 	return false
 }
 
+func (s *streamState) begin() bool {
+	s.mu.Lock()
+	if s.stopped.Load() {
+		s.mu.Unlock()
+		return false
+	}
+	return true
+}
+
+func (s *streamState) end() {
+	if s.stopped.Load() && s.input != nil {
+		if s.wire != nil {
+			pool.PutWireReader(s.wire)
+			s.wire = nil
+		}
+		pool.PutBufferedReader(s.input)
+		s.input = nil
+	}
+	s.mu.Unlock()
+}
+
 func (s *streamState) Close() error {
 	s.stopped.Store(true)
-	return s.response.close()
+	err := s.response.close()
+	s.mu.Lock()
+	s.end()
+	return err
 }
 
 func (s *streamState) Err() error           { return s.err }
 func (s *streamState) DeliveredRows() int64 { return s.delivered }
 func (s *streamState) Meta() ResponseMeta   { return s.response.meta }
 
+func (t *Transport) openStream(ctx context.Context, req QueryRequest, format string) (*response, error) {
+	p, err := t.statement(ctx, req, format, true, false, false)
+	if err != nil {
+		return nil, err
+	}
+	if format == nativeFormat {
+		p.query.Set("client_protocol_version", strconv.Itoa(nativeblock.RevisionTCP))
+	}
+	return t.send(ctx, p)
+}
+
 type JSONEachRowStream struct {
 	streamState
-	input    *bufio.Reader
 	row      jsontext.Value
+	scratch  []byte
 	terminal error
 }
 
 func (t *Transport) QueryJSONEachRow(ctx context.Context, req QueryRequest) (*JSONEachRowStream, error) {
-	p, err := t.statement(ctx, req, "JSONEachRow", true, false, false)
+	r, err := t.openStream(ctx, req, "JSONEachRow")
 	if err != nil {
 		return nil, err
 	}
-	r, err := t.send(ctx, p)
-	if err != nil {
-		return nil, err
-	}
-	return &JSONEachRowStream{streamState: streamState{response: r}, input: bufio.NewReaderSize(r, scanChunk)}, nil
+	return &JSONEachRowStream{streamState: streamState{response: r, input: pool.BufferedReader(r)}}, nil
 }
 
 // Row is valid until the next call to Next.
 func (s *JSONEachRowStream) Row() jsontext.Value { return s.row }
 
 func (s *JSONEachRowStream) Next() bool {
-	if s.stopped.Load() {
+	if !s.begin() {
 		return false
 	}
+	defer s.end()
 	for {
 		if s.terminal != nil {
 			if errors.Is(s.terminal, io.EOF) {
@@ -146,7 +190,9 @@ func (s *JSONEachRowStream) Next() bool {
 			}
 			return s.stop(s.terminal)
 		}
-		line, err := readLine(s.input, maxJSONEachRowLine)
+		raw, err := readLine(s.input, s.scratch[:0], maxJSONEachRowLine)
+		s.scratch = raw
+		line := bytes.TrimSpace(raw)
 		if errors.Is(err, errJSONEachRowLimit) {
 			message := fmt.Sprintf("JSONEachRow line exceeds %d bytes", maxJSONEachRowLine)
 			return s.stop(s.response.meta.err(KindDecode, StateRejected, message, err))
@@ -173,26 +219,19 @@ func (s *JSONEachRowStream) Next() bool {
 	}
 }
 
-func readLine(input *bufio.Reader, limit int) ([]byte, error) {
-	// ReadSlice searches only new bytes. Clone only fragments spanning buffers.
-	var parts [][]byte
-	size := 0
+func readLine(input *bufio.Reader, dst []byte, limit int) ([]byte, error) {
 	for {
 		chunk, err := input.ReadSlice('\n')
-		size += len(chunk)
 		if len(chunk) > 0 && chunk[len(chunk)-1] == '\n' {
-			size--
+			chunk = chunk[:len(chunk)-1]
 		}
-		if size > limit {
+		if len(chunk) > limit-len(dst) {
 			return nil, errJSONEachRowLimit
 		}
+		dst = append(dst, chunk...)
 		if !errors.Is(err, bufio.ErrBufferFull) {
-			if len(parts) > 0 {
-				chunk = bytes.Join(append(parts, chunk), nil)
-			}
-			return bytes.TrimSpace(chunk), err
+			return dst, err
 		}
-		parts = append(parts, bytes.Clone(chunk))
 	}
 }
 
@@ -212,15 +251,17 @@ func (t *Transport) InsertJSONEachRowStream(ctx context.Context, req InsertReque
 		return validation("missing JSONEachRow producer")
 	}
 	return t.insert(ctx, req, "JSONEachRow", "application/x-ndjson", func(ctx context.Context, w io.Writer) error {
+		dst := pool.Buffer()
+		defer pool.PutBuffer(dst)
 		return emitRows(ctx, producer, func(row []byte) error {
 			v := jsontext.Value(bytes.TrimSpace(row))
 			if v.Kind() != '{' || !v.IsValid() {
 				return errJSONObject
 			}
-			if _, err := w.Write(v); err != nil {
-				return err
-			}
-			_, err := io.WriteString(w, "\n")
+			dst.Reset()
+			dst.Write(v)
+			dst.WriteByte('\n')
+			_, err := wire.WriteFull(w, dst.Bytes())
 			return err
 		})
 	})

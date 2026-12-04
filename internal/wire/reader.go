@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"slices"
 	"unsafe"
 )
 
@@ -34,6 +35,18 @@ func NewReader(r io.Reader, opts ...ReaderOption) *Reader {
 func (r *Reader) Reset(src io.Reader) {
 	r.src = src
 	r.byteSrc, _ = src.(io.ByteReader)
+}
+
+// Recycle detaches the source and keeps a cleared, bounded scratch allocation.
+func (r *Reader) Recycle(maxScratch int) {
+	r.Reset(nil)
+	if cap(r.scratch) > maxScratch {
+		r.scratch = nil
+	} else {
+		clear(r.scratch[:cap(r.scratch)])
+		r.scratch = r.scratch[:0]
+	}
+	clear(r.scalar[:])
 }
 
 func (r *Reader) Read(p []byte) (int, error) { return r.src.Read(p) }
@@ -85,6 +98,9 @@ func (r *Reader) readLen(limit int) (int, error) {
 	return int(v), nil
 }
 
+// AllowsAllocation reports whether a protocol field fits the configured allocation limit.
+func (r *Reader) AllowsAllocation(n int) bool { return n >= 0 && n <= r.maxAllocLen }
+
 func (r *Reader) ReadLen() (int, error) { return r.readLen(r.maxAllocLen) }
 
 func (r *Reader) ReadString() (string, error) {
@@ -106,6 +122,19 @@ func (r *Reader) readOwned(limit int) ([]byte, error) {
 		return nil, err
 	}
 	return b, nil
+}
+
+// ReadStringAppend appends one string to the caller's arena, enforcing string limits.
+func (r *Reader) ReadStringAppend(dst []byte) ([]byte, error) {
+	n, err := r.readLen(min(r.limits.maxStringLen, r.maxAllocLen, math.MaxInt-len(dst)))
+	if err != nil {
+		return dst, err
+	}
+	buf := slices.Grow(dst, n)[:len(dst)+n]
+	if err := r.ReadFull(buf[len(dst):]); err != nil {
+		return dst, err
+	}
+	return buf, nil
 }
 
 func (r *Reader) ReadBytesAppend(dst []byte) ([]byte, error) {

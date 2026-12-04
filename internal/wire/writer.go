@@ -115,6 +115,15 @@ func (w *Writer) WriteRaw(b []byte) error {
 	return nil
 }
 
+// WriteRawString buffers string bytes without a length prefix.
+func (w *Writer) WriteRawString(s string) error {
+	if err := w.reserve(len(s), 0); err != nil {
+		return err
+	}
+	w.buf = append(w.buf, s...)
+	return nil
+}
+
 func (w *Writer) WriteBool(v bool) error {
 	if v {
 		return w.WriteUInt8(1)

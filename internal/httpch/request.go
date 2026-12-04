@@ -1,7 +1,6 @@
 package httpch
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/base64"
@@ -21,6 +20,7 @@ import (
 	"uuid"
 
 	"github.com/MunMunMiao/go-ckom/internal/chtype"
+	"github.com/MunMunMiao/go-ckom/internal/pool"
 	"github.com/MunMunMiao/go-ckom/internal/sqllex"
 )
 
@@ -623,8 +623,9 @@ func (t *Transport) statement(ctx context.Context, req QueryRequest, format stri
 		p.headers.Set("Content-Type", "text/plain; charset=utf-8")
 		p.payload = sql
 	default:
-		var buf bytes.Buffer
-		mw := multipart.NewWriter(&buf)
+		buf := pool.Buffer()
+		defer pool.PutBuffer(buf)
+		mw := multipart.NewWriter(buf)
 		if err := mw.WriteField("query", sql); err != nil {
 			return nil, err
 		}
@@ -640,8 +641,9 @@ func (t *Transport) statement(ctx context.Context, req QueryRequest, format stri
 		p.payload = buf.String()
 	}
 	if p.payload != "" && p.requestCompression != CompressionNone {
-		var buf strings.Builder
-		w := compressionWriter(&buf, p.requestCompression)
+		buf := pool.Buffer()
+		defer pool.PutBuffer(buf)
+		w := compressionWriter(buf, p.requestCompression)
 		_, writeErr := io.WriteString(w, p.payload)
 		if err := cmp.Or(writeErr, w.Close()); err != nil {
 			return nil, exchangeError(ctx, p.meta, StateNotSent, err)

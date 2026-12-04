@@ -49,8 +49,9 @@ func (c *Client) start(ctx context.Context, req QueryRequest) (*exchange, error)
 		return nil, err
 	}
 	conn := lease.Conn().(*Conn)
-	header, err := c.encodeQuery(conn, req)
-	if err != nil {
+	header := pool.WireWriter(nil)
+	defer pool.PutWireWriter(header)
+	if err := c.writeQuery(header, conn, req); err != nil {
 		lease.Release()
 		return nil, pool.ContextError(ctx, err)
 	}
@@ -72,7 +73,7 @@ func (c *Client) start(ctx context.Context, req QueryRequest) (*exchange, error)
 	x.stop = context.AfterFunc(ctx, func() { x.finish(ctx.Err(), true) })
 	x.mu.Unlock()
 
-	if err := x.sendQuery(header, req.ExternalTables); err != nil {
+	if err := x.sendQuery(header.Bytes(), req.ExternalTables); err != nil {
 		return nil, x.finishOperation(ctx, err)
 	}
 	if done, err := x.status(); done {
@@ -101,42 +102,42 @@ func (c *Client) applyRoles(ctx context.Context, lease *pool.Lease, conn *Conn, 
 			sql = "SET ROLE " + strings.Join(quoted, ", ")
 		}
 	}
-	header, err := c.encodeQuery(conn, QueryRequest{SQL: sql})
-	if err != nil {
+	header := pool.WireWriter(nil)
+	defer pool.PutWireWriter(header)
+	if err := c.writeQuery(header, conn, QueryRequest{SQL: sql}); err != nil {
 		return lease.Retire(err)
 	}
 	x := &exchange{ctx: ctx, lease: lease, conn: conn, keepLease: true}
 	unwatch := x.watch(ctx)
 	defer unwatch()
-	if err := x.sendQuery(header, nil); err != nil {
+	if err := x.sendQuery(header.Bytes(), nil); err != nil {
 		return x.finishOperation(ctx, err)
 	}
+	return x.drain(ctx)
+}
+
+func (x *exchange) drain(ctx context.Context) error {
 	for {
-		block, err := x.next(ctx)
-		if err != nil || block == nil {
+		if block, err := x.next(ctx); err != nil || block == nil {
 			return x.finishOperation(ctx, err)
 		}
 	}
 }
 
 func (x *exchange) sendQuery(header []byte, tables []ExternalTable) error {
-	err := x.write(func() error {
+	if err := x.write(func() error {
 		_, err := wire.WriteFull(x.conn.raw, header)
 		x.started = err == nil
 		return err
-	})
-	if err == nil {
-		for _, table := range tables {
-			err = x.sendData(table.Name, table.Block)
-			if err != nil {
-				break
-			}
+	}); err != nil {
+		return fmt.Errorf("tcp: send query: %w", err)
+	}
+	for _, table := range tables {
+		if err := x.sendData(table.Name, table.Block); err != nil {
+			return fmt.Errorf("tcp: send query: %w", err)
 		}
 	}
-	if err == nil {
-		err = x.sendData("", &nativeblock.Block{})
-	}
-	if err != nil {
+	if err := x.sendData("", &nativeblock.Block{}); err != nil {
 		return fmt.Errorf("tcp: send query: %w", err)
 	}
 	return nil
@@ -165,7 +166,8 @@ func (x *exchange) write(packet func() error) error {
 
 func (x *exchange) sendData(name string, block *nativeblock.Block) error {
 	return x.write(func() error {
-		w := wire.NewWriter(nil)
+		w := pool.WireWriter(nil)
+		defer pool.PutWireWriter(w)
 		w.WriteUVarInt(ClientCodeData)
 		w.WriteString(name)
 		if err := w.Err(); err != nil {
@@ -174,6 +176,7 @@ func (x *exchange) sendData(name string, block *nativeblock.Block) error {
 		dst := &dataWriter{Writer: x.conn.raw, prefix: w.Bytes()}
 		if x.conn.fw != nil {
 			x.conn.fw.Reset(dst)
+			defer x.conn.fw.Reset(nil)
 			return block.EncodeFramed(x.conn.fw, nativeblock.RevisionTCP)
 		}
 		return block.EncodeTo(dst, nativeblock.RevisionTCP)

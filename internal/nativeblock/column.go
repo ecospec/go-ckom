@@ -49,27 +49,27 @@ func (w output) progress() error {
 	return w.Err()
 }
 
-func (w output) raw(b []byte) error {
+func (w output) raw(b []byte) error       { return writeChunks(w, b, w.WriteRaw) }
+func (w output) rawString(s string) error { return writeChunks(w, s, w.WriteRawString) }
+
+func writeChunks[S []byte | string](w output, data S, write func(S) error) error {
 	if w.validating {
 		return w.Err()
 	}
 	if !w.stream {
-		return w.WriteRaw(b)
+		return write(data)
 	}
-	if err := w.progress(); err != nil {
-		return err
-	}
-	for len(b) != 0 {
-		n := min(len(b), flushSize-w.Len())
-		if err := w.WriteRaw(b[:n]); err != nil {
-			return err
-		}
-		b = b[n:]
+	for len(data) != 0 {
 		if err := w.progress(); err != nil {
 			return err
 		}
+		n := min(len(data), flushSize-w.Len())
+		if err := write(data[:n]); err != nil {
+			return err
+		}
+		data = data[n:]
 	}
-	return w.Err()
+	return w.progress()
 }
 
 func (w output) str(s string) error {
@@ -79,26 +79,12 @@ func (w output) str(s string) error {
 	if len(s) > wire.DefaultMaxStringLen {
 		return wire.ErrSizeLimitExceeded
 	}
-	if w.validating {
-		return w.Err()
-	}
-	if err := w.WriteLen(len(s)); err != nil {
-		return err
-	}
-	if err := w.progress(); err != nil {
-		return err
-	}
-	for len(s) > 0 {
-		n := min(len(s), flushSize-w.Len())
-		if err := w.WriteRaw([]byte(s[:n])); err != nil {
-			return err
-		}
-		s = s[n:]
-		if err := w.progress(); err != nil {
+	if !w.validating {
+		if err := w.WriteLen(len(s)); err != nil {
 			return err
 		}
 	}
-	return w.Err()
+	return w.rawString(s)
 }
 
 func writeColumn(w output, c Column) error {
@@ -274,6 +260,10 @@ func nullableValue(v any) (any, error) {
 }
 
 type values[T any] struct{ Data []T }
+
+// Values returns the typed backing slice, valid until the column is modified.
+func (v *values[T]) Values() []T  { return v.Data }
+func (v *values[T]) At(row int) T { return v.Data[row] }
 
 func (v *values[T]) Rows() int          { return len(v.Data) }
 func (v *values[T]) Reset()             { v.truncate(0) }

@@ -373,6 +373,7 @@ func TestRawAndLimits(t *testing.T) {
 		{"", nil, "empty"},
 		{"SELECT 1", []map[string]any{{"ORM_PARAM3": 1}}, "reserved"},
 		{"SELECT {orm_param1:UInt64}", nil, "reserved"},
+		{"SELECT {/* comment */ OrM_pArAm1 /* type */ :UInt64}", nil, "reserved"},
 		{"SELECT 1", []map[string]any{{"x-y": 1}}, "invalid query parameter"},
 		{"SELECT 1", []map[string]any{{"x": 1}, {"x": 2}}, "duplicate"},
 		{"SELECT {x:Int64}", []map[string]any{{"x": RawParam{Type: intType, Value: "a"}}}, "parameter x"},
@@ -383,6 +384,13 @@ func TestRawAndLimits(t *testing.T) {
 	} {
 		_, err := compiler.CompileRaw(test.sql, test.params...)
 		requireError(t, err, test.err)
+	}
+	q, err = compiler.CompileRaw(RawFragment{Parts: []FragmentPart{
+		RawText("SELECT '{orm_param1:Int64}', `{orm_param1:Int64}`, $$ {orm_param1:Int64} $$, "),
+		RawExpr(Param{Value: 1}),
+	}})
+	if q = requireQuery(t, q, err); len(q.Params) != 1 {
+		t.Fatal(q)
 	}
 	for _, test := range []struct {
 		cfg CompilerConfig

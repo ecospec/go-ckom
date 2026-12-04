@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/MunMunMiao/go-ckom/internal/chframe"
@@ -67,13 +68,14 @@ func New(cfg Config) (*Client, error) {
 		cfg.TLSConfig = cfg.TLSConfig.Clone()
 	}
 
+	hello := sync.OnceValues(func() ([]byte, error) { return clientHello(cfg) })
 	p, err := pool.New(pool.Config{
 		Addrs: cfg.Addrs, DialStrategy: cfg.DialStrategy, DialContext: cfg.DialContext,
 		TLSConfig: cfg.TLSConfig, DialTimeout: cfg.DialTimeout, ReadTimeout: cfg.ReadTimeout,
 		MaxOpenConns: cfg.MaxOpenConns, MaxIdleConns: cfg.MaxIdleConns,
 		ConnMaxLifetime: cfg.ConnMaxLifetime, ConnMaxIdleTime: cfg.ConnMaxIdleTime,
 		Handshake: func(ctx context.Context, raw net.Conn, _ string) (pool.Conn, error) {
-			conn, err := connect(ctx, raw, cfg)
+			conn, err := connect(ctx, raw, cfg, hello)
 			if err != nil {
 				return nil, err
 			}
@@ -112,10 +114,10 @@ type Conn struct {
 	tainted      bool
 }
 
-func connect(ctx context.Context, raw net.Conn, cfg Config) (*Conn, error) {
+func connect(ctx context.Context, raw net.Conn, cfg Config, hello func() ([]byte, error)) (*Conn, error) {
 	input := bufio.NewReader(raw)
 	c := &Conn{raw: raw, r: wire.NewReader(input)}
-	if err := c.handshake(ctx, cfg); err != nil {
+	if err := c.handshake(ctx, cfg, hello); err != nil {
 		return nil, err
 	}
 	if cfg.Compression != 0 && cfg.Compression != chframe.MethodNone {
@@ -144,17 +146,7 @@ func (c *Conn) Ping(ctx context.Context) error {
 	})
 	_, err := wire.WriteFull(c.raw, []byte{ClientCodePing})
 	if err == nil {
-		var code uint64
-		code, err = c.r.ReadUVarInt()
-		if err == nil {
-			switch code {
-			case ServerCodePong:
-			case ServerCodeException:
-				err = readException(c.r)
-			default:
-				err = unexpectedPacket("Pong", code)
-			}
-		}
+		err = expectPacket(c.r, ServerCodePong, "Pong")
 	}
 	if !stop() {
 		<-done
@@ -253,8 +245,10 @@ func (r *Rows) Err() error                   { _, err := r.x.status(); return er
 
 var errAbandoned = errors.New("tcp: exchange closed before EndOfStream")
 
-func (r *Rows) Close() error {
-	err := r.x.finish(errAbandoned, true)
+func (r *Rows) Close() error { return r.x.abandon() }
+
+func (x *exchange) abandon() error {
+	err := x.finish(errAbandoned, true)
 	if errors.Is(err, errAbandoned) {
 		return nil
 	}

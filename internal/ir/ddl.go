@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/MunMunMiao/go-ckom/internal/chtype"
+	"github.com/MunMunMiao/go-ckom/internal/pool"
 	"github.com/MunMunMiao/go-ckom/internal/sqllex"
 )
 
@@ -107,31 +108,36 @@ func (r *renderer) createTable(table TableDef, opts ExportOptions) string {
 		return r.fail("table clauses require a MergeTree engine")
 	}
 
-	sql := "CREATE "
+	w := pool.Buffer()
+	defer pool.PutBuffer(w)
+	w.WriteString("CREATE ")
 	if table.Temporary {
-		sql += "TEMPORARY "
+		w.WriteString("TEMPORARY ")
 	}
-	sql += "TABLE "
+	w.WriteString("TABLE ")
 	if opts.IfNotExists && !opts.Plain {
-		sql += "IF NOT EXISTS "
+		w.WriteString("IF NOT EXISTS ")
 	}
-	sql += r.relation(ref)
+	w.WriteString(r.relation(ref))
 	if !opts.Plain {
 		cluster := table.OnCluster
 		if !table.Temporary {
 			cluster = cmp.Or(cluster, opts.OnCluster)
 		}
-		sql += r.cluster(cluster, table.Temporary)
+		w.WriteString(r.cluster(cluster, table.Temporary))
 	}
 
-	var entries []string
-	seen := make(map[string]bool)
-	for _, c := range table.Columns {
+	w.WriteString(" (\n  ")
+	seen := make(map[string]bool, len(table.Columns))
+	for i, c := range table.Columns {
+		if i != 0 {
+			w.WriteString(",\n  ")
+		}
 		if seen[c.Name] {
 			return r.fail("duplicate column %q", c.Name)
 		}
 		seen[c.Name] = true
-		entries = append(entries, r.columnDDL(c))
+		w.WriteString(r.columnDDL(c))
 	}
 	for _, c := range table.Columns {
 		for _, f := range nestedFields(c) {
@@ -153,8 +159,9 @@ func (r *renderer) createTable(table TableDef, opts ExportOptions) string {
 		if len(idx.Args) != 0 {
 			kind += "(" + r.list(idx.Args) + ")"
 		}
-		entries = append(entries, "INDEX "+r.ident(idx.Name)+" "+r.required(idx.Expr)+
-			" TYPE "+kind+" GRANULARITY "+strconv.FormatUint(idx.Granularity, 10))
+		writeSQL(w, ",\n  INDEX ", r.ident(idx.Name), " ")
+		r.writeRequired(w, idx.Expr)
+		writeSQL(w, " TYPE ", kind, " GRANULARITY ", strconv.FormatUint(idx.Granularity, 10))
 	}
 	projections := slices.Clone(table.Projections)
 	slices.SortFunc(projections, func(a, b ProjectionDef) int { return cmp.Compare(a.Name, b.Name) })
@@ -162,11 +169,11 @@ func (r *renderer) createTable(table TableDef, opts ExportOptions) string {
 		if i > 0 && projections[i-1].Name == p.Name {
 			return r.fail("duplicate table projection %q", p.Name)
 		}
-		entries = append(entries, "PROJECTION "+r.ident(p.Name)+" "+r.subquery(p.Select))
+		writeSQL(w, ",\n  PROJECTION ", r.ident(p.Name), " ")
+		r.writeSubquery(w, p.Select)
 	}
 
-	sql += " (\n  " + strings.Join(entries, ",\n  ") + "\n)"
-	sql += "\nENGINE = " + r.engine(engine)
+	writeSQL(w, "\n)\nENGINE = ", r.engine(engine))
 	for _, clause := range []struct {
 		name  string
 		exprs []ExprNode
@@ -177,29 +184,34 @@ func (r *renderer) createTable(table TableDef, opts ExportOptions) string {
 	} {
 		if len(clause.exprs) == 0 {
 			if clause.name == "ORDER BY" && engine.IsMergeTreeFamily() && (table.HasOrderBy || len(table.PrimaryKey) == 0) {
-				sql += "\nORDER BY tuple()"
+				w.WriteString("\nORDER BY tuple()")
 			}
 			continue
 		}
-		expr := r.list(clause.exprs)
+		writeSQL(w, "\n", clause.name, " ")
 		if len(clause.exprs) > 1 {
-			expr = "(" + expr + ")"
+			w.WriteByte('(')
 		}
-		sql += "\n" + clause.name + " " + expr
+		r.writeList(w, clause.exprs)
+		if len(clause.exprs) > 1 {
+			w.WriteByte(')')
+		}
 	}
 	if table.SampleBy != nil {
-		sql += "\nSAMPLE BY " + r.required(table.SampleBy)
+		w.WriteString("\nSAMPLE BY ")
+		r.writeRequired(w, table.SampleBy)
 	}
 	if len(table.TTL) != 0 {
-		sql += "\nTTL " + r.list(table.TTL)
+		w.WriteString("\nTTL ")
+		r.writeList(w, table.TTL)
 	}
 	if len(table.Settings) != 0 {
-		sql += "\nSETTINGS " + r.renderSettings(table.Settings)
+		writeSQL(w, "\nSETTINGS ", r.renderSettings(table.Settings))
 	}
 	if table.Comment != "" {
-		sql += "\nCOMMENT " + sqllex.QuoteSQLString(table.Comment)
+		writeSQL(w, "\nCOMMENT ", sqllex.QuoteSQLString(table.Comment))
 	}
-	return sql
+	return w.String()
 }
 
 func (r *renderer) columnDDL(c ColumnDef) string {

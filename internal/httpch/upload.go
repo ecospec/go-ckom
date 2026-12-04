@@ -12,11 +12,32 @@ import (
 	"sync/atomic"
 
 	"github.com/MunMunMiao/go-ckom/internal/chframe"
+	"github.com/MunMunMiao/go-ckom/internal/pool"
 )
 
 type plainWriter struct{ io.Writer }
 
 func (plainWriter) Close() error { return nil }
+
+var lz4Writers = pool.NewBounded(4, func() *chframe.FrameWriter {
+	return chframe.NewFrameWriter(chframe.MethodLZ4)
+})
+
+type lz4Writer struct {
+	*chframe.FrameWriter
+}
+
+func (w *lz4Writer) Close() error {
+	if w.FrameWriter == nil {
+		return nil
+	}
+	frame := w.FrameWriter
+	w.FrameWriter = nil
+	err := frame.Close()
+	frame.Reset(nil)
+	lz4Writers.Put(frame)
+	return err
+}
 
 func compressionWriter(dst io.Writer, compression Compression) io.WriteCloser {
 	switch compression {
@@ -25,7 +46,9 @@ func compressionWriter(dst io.Writer, compression Compression) io.WriteCloser {
 	case CompressionDeflate:
 		return zlib.NewWriter(dst)
 	case CompressionLZ4:
-		return chframe.NewFrameWriter(chframe.MethodLZ4, chframe.WithWriter(dst))
+		w := lz4Writers.Get()
+		w.Reset(dst)
+		return &lz4Writer{FrameWriter: w}
 	default:
 		return plainWriter{dst}
 	}

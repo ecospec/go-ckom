@@ -230,42 +230,27 @@ func (c *ColJSON) appendObject(d cktype.JSONDoc) (err error) {
 	if err := c.flatten(paths, "", jsontext.Value(d.Bytes()), typed); err != nil {
 		return err
 	}
-	oldDynamic := len(c.dynamic)
 	defer func() {
 		if err != nil {
-			for _, p := range c.typed {
-				truncate(p.Column, c.rows)
-			}
-			for _, p := range c.dynamic[:oldDynamic] {
-				truncate(p.Column, c.rows)
-			}
-			clear(c.dynamic[oldDynamic:])
-			c.dynamic = c.dynamic[:oldDynamic]
-			c.dynamicBirth = c.dynamicBirth[:oldDynamic]
+			c.truncate(c.rows)
 		}
 	}()
-	for _, p := range c.typed {
-		if c.Mode == JSONLegacy {
-			defaultLegacyDynamic(p.Column)
-		}
-		if raw, ok := paths[p.Name]; ok {
-			delete(paths, p.Name)
-			if err := appendJSON(p.Column, raw); err != nil {
-				return fmt.Errorf("nativeblock: JSON path %q: %w", p.Name, err)
+	for i, group := range [][]NamedColumn{c.typed, c.dynamic} {
+		for _, p := range group {
+			if i == 0 && c.Mode == JSONLegacy {
+				defaultLegacyDynamic(p.Column)
 			}
-		} else if err := appendDefault(p.Column); err != nil {
-			return err
-		}
-	}
-	for _, p := range c.dynamic {
-		raw, ok := paths[p.Name]
-		delete(paths, p.Name)
-		if !ok {
-			if err := appendDefault(p.Column); err != nil {
+			if raw, ok := paths[p.Name]; ok {
+				delete(paths, p.Name)
+				if err := appendJSON(p.Column, raw); err != nil {
+					if i == 0 {
+						return fmt.Errorf("nativeblock: JSON path %q: %w", p.Name, err)
+					}
+					return err
+				}
+			} else if err := appendDefault(p.Column); err != nil {
 				return err
 			}
-		} else if err := appendJSON(p.Column, raw); err != nil {
-			return err
 		}
 	}
 	limit := maxJSONPaths
@@ -313,7 +298,7 @@ func decodeJSONAs[T any](raw jsontext.Value) (any, error) {
 	err := json.Unmarshal(raw, &v)
 	return v, err
 }
-func (c *enumColumn[T, C]) jsonValue(raw jsontext.Value) (any, error) {
+func (c *enumColumn[T]) jsonValue(raw jsontext.Value) (any, error) {
 	return decodeJSONAs[string](raw)
 }
 func (c *decimalColumn[T]) jsonValue(raw jsontext.Value) (any, error) {

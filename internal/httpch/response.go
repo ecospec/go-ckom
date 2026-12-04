@@ -15,6 +15,7 @@ import (
 	"sync"
 
 	"github.com/MunMunMiao/go-ckom/internal/chframe"
+	"github.com/MunMunMiao/go-ckom/internal/pool"
 )
 
 type response struct {
@@ -79,11 +80,15 @@ func (t *Transport) openResponse(ctx context.Context, p *requestPlan, res *http.
 		legacyOnEOF: p.legacyOnEOF, upload: up,
 	}
 	var decoder io.Closer
+	var frameInput *bufio.Reader
 	r.close = sync.OnceValue(func() error {
 		cancel()
 		bodyErr := res.Body.Close()
 		r.mu.Lock()
 		r.closed = true
+		if frameInput != nil {
+			pool.PutBufferedReader(frameInput)
+		}
 		if decoder != nil {
 			bodyErr = cmp.Or(bodyErr, decoder.Close())
 		}
@@ -120,9 +125,9 @@ func (t *Transport) openResponse(ctx context.Context, p *requestPlan, res *http.
 	}
 	if p.compression == CompressionLZ4 {
 		raw := &capturingReader{src: body}
-		buffer := bufio.NewReaderSize(raw, scanChunk)
-		frames := chframe.NewFrameReader(buffer, chframe.WithZSTD(nil, t.cfg.ZSTDDecoder))
-		body = &frameBody{frames: frames, buffer: buffer, raw: raw, meta: meta, tag: r.tag}
+		frameInput = pool.BufferedReader(raw)
+		frames := chframe.NewFrameReader(frameInput, chframe.WithZSTD(nil, t.cfg.ZSTDDecoder))
+		body = &frameBody{frames: frames, buffer: frameInput, raw: raw, meta: meta, tag: r.tag}
 	}
 	r.tail = &capturingReader{src: body}
 	r.reader = r.tail

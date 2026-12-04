@@ -1,10 +1,13 @@
 package ir
 
 import (
+	"bytes"
+	"cmp"
 	"slices"
 	"strconv"
 
 	"github.com/MunMunMiao/go-ckom/internal/chtype"
+	"github.com/MunMunMiao/go-ckom/internal/sqllex"
 )
 
 type sourceBinding struct {
@@ -20,14 +23,21 @@ type cteBinding struct {
 
 type sourceScope struct {
 	parent  *sourceScope
-	byID    map[uint64][]sourceBinding
 	byName  map[string]sourceBinding
+	byID    map[uint64][]sourceBinding
 	ctes    []cteBinding
 	sources []sourceBinding
 }
 
 func (r *renderer) lower(q *SelectPlan) *sourceScope {
-	s := &sourceScope{parent: r.scope, byID: make(map[uint64][]sourceBinding), byName: make(map[string]sourceBinding)}
+	s := &sourceScope{
+		parent:  r.scope,
+		ctes:    make([]cteBinding, 0, len(q.With)),
+		sources: make([]sourceBinding, 0, len(q.Joins)+1),
+	}
+	if len(q.Joins) > 8 {
+		s.byName, s.byID = make(map[string]sourceBinding), make(map[uint64][]sourceBinding)
+	}
 	reserved := make(map[string]bool)
 	cteIDs := make(map[uint64]bool)
 	cteNames := make(map[string]bool)
@@ -46,16 +56,8 @@ func (r *renderer) lower(q *SelectPlan) *sourceScope {
 		}
 	}
 
-	var sources []TableSource
-	if q.From != nil {
-		sources = append(sources, *q.From)
-	}
-	for _, j := range q.Joins {
-		sources = append(sources, j.Source)
-	}
-	for _, src := range sources {
-		name := sourceName(src)
-		if name != "" {
+	for _, src := range q.sources() {
+		if name := sourceName(src); name != "" {
 			reserved[name] = true
 		}
 	}
@@ -64,7 +66,7 @@ func (r *renderer) lower(q *SelectPlan) *sourceScope {
 		if c.Anonymous || name == "" {
 			name = generatedName("__cte_", &r.nextCTE, reserved)
 		}
-		r.ident(name)
+		r.check(sqllex.ValidateIdentifier(name))
 		s.ctes = append(s.ctes, cteBinding{name: name, cte: c})
 	}
 
@@ -77,7 +79,7 @@ func (r *renderer) lower(q *SelectPlan) *sourceScope {
 			lastRight = i + 1
 		}
 	}
-	for i, src := range sources {
+	for i, src := range q.sources() {
 		name, id := sourceName(src), src.SourceID
 		switch {
 		case src.CTE != nil:
@@ -116,13 +118,15 @@ func (r *renderer) lower(q *SelectPlan) *sourceScope {
 		}
 		b := sourceBinding{name: name, id: id, nullable: nullable}
 		if name != "" {
-			r.ident(name)
-			if _, exists := s.byName[name]; exists {
+			r.check(sqllex.ValidateIdentifier(name))
+			if _, exists := s.named(name); exists {
 				r.fail("duplicate source name %q", name)
 			}
-			s.byName[name] = b
+			if s.byName != nil {
+				s.byName[name] = b
+			}
 		}
-		if id != 0 {
+		if s.byID != nil && id != 0 {
 			s.byID[id] = append(s.byID[id], b)
 		}
 		s.sources = append(s.sources, b)
@@ -187,28 +191,60 @@ func tableRef(t *TableDef) TableRef {
 	return TableRef{Database: t.Database, Name: name}
 }
 
+func (q *SelectPlan) sources() func(func(int, TableSource) bool) {
+	return func(yield func(int, TableSource) bool) {
+		if q.From != nil && !yield(0, *q.From) {
+			return
+		}
+		for i, j := range q.Joins {
+			if !yield(i+1, j.Source) {
+				return
+			}
+		}
+	}
+}
+
+func (s *sourceScope) named(name string) (sourceBinding, bool) {
+	if s.byName != nil {
+		b, ok := s.byName[name]
+		return b, ok
+	}
+	if name != "" {
+		for _, b := range s.sources {
+			if b.name == name {
+				return b, true
+			}
+		}
+	}
+	return sourceBinding{}, false
+}
+
 func (s *sourceScope) columnBinding(c ColumnRef) (sourceBinding, bool) {
 	for scope := s; scope != nil; scope = scope.parent {
-		if c.SourceID != 0 {
-			bindings := scope.byID[c.SourceID]
-			if c.SourceAlias != "" {
-				for _, b := range bindings {
-					if b.name == c.SourceAlias {
-						return b, true
-					}
-				}
-			}
-			if len(bindings) == 1 {
-				return bindings[0], true
+		if c.SourceID == 0 {
+			if b, ok := scope.named(cmp.Or(c.SourceAlias, c.SourceName)); ok {
+				return b, true
 			}
 			continue
 		}
-		name := c.SourceAlias
-		if name == "" {
-			name = c.SourceName
+		bindings := scope.sources
+		if scope.byID != nil {
+			bindings = scope.byID[c.SourceID]
 		}
-		if b, ok := scope.byName[name]; ok {
-			return b, true
+		var only sourceBinding
+		count := 0
+		for _, b := range bindings {
+			if b.id != c.SourceID {
+				continue
+			}
+			if c.SourceAlias != "" && b.name == c.SourceAlias {
+				return b, true
+			}
+			only = b
+			count++
+		}
+		if count == 1 {
+			return only, true
 		}
 	}
 	return sourceBinding{}, false
@@ -272,18 +308,23 @@ func (r *renderer) withSettings(settings []Setting) {
 	r.settings = append(r.settings, settings...)
 }
 
-func (r *renderer) renderCTEs(s *sourceScope) string {
+func (r *renderer) writeCTEs(w *bytes.Buffer, s *sourceScope) {
 	if len(s.ctes) == 0 {
-		return ""
+		return
 	}
-	parts := make([]string, 0, len(s.ctes))
-	// ClickHouse exposes only the earlier CTE declarations in each definition.
+	w.WriteString("WITH ")
+	// ClickHouse exposes only earlier CTE declarations in each definition.
 	for i, c := range s.ctes {
+		if i > 0 {
+			w.WriteString(", ")
+		}
 		r.scope = &sourceScope{parent: s.parent, ctes: s.ctes[:i]}
-		parts = append(parts, r.ident(c.name)+" AS "+r.subquery(c.cte.Query))
+		r.writeIdent(w, c.name)
+		w.WriteString(" AS ")
+		r.writeSubquery(w, c.cte.Query)
 	}
 	r.scope = s
-	return "WITH " + joinComma(parts) + " "
+	w.WriteByte(' ')
 }
 
 func effectiveProjections(q *SelectPlan) []Projection {

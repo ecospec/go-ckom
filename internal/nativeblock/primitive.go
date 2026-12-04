@@ -1,186 +1,108 @@
 package nativeblock
 
 import (
+	"encoding/binary"
 	"github.com/MunMunMiao/go-ckom/cktype"
 	"github.com/MunMunMiao/go-ckom/internal/wire"
+	"time"
 )
 
-type ColInt8 struct{ scalar[int8, int8Codec] }
-type int8Codec struct{}
+type ColInt8 struct{ fixed[int8] }
 
-func (int8Codec) name() string                      { return "Int8" }
-func (int8Codec) read(r *wire.Reader) (int8, error) { return r.ReadInt8() }
-func (int8Codec) write(w output, v int8) error      { return w.WriteInt8(v) }
+func (*ColInt8) Type() string { return "Int8" }
 
-type ColInt16 struct{ scalar[int16, int16Codec] }
-type int16Codec struct{}
+type ColInt16 struct{ fixed[int16] }
 
-func (int16Codec) name() string                       { return "Int16" }
-func (int16Codec) read(r *wire.Reader) (int16, error) { return r.ReadInt16() }
-func (int16Codec) write(w output, v int16) error      { return w.WriteInt16(v) }
+func (*ColInt16) Type() string { return "Int16" }
 
-type ColInt32 struct{ scalar[int32, int32Codec] }
-type int32Codec struct{}
+type ColInt32 struct{ fixed[int32] }
 
-func (int32Codec) name() string                       { return "Int32" }
-func (int32Codec) read(r *wire.Reader) (int32, error) { return r.ReadInt32() }
-func (int32Codec) write(w output, v int32) error      { return w.WriteInt32(v) }
+func (*ColInt32) Type() string { return "Int32" }
 
-type ColInt64 struct{ scalar[int64, int64Codec] }
-type int64Codec struct{}
+type ColInt64 struct{ fixed[int64] }
 
-func (int64Codec) name() string                       { return "Int64" }
-func (int64Codec) read(r *wire.Reader) (int64, error) { return r.ReadInt64() }
-func (int64Codec) write(w output, v int64) error      { return w.WriteInt64(v) }
+func (*ColInt64) Type() string { return "Int64" }
 
-type ColUInt8 struct{ scalar[uint8, uInt8Codec] }
-type uInt8Codec struct{}
+type ColUInt8 struct{ fixed[uint8] }
 
-func (uInt8Codec) name() string                       { return "UInt8" }
-func (uInt8Codec) read(r *wire.Reader) (uint8, error) { return r.ReadUInt8() }
-func (uInt8Codec) write(w output, v uint8) error      { return w.WriteUInt8(v) }
+func (*ColUInt8) Type() string { return "UInt8" }
 
-type ColUInt16 struct{ scalar[uint16, uInt16Codec] }
-type uInt16Codec struct{}
+type ColUInt16 struct{ fixed[uint16] }
 
-func (uInt16Codec) name() string                        { return "UInt16" }
-func (uInt16Codec) read(r *wire.Reader) (uint16, error) { return r.ReadUInt16() }
-func (uInt16Codec) write(w output, v uint16) error      { return w.WriteUInt16(v) }
+func (*ColUInt16) Type() string { return "UInt16" }
 
-type ColUInt32 struct{ scalar[uint32, uInt32Codec] }
-type uInt32Codec struct{}
+type ColUInt32 struct{ fixed[uint32] }
 
-func (uInt32Codec) name() string                        { return "UInt32" }
-func (uInt32Codec) read(r *wire.Reader) (uint32, error) { return r.ReadUInt32() }
-func (uInt32Codec) write(w output, v uint32) error      { return w.WriteUInt32(v) }
+func (*ColUInt32) Type() string { return "UInt32" }
 
-type ColUInt64 struct{ scalar[uint64, uInt64Codec] }
-type uInt64Codec struct{}
+type ColUInt64 struct{ fixed[uint64] }
 
-func (uInt64Codec) name() string                        { return "UInt64" }
-func (uInt64Codec) read(r *wire.Reader) (uint64, error) { return r.ReadUInt64() }
-func (uInt64Codec) write(w output, v uint64) error      { return w.WriteUInt64(v) }
+func (*ColUInt64) Type() string { return "UInt64" }
 
-type ColFloat32 struct{ scalar[float32, float32Codec] }
-type float32Codec struct{}
+type ColFloat32 struct{ fixed[float32] }
 
-func (float32Codec) name() string                         { return "Float32" }
-func (float32Codec) read(r *wire.Reader) (float32, error) { return r.ReadFloat32() }
-func (float32Codec) write(w output, v float32) error      { return w.WriteFloat32(v) }
+func (*ColFloat32) Type() string { return "Float32" }
 
-type ColFloat64 struct{ scalar[float64, float64Codec] }
-type float64Codec struct{}
+type ColFloat64 struct{ fixed[float64] }
 
-func (float64Codec) name() string                         { return "Float64" }
-func (float64Codec) read(r *wire.Reader) (float64, error) { return r.ReadFloat64() }
-func (float64Codec) write(w output, v float64) error      { return w.WriteFloat64(v) }
+func (*ColFloat64) Type() string { return "Float64" }
 
-type ColBool struct{ scalar[bool, boolCodec] }
+type ColInt128 struct{ fixed[cktype.Int128] }
+
+func (*ColInt128) Type() string { return "Int128" }
+
+type ColInt256 struct{ fixed[cktype.Int256] }
+
+func (*ColInt256) Type() string { return "Int256" }
+
+type ColUInt128 struct{ fixed[cktype.UInt128] }
+
+func (*ColUInt128) Type() string { return "UInt128" }
+
+type ColUInt256 struct{ fixed[cktype.UInt256] }
+
+func (*ColUInt256) Type() string { return "UInt256" }
+
+type ColBFloat16 struct{ fixed[cktype.BFloat16] }
+
+func (*ColBFloat16) Type() string { return "BFloat16" }
+
+type ColDate struct{ fixed[cktype.Date] }
+
+func (*ColDate) Type() string { return "Date" }
+
+type ColDate32 struct{ fixed[cktype.Date32] }
+
+func (*ColDate32) Type() string { return "Date32" }
+
+type ColBool struct{ fieldColumn[bool, boolCodec] }
 type boolCodec struct{}
 
-func (boolCodec) name() string                      { return "Bool" }
-func (boolCodec) read(r *wire.Reader) (bool, error) { return r.ReadBool() }
-func (boolCodec) write(w output, v bool) error      { return w.WriteBool(v) }
-
-type ColInt128 struct {
-	scalar[cktype.Int128, int128Codec]
+func (boolCodec) name() string { return "Bool" }
+func (boolCodec) width() int   { return 1 }
+func (boolCodec) readField(b []byte) (bool, int, error) {
+	if b[0] > 1 {
+		return false, 0, wire.ErrInvalidBool
+	}
+	return b[0] == 1, 1, nil
 }
-type int128Codec struct{}
-
-func (int128Codec) name() string { return "Int128" }
-func (int128Codec) read(r *wire.Reader) (cktype.Int128, error) {
-	return binaryRead(r, 16, cktype.ReadInt128Binary)
-}
-func (int128Codec) write(w output, v cktype.Int128) error {
-	return binaryWrite(w, v, cktype.Int128.AppendBinary)
+func (boolCodec) appendField(b []byte, v bool) ([]byte, error) {
+	return wire.AppendBool(b, v), nil
 }
 
-type ColInt256 struct {
-	scalar[cktype.Int256, int256Codec]
+type ColTime struct {
+	fieldColumn[cktype.Time, timeCodec]
 }
-type int256Codec struct{}
-
-func (int256Codec) name() string { return "Int256" }
-func (int256Codec) read(r *wire.Reader) (cktype.Int256, error) {
-	return binaryRead(r, 32, cktype.ReadInt256Binary)
-}
-func (int256Codec) write(w output, v cktype.Int256) error {
-	return binaryWrite(w, v, cktype.Int256.AppendBinary)
-}
-
-type ColUInt128 struct {
-	scalar[cktype.UInt128, uInt128Codec]
-}
-type uInt128Codec struct{}
-
-func (uInt128Codec) name() string { return "UInt128" }
-func (uInt128Codec) read(r *wire.Reader) (cktype.UInt128, error) {
-	return binaryRead(r, 16, cktype.ReadUInt128Binary)
-}
-func (uInt128Codec) write(w output, v cktype.UInt128) error {
-	return binaryWrite(w, v, cktype.UInt128.AppendBinary)
-}
-
-type ColUInt256 struct {
-	scalar[cktype.UInt256, uInt256Codec]
-}
-type uInt256Codec struct{}
-
-func (uInt256Codec) name() string { return "UInt256" }
-func (uInt256Codec) read(r *wire.Reader) (cktype.UInt256, error) {
-	return binaryRead(r, 32, cktype.ReadUInt256Binary)
-}
-func (uInt256Codec) write(w output, v cktype.UInt256) error {
-	return binaryWrite(w, v, cktype.UInt256.AppendBinary)
-}
-
-type ColBFloat16 struct {
-	scalar[cktype.BFloat16, bFloat16Codec]
-}
-type bFloat16Codec struct{}
-
-func (bFloat16Codec) name() string { return "BFloat16" }
-func (bFloat16Codec) read(r *wire.Reader) (cktype.BFloat16, error) {
-	v, err := r.ReadUInt16()
-	return cktype.BFloat16FromBits(v), err
-}
-func (bFloat16Codec) write(w output, v cktype.BFloat16) error { return w.WriteUInt16(v.Bits()) }
-
-type ColDate struct{ scalar[cktype.Date, dateCodec] }
-type dateCodec struct{}
-
-func (dateCodec) name() string { return "Date" }
-func (dateCodec) read(r *wire.Reader) (cktype.Date, error) {
-	v, err := r.ReadUInt16()
-	return cktype.Date(v), err
-}
-func (dateCodec) write(w output, v cktype.Date) error { return w.WriteUInt16(uint16(v)) }
-
-type ColDate32 struct {
-	scalar[cktype.Date32, date32Codec]
-}
-type date32Codec struct{}
-
-func (date32Codec) name() string { return "Date32" }
-func (date32Codec) read(r *wire.Reader) (cktype.Date32, error) {
-	v, err := r.ReadInt32()
-	return cktype.Date32(v), err
-}
-func (date32Codec) write(w output, v cktype.Date32) error { return w.WriteInt32(v.Days()) }
-
-type ColTime struct{ scalar[cktype.Time, timeCodec] }
 type timeCodec struct{}
 
 func (timeCodec) name() string { return "Time" }
-func (timeCodec) read(r *wire.Reader) (cktype.Time, error) {
-	v, err := r.ReadInt32()
-	if err != nil {
-		return 0, err
-	}
-	return cktype.NewTime(v)
+func (timeCodec) width() int   { return 4 }
+func (timeCodec) readField(b []byte) (cktype.Time, int, error) {
+	v, err := cktype.NewTime(int32(binary.LittleEndian.Uint32(b)))
+	return v, 4, err
 }
-func (timeCodec) write(w output, v cktype.Time) error {
-	return binaryWrite(w, v, cktype.Time.AppendBinary)
+func (timeCodec) appendField(b []byte, v cktype.Time) ([]byte, error) {
+	return v.AppendBinary(b)
 }
 
 func (c *ColTime) AppendAny(v any) error {
@@ -192,4 +114,24 @@ func (c *ColTime) AppendAny(v any) error {
 		return err
 	}
 	return c.values.AppendAny(t)
+}
+
+func (c *ColDate) AppendTimes(times []time.Time) error {
+	return appendDates(&c.values, times, cktype.DateFromTime)
+}
+
+func (c *ColDate32) AppendTimes(times []time.Time) error {
+	return appendDates(&c.values, times, func(t time.Time) (cktype.Date32, error) {
+		return cktype.Date32FromTime(t, cktype.WithWideDateRange())
+	})
+}
+
+func appendDates[T any](dst *values[T], times []time.Time, fromTime func(time.Time) (T, error)) error {
+	return appendTimes(dst, times, func(t time.Time) error {
+		date, err := fromTime(t)
+		if err == nil {
+			dst.Data = append(dst.Data, date)
+		}
+		return err
+	})
 }

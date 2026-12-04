@@ -3,6 +3,7 @@ package nativeblock
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/MunMunMiao/go-ckom/cktype"
@@ -91,26 +92,24 @@ func offsetEnd(offsets []uint64, row int) int {
 }
 
 func readOffsets(r *wire.Reader, dst []uint64, rows int) ([]uint64, int, error) {
-	if err := checkCount(rows, maxItems); err != nil {
+	v := values[uint64]{Data: dst[:0]}
+	var prev uint64
+	err := readFixed(&v, r, rows, func(offsets []uint64) error {
+		for _, o := range offsets {
+			if o < prev {
+				return fmt.Errorf("nativeblock: decreasing cumulative offset")
+			}
+			if o > maxItems {
+				return wire.ErrSizeLimitExceeded
+			}
+			prev = o
+		}
+		return nil
+	})
+	if err != nil {
 		return nil, 0, err
 	}
-	dst = dst[:0]
-	var prev uint64
-	for range rows {
-		o, err := r.ReadUInt64()
-		if err != nil {
-			return nil, 0, err
-		}
-		if o < prev {
-			return nil, 0, fmt.Errorf("nativeblock: decreasing cumulative offset")
-		}
-		if o > maxItems {
-			return nil, 0, wire.ErrSizeLimitExceeded
-		}
-		dst = append(dst, o)
-		prev = o
-	}
-	return dst, int(prev), nil
+	return v.Data, int(prev), nil
 }
 
 func encodeOffsets(w output, offsets []uint64, children ...Column) error {
@@ -127,7 +126,7 @@ func encodeOffsets(w output, offsets []uint64, children ...Column) error {
 	if err := checkChildren(int(prev), children...); err != nil {
 		return err
 	}
-	return encodeValues(w, offsets, func(w output, v uint64) error { return w.WriteUInt64(v) })
+	return writeFixed(w, offsets)
 }
 
 type ColArray struct {
@@ -152,7 +151,47 @@ func (c *ColArray) appendDefault() error {
 	c.Offsets = append(c.Offsets, uint64(c.Values.Rows()))
 	return nil
 }
+
+// ByteValues returns row offsets and the contiguous backing data for Array(UInt8).
+func (c *ColArray) ByteValues() ([]uint64, []byte, bool) {
+	child, ok := c.Values.(*ColUInt8)
+	if !ok || child == nil {
+		return nil, nil, false
+	}
+	return c.Offsets, child.Values(), true
+}
+
+func (c *ColArray) AppendByteSlices(rows [][]byte) error {
+	child, ok := c.Values.(*ColUInt8)
+	if !ok || child == nil {
+		return fmt.Errorf("nativeblock: byte slices require Array(UInt8)")
+	}
+	end := child.Rows()
+	for _, row := range rows {
+		if len(row) > maxItems-end {
+			return wire.ErrSizeLimitExceeded
+		}
+		end += len(row)
+	}
+	child.Data = slices.Grow(child.Data, end-child.Rows())
+	c.Offsets = slices.Grow(c.Offsets, len(rows))
+	for _, row := range rows {
+		child.Data = append(child.Data, row...)
+		c.Offsets = append(c.Offsets, uint64(child.Rows()))
+	}
+	return nil
+}
+
 func (c *ColArray) AppendAny(v any) error {
+	if row, ok := v.([]byte); ok {
+		if child, ok := c.Values.(*ColUInt8); ok && child != nil {
+			if len(row) > maxItems-child.Rows() {
+				return wire.ErrSizeLimitExceeded
+			}
+			child.Data = append(child.Data, row...)
+			return c.appendDefault()
+		}
+	}
 	seq := reflect.ValueOf(v)
 	if !seq.IsValid() || (seq.Kind() != reflect.Array && seq.Kind() != reflect.Slice) {
 		return badValue(c.Type(), v)

@@ -14,6 +14,7 @@ import (
 
 	"github.com/MunMunMiao/go-ckom/internal/chframe"
 	"github.com/MunMunMiao/go-ckom/internal/chtype"
+	"github.com/MunMunMiao/go-ckom/internal/pool"
 	"github.com/MunMunMiao/go-ckom/internal/wire"
 )
 
@@ -209,8 +210,10 @@ func (b *Block) preflight(revision int) error {
 	if err := b.validate(); err != nil {
 		return err
 	}
+	scratch := pool.WireWriter(io.Discard)
+	defer pool.PutWireWriter(scratch)
+	w := output{Writer: scratch, stream: true, validating: true}
 	if b.Rows == 0 {
-		w := output{Writer: wire.NewWriter(io.Discard), stream: true, validating: true}
 		for _, c := range b.Columns {
 			if builtin, ok := c.Column.(interface{ encode(output) error }); ok {
 				if err := builtin.encode(w); err != nil {
@@ -221,7 +224,7 @@ func (b *Block) preflight(revision int) error {
 	}
 	// Exercise the same recursive shapes and value checks before writing to a
 	// socket. The discard pass retains only the streaming scratch buffer.
-	return b.encode(output{Writer: wire.NewWriter(io.Discard), stream: true, validating: true}, revision)
+	return b.encode(w, revision)
 }
 
 // Encode buffers one block in w. The caller owns flushing w.
@@ -237,7 +240,8 @@ func (b *Block) EncodeTo(dst io.Writer, revision int) error {
 	if err := b.preflight(revision); err != nil {
 		return err
 	}
-	w := wire.NewWriter(dst)
+	w := pool.WireWriter(dst)
+	defer pool.PutWireWriter(w)
 	if err := b.encode(output{Writer: w, stream: true}, revision); err != nil {
 		return err
 	}
@@ -316,7 +320,9 @@ func (b *Block) Decode(r *wire.Reader, revision int) error {
 }
 
 func (b *Block) DecodeFrom(src io.Reader, revision int) error {
-	return b.Decode(wire.NewReader(src), revision)
+	r := pool.WireReader(src)
+	defer pool.PutWireReader(r)
+	return b.Decode(r, revision)
 }
 
 // DecodeFramed keeps any bytes after the block available in src for reuse.

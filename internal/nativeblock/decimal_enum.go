@@ -3,6 +3,8 @@ package nativeblock
 import (
 	"encoding/binary"
 	"fmt"
+	"math/bits"
+	"slices"
 	"strings"
 
 	"github.com/MunMunMiao/go-ckom/cktype"
@@ -94,28 +96,55 @@ func readCoefficient[T coefficient](b []byte) T {
 		return any(v).(T)
 	}
 }
-func (c *decimalColumn[T]) RowAny(row int) any {
+func (c *decimalColumn[T]) DecimalAt(row int) (cktype.Decimal, error) {
 	var buf [32]byte
 	d, _, err := c.spec().ReadBinary(appendCoefficient(buf[:0], c.Data[row]))
+	return d, err
+}
+func (c *decimalColumn[T]) RowAny(row int) any {
+	d, err := c.DecimalAt(row)
 	if err != nil {
 		return nil
 	}
 	return d
 }
+func (c *decimalColumn[T]) AppendDecimal(src cktype.Decimal) error {
+	if _, err := c.width(); err != nil {
+		return err
+	}
+	return c.appendDecimal(c.spec(), src)
+}
+func (c *decimalColumn[T]) AppendDecimals(src []cktype.Decimal) error {
+	if _, err := c.width(); err != nil {
+		return err
+	}
+	start, spec := c.Rows(), c.spec()
+	c.Data = slices.Grow(c.Data, len(src))
+	for _, v := range src {
+		if err := c.appendDecimal(spec, v); err != nil {
+			c.truncate(start)
+			return err
+		}
+	}
+	return nil
+}
+func (c *decimalColumn[T]) appendDecimal(spec cktype.DecimalSpec, v cktype.Decimal) error {
+	var buf [32]byte
+	b, err := spec.AppendBinary(buf[:0], v)
+	if err == nil {
+		c.Data = append(c.Data, readCoefficient[T](b))
+	}
+	return err
+}
 func (c *decimalColumn[T]) AppendAny(v any) error {
 	if _, err := c.width(); err != nil {
 		return err
 	}
-	var buf [32]byte
 	switch x := v.(type) {
 	case cktype.Decimal:
-		b, err := c.spec().AppendBinary(buf[:0], x)
-		if err != nil {
-			return err
-		}
-		c.Data = append(c.Data, readCoefficient[T](b))
+		return c.appendDecimal(c.spec(), x)
 	case T:
-		if _, _, err := c.spec().ReadBinary(appendCoefficient(buf[:0], x)); err != nil {
+		if err := checkCoefficient(c.spec(), []T{x}); err != nil {
 			return err
 		}
 		c.Data = append(c.Data, x)
@@ -125,50 +154,78 @@ func (c *decimalColumn[T]) AppendAny(v any) error {
 	return nil
 }
 func (c *decimalColumn[T]) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
+
+var decimalBounds = func() [77][2]cktype.Int256 {
+	var bounds [77][2]cktype.Int256
+	bounds[0] = [2]cktype.Int256{cktype.Int256FromInt64(-1), {1}}
+	for p := 1; p < len(bounds); p++ {
+		for side, previous := range bounds[p-1] {
+			var carry uint64
+			for i, limb := range previous {
+				hi, lo := bits.Mul64(limb, 10)
+				var overflow uint64
+				bounds[p][side][i], overflow = bits.Add64(lo, carry, 0)
+				carry = hi + overflow
+			}
+		}
+	}
+	return bounds
+}()
+
+func checkCoefficient[T coefficient](spec cktype.DecimalSpec, data []T) error {
+	bound := decimalBounds[spec.Precision]
+	for _, v := range data {
+		var inRange bool
+		switch n := any(v).(type) {
+		case int32:
+			inRange = int64(n) > int64(bound[0][0]) && int64(n) < int64(bound[1][0])
+		case int64:
+			inRange = n > int64(bound[0][0]) && n < int64(bound[1][0])
+		case cktype.Int128:
+			low := cktype.Int128{bound[0][0], bound[0][1]}
+			high := cktype.Int128{bound[1][0], bound[1][1]}
+			inRange = n.Cmp(low) > 0 && n.Cmp(high) < 0
+		case cktype.Int256:
+			inRange = n.Cmp(bound[0]) > 0 && n.Cmp(bound[1]) < 0
+		}
+		if !inRange {
+			return fmt.Errorf("cktype: coefficient exceeds Decimal(%d,%d)", spec.Precision, spec.Scale)
+		}
+	}
+	return nil
+}
 func (c *decimalColumn[T]) encode(w output) error {
 	if _, err := c.width(); err != nil {
 		return err
 	}
-	spec := c.spec()
-	return encodeValues(w, c.Data, func(w output, v T) error {
-		var buf [32]byte
-		b := appendCoefficient(buf[:0], v)
-		if _, _, err := spec.ReadBinary(b); err != nil {
-			return err
-		}
-		return w.raw(b)
-	})
+	if err := checkCoefficient(c.spec(), c.Data); err != nil {
+		return err
+	}
+	return writeFixed(w, c.Data)
 }
 func (c *decimalColumn[T]) DecodeColumn(r *wire.Reader, rows int) error {
 	n, err := c.width()
 	if err != nil {
 		return err
 	}
+	if rows > 0 && !r.AllowsAllocation(n) {
+		return wire.ErrSizeLimitExceeded
+	}
 	spec := c.spec()
-	return decodeValues(&c.values, r, rows, func(r *wire.Reader) (T, error) {
-		var zero T
-		b, err := r.ReadRaw(n)
-		if err != nil {
-			return zero, err
-		}
-		if _, _, err := spec.ReadBinary(b); err != nil {
-			return zero, err
-		}
-		return readCoefficient[T](b), nil
-	})
+	return readFixed(&c.values, r, rows, func(data []T) error { return checkCoefficient(spec, data) })
 }
 
-type ColEnum8 struct{ enumColumn[int8, int8Codec] }
-type ColEnum16 struct{ enumColumn[int16, int16Codec] }
+type ColEnum8 struct{ enumColumn[int8] }
+type ColEnum16 struct{ enumColumn[int16] }
 
-type enumColumn[T int8 | int16, C scalarCodec[T]] struct {
+type enumColumn[T int8 | int16] struct {
 	values[T]
 	members []chtype.EnumMember
 	labels  map[T]string
 	codes   map[string]T
 }
 
-func (c *enumColumn[T, C]) Type() string {
+func (c *enumColumn[T]) Type() string {
 	var b strings.Builder
 	var zero T
 	if _, ok := any(zero).(int16); ok {
@@ -185,7 +242,7 @@ func (c *enumColumn[T, C]) Type() string {
 	b.WriteByte(')')
 	return b.String()
 }
-func (c *enumColumn[T, C]) setMembers(m []chtype.EnumMember) {
+func (c *enumColumn[T]) setMembers(m []chtype.EnumMember) {
 	c.members = m
 	c.codes = make(map[string]T, len(m))
 	c.labels = make(map[T]string, len(m))
@@ -194,14 +251,14 @@ func (c *enumColumn[T, C]) setMembers(m []chtype.EnumMember) {
 		c.labels[T(e.Value)] = e.Name
 	}
 }
-func (c *enumColumn[T, C]) RowAny(row int) any { return c.labels[c.Data[row]] }
-func (c *enumColumn[T, C]) appendDefault() error {
+func (c *enumColumn[T]) RowAny(row int) any { return c.labels[c.Data[row]] }
+func (c *enumColumn[T]) appendDefault() error {
 	if len(c.members) == 0 {
 		return fmt.Errorf("nativeblock: enum has no members")
 	}
 	return c.AppendAny(T(c.members[0].Value))
 }
-func (c *enumColumn[T, C]) AppendAny(v any) error {
+func (c *enumColumn[T]) AppendAny(v any) error {
 	var code T
 	var ok bool
 	switch x := v.(type) {
@@ -217,26 +274,21 @@ func (c *enumColumn[T, C]) AppendAny(v any) error {
 	c.Data = append(c.Data, code)
 	return nil
 }
-func (c *enumColumn[T, C]) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
-func (c *enumColumn[T, C]) encode(w output) error {
-	var codec C
-	return encodeValues(w, c.Data, func(w output, v T) error {
+func (c *enumColumn[T]) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
+func (c *enumColumn[T]) check(data []T) error {
+	for _, v := range data {
 		if _, ok := c.labels[v]; !ok {
 			return fmt.Errorf("nativeblock: unknown enum code %d", v)
 		}
-		return codec.write(w, v)
-	})
+	}
+	return nil
 }
-func (c *enumColumn[T, C]) DecodeColumn(r *wire.Reader, rows int) error {
-	var codec C
-	return decodeValues(&c.values, r, rows, func(r *wire.Reader) (T, error) {
-		v, err := codec.read(r)
-		if err != nil {
-			return 0, err
-		}
-		if _, ok := c.labels[v]; !ok {
-			return 0, fmt.Errorf("nativeblock: unknown enum code %d", v)
-		}
-		return v, nil
-	})
+func (c *enumColumn[T]) encode(w output) error {
+	if err := c.check(c.Data); err != nil {
+		return err
+	}
+	return writeFixed(w, c.Data)
+}
+func (c *enumColumn[T]) DecodeColumn(r *wire.Reader, rows int) error {
+	return readFixed(&c.values, r, rows, c.check)
 }

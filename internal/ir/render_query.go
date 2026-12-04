@@ -1,6 +1,7 @@
 package ir
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"reflect"
@@ -8,14 +9,22 @@ import (
 	"strings"
 
 	"github.com/MunMunMiao/go-ckom/internal/chtype"
+	"github.com/MunMunMiao/go-ckom/internal/pool"
 	"github.com/MunMunMiao/go-ckom/internal/sqllex"
 )
 
 func joinComma(parts []string) string { return strings.Join(parts, ", ") }
 
 func (r *renderer) selectSQL(q *SelectPlan, root bool) string {
+	w := pool.Buffer()
+	defer pool.PutBuffer(w)
+	r.writeSelect(w, q, root)
+	return w.String()
+}
+
+func (r *renderer) writeSelect(w *bytes.Buffer, q *SelectPlan, root bool) {
 	if !r.enter() {
-		return ""
+		return
 	}
 	oldScope, oldQual := r.scope, r.unqualified
 	defer func() {
@@ -23,29 +32,37 @@ func (r *renderer) selectSQL(q *SelectPlan, root bool) string {
 		r.scope, r.unqualified = oldScope, oldQual
 	}()
 	if q == nil {
-		return r.fail("missing SELECT plan")
+		r.fail("missing SELECT plan")
+		return
 	}
 	if q.From == nil && (len(q.Joins) != 0 || len(q.ArrayJoins) != 0) {
-		return r.fail("joins require a FROM source")
+		r.fail("joins require a FROM source")
+		return
 	}
 	r.unqualified = oldQual && q.From == nil
 	scope := r.lower(q)
 	r.scope = scope
 	r.withSettings(q.Settings)
-	var sql strings.Builder
-	sql.WriteString(r.renderCTEs(scope))
-	sql.WriteString("SELECT ")
+	if len(q.Unions) != 0 {
+		w.WriteByte('(')
+	}
+	r.writeCTEs(w, scope)
+	w.WriteString("SELECT ")
 	if q.Distinct {
-		sql.WriteString("DISTINCT ")
+		w.WriteString("DISTINCT ")
 	}
 	projections := effectiveProjections(q)
-	sql.WriteString(r.project(projections, root))
+	r.writeProjections(w, projections, root)
 	if root {
 		r.metadata.WithTotals = q.WithTotals
 		r.metadata.JoinCount = len(q.Joins)
+		if len(q.Joins) != 0 {
+			r.metadata.Joins = make([]JoinMetadata, 0, len(q.Joins))
+		}
 	}
 	if q.From != nil {
-		sql.WriteString(" FROM " + r.source(*q.From, scope.sources[0], ""))
+		w.WriteString(" FROM ")
+		r.writeSource(w, *q.From, scope.sources[0], "")
 		if root {
 			r.metadata.RootSourceName = scope.sources[0].name
 			if q.From.Table != nil {
@@ -57,127 +74,148 @@ func (r *renderer) selectSQL(q *SelectPlan, root bool) string {
 	}
 	for i, j := range q.Joins {
 		b := scope.sources[i+1]
-		sql.WriteString(r.join(j, b))
+		r.writeJoin(w, j, b)
 		if root {
 			r.metadata.Joins = append(r.metadata.Joins, JoinMetadata{SourceID: b.id, SourceAlias: b.name, MatchMarker: j.MatchMarker})
 		}
 	}
 	for _, j := range q.ArrayJoins {
 		if len(j.Items) == 0 {
-			return r.fail("ARRAY JOIN requires expressions")
+			r.fail("ARRAY JOIN requires expressions")
+			return
 		}
 		if j.Left {
-			sql.WriteString(" LEFT")
+			w.WriteString(" LEFT")
 		}
-		sql.WriteString(" ARRAY JOIN " + r.list(j.Items))
+		w.WriteString(" ARRAY JOIN ")
+		r.writeList(w, j.Items)
 	}
-	if p := r.predicate(q.Prewhere, " AND "); p != "" {
-		if q.From == nil || q.From.Table != nil && !tableEngine(*q.From.Table).SupportsPrewhere() {
-			return r.fail("PREWHERE requires a compatible table source")
-		}
-		sql.WriteString(" PREWHERE " + p)
+	if r.writePredicateClause(w, " PREWHERE ", q.Prewhere) &&
+		(q.From == nil || q.From.Table != nil && !tableEngine(*q.From.Table).SupportsPrewhere()) {
+		r.fail("PREWHERE requires a compatible table source")
+		return
 	}
-	if p := r.predicate(q.Where, " AND "); p != "" {
-		sql.WriteString(" WHERE " + p)
-	}
+	r.writePredicateClause(w, " WHERE ", q.Where)
 	if len(q.GroupBy) != 0 {
-		sql.WriteString(" GROUP BY " + r.list(q.GroupBy))
+		w.WriteString(" GROUP BY ")
+		r.writeList(w, q.GroupBy)
 	}
 	if q.WithTotals {
 		if len(q.GroupBy) == 0 {
-			return r.fail("WITH TOTALS requires GROUP BY")
+			r.fail("WITH TOTALS requires GROUP BY")
+			return
 		}
-		sql.WriteString(" WITH TOTALS")
+		w.WriteString(" WITH TOTALS")
 	}
-	if p := r.predicate(q.Having, " AND "); p != "" {
-		sql.WriteString(" HAVING " + p)
-	}
+	r.writePredicateClause(w, " HAVING ", q.Having)
 	if len(q.OrderBy) != 0 {
-		sql.WriteString(" ORDER BY " + r.order(q.OrderBy))
+		w.WriteString(" ORDER BY ")
+		r.writeOrder(w, q.OrderBy)
 	}
-	if q.LimitBy != nil {
-		l := q.LimitBy
+	if l := q.LimitBy; l != nil {
 		if len(l.By) == 0 {
-			return r.fail("LIMIT BY requires expressions")
+			r.fail("LIMIT BY requires expressions")
+			return
 		}
-		limit := r.limit(l.Limit)
+		writeSQL(w, " LIMIT ", r.limit(l.Limit))
 		if l.Offset != nil {
-			limit += " OFFSET " + r.limit(l.Offset)
+			writeSQL(w, " OFFSET ", r.limit(l.Offset))
 		}
-		sql.WriteString(" LIMIT " + limit + " BY " + r.list(l.By))
+		w.WriteString(" BY ")
+		r.writeList(w, l.By)
 	}
 	if q.Limit != nil {
-		sql.WriteString(" LIMIT " + r.limit(q.Limit))
+		writeSQL(w, " LIMIT ", r.limit(q.Limit))
 	}
 	if q.Offset != nil {
-		sql.WriteString(" OFFSET " + r.limit(q.Offset))
+		writeSQL(w, " OFFSET ", r.limit(q.Offset))
 	}
 	if len(q.Settings) != 0 {
-		sql.WriteString(" SETTINGS " + r.renderSettings(q.Settings))
+		writeSQL(w, " SETTINGS ", r.renderSettings(q.Settings))
 	}
 
 	if len(q.Unions) == 0 {
-		return sql.String()
+		return
 	}
-	head := "(" + sql.String() + ")"
-	sql = strings.Builder{}
-	sql.WriteString(head)
-	// UNION siblings share the enclosing scope, rather than each other's sources.
+	w.WriteByte(')')
+	// UNION siblings only see the enclosing scope.
 	r.scope = oldScope
 	for _, u := range q.Unions {
-		var op string
 		switch u.Kind {
 		case UnionAll:
-			op = " UNION ALL "
+			w.WriteString(" UNION ALL ")
 		case UnionDistinct:
-			op = " UNION DISTINCT "
+			w.WriteString(" UNION DISTINCT ")
 		default:
-			return r.fail("invalid UNION kind")
+			r.fail("invalid UNION kind")
+			return
 		}
 		if u.Query == nil {
-			return r.fail("missing UNION branch")
+			r.fail("missing UNION branch")
+			return
 		}
 		other := effectiveProjections(u.Query)
 		if len(projections) != 0 && len(other) != 0 && len(projections) != len(other) {
-			return r.fail("UNION projection count mismatch")
+			r.fail("UNION projection count mismatch")
+			return
 		}
-		sql.WriteString(op + r.subquery(u.Query))
+		r.writeSubquery(w, u.Query)
 	}
-	return sql.String()
 }
 
-func (r *renderer) project(projections []Projection, root bool) string {
+func (r *renderer) writePredicateClause(w *bytes.Buffer, prefix string, nodes []ExprNode) bool {
+	if len(nodes) == 0 {
+		return false
+	}
+	start := w.Len()
+	w.WriteString(prefix)
+	r.writePredicate(w, nodes, " AND ")
+	if w.Len() == start+len(prefix) {
+		w.Truncate(start)
+		return false
+	}
+	return true
+}
+
+func (r *renderer) writeProjections(w *bytes.Buffer, projections []Projection, root bool) {
 	if len(projections) == 0 {
 		if r.scope != nil && len(r.scope.sources) != 0 {
-			return "*"
+			w.WriteByte('*')
+		} else {
+			r.fail("SELECT requires projections or a FROM source")
 		}
-		return r.fail("SELECT requires projections or a FROM source")
+		return
 	}
-	out := make([]string, 0, len(projections))
+	if root {
+		r.metadata.Projections = make([]ProjectionMetadata, 0, len(projections))
+	}
 	keys, aliases := make(map[string]bool), make(map[string]bool)
-	for _, p := range projections {
+	for i, p := range projections {
+		if i > 0 {
+			w.WriteString(", ")
+		}
 		key, alias := projectionName(p)
 		if alias != "" {
 			if aliases[alias] || keys[key] {
-				return r.fail("duplicate projection key or alias %q", alias)
+				r.fail("duplicate projection key or alias %q", alias)
+				return
 			}
 			keys[key], aliases[alias] = true, true
 		}
 		node := p.Expr
 		if a, ok := nodeValue(node).(Alias); ok {
-			r.ident(a.Alias)
+			r.check(sqllex.ValidateIdentifier(a.Alias))
 			node = a.Expr
 		}
-		sql := r.required(node)
+		r.writeRequired(w, node)
 		if c, ok := nodeValue(node).(ColumnRef); alias != "" && (!ok || c.Name != alias || p.Alias != "") {
-			sql += " AS " + r.physical(alias)
+			r.check(validatePath(alias))
+			writeSQL(w, " AS `", alias, "`")
 		}
-		out = append(out, sql)
 		if root && r.err == nil {
 			r.metadata.Projections = append(r.metadata.Projections, r.projectionMetadata(p, key, alias))
 		}
 	}
-	return joinComma(out)
 }
 
 func (r *renderer) limit(n ExprNode) string {
@@ -206,8 +244,17 @@ func nonnegativeInteger(v any) bool {
 }
 
 func (r *renderer) order(items []OrderExpr) string {
-	out := make([]string, 0, len(items))
-	for _, item := range items {
+	w := pool.Buffer()
+	defer pool.PutBuffer(w)
+	r.writeOrder(w, items)
+	return w.String()
+}
+
+func (r *renderer) writeOrder(w *bytes.Buffer, items []OrderExpr) {
+	for i, item := range items {
+		if i > 0 {
+			w.WriteString(", ")
+		}
 		var direction string
 		switch item.Direction {
 		case OrderAsc:
@@ -215,14 +262,15 @@ func (r *renderer) order(items []OrderExpr) string {
 		case OrderDesc:
 			direction = " DESC"
 		default:
-			return r.fail("invalid order direction")
+			r.fail("invalid order direction")
+			return
 		}
-		out = append(out, r.required(item.Expr)+direction)
+		r.writeRequired(w, item.Expr)
+		w.WriteString(direction)
 	}
-	return joinComma(out)
 }
 
-func (r *renderer) source(s TableSource, b sourceBinding, marker string) string {
+func (r *renderer) writeSource(w *bytes.Buffer, s TableSource, b sourceBinding, marker string) {
 	kinds := 0
 	for _, set := range []bool{s.Table != nil, s.TableRef != (TableRef{}), s.CTE != nil, s.Subquery != nil, s.TableFunc != nil} {
 		if set {
@@ -230,12 +278,18 @@ func (r *renderer) source(s TableSource, b sourceBinding, marker string) string 
 		}
 	}
 	if kinds != 1 {
-		return r.fail("a source requires exactly one relation")
+		r.fail("a source requires exactly one relation")
+		return
 	}
 	if (s.Final || s.Sample != nil) && s.Table == nil && s.TableRef.Name == "" {
-		return r.fail("FINAL and SAMPLE require a table")
+		r.fail("FINAL and SAMPLE require a table")
+		return
 	}
-	var sql, natural, alias string
+	if marker != "" {
+		writeSQL(w, "(SELECT *, toUInt8(1) AS `", marker, "` FROM ")
+	}
+	var natural string
+	query := s.Subquery
 	switch {
 	case s.Table != nil || s.TableRef.Name != "":
 		ref := s.TableRef
@@ -244,94 +298,105 @@ func (r *renderer) source(s TableSource, b sourceBinding, marker string) string 
 			engine := tableEngine(*s.Table)
 			switch {
 			case s.Final && !engine.SupportsFinal():
-				return r.fail("table engine does not support FINAL")
+				r.fail("table engine does not support FINAL")
+				return
 			case s.Sample != nil && (!engine.SupportsSampling() || s.Table.SampleBy == nil):
-				return r.fail("table requires a sampling key for SAMPLE")
+				r.fail("table requires a sampling key for SAMPLE")
+				return
 			}
 		}
 		if r.relations != nil {
 			r.relations[ref] = true
 		}
-		sql, natural = r.relation(ref), ref.Name
+		if ref.Database != "" {
+			r.writeIdent(w, ref.Database)
+			w.WriteByte('.')
+		}
+		r.writeIdent(w, ref.Name)
+		natural = ref.Name
 	case s.CTE != nil:
 		cte, _ := r.scope.findCTE(s.CTE)
-		sql, natural = r.ident(cte.name), cte.name
+		r.writeIdent(w, cte.name)
+		natural, query = cte.name, cte.cte.Query
 	case s.Subquery != nil:
-		sql = r.subquery(s.Subquery)
+		r.writeSubquery(w, s.Subquery)
 	case s.TableFunc != nil:
-		sql = r.required(s.TableFunc)
+		r.writeRequired(w, s.TableFunc)
 	default:
-		return r.fail("missing table name")
+		r.fail("missing table name")
+		return
 	}
 	if b.name != "" && (b.name != natural || s.Alias != "" || s.Table != nil && s.Table.Alias != "") {
-		alias = " AS " + r.ident(b.name)
+		w.WriteString(" AS ")
+		r.writeIdent(w, b.name)
 	}
-	var modifiers string
 	if s.Final {
-		modifiers = " FINAL"
+		w.WriteString(" FINAL")
 	}
 	if s.Sample != nil {
-		modifiers += " SAMPLE " + r.required(s.Sample.Ratio)
+		w.WriteString(" SAMPLE ")
+		r.writeRequired(w, s.Sample.Ratio)
 		if s.Sample.Offset != nil {
-			modifiers += " OFFSET " + r.required(s.Sample.Offset)
+			w.WriteString(" OFFSET ")
+			r.writeRequired(w, s.Sample.Offset)
 		}
 	}
 	if marker != "" {
 		if b.name == "" {
-			return r.fail("join match marker requires an addressable source")
+			r.fail("join match marker requires an addressable source")
 		}
 		if s.Table != nil {
 			for _, c := range s.Table.Columns {
 				if c.Name == marker {
-					return r.fail("join match marker %q duplicates a source column", marker)
+					r.fail("join match marker %q duplicates a source column", marker)
 				}
 			}
-		}
-		query := s.Subquery
-		if s.CTE != nil {
-			cte, _ := r.scope.findCTE(s.CTE)
-			query = cte.cte.Query
 		}
 		if query != nil {
 			for _, p := range effectiveProjections(query) {
 				if _, name := projectionName(p); name == marker {
-					return r.fail("join match marker %q duplicates a source projection", marker)
+					r.fail("join match marker %q duplicates a source projection", marker)
 				}
 			}
 		}
-		return "(SELECT *, toUInt8(1) AS " + r.ident(marker) + " FROM " + sql + alias + modifiers + ") AS " + r.ident(b.name)
+		r.check(sqllex.ValidateIdentifier(marker))
+		w.WriteString(") AS ")
+		r.writeIdent(w, b.name)
 	}
-	return sql + alias + modifiers
 }
 
-func (r *renderer) join(j JoinClause, b sourceBinding) string {
+func (r *renderer) writeJoin(w *bytes.Buffer, j JoinClause, b sourceBinding) {
 	if j.Kind > JoinAsofLeft || j.Strictness > StrictnessAll {
-		return r.fail("invalid JOIN kind or strictness")
+		r.fail("invalid JOIN kind or strictness")
+		return
 	}
 	if j.Strictness != StrictnessDefault && (j.Kind >= JoinCross || j.Kind == JoinFull && j.Strictness == StrictnessAny) {
-		return r.fail("JOIN strictness is incompatible with this kind")
+		r.fail("JOIN strictness is incompatible with this kind")
+		return
 	}
 	switch j.Kind {
 	case JoinLeft, JoinRight, JoinFull, JoinAsofLeft:
 		r.force("join_use_nulls", 1)
 	}
-	sql := " "
+	w.WriteByte(' ')
 	if j.Global {
-		sql += "GLOBAL "
+		w.WriteString("GLOBAL ")
 	}
-	sql += [...]string{"INNER", "LEFT", "RIGHT", "FULL", "CROSS", "ASOF", "LEFT ASOF"}[j.Kind]
-	sql += [...]string{"", " ANY", " ALL"}[j.Strictness] + " JOIN " + r.source(j.Source, b, j.MatchMarker)
+	writeSQL(w, [...]string{"INNER", "LEFT", "RIGHT", "FULL", "CROSS", "ASOF", "LEFT ASOF"}[j.Kind],
+		[...]string{"", " ANY", " ALL"}[j.Strictness], " JOIN ")
+	r.writeSource(w, j.Source, b, j.MatchMarker)
 	if j.Kind == JoinCross {
 		if j.On != nil {
-			return r.fail("CROSS JOIN forbids ON")
+			r.fail("CROSS JOIN forbids ON")
 		}
-		return sql
+		return
 	}
-	condition := r.expr(j.On)
-	if condition == "" {
-		return r.fail("JOIN requires a non-omitted ON predicate")
+	w.WriteString(" ON ")
+	start := w.Len()
+	r.writeExpr(w, j.On)
+	if w.Len() == start {
+		r.fail("JOIN requires a non-omitted ON predicate")
 	}
-	return sql + " ON " + condition
 }
 
 func settingValue(value any) (string, error) {

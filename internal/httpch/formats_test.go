@@ -130,7 +130,7 @@ func TestJSONEachRowLineLimit(t *testing.T) {
 		input := strings.Repeat("x", limit)
 		for _, extra := range []string{"", "x"} {
 			r := bufio.NewReaderSize(strings.NewReader(input+extra+suffix), 16)
-			got, err := readLine(r, limit)
+			got, err := readLine(r, nil, limit)
 			if extra != "" {
 				if got != nil || !errors.Is(err, errJSONEachRowLimit) {
 					t.Fatalf("over limit returned %q, %v", got, err)
@@ -708,5 +708,36 @@ func TestUploadEncoderClosesOnce(t *testing.T) {
 	}
 	if _, err := enc.Write([]byte("late write")); !errors.Is(err, io.ErrClosedPipe) {
 		t.Errorf("write after encoder close = %v", err)
+	}
+}
+
+func TestJSONEachRowCloseWhileReading(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, `{"id":1}`)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+
+	tr := testTransport(t, Config{Host: server.URL})
+	stream, err := tr.QueryJSONEachRow(t.Context(), QueryRequest{SQL: "SELECT 1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	if !stream.Next() {
+		t.Fatal(stream.Err())
+	}
+	first := stream.Row()
+	next := make(chan bool, 1)
+	go func() { next <- stream.Next() }()
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if <-next {
+		t.Fatal("closed stream delivered a row")
+	}
+	if string(first) != `{"id":1}` {
+		t.Fatalf("released stream row = %q", first)
 	}
 }

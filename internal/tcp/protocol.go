@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/MunMunMiao/go-ckom/internal/pool"
 	"github.com/MunMunMiao/go-ckom/internal/wire"
 )
 
@@ -68,7 +69,18 @@ type ServerHello struct {
 	Revision, EffectiveRevision uint64
 }
 
-func (c *Conn) handshake(ctx context.Context, cfg Config) error {
+func clientHello(cfg Config) ([]byte, error) {
+	w := wire.NewWriter(nil)
+	w.WriteUVarInt(ClientCodeHello)
+	w.WriteString(cfg.ClientName)
+	w.WriteUVarInt(cfg.Major)
+	w.WriteUVarInt(cfg.Minor)
+	w.WriteUVarInt(ClientRevision)
+	w.WriteString(cfg.Database)
+	return w.Bytes(), w.Err()
+}
+
+func (c *Conn) handshake(ctx context.Context, cfg Config, hello func() ([]byte, error)) error {
 	username, password := cfg.Username, cfg.Password
 	if cfg.GetJWT != nil || cfg.JWT != "" {
 		username, password = jwtAuthMarker, cfg.JWT
@@ -84,13 +96,13 @@ func (c *Conn) handshake(ctx context.Context, cfg Config) error {
 		}
 	}
 
-	w := wire.NewWriter(c.raw)
-	w.WriteUVarInt(ClientCodeHello)
-	w.WriteString(cfg.ClientName)
-	w.WriteUVarInt(cfg.Major)
-	w.WriteUVarInt(cfg.Minor)
-	w.WriteUVarInt(ClientRevision)
-	w.WriteString(cfg.Database)
+	prefix, err := hello()
+	if err != nil {
+		return fmt.Errorf("tcp: send Hello: %w", err)
+	}
+	w := pool.WireWriter(c.raw)
+	defer pool.PutWireWriter(w)
+	w.WriteRaw(prefix)
 	w.WriteString(username)
 	w.WriteString(password)
 	if err := w.Flush(); err != nil {
@@ -110,19 +122,25 @@ func (c *Conn) handshake(ctx context.Context, cfg Config) error {
 	return nil
 }
 
-func readHello(r *wire.Reader) (ServerHello, error) {
+func expectPacket(r *wire.Reader, want uint64, state string) error {
 	code, err := r.ReadUVarInt()
-	if err != nil {
+	switch {
+	case err != nil:
+		return err
+	case code == want:
+		return nil
+	case code == ServerCodeException:
+		return readException(r)
+	default:
+		return unexpectedPacket(state, code)
+	}
+}
+
+func readHello(r *wire.Reader) (ServerHello, error) {
+	if err := expectPacket(r, ServerCodeHello, "Hello"); err != nil {
 		return ServerHello{}, err
 	}
-	switch code {
-	case ServerCodeException:
-		return ServerHello{}, readException(r)
-	case ServerCodeHello:
-	default:
-		return ServerHello{}, unexpectedPacket("Hello", code)
-	}
-
+	var err error
 	s := ServerHello{
 		Name:     readField(&err, r.ReadString),
 		Major:    readField(&err, r.ReadUVarInt),
@@ -135,17 +153,11 @@ func readHello(r *wire.Reader) (ServerHello, error) {
 	if s.Revision < MinRevision {
 		return s, fmt.Errorf("unsupported server revision %d (minimum %d)", s.Revision, MinRevision)
 	}
-	v := min(ClientRevision, s.Revision)
-	s.EffectiveRevision = v
-	if v >= FeatureTimezone {
-		s.Timezone = readField(&err, r.ReadString)
-	}
-	if v >= FeatureDisplayName {
-		s.DisplayName = readField(&err, r.ReadString)
-	}
-	if v >= FeatureVersionPatch {
-		s.Patch = readField(&err, r.ReadUVarInt)
-	}
+	s.EffectiveRevision = min(ClientRevision, s.Revision)
+	// MinRevision includes all three server metadata fields.
+	s.Timezone = readField(&err, r.ReadString)
+	s.DisplayName = readField(&err, r.ReadString)
+	s.Patch = readField(&err, r.ReadUVarInt)
 	return s, err
 }
 

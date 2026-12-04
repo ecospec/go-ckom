@@ -23,63 +23,61 @@ func InferColumn(typeExpr string) (Column, error) {
 	return InferColumnDesc(desc)
 }
 
+func makeColumn[C any, P interface {
+	*C
+	Column
+}]() Column {
+	return P(new(C))
+}
+
+var simpleColumns = [...]func() Column{
+	chtype.Int8:            makeColumn[ColInt8],
+	chtype.Int16:           makeColumn[ColInt16],
+	chtype.Int32:           makeColumn[ColInt32],
+	chtype.Int64:           makeColumn[ColInt64],
+	chtype.Int128:          makeColumn[ColInt128],
+	chtype.Int256:          makeColumn[ColInt256],
+	chtype.UInt8:           makeColumn[ColUInt8],
+	chtype.UInt16:          makeColumn[ColUInt16],
+	chtype.UInt32:          makeColumn[ColUInt32],
+	chtype.UInt64:          makeColumn[ColUInt64],
+	chtype.UInt128:         makeColumn[ColUInt128],
+	chtype.UInt256:         makeColumn[ColUInt256],
+	chtype.Float32:         makeColumn[ColFloat32],
+	chtype.Float64:         makeColumn[ColFloat64],
+	chtype.BFloat16:        makeColumn[ColBFloat16],
+	chtype.Bool:            makeColumn[ColBool],
+	chtype.String:          makeColumn[ColString],
+	chtype.UUID:            makeColumn[ColUUID],
+	chtype.IPv4:            makeColumn[ColIPv4],
+	chtype.IPv6:            makeColumn[ColIPv6],
+	chtype.Date:            makeColumn[ColDate],
+	chtype.Date32:          makeColumn[ColDate32],
+	chtype.Time:            makeColumn[ColTime],
+	chtype.Point:           makeColumn[ColPoint],
+	chtype.Ring:            makeColumn[ColRing],
+	chtype.LineString:      makeColumn[ColLineString],
+	chtype.MultiLineString: makeColumn[ColMultiLineString],
+	chtype.Polygon:         makeColumn[ColPolygon],
+	chtype.MultiPolygon:    makeColumn[ColMultiPolygon],
+	chtype.Nothing:         makeColumn[ColNothing],
+	chtype.Null:            makeColumn[ColNothing],
+}
+
 func InferColumnDesc(d chtype.TypeDesc) (Column, error) {
+	if k := int(d.Kind()); k < len(simpleColumns) && simpleColumns[k] != nil {
+		return simpleColumns[k](), nil
+	}
 	switch d.Kind() {
-	case chtype.Int8:
-		return &ColInt8{}, nil
-	case chtype.Int16:
-		return &ColInt16{}, nil
-	case chtype.Int32:
-		return &ColInt32{}, nil
-	case chtype.Int64:
-		return &ColInt64{}, nil
-	case chtype.Int128:
-		return &ColInt128{}, nil
-	case chtype.Int256:
-		return &ColInt256{}, nil
-	case chtype.UInt8:
-		return &ColUInt8{}, nil
-	case chtype.UInt16:
-		return &ColUInt16{}, nil
-	case chtype.UInt32:
-		return &ColUInt32{}, nil
-	case chtype.UInt64:
-		return &ColUInt64{}, nil
-	case chtype.UInt128:
-		return &ColUInt128{}, nil
-	case chtype.UInt256:
-		return &ColUInt256{}, nil
-	case chtype.Float32:
-		return &ColFloat32{}, nil
-	case chtype.Float64:
-		return &ColFloat64{}, nil
-	case chtype.BFloat16:
-		return &ColBFloat16{}, nil
-	case chtype.Bool:
-		return &ColBool{}, nil
-	case chtype.String:
-		return &ColString{}, nil
 	case chtype.FixedString:
 		c := &ColFixedString{Size: d.FixedLen()}
 		return c, c.size()
-	case chtype.UUID:
-		return &ColUUID{}, nil
-	case chtype.IPv4:
-		return &ColIPv4{}, nil
-	case chtype.IPv6:
-		return &ColIPv6{}, nil
-	case chtype.Date:
-		return &ColDate{}, nil
-	case chtype.Date32:
-		return &ColDate32{}, nil
 	case chtype.DateTime:
 		loc, err := descriptorLocation(d)
 		return &ColDateTime{Location: loc, zone: d.Timezone()}, err
 	case chtype.DateTime64:
 		loc, err := descriptorLocation(d)
 		return &ColDateTime64{Precision: d.Precision(), Location: loc, zone: d.Timezone()}, err
-	case chtype.Time:
-		return &ColTime{}, nil
 	case chtype.Time64:
 		return &ColTime64{Precision: d.Precision()}, nil
 	case chtype.Decimal:
@@ -167,20 +165,6 @@ func InferColumnDesc(d chtype.TypeDesc) (Column, error) {
 		return newJSON(d)
 	case chtype.QBit:
 		return NewColQBit(d.Elem().Kind(), d.QBitDim())
-	case chtype.Point:
-		return &ColPoint{}, nil
-	case chtype.Ring:
-		return &ColRing{}, nil
-	case chtype.LineString:
-		return &ColLineString{}, nil
-	case chtype.MultiLineString:
-		return &ColMultiLineString{}, nil
-	case chtype.Polygon:
-		return &ColPolygon{}, nil
-	case chtype.MultiPolygon:
-		return &ColMultiPolygon{}, nil
-	case chtype.Nothing, chtype.Null:
-		return &ColNothing{}, nil
 	default:
 		return nil, fmt.Errorf("nativeblock: unsupported type %q", d.String())
 	}

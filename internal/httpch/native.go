@@ -1,47 +1,39 @@
 package httpch
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"io"
-	"strconv"
 
 	"github.com/MunMunMiao/go-ckom/internal/nativeblock"
-	"github.com/MunMunMiao/go-ckom/internal/wire"
+	"github.com/MunMunMiao/go-ckom/internal/pool"
 )
 
 const nativeFormat = "Native"
 
 type NativeStream struct {
 	streamState
-	input  *bufio.Reader
-	wire   *wire.Reader
 	block  *nativeblock.Block
 	blocks int64
 }
 
 func (t *Transport) QueryNative(ctx context.Context, req QueryRequest) (*NativeStream, error) {
-	p, err := t.statement(ctx, req, nativeFormat, true, false, false)
+	r, err := t.openStream(ctx, req, nativeFormat)
 	if err != nil {
 		return nil, err
 	}
-	p.query.Set("client_protocol_version", strconv.Itoa(nativeblock.RevisionTCP))
-	r, err := t.send(ctx, p)
-	if err != nil {
-		return nil, err
-	}
-	input := bufio.NewReaderSize(r, scanChunk)
-	return &NativeStream{response: r, input: input, wire: wire.NewReader(input)}, nil
+	input := pool.BufferedReader(r)
+	return &NativeStream{streamState: streamState{response: r, input: input, wire: pool.WireReader(input)}}, nil
 }
 
 func (s *NativeStream) Block() *nativeblock.Block { return s.block }
 func (s *NativeStream) DeliveredBlocks() int64    { return s.blocks }
 
 func (s *NativeStream) Next() bool {
-	if s.stopped.Load() {
+	if !s.begin() {
 		return false
 	}
+	defer s.end()
 	if s.response.tag == "" {
 		// Exclude previously decoded blocks from untagged diagnostics.
 		s.response.legacyStart = s.response.tail.total - int64(s.input.Buffered())

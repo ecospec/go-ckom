@@ -115,19 +115,25 @@ func contextErr(ctx context.Context) error {
 	return nil
 }
 
+func (p *Pool) unavailable(ctx context.Context) error {
+	if err := contextErr(ctx); err != nil {
+		return err
+	}
+	if p.stop.Err() != nil {
+		return ErrPoolClosed
+	}
+	return nil
+}
+
 func (p *Pool) Acquire(ctx context.Context) (*Lease, error) {
 	if ctx == nil {
 		return nil, errors.New("pool: missing context")
 	}
 	for {
 		p.mu.Lock()
-		if err := contextErr(ctx); err != nil {
+		if err := p.unavailable(ctx); err != nil {
 			p.mu.Unlock()
 			return nil, err
-		}
-		if p.stop.Err() != nil {
-			p.mu.Unlock()
-			return nil, ErrPoolClosed
 		}
 		n := len(p.idle)
 		if n > 0 {
@@ -154,11 +160,8 @@ func (p *Pool) Acquire(ctx context.Context) (*Lease, error) {
 			s, err := p.dial(ctx)
 			if err != nil {
 				p.free()
-				if canceled := contextErr(ctx); canceled != nil {
-					return nil, canceled
-				}
-				if p.stop.Err() != nil {
-					return nil, ErrPoolClosed
+				if unavailable := p.unavailable(ctx); unavailable != nil {
+					return nil, unavailable
 				}
 				return nil, err
 			}
@@ -180,13 +183,9 @@ func (p *Pool) Acquire(ctx context.Context) (*Lease, error) {
 }
 
 func (p *Pool) lease(ctx context.Context, s *socket) (*Lease, error) {
-	if err := contextErr(ctx); err != nil {
+	if err := p.unavailable(ctx); err != nil {
 		p.discard(s)
 		return nil, err
-	}
-	if p.stop.Err() != nil {
-		p.discard(s)
-		return nil, ErrPoolClosed
 	}
 	return &Lease{pool: p, socket: s}, nil
 }
@@ -242,11 +241,8 @@ func (p *Pool) dial(ctx context.Context) (*socket, error) {
 	}
 	var errs []error
 	for i := range n {
-		if err := contextErr(ctx); err != nil {
+		if err := p.unavailable(ctx); err != nil {
 			return nil, err
-		}
-		if p.stop.Err() != nil {
-			return nil, ErrPoolClosed
 		}
 		addr := p.cfg.Addrs[(start+i)%n]
 		attempt, cancel := p.operation(ctx, p.cfg.DialTimeout)
@@ -272,12 +268,11 @@ func (p *Pool) connect(ctx context.Context, addr string) (*socket, error) {
 		return nil, err
 	}
 	raw, err := p.cfg.DialContext(ctx, "tcp", addr)
-	err = ContextError(ctx, err)
-	if err != nil {
+	if err := ContextError(ctx, err); err != nil {
 		if raw != nil {
 			raw.Close()
 		}
-		return nil, ContextError(ctx, err)
+		return nil, err
 	}
 	if raw == nil {
 		return nil, ContextError(ctx, errors.New("dial returned no connection"))

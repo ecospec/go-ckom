@@ -92,6 +92,7 @@ type renderer struct {
 	forced, defaults       map[string]any
 	settings               []Setting
 	persisted, unqualified bool
+	authoredSQL            bool
 	scope                  *sourceScope
 	nextCTE, nextSub       int
 	metadata               QueryMetadata
@@ -115,7 +116,7 @@ func (c Compiler) renderer() *renderer {
 			maxCount: cfg.MaxParams, maxBytes: cfg.MaxParamBytes,
 		},
 		maxDepth: cfg.MaxASTDepth,
-		settings: slices.Clone(cfg.CallerSettings),
+		settings: cfg.CallerSettings[:len(cfg.CallerSettings):len(cfg.CallerSettings)],
 		forced:   make(map[string]any), defaults: make(map[string]any),
 	}
 }

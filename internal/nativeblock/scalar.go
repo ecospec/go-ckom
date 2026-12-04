@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net/netip"
+	"slices"
 	"strconv"
 	"time"
 
@@ -13,53 +14,103 @@ import (
 	"github.com/MunMunMiao/go-ckom/internal/wire"
 )
 
-type scalarCodec[T any] interface {
+type fieldCodec[T any] interface {
 	name() string
-	read(*wire.Reader) (T, error)
-	write(output, T) error
+	width() int
+	appendField([]byte, T) ([]byte, error)
+	readField([]byte) (T, int, error)
 }
 
-type scalar[T any, C scalarCodec[T]] struct{ values[T] }
+type fieldColumn[T any, C fieldCodec[T]] struct{ values[T] }
 
-func (*scalar[T, C]) Type() string {
+func (*fieldColumn[T, C]) Type() string {
 	var codec C
 	return codec.name()
 }
-func (c *scalar[T, C]) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
-func (c *scalar[T, C]) encode(w output) error {
+func (c *fieldColumn[T, C]) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
+func (c *fieldColumn[T, C]) encode(w output) error {
 	var codec C
-	return encodeValues(w, c.Data, codec.write)
+	return encodeBinaryValues(w, c.Data, codec.width(), codec.appendField)
 }
-func (c *scalar[T, C]) DecodeColumn(r *wire.Reader, rows int) error {
+func (c *fieldColumn[T, C]) DecodeColumn(r *wire.Reader, rows int) error {
 	var codec C
-	return decodeValues(&c.values, r, rows, codec.read)
+	return decodeFixedFields(&c.values, r, rows, codec.width(), codec.readField)
 }
 
-func binaryWrite[T any](w output, v T, add func(T, []byte) ([]byte, error)) error {
-	var buf [32]byte
-	b, err := add(v, buf[:0])
-	if err != nil {
+type fixedValue interface {
+	~int8 | ~int16 | ~int32 | ~int64 | ~uint8 | ~uint16 | ~uint32 | ~uint64 |
+		~float32 | ~float64 | ~[2]uint64 | ~[4]uint64 | ~[16]byte
+}
+
+type fixed[T fixedValue] struct{ values[T] }
+
+func (c *fixed[T]) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
+func (c *fixed[T]) encode(w output) error             { return writeFixed(w, c.Data) }
+func (c *fixed[T]) DecodeColumn(r *wire.Reader, rows int) error {
+	if width := fixedWidth[T](); width > 8 && !r.AllowsAllocation(width) && rows > 0 {
+		return wire.ErrSizeLimitExceeded
+	}
+	return readFixed(&c.values, r, rows, nil)
+}
+
+func writeFixed[T fixedValue](w output, data []T) error {
+	if w.validating || len(data) == 0 {
+		return w.Err()
+	}
+	if littleEndian {
+		return w.raw(fixedBytes(data))
+	}
+	var buf [4096]byte
+	width := fixedWidth[T]()
+	for len(data) > 0 {
+		n := min(len(data), len(buf)/width)
+		part := buf[:n*width]
+		if _, err := binary.Encode(part, binary.LittleEndian, data[:n]); err != nil {
+			return err
+		}
+		if err := w.raw(part); err != nil {
+			return err
+		}
+		data = data[n:]
+	}
+	return w.Err()
+}
+
+func readFixed[T fixedValue](v *values[T], r *wire.Reader, rows int, check func([]T) error) error {
+	if err := checkCount(rows, maxItems); err != nil {
 		return err
 	}
-	return w.raw(b)
-}
-
-func binaryRead[T any](r *wire.Reader, n int, read func([]byte) (T, int, error)) (T, error) {
-	b, err := r.ReadRaw(n)
-	if err != nil {
-		var zero T
-		return zero, err
+	v.Reset()
+	// Grow incrementally so a truncated block cannot allocate for every declared row.
+	width := fixedWidth[T]()
+	const chunkSize = 32 << 10
+	chunk := chunkSize / width
+	for i := 0; i < rows; i += chunk {
+		n := min(rows-i, chunk)
+		v.Data = slices.Grow(v.Data, n)
+		part := v.Data[i : i+n]
+		if littleEndian {
+			if err := r.ReadFull(fixedBytes(part)); err != nil {
+				return err
+			}
+		} else {
+			if err := binary.Read(r, binary.LittleEndian, part); err != nil {
+				return err
+			}
+		}
+		if check != nil {
+			if err := check(part); err != nil {
+				return err
+			}
+		}
+		v.Data = v.Data[:i+n]
 	}
-	v, _, err := read(b)
-	return v, err
+	return nil
 }
 
-type ColString struct{ scalar[string, stringCodec] }
-type stringCodec struct{}
+type ColString struct{ values[string] }
 
-func (stringCodec) name() string                        { return "String" }
-func (stringCodec) read(r *wire.Reader) (string, error) { return r.ReadString() }
-func (stringCodec) write(w output, v string) error      { return w.str(v) }
+func (*ColString) Type() string { return "String" }
 func (c *ColString) AppendAny(v any) error {
 	if b, ok := v.([]byte); ok {
 		v = string(b)
@@ -73,6 +124,47 @@ func (c *ColString) AppendAny(v any) error {
 	}
 	c.Data = append(c.Data, s)
 	return nil
+}
+
+func (c *ColString) AppendStrings(src []string) error {
+	for _, s := range src {
+		if len(s) > wire.DefaultMaxStringLen {
+			return wire.ErrSizeLimitExceeded
+		}
+	}
+	c.Data = append(c.Data, src...)
+	return nil
+}
+
+func (c *ColString) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
+func (c *ColString) encode(w output) error             { return encodeValues(w, c.Data, output.str) }
+func (c *ColString) DecodeColumn(r *wire.Reader, rows int) error {
+	if err := checkCount(rows, maxItems); err != nil {
+		return err
+	}
+	c.Reset()
+	var arena []byte
+	ends := make([]int, 0, min(rows, 256))
+	for range rows {
+		next, err := r.ReadStringAppend(arena)
+		if err != nil {
+			c.setArena(arena, ends)
+			return err
+		}
+		arena = next
+		ends = append(ends, len(arena))
+	}
+	c.setArena(arena, ends)
+	return nil
+}
+
+func (c *ColString) setArena(arena []byte, ends []int) {
+	c.Data = slices.Grow(c.Data, len(ends))
+	start := 0
+	for _, end := range ends {
+		c.Data = append(c.Data, arenaString(arena[start:end]))
+		start = end
+	}
 }
 
 type ColFixedString struct {
@@ -116,76 +208,88 @@ func (c *ColFixedString) encode(w output) error {
 		if len(s) != c.Size {
 			return fmt.Errorf("nativeblock: FixedString(%d) buffer contains %d bytes", c.Size, len(s))
 		}
-		if w.validating {
-			return w.Err()
-		}
-		// Strings are split by the streaming writer without retaining a whole column.
-		for len(s) > 0 {
-			n := min(len(s), flushSize)
-			if err := w.raw([]byte(s[:n])); err != nil {
-				return err
-			}
-			s = s[n:]
-		}
-		return nil
+		return w.rawString(s)
 	})
 }
 func (c *ColFixedString) DecodeColumn(r *wire.Reader, rows int) error {
 	if err := c.size(); err != nil {
 		return err
 	}
-	if rows > wire.DefaultMaxBufferLen/c.Size {
+	if err := checkCount(rows, maxItems); err != nil {
+		return err
+	}
+	if rows > wire.DefaultMaxBufferLen/c.Size || rows > 0 && !r.AllowsAllocation(c.Size) {
 		return wire.ErrSizeLimitExceeded
 	}
-	return decodeValues(&c.values, r, rows, func(r *wire.Reader) (string, error) {
-		b, err := r.ReadRaw(c.Size)
-		return string(b), err
-	})
+	c.Reset()
+	for left := rows; left > 0; {
+		n := min(left, max(1, flushSize/c.Size))
+		arena := make([]byte, n*c.Size)
+		if err := r.ReadFull(arena); err != nil {
+			return err
+		}
+		for field := range slices.Chunk(arena, c.Size) {
+			c.Data = append(c.Data, arenaString(field))
+		}
+		left -= n
+	}
+	return nil
 }
 
-type ColUUID struct{ scalar[cktype.UUID, uuidCodec] }
+type ColUUID struct {
+	fieldColumn[cktype.UUID, uuidCodec]
+}
 type uuidCodec struct{}
 
 func (uuidCodec) name() string { return "UUID" }
-func (uuidCodec) read(r *wire.Reader) (cktype.UUID, error) {
-	return binaryRead(r, 16, cktype.ReadUUIDClickHouseBinary)
+func (uuidCodec) width() int   { return 16 }
+func (uuidCodec) appendField(b []byte, v cktype.UUID) ([]byte, error) {
+	return v.AppendClickHouseBinary(b), nil
 }
-func (uuidCodec) write(w output, v cktype.UUID) error {
-	var b [16]byte
-	return w.raw(v.AppendClickHouseBinary(b[:0]))
+func (uuidCodec) readField(b []byte) (cktype.UUID, int, error) {
+	return cktype.ReadUUIDClickHouseBinary(b)
+}
+func (c *ColUUID) DecodeColumn(r *wire.Reader, rows int) error {
+	if rows > 0 && !r.AllowsAllocation(16) {
+		return wire.ErrSizeLimitExceeded
+	}
+	return c.fieldColumn.DecodeColumn(r, rows)
 }
 
-type ColIPv4 struct{ scalar[netip.Addr, ipv4Codec] }
-type ColIPv6 struct{ scalar[netip.Addr, ipv6Codec] }
+type ColIPv4 struct {
+	fieldColumn[netip.Addr, ipv4Codec]
+}
+type ColIPv6 struct {
+	fieldColumn[netip.Addr, ipv6Codec]
+}
 type ipv4Codec struct{}
 type ipv6Codec struct{}
 
 func (ipv4Codec) name() string { return "IPv4" }
 func (ipv6Codec) name() string { return "IPv6" }
-func (ipv4Codec) read(r *wire.Reader) (netip.Addr, error) {
-	v, err := r.ReadUInt32()
-	var b [4]byte
-	binary.BigEndian.PutUint32(b[:], v)
-	return netip.AddrFrom4(b), err
+func (ipv4Codec) width() int   { return 4 }
+func (ipv6Codec) width() int   { return 16 }
+func (ipv4Codec) readField(b []byte) (netip.Addr, int, error) {
+	var a [4]byte
+	binary.BigEndian.PutUint32(a[:], binary.LittleEndian.Uint32(b))
+	return netip.AddrFrom4(a), 4, nil
 }
-func (ipv4Codec) write(w output, v netip.Addr) error {
+func (ipv4Codec) appendField(b []byte, v netip.Addr) ([]byte, error) {
 	if !v.Is4() {
-		return fmt.Errorf("nativeblock: IPv4 requires a native IPv4 address")
+		return b, fmt.Errorf("nativeblock: IPv4 requires a native IPv4 address")
 	}
-	b := v.As4()
-	return w.WriteUInt32(binary.BigEndian.Uint32(b[:]))
+	a := v.As4()
+	return binary.LittleEndian.AppendUint32(b, binary.BigEndian.Uint32(a[:])), nil
 }
-func (ipv6Codec) read(r *wire.Reader) (netip.Addr, error) {
-	var b [16]byte
-	err := r.ReadFull(b[:])
-	return netip.AddrFrom16(b), err
+func (ipv6Codec) readField(b []byte) (netip.Addr, int, error) {
+	return netip.AddrFrom16([16]byte(b)), 16, nil
 }
-func (ipv6Codec) write(w output, v netip.Addr) error {
+func (ipv6Codec) appendField(b []byte, v netip.Addr) ([]byte, error) {
 	if !v.Is6() || v.Zone() != "" {
-		return fmt.Errorf("nativeblock: IPv6 requires an unzoned IPv6 address")
+		return b, fmt.Errorf("nativeblock: IPv6 requires an unzoned IPv6 address")
 	}
-	b := v.As16()
-	return w.raw(b[:])
+	a := v.As16()
+	return append(b, a[:]...), nil
 }
 func (c *ColIPv4) AppendAny(v any) error {
 	ip, ok := v.(netip.Addr)
@@ -216,25 +320,34 @@ func (c *ColDateTime) Type() string {
 func (c *ColDateTime) appendDefault() error { return c.AppendAny(time.Unix(0, 0).UTC()) }
 func (c *ColDateTime) AppendAny(v any) error {
 	t, ok := v.(time.Time)
-	if !ok || t.Unix() < 0 || t.Unix() > math.MaxUint32 {
+	if !ok {
 		return badValue(c.Type(), v)
+	}
+	return c.appendTime(t)
+}
+func (c *ColDateTime) appendTime(t time.Time) error {
+	if n := t.Unix(); n < 0 || n > math.MaxUint32 {
+		return badValue(c.Type(), t)
 	}
 	c.Data = append(c.Data, time.Unix(t.Unix(), 0).In(location(c.Location)))
 	return nil
 }
+func (c *ColDateTime) AppendTimes(times []time.Time) error {
+	return appendTimes(&c.values, times, c.appendTime)
+}
 func (c *ColDateTime) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
 func (c *ColDateTime) encode(w output) error {
-	return encodeValues(w, c.Data, func(w output, t time.Time) error {
+	return encodeBinaryValues(w, c.Data, 4, func(b []byte, t time.Time) ([]byte, error) {
 		if n := t.Unix(); n >= 0 && n <= math.MaxUint32 {
-			return w.WriteUInt32(uint32(n))
+			return binary.LittleEndian.AppendUint32(b, uint32(n)), nil
 		}
-		return badValue(c.Type(), t)
+		return b, badValue(c.Type(), t)
 	})
 }
 func (c *ColDateTime) DecodeColumn(r *wire.Reader, rows int) error {
-	return decodeValues(&c.values, r, rows, func(r *wire.Reader) (time.Time, error) {
-		n, err := r.ReadUInt32()
-		return time.Unix(int64(n), 0).In(location(c.Location)), err
+	loc := location(c.Location)
+	return decodeFixedFields(&c.values, r, rows, 4, func(b []byte) (time.Time, int, error) {
+		return time.Unix(int64(binary.LittleEndian.Uint32(b)), 0).In(loc), 4, nil
 	})
 }
 
@@ -280,19 +393,37 @@ func (c *ColDateTime64) AppendAny(v any) error {
 	case cktype.DateTime64:
 		return appendConverted(&c.values, t, c.spec().AppendBinary, c.spec().ReadBinary)
 	case time.Time:
-		d, err := cktype.NewDateTime64(t, c.Precision, cktype.WithWideRange(), cktype.WithExactSubseconds(), cktype.WithLocation(c.Location))
-		if err != nil {
-			return err
-		}
-		return c.values.AppendAny(d)
+		return c.appendTime(t)
 	default:
 		return badValue(c.Type(), v)
 	}
 }
+func (c *ColDateTime64) appendTime(t time.Time) error {
+	d, err := cktype.NewDateTime64(t, c.Precision, cktype.WithWideRange(), cktype.WithExactSubseconds(), cktype.WithLocation(c.Location))
+	if err == nil {
+		c.Data = append(c.Data, d)
+	}
+	return err
+}
+func (c *ColDateTime64) AppendTimes(times []time.Time) error {
+	return appendTimes(&c.values, times, c.appendTime)
+}
+func appendTimes[T any](dst *values[T], times []time.Time, appendTime func(time.Time) error) error {
+	start := dst.Rows()
+	dst.Data = slices.Grow(dst.Data, len(times))
+	for _, t := range times {
+		if err := appendTime(t); err != nil {
+			dst.truncate(start)
+			return err
+		}
+	}
+	return nil
+}
+
 func (c *ColDateTime64) appendDefault() error              { return c.AppendAny(cktype.DateTime64{}) }
 func (c *ColDateTime64) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
 func (c *ColDateTime64) encode(w output) error {
-	return encodeBinaryValues(w, c.Data, c.spec().AppendBinary)
+	return encodeBinaryValues(w, c.Data, 8, c.spec().AppendBinary)
 }
 func (c *ColDateTime64) DecodeColumn(r *wire.Reader, rows int) error {
 	return decodeBinaryValues(&c.values, r, rows, 8, c.spec().ReadBinary)
@@ -315,7 +446,7 @@ func (c *ColTime64) AppendAny(v any) error {
 func (c *ColTime64) appendDefault() error              { return c.AppendAny(cktype.Time64{}) }
 func (c *ColTime64) EncodeColumn(w *wire.Writer) error { return c.encode(output{Writer: w}) }
 func (c *ColTime64) encode(w output) error {
-	return encodeBinaryValues(w, c.Data, c.spec().AppendBinary)
+	return encodeBinaryValues(w, c.Data, 8, c.spec().AppendBinary)
 }
 func (c *ColTime64) DecodeColumn(r *wire.Reader, rows int) error {
 	return decodeBinaryValues(&c.values, r, rows, 8, c.spec().ReadBinary)
@@ -333,18 +464,55 @@ func appendConverted[T any](dst *values[T], v T, encode func([]byte, T) ([]byte,
 	}
 	return err
 }
-func encodeBinaryValues[T any](w output, data []T, encode func([]byte, T) ([]byte, error)) error {
-	return encodeValues(w, data, func(w output, v T) error {
-		var buf [32]byte
-		b, err := encode(buf[:0], v)
+func encodeBinaryValues[T any](w output, data []T, size int, encode func([]byte, T) ([]byte, error)) error {
+	var buf [4096]byte
+	raw := buf[:0]
+	for _, v := range data {
+		var err error
+		raw, err = encode(raw, v)
 		if err != nil {
 			return err
 		}
-		return w.raw(b)
-	})
+		if len(raw)+size > len(buf) {
+			if err := w.raw(raw); err != nil {
+				return err
+			}
+			raw = raw[:0]
+		}
+	}
+	return w.raw(raw)
 }
+
 func decodeBinaryValues[T any](v *values[T], r *wire.Reader, rows, size int, decode func([]byte) (T, int, error)) error {
-	return decodeValues(v, r, rows, func(r *wire.Reader) (T, error) { return binaryRead(r, size, decode) })
+	if rows > 0 && !r.AllowsAllocation(size) {
+		return wire.ErrSizeLimitExceeded
+	}
+	return decodeFixedFields(v, r, rows, size, decode)
+}
+
+func decodeFixedFields[T any](v *values[T], r *wire.Reader, rows, size int, decode func([]byte) (T, int, error)) error {
+	if err := checkCount(rows, maxItems); err != nil {
+		return err
+	}
+	v.Reset()
+	var buf [4096]byte
+	for left := rows; left > 0; {
+		n := min(left, len(buf)/size)
+		raw := buf[:n*size]
+		if err := r.ReadFull(raw); err != nil {
+			return err
+		}
+		v.Data = slices.Grow(v.Data, n)
+		for field := range slices.Chunk(raw, size) {
+			x, _, err := decode(field)
+			if err != nil {
+				return err
+			}
+			v.Data = append(v.Data, x)
+		}
+		left -= n
+	}
+	return nil
 }
 
 type ColNothing struct{ rows int }

@@ -118,18 +118,9 @@ func (b *Batch) Send(ctx context.Context) error {
 	if err := b.x.sendData("", &nativeblock.Block{}); err != nil {
 		return b.x.finishOperation(ctx, fmt.Errorf("tcp: end batch: %w", err))
 	}
-	for {
-		block, err := b.x.next(ctx)
-		if err != nil || block == nil {
-			return b.x.finishOperation(ctx, err)
-		}
-	}
+	return b.x.drain(ctx)
 }
 
 func (b *Batch) Abort() error {
-	err := b.x.finish(errAbandoned, true)
-	if errors.Is(err, errAbandoned) {
-		return nil
-	}
-	return err
+	return b.x.abandon()
 }

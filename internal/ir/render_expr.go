@@ -1,45 +1,73 @@
 package ir
 
 import (
+	"bytes"
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/MunMunMiao/go-ckom/internal/chtype"
+	"github.com/MunMunMiao/go-ckom/internal/pool"
 	"github.com/MunMunMiao/go-ckom/internal/sqllex"
 )
 
 var stringType = chtype.MustParse("String")
 
-// Quoted identifiers can contain braces and must win over placeholder matching.
-var parameterToken = regexp.MustCompile("`(?:[^`\\\\]|``|\\\\.)*`|\"(?:[^\"\\\\]|\"\"|\\\\.)*\"|\\{\\s*(\x00?)([a-zA-Z_][a-zA-Z_0-9]*)\\s*:")
-
 func (r *renderer) rawText(text string) string {
+	r.authoredSQL = true
 	if strings.ContainsRune(text, 0) {
 		return r.fail("SQL contains a NUL byte")
 	}
 	return text
 }
 
+func paramNameByte(b byte) bool { return b == '_' || (b|32)-'a' <= 'z'-'a' }
+
 func (r *renderer) validateParameterTokens(statement string) error {
-	if r.next == 0 && !r.persisted && !strings.Contains(strings.ToLower(statement), "orm_param") {
+	// Only authored SQL can place a generated parameter inside a comment or literal.
+	if !r.authoredSQL && !r.persisted {
 		return nil
 	}
+	const reserved = "orm_param"
 	seen := 0
-	for _, match := range parameterToken.FindAllStringSubmatch(sqllex.RedactSQL(statement, 0), -1) {
-		marker, name := match[1], match[2]
-		if name == "" {
-			continue
-		}
-		if r.persisted {
-			return fmt.Errorf("ir: forbidden raw parameter %q in persisted DDL", name)
-		}
-		if marker != "" {
-			seen++
-		} else if strings.HasPrefix(strings.ToLower(name), "orm_param") {
-			return fmt.Errorf("ir: reserved or colliding query parameter %q", name)
+	// The validated statement has balanced quotes. Redaction collapses comments
+	// and skips literal bodies, leaving quoted identifiers and code tokens.
+	sql := sqllex.RedactSQL(statement, 0)
+	for i := 0; i < len(sql); i++ {
+		switch sql[i] {
+		case '`', '"':
+			quote := sql[i]
+			for i++; i < len(sql); i++ {
+				if sql[i] == quote && (i+1 == len(sql) || sql[i+1] != quote) {
+					break
+				}
+				if sql[i] == '\\' || sql[i] == quote {
+					i++
+				}
+			}
+		case '{':
+			tail := strings.TrimLeft(sql[i+1:], " ")
+			name, marked := strings.CutPrefix(tail, "\x00")
+			if name == "" || !paramNameByte(name[0]) {
+				continue
+			}
+			n := 1
+			for n < len(name) && (paramNameByte(name[n]) || name[n]-'0' <= 9) {
+				n++
+			}
+			if !strings.HasPrefix(strings.TrimLeft(name[n:], " "), ":") {
+				continue
+			}
+			name = name[:n]
+			switch {
+			case r.persisted:
+				return fmt.Errorf("ir: forbidden raw parameter %q in persisted DDL", name)
+			case marked:
+				seen++
+			case len(name) >= len(reserved) && strings.EqualFold(name[:len(reserved)], reserved):
+				return fmt.Errorf("ir: reserved or colliding query parameter %q", name)
+			}
 		}
 	}
 	if seen != r.next {
@@ -48,208 +76,312 @@ func (r *renderer) validateParameterTokens(statement string) error {
 	return nil
 }
 
-func (r *renderer) required(n ExprNode) string {
-	s := r.expr(n)
-	if s == "" {
-		return r.fail("missing or omitted expression")
+func writeSQL(w *bytes.Buffer, parts ...string) {
+	for _, part := range parts {
+		w.WriteString(part)
 	}
-	return s
+}
+
+func (r *renderer) required(n ExprNode) string {
+	w := pool.Buffer()
+	defer pool.PutBuffer(w)
+	r.writeRequired(w, n)
+	return w.String()
+}
+
+func (r *renderer) writeRequired(w *bytes.Buffer, n ExprNode) {
+	start := w.Len()
+	r.writeExpr(w, n)
+	if w.Len() == start {
+		r.fail("missing or omitted expression")
+	}
 }
 
 func (r *renderer) list(nodes []ExprNode) string {
-	out := make([]string, 0, len(nodes))
-	for _, n := range nodes {
-		out = append(out, r.required(n))
-	}
-	return strings.Join(out, ", ")
+	w := pool.Buffer()
+	defer pool.PutBuffer(w)
+	r.writeList(w, nodes)
+	return w.String()
 }
 
-func (r *renderer) predicate(nodes []ExprNode, op string) string {
-	var out []string
+func (r *renderer) writeList(w *bytes.Buffer, nodes []ExprNode) {
+	for i, n := range nodes {
+		if i > 0 {
+			w.WriteString(", ")
+		}
+		r.writeRequired(w, n)
+	}
+}
+
+func (r *renderer) writePredicate(w *bytes.Buffer, nodes []ExprNode, op string) {
+	if len(nodes) <= 1 {
+		for _, n := range nodes {
+			r.writeExpr(w, n)
+		}
+		return
+	}
+	start, count := w.Len(), 0
+	w.WriteByte('(')
 	for _, n := range nodes {
-		if s := r.expr(n); s != "" {
-			out = append(out, s)
+		before := w.Len()
+		if count > 0 {
+			w.WriteString(op)
+		}
+		body := w.Len()
+		r.writeExpr(w, n)
+		if w.Len() == body {
+			w.Truncate(before)
+		} else {
+			count++
 		}
 	}
-	if len(out) > 1 {
-		return "(" + strings.Join(out, op) + ")"
+	switch count {
+	case 0:
+		w.Truncate(start)
+	case 1:
+		copy(w.Bytes()[start:], w.Bytes()[start+1:])
+		w.Truncate(w.Len() - 1)
+	default:
+		w.WriteByte(')')
 	}
-	return strings.Join(out, "")
 }
 
-func (r *renderer) expr(n ExprNode) string {
+func (r *renderer) writeInfix(w *bytes.Buffer, left ExprNode, op string, right ExprNode) {
+	w.WriteByte('(')
+	r.writeRequired(w, left)
+	w.WriteString(op)
+	r.writeRequired(w, right)
+	w.WriteByte(')')
+}
+
+func (r *renderer) writeExpr(w *bytes.Buffer, n ExprNode) {
 	if !r.enter() {
-		return ""
+		return
 	}
 	defer func() { r.depth-- }()
 	switch e := nodeValue(n).(type) {
 	case ColumnRef:
-		return r.column(e)
+		r.writeColumn(w, e)
 	case Alias:
-		return r.required(e.Expr) + " AS " + r.ident(e.Alias)
+		r.writeRequired(w, e.Expr)
+		w.WriteString(" AS ")
+		r.writeIdent(w, e.Alias)
 	case Param:
-		return r.bind(e.Type, e.Value)
+		w.WriteString(r.bind(e.Type, e.Value))
 	case Literal:
 		if e.IsNull {
-			return "NULL"
+			w.WriteString("NULL")
+		} else {
+			w.WriteString(r.literal(e.Type, e.Value))
 		}
-		return r.literal(e.Type, e.Value)
 	case Unary:
 		switch e.Op {
 		case UnaryNegate, UnaryPlus, UnaryBitNot:
-			return string(e.Op) + "(" + r.required(e.Expr) + ")"
+			writeSQL(w, string(e.Op), "(")
+			r.writeRequired(w, e.Expr)
+			w.WriteByte(')')
+		default:
+			r.fail("invalid unary operator %q", e.Op)
 		}
-		return r.fail("invalid unary operator %q", e.Op)
 	case Binary:
 		switch e.Op {
 		case BinaryEq, BinaryNe, BinaryLt, BinaryLe, BinaryGt, BinaryGe, BinaryNullSafeEq,
 			BinaryAdd, BinarySub, BinaryMul, BinaryDiv, BinaryMod, BinaryConcat:
-			return "(" + r.required(e.Left) + " " + string(e.Op) + " " + r.required(e.Right) + ")"
+			r.writeInfix(w, e.Left, " "+string(e.Op)+" ", e.Right)
+		default:
+			r.fail("invalid binary operator %q", e.Op)
 		}
-		return r.fail("invalid binary operator %q", e.Op)
 	case FuncCall:
-		return r.function(e.Name, e.Args, e.Distinct)
+		r.writeFunction(w, e.Name, e.Args, e.Distinct)
 	case ParametricFuncCall:
-		return r.function(e.Name, e.Params, false) + "(" + r.list(e.Args) + ")"
+		r.writeFunction(w, e.Name, e.Params, false)
+		w.WriteByte('(')
+		r.writeList(w, e.Args)
+		w.WriteByte(')')
 	case Cast:
-		return r.cast(r.required(e.Expr), e.TargetType)
+		w.WriteString("CAST(")
+		r.writeRequired(w, e.Expr)
+		writeSQL(w, " AS ", r.typ(e.TargetType), ")")
 	case WindowCall:
-		return r.window(e.Call, e.Spec)
+		w.WriteString(r.window(e.Call, e.Spec))
 	case RawFragment:
-		var sql strings.Builder
+		start := w.Len()
 		for _, part := range e.Parts {
 			switch part.kind {
 			case 1:
-				sql.WriteString(r.rawText(part.text))
+				w.WriteString(r.rawText(part.text))
 			case 2:
-				sql.WriteString(r.required(part.expr))
+				r.writeRequired(w, part.expr)
 			case 3:
 				s, err := sqllex.QuoteQualified(part.ident...)
 				r.check(err)
-				sql.WriteString(s)
+				w.WriteString(s)
 			case 4:
-				sql.WriteString(r.subquery(part.query))
+				r.writeSubquery(w, part.query)
 			default:
-				return r.fail("invalid fragment part")
+				r.fail("invalid fragment part")
 			}
 		}
-		if strings.TrimSpace(sql.String()) == "" {
-			return r.fail("empty SQL fragment")
+		if len(bytes.TrimSpace(w.Bytes()[start:])) == 0 {
+			r.fail("empty SQL fragment")
 		}
-		return sql.String()
 	case SubqueryExpr:
-		return r.subquery(e.Query)
+		r.writeSubquery(w, e.Query)
 	case TupleExpr:
-		s := "(" + r.list(e.Elements) + ")"
 		if len(e.Elements) < 2 {
-			return "tuple" + s
+			w.WriteString("tuple")
 		}
-		return s
+		w.WriteByte('(')
+		r.writeList(w, e.Elements)
+		w.WriteByte(')')
 	case JSONPath:
 		switch e.Mode {
-		case JSONPathPlain:
-			return r.jsonPath(e.Column, e.Path, "")
-		case JSONPathMerged:
-			return r.jsonPath(e.Column, e.Path, "@")
-		case JSONPathArray:
-			return r.jsonPath(e.Column, e.Path, "") + "[]"
+		case JSONPathPlain, JSONPathMerged, JSONPathArray:
+			prefix, suffix := "", ""
+			if e.Mode == JSONPathMerged {
+				prefix = "@"
+			} else if e.Mode == JSONPathArray {
+				suffix = "[]"
+			}
+			writeSQL(w, r.jsonPath(e.Column, e.Path, prefix), suffix)
+		default:
+			r.fail("invalid JSON path mode")
 		}
-		return r.fail("invalid JSON path mode")
 	case JSONHintCast:
-		return r.cast(r.jsonPath(e.Column, e.Path, ""), e.TargetType)
+		w.WriteString(r.cast(r.jsonPath(e.Column, e.Path, ""), e.TargetType))
 	case JSONDynamicCast:
-		return r.jsonPath(e.Column, e.Path, "") + ".:" + r.typ(e.TargetType)
+		writeSQL(w, r.jsonPath(e.Column, e.Path, ""), ".:", r.typ(e.TargetType))
 	case JSONSubobject:
-		return r.jsonPath(e.Column, e.Path, "^")
+		w.WriteString(r.jsonPath(e.Column, e.Path, "^"))
 	case InValues:
-		return r.inValues(e, false)
+		w.WriteString(r.inValues(e, false))
 	case NotInValues:
-		return r.inValues(InValues(e), true)
+		w.WriteString(r.inValues(InValues(e), true))
 	case InSubquery:
-		return "(" + r.required(e.Left) + " IN " + r.subquery(e.Query) + ")"
+		r.writeInSubquery(w, e.Left, " IN ", e.Query)
 	case NotInSubquery:
-		return "(" + r.required(e.Left) + " NOT IN " + r.subquery(e.Query) + ")"
+		r.writeInSubquery(w, e.Left, " NOT IN ", e.Query)
 	case Between:
-		return "(" + r.required(e.Expr) + " BETWEEN " + r.required(e.Low) + " AND " + r.required(e.High) + ")"
+		w.WriteByte('(')
+		r.writeRequired(w, e.Expr)
+		w.WriteString(" BETWEEN ")
+		r.writeRequired(w, e.Low)
+		w.WriteString(" AND ")
+		r.writeRequired(w, e.High)
+		w.WriteByte(')')
 	case Like:
-		return r.like(e, " LIKE ")
+		w.WriteString(r.like(e, " LIKE "))
 	case ILike:
-		return r.like(Like(e), " ILIKE ")
+		w.WriteString(r.like(Like(e), " ILIKE "))
 	case NotLike:
-		return r.like(Like(e), " NOT LIKE ")
+		w.WriteString(r.like(Like(e), " NOT LIKE "))
 	case NotILike:
-		return r.like(Like(e), " NOT ILIKE ")
+		w.WriteString(r.like(Like(e), " NOT ILIKE "))
 	case Contains:
-		return r.like(Like{Expr: e.Expr, Pattern: sqllex.LikeContainsPattern(e.Text)}, " LIKE ")
+		w.WriteString(r.like(Like{Expr: e.Expr, Pattern: sqllex.LikeContainsPattern(e.Text)}, " LIKE "))
 	case ContainsIgnoreCase:
-		return r.like(Like{Expr: e.Expr, Pattern: sqllex.LikeContainsPattern(e.Text)}, " ILIKE ")
+		w.WriteString(r.like(Like{Expr: e.Expr, Pattern: sqllex.LikeContainsPattern(e.Text)}, " ILIKE "))
 	case StartsWith:
-		return r.like(Like{Expr: e.Expr, Pattern: sqllex.LikeStartsWithPattern(e.Text)}, " LIKE ")
+		w.WriteString(r.like(Like{Expr: e.Expr, Pattern: sqllex.LikeStartsWithPattern(e.Text)}, " LIKE "))
 	case StartsWithIgnoreCase:
-		return r.like(Like{Expr: e.Expr, Pattern: sqllex.LikeStartsWithPattern(e.Text)}, " ILIKE ")
+		w.WriteString(r.like(Like{Expr: e.Expr, Pattern: sqllex.LikeStartsWithPattern(e.Text)}, " ILIKE "))
 	case EndsWith:
-		return r.like(Like{Expr: e.Expr, Pattern: sqllex.LikeEndsWithPattern(e.Text)}, " LIKE ")
+		w.WriteString(r.like(Like{Expr: e.Expr, Pattern: sqllex.LikeEndsWithPattern(e.Text)}, " LIKE "))
 	case EndsWithIgnoreCase:
-		return r.like(Like{Expr: e.Expr, Pattern: sqllex.LikeEndsWithPattern(e.Text)}, " ILIKE ")
+		w.WriteString(r.like(Like{Expr: e.Expr, Pattern: sqllex.LikeEndsWithPattern(e.Text)}, " ILIKE "))
 	case IsNull:
-		return "(" + r.required(e.Expr) + " IS NULL)"
+		r.writeNullTest(w, e.Expr, " IS NULL)")
 	case IsNotNull:
-		return "(" + r.required(e.Expr) + " IS NOT NULL)"
+		r.writeNullTest(w, e.Expr, " IS NOT NULL)")
 	case And:
-		return r.predicate(e.Exprs, " AND ")
+		r.writePredicate(w, e.Exprs, " AND ")
 	case Or:
-		return r.predicate(e.Exprs, " OR ")
+		r.writePredicate(w, e.Exprs, " OR ")
 	case Not:
-		if s := r.expr(e.Expr); s != "" {
-			return "NOT (" + s + ")"
+		start := w.Len()
+		w.WriteString("NOT (")
+		body := w.Len()
+		r.writeExpr(w, e.Expr)
+		if w.Len() == body {
+			w.Truncate(start)
+		} else {
+			w.WriteByte(')')
 		}
-		return ""
 	case ArrayHas:
-		return r.function("has", []ExprNode{e.Array, e.Value}, false)
+		r.writeFunction(w, "has", []ExprNode{e.Array, e.Value}, false)
 	case ArrayHasAll:
-		return r.function("hasAll", []ExprNode{e.Array, e.Value}, false)
+		r.writeFunction(w, "hasAll", []ExprNode{e.Array, e.Value}, false)
 	case ArrayHasAny:
-		return r.function("hasAny", []ExprNode{e.Array, e.Value}, false)
+		r.writeFunction(w, "hasAny", []ExprNode{e.Array, e.Value}, false)
 	case ArrayHasSubstr:
-		return r.function("hasSubstr", []ExprNode{e.Array, e.Value}, false)
+		r.writeFunction(w, "hasSubstr", []ExprNode{e.Array, e.Value}, false)
 	case Exists:
-		return "EXISTS " + r.subquery(e.Query)
+		w.WriteString("EXISTS ")
+		r.writeSubquery(w, e.Query)
 	case NotExists:
-		return "NOT EXISTS " + r.subquery(e.Query)
+		w.WriteString("NOT EXISTS ")
+		r.writeSubquery(w, e.Query)
 	case OmittedSentinel:
-		return ""
 	default:
-		return r.fail("invalid expression %T", n)
+		r.fail("invalid expression %T", n)
 	}
 }
 
-func (r *renderer) column(c ColumnRef) string {
-	name := r.physical(c.Name)
-	if r.unqualified {
-		return name
+func (r *renderer) writeInSubquery(w *bytes.Buffer, left ExprNode, op string, query *SelectPlan) {
+	w.WriteByte('(')
+	r.writeRequired(w, left)
+	w.WriteString(op)
+	r.writeSubquery(w, query)
+	w.WriteByte(')')
+}
+
+func (r *renderer) writeNullTest(w *bytes.Buffer, expr ExprNode, tail string) {
+	w.WriteByte('(')
+	r.writeRequired(w, expr)
+	w.WriteString(tail)
+}
+
+func (r *renderer) writeIdent(w *bytes.Buffer, name string) {
+	r.check(sqllex.ValidateIdentifier(name))
+	writeSQL(w, "`", name, "`")
+}
+
+func (r *renderer) writeColumn(w *bytes.Buffer, c ColumnRef) {
+	r.check(validatePath(c.Name))
+	if !r.unqualified {
+		name := c.SourceName
+		if c.SourceAlias != "" {
+			name = c.SourceAlias
+		}
+		if source, ok := r.scope.columnBinding(c); ok && source.name != "" {
+			name = source.name
+		}
+		if name != "" {
+			r.writeIdent(w, name)
+			w.WriteByte('.')
+		}
 	}
-	if source, ok := r.scope.columnBinding(c); ok && source.name != "" {
-		return r.ident(source.name) + "." + name
-	}
-	if alias := c.SourceAlias; alias != "" {
-		return r.ident(alias) + "." + name
-	}
-	if c.SourceName != "" {
-		return r.ident(c.SourceName) + "." + name
-	}
-	return name
+	writeSQL(w, "`", c.Name, "`")
 }
 
 func (r *renderer) function(name string, args []ExprNode, distinct bool) string {
+	w := pool.Buffer()
+	defer pool.PutBuffer(w)
+	r.writeFunction(w, name, args, distinct)
+	return w.String()
+}
+
+func (r *renderer) writeFunction(w *bytes.Buffer, name string, args []ExprNode, distinct bool) {
 	r.check(sqllex.ValidateIdentifierRole(name, "function"))
-	prefix := ""
+	writeSQL(w, name, "(")
 	if distinct {
 		if len(args) == 0 {
-			return r.fail("DISTINCT requires arguments")
+			r.fail("DISTINCT requires arguments")
 		}
-		prefix = "DISTINCT "
+		w.WriteString("DISTINCT ")
 	}
-	return name + "(" + prefix + r.list(args) + ")"
+	r.writeList(w, args)
+	w.WriteByte(')')
 }
 
 func (r *renderer) cast(expr string, target chtype.TypeDesc) string {
@@ -272,7 +404,18 @@ func (r *renderer) like(e Like, op string) string {
 	return "(" + left + op + pattern + ")"
 }
 
-func (r *renderer) subquery(q *SelectPlan) string { return "(" + r.selectSQL(q, false) + ")" }
+func (r *renderer) subquery(q *SelectPlan) string {
+	w := pool.Buffer()
+	defer pool.PutBuffer(w)
+	r.writeSubquery(w, q)
+	return w.String()
+}
+
+func (r *renderer) writeSubquery(w *bytes.Buffer, q *SelectPlan) {
+	w.WriteByte('(')
+	r.writeSelect(w, q, false)
+	w.WriteByte(')')
+}
 
 func (r *renderer) window(call ExprNode, spec WindowSpec) string {
 	switch e := nodeValue(call).(type) {

@@ -21,6 +21,7 @@ import (
 
 	"github.com/MunMunMiao/go-ckom/internal/chtype"
 	"github.com/MunMunMiao/go-ckom/internal/nativeblock"
+	"github.com/MunMunMiao/go-ckom/internal/pool"
 	"github.com/MunMunMiao/go-ckom/internal/sqllex"
 	"github.com/MunMunMiao/go-ckom/internal/wire"
 )
@@ -125,41 +126,50 @@ func validPlainText(s string) bool {
 }
 
 func (c *Client) encodeQuery(conn *Conn, req QueryRequest) ([]byte, error) {
+	w := pool.WireWriter(nil)
+	defer pool.PutWireWriter(w)
+	if err := c.writeQuery(w, conn, req); err != nil {
+		return nil, err
+	}
+	return slices.Clone(w.Bytes()), nil
+}
+
+func (c *Client) writeQuery(w *wire.Writer, conn *Conn, req QueryRequest) error {
 	sql, err := sqllex.ValidateSingleStatement(req.SQL)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if req.Body != "" {
 		if strings.ContainsRune(req.Body, 0) {
-			return nil, errors.New("tcp: query body contains a NUL byte")
+			return errors.New("tcp: query body contains a NUL byte")
 		}
 		if !sqllex.HasLeadingWords(sql, "INSERT") {
-			return nil, errors.New("tcp: query body requires an INSERT statement")
+			return errors.New("tcp: query body requires an INSERT statement")
 		}
 		sql += "\n" + req.Body
 	}
 	for _, role := range req.Roles {
 		if !validPlainText(role) || sqllex.ValidateIdentifier(role) != nil {
-			return nil, errors.New("tcp: invalid role name")
+			return errors.New("tcp: invalid role name")
 		}
 	}
 	id := req.QueryID
 	if id == "" {
 		id = uuid.NewV4().String()
 	} else if err := sqllex.ValidateQueryID(id); err != nil {
-		return nil, err
+		return err
 	}
 	info := req.Info
 	if !validPlainText(info.ClientName) || !validPlainText(c.cfg.ClientName) ||
 		!validPlainText(info.QuotaKey) || !validPlainText(c.cfg.QuotaKey) {
-		return nil, errors.New("tcp: invalid client name or quota key")
+		return errors.New("tcp: invalid client name or quota key")
 	}
 	if info.Trace != (TraceContext{}) {
 		if !info.Trace.validIDs() {
-			return nil, errors.New("tcp: invalid trace or span ID")
+			return errors.New("tcp: invalid trace or span ID")
 		}
 		if err := validateTraceState(info.Trace.TraceState); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	info.InitialQueryID = cmp.Or(info.InitialQueryID, id)
@@ -174,13 +184,12 @@ func (c *Client) encodeQuery(conn *Conn, req QueryRequest) ([]byte, error) {
 	info.QuotaKey = cmp.Or(info.QuotaKey, c.cfg.QuotaKey)
 	v := conn.server.EffectiveRevision
 
-	w := wire.NewWriter(nil)
 	w.WriteUVarInt(ClientCodeQuery)
 	w.WriteString(id)
 	info.encode(w, v)
 	for _, s := range req.Settings {
 		if s.Name == "" || s.Flags & ^uint64(SettingImportant|SettingCustom|SettingObsolete) != 0 {
-			return nil, errors.New("tcp: invalid setting name or flags")
+			return errors.New("tcp: invalid setting name or flags")
 		}
 		w.WriteString(s.Name)
 		w.WriteUVarInt(s.Flags)
@@ -198,12 +207,12 @@ func (c *Client) encodeQuery(conn *Conn, req QueryRequest) ([]byte, error) {
 	if v >= FeatureParameters {
 		for _, name := range slices.Sorted(maps.Keys(req.Params)) {
 			if err := sqllex.ValidateQueryParamKey(name); err != nil {
-				return nil, err
+				return err
 			}
 			p := req.Params[name]
 			value, err := chtype.FormatNativeParam(p.Type, p.Value)
 			if err != nil {
-				return nil, fmt.Errorf("tcp: parameter %q: %w", name, err)
+				return fmt.Errorf("tcp: parameter %q: %w", name, err)
 			}
 			w.WriteString(name)
 			w.WriteUVarInt(SettingCustom)
@@ -213,8 +222,8 @@ func (c *Client) encodeQuery(conn *Conn, req QueryRequest) ([]byte, error) {
 	}
 	for _, table := range req.ExternalTables {
 		if table.Name == "" || table.Block == nil || len(table.Block.Columns) == 0 {
-			return nil, errors.New("tcp: external table requires a name and schema")
+			return errors.New("tcp: external table requires a name and schema")
 		}
 	}
-	return w.Bytes(), w.Err()
+	return w.Err()
 }

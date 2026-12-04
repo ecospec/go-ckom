@@ -1,7 +1,6 @@
 package httpch
 
 import (
-	"bufio"
 	"cmp"
 	"context"
 	"errors"
@@ -10,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/MunMunMiao/go-ckom/internal/chtype"
+	"github.com/MunMunMiao/go-ckom/internal/pool"
 	"github.com/MunMunMiao/go-ckom/internal/sqllex"
 	"github.com/MunMunMiao/go-ckom/internal/wire"
 )
@@ -21,9 +21,7 @@ const (
 
 type RowBinaryStream struct {
 	streamState
-	input   *bufio.Reader
 	pos     *readPosition
-	wire    *wire.Reader
 	columns []chtype.ColumnSchema
 	row     []any
 }
@@ -63,31 +61,31 @@ func (r *readPosition) Read(p []byte) (int, error) {
 }
 
 func (t *Transport) queryRowBinary(ctx context.Context, req QueryRequest, format string, schema []chtype.ColumnSchema) (*RowBinaryStream, error) {
-	p, err := t.statement(ctx, req, format, true, false, false)
-	if err != nil {
-		return nil, err
-	}
-	r, err := t.send(ctx, p)
+	r, err := t.openStream(ctx, req, format)
 	if err != nil {
 		return nil, err
 	}
 	pos := &readPosition{Reader: r}
-	input := bufio.NewReaderSize(pos, scanChunk)
+	input := pool.BufferedReader(pos)
 	s := &RowBinaryStream{
-		streamState: streamState{response: r}, input: input, pos: pos,
-		wire: wire.NewReader(input), columns: schema,
+		streamState: streamState{response: r, input: input, wire: pool.WireReader(input)}, pos: pos, columns: schema,
 	}
 	if format == rowBinaryWithNamesAndTypes {
 		if _, err := input.Peek(1); err != nil {
 			if errors.Is(err, io.EOF) {
 				s.stop(nil)
+				_ = s.Close()
 				return s, s.Err()
 			}
-			return nil, r.finish(err)
+			s.stop(err)
+			_ = s.Close()
+			return nil, s.Err()
 		}
 		s.columns, err = chtype.ReadRowBinaryHeader(s.wire)
 		if err != nil {
-			return nil, r.finish(unexpectedEOF(err))
+			s.stop(unexpectedEOF(err))
+			_ = s.Close()
+			return nil, s.Err()
 		}
 	}
 	return s, nil
@@ -97,9 +95,10 @@ func (s *RowBinaryStream) Columns() []chtype.ColumnSchema { return slices.Clone(
 func (s *RowBinaryStream) Row() []any                     { return s.row }
 
 func (s *RowBinaryStream) Next() bool {
-	if s.stopped.Load() {
+	if !s.begin() {
 		return false
 	}
+	defer s.end()
 	if _, err := s.input.Peek(1); err != nil {
 		if errors.Is(err, io.EOF) {
 			return s.stop(nil)
@@ -157,7 +156,8 @@ func (t *Transport) InsertRowBinary(ctx context.Context, req InsertRequest, sche
 				return err
 			}
 		}
-		w := wire.NewWriter(dst)
+		w := pool.WireWriter(dst)
+		defer pool.PutWireWriter(w)
 		return emitRows(ctx, producer, func(row []any) error {
 			if len(row) != len(schema) {
 				return errors.New("RowBinary row width does not match the schema")
