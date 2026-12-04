@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"unsafe"
 )
 
 // Reader decodes protocol values without reading ahead from its source.
@@ -87,18 +88,21 @@ func (r *Reader) readLen(limit int) (int, error) {
 func (r *Reader) ReadLen() (int, error) { return r.readLen(r.maxAllocLen) }
 
 func (r *Reader) ReadString() (string, error) {
-	n, err := r.readLen(min(r.limits.maxStringLen, r.maxAllocLen))
-	if err != nil {
-		return "", err
-	}
-	b, err := r.ReadRaw(n)
-	return string(b), err
+	b, err := r.readOwned(r.limits.maxStringLen)
+	// io.Reader must not retain b, so the string can take ownership.
+	return ownedString(b), err
 }
 
 // ReadBytes returns a caller-owned slice.
-func (r *Reader) ReadBytes() ([]byte, error) {
-	b, err := r.ReadBytesAppend([]byte{})
+func (r *Reader) ReadBytes() ([]byte, error) { return r.readOwned(r.limits.maxBytesLen) }
+
+func (r *Reader) readOwned(limit int) ([]byte, error) {
+	n, err := r.readLen(min(limit, r.maxAllocLen))
 	if err != nil {
+		return nil, err
+	}
+	b := make([]byte, n)
+	if err := r.ReadFull(b); err != nil {
 		return nil, err
 	}
 	return b, nil
@@ -147,45 +151,53 @@ func (r *Reader) ReadBool() (bool, error) {
 
 func (r *Reader) ReadUInt8() (uint8, error) { return r.ReadByte() }
 
-func (r *Reader) ReadUInt16() (uint16, error) {
-	if err := r.ReadFull(r.scalar[:2]); err != nil {
+func readInt[T wireInt](r *Reader) (T, error) {
+	width := int(unsafe.Sizeof(T(0)))
+	if width == 1 {
+		v, err := r.ReadByte()
+		return T(v), err
+	}
+	if err := r.ReadFull(r.scalar[:width]); err != nil {
 		return 0, err
 	}
-	return binary.LittleEndian.Uint16(r.scalar[:2]), nil
-}
-
-func (r *Reader) ReadUInt32() (uint32, error) {
-	if err := r.ReadFull(r.scalar[:4]); err != nil {
-		return 0, err
+	switch width {
+	case 2:
+		return T(binary.LittleEndian.Uint16(r.scalar[:])), nil
+	case 4:
+		return T(binary.LittleEndian.Uint32(r.scalar[:])), nil
+	default:
+		return T(binary.LittleEndian.Uint64(r.scalar[:])), nil
 	}
-	return binary.LittleEndian.Uint32(r.scalar[:4]), nil
 }
 
-func (r *Reader) ReadUInt64() (uint64, error) {
-	if err := r.ReadFull(r.scalar[:8]); err != nil {
-		return 0, err
+func (r *Reader) ReadUInt16() (uint16, error) { return readInt[uint16](r) }
+func (r *Reader) ReadUInt32() (uint32, error) { return readInt[uint32](r) }
+func (r *Reader) ReadUInt64() (uint64, error) { return readInt[uint64](r) }
+func (r *Reader) ReadInt8() (int8, error)     { return readInt[int8](r) }
+func (r *Reader) ReadInt16() (int16, error)   { return readInt[int16](r) }
+func (r *Reader) ReadInt32() (int32, error)   { return readInt[int32](r) }
+func (r *Reader) ReadInt64() (int64, error)   { return readInt[int64](r) }
+
+// ReadUint64s decodes a caller-sized little-endian vector without copying on
+// little-endian hosts. On error, dst may be partially overwritten.
+func (r *Reader) ReadUint64s(dst []uint64) error {
+	if len(dst) > r.maxAllocLen/8 {
+		return ErrSizeLimitExceeded
 	}
-	return binary.LittleEndian.Uint64(r.scalar[:8]), nil
-}
-
-func (r *Reader) ReadInt8() (int8, error) {
-	v, err := r.ReadUInt8()
-	return int8(v), err
-}
-
-func (r *Reader) ReadInt16() (int16, error) {
-	v, err := r.ReadUInt16()
-	return int16(v), err
-}
-
-func (r *Reader) ReadInt32() (int32, error) {
-	v, err := r.ReadUInt32()
-	return int32(v), err
-}
-
-func (r *Reader) ReadInt64() (int64, error) {
-	v, err := r.ReadUInt64()
-	return int64(v), err
+	if littleEndian {
+		return r.ReadFull(uint64Bytes(dst))
+	}
+	for i := range dst {
+		v, err := r.ReadUInt64()
+		if err != nil {
+			if i > 0 && errors.Is(err, io.EOF) {
+				return io.ErrUnexpectedEOF
+			}
+			return err
+		}
+		dst[i] = v
+	}
+	return nil
 }
 
 func (r *Reader) ReadFloat32() (float32, error) {

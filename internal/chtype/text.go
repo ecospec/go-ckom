@@ -90,10 +90,7 @@ func appendText(out *strings.Builder, d TypeDesc, val any, mode textFormat) erro
 			if i > 0 {
 				out.WriteByte(',')
 			}
-			elem := d.Elem()
-			if d.Kind() == Tuple {
-				elem = d.fields[i].Type
-			}
+			elem := d.item(i)
 			if err := appendText(out, elem, items.Index(i).Interface(), nested); err != nil {
 				return fmt.Errorf("chtype: %s item %d: %w", d.Kind(), i, err)
 			}
@@ -156,7 +153,7 @@ func quoteValue(s string, mode textFormat) string {
 }
 
 func scalarText(d TypeDesc, val any, mode textFormat) (string, error) {
-	if d.Kind() == DateTime || d.Kind() == DateTime64 {
+	if d.Kind().has(instant) {
 		s, err := datetimeText(d, val, mode == sqlText)
 		if err != nil {
 			return "", err

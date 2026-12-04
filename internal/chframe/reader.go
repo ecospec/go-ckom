@@ -38,7 +38,8 @@ func WithMaxUncompressedSize(n uint32) ReaderOption {
 type FrameReader struct {
 	src                 io.Reader
 	header              [HeaderSize]byte
-	raw, data           []byte
+	raw, data, decoded  []byte
+	codecScratch        []byte
 	pos                 int
 	maxCompressedSize   uint32
 	maxUncompressedSize uint32
@@ -61,7 +62,7 @@ func NewFrameReader(r io.Reader, opts ...ReaderOption) *FrameReader {
 func (r *FrameReader) Reset(src io.Reader) {
 	r.src = src
 	r.pos = 0
-	r.data = r.data[:0]
+	r.data = nil
 }
 
 // Buffered returns the unread bytes in the current frame.
@@ -69,7 +70,7 @@ func (r *FrameReader) Buffered() int { return len(r.data) - r.pos }
 
 func (r *FrameReader) readFrame() error {
 	r.pos = 0
-	r.data = r.data[:0]
+	r.data = nil
 	if _, err := io.ReadFull(r.src, r.header[:]); err != nil {
 		return err
 	}
@@ -105,43 +106,40 @@ func (r *FrameReader) readFrame() error {
 	}
 
 	n := int(uncompressed)
+	data := payload
 	switch method {
 	case MethodNone:
-		if payloadSize != uncompressed {
-			return decodedSizeError(int(payloadSize), n)
-		}
-		r.data = resize(r.data, n)
-		copy(r.data, payload)
 	case MethodLZ4:
 		if uint64(uncompressed) > uint64(len(payload))*255+256 {
 			return fmt.Errorf("%w: %w (LZ4 payload %d cannot expand to %d bytes)",
 				ErrInvalidFrameHeader, ErrSizeLimitExceeded, len(payload), uncompressed)
 		}
-		data := resize(r.data, n)
-		size, err := lz4block.UncompressBlock(payload, data)
+		r.decoded = resizeBuiltin(r.decoded, n)
+		size, err := lz4block.UncompressBlock(payload, r.decoded)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrInvalidFrameHeader, err)
 		}
-		if size != n {
-			return decodedSizeError(size, n)
-		}
-		r.data = data
+		data = r.decoded[:size]
 	default:
 		codec := r.codecs[method]
 		if codec == nil {
 			return fmt.Errorf("%w: %s", ErrUnsupportedCompressionMethod, method)
 		}
-		scratch := resize(r.data, n)
-		data, err := codec.Decompress(scratch[:0], payload, n)
+		r.codecScratch = resize(r.codecScratch, n)
+		var err error
+		data, err = codec.Decompress(r.codecScratch[:0], payload, n)
 		if err != nil {
 			return fmt.Errorf("chframe: decompress %s: %w", method, err)
 		}
-		if len(data) != n {
-			return decodedSizeError(len(data), n)
-		}
-		copy(scratch, data)
-		r.data = scratch
 	}
+	if len(data) != n {
+		return decodedSizeError(len(data), n)
+	}
+	if method != MethodNone && method != MethodLZ4 {
+		copy(r.codecScratch, data)
+		data = r.codecScratch
+	}
+	r.data = data
 	return nil
 }
 
@@ -188,7 +186,7 @@ func (r *FrameReader) ReadFrame() ([]byte, error) {
 			return nil, err
 		}
 	}
-	data := r.data[r.pos:]
+	data := r.data[r.pos:len(r.data):len(r.data)]
 	r.pos = len(r.data)
 	return data, nil
 }

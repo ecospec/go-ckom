@@ -28,9 +28,9 @@ func storageCore(d TypeDesc) TypeDesc {
 	for {
 		switch d.Kind() {
 		case LowCardinality:
-			d = UnwrapLowCardinality(d)
+			d = d.Elem()
 		case SimpleAggregateFunction:
-			d = UnwrapSimpleAggregate(d)
+			d = d.args[len(d.args)-1]
 		default:
 			return d
 		}
@@ -57,11 +57,7 @@ func UnwrapValueType(d TypeDesc) TypeDesc {
 }
 
 func IsNullable(d TypeDesc) bool {
-	switch storageCore(d).Kind() {
-	case Nullable, Variant, Dynamic, Nothing, Null:
-		return true
-	}
-	return false
+	return storageCore(d).Kind().has(acceptsNull)
 }
 
 func IsNumeric(d TypeDesc) bool {

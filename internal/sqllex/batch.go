@@ -9,12 +9,12 @@ func NativeBatchSQL(stmt string) string {
 		return stmt
 	}
 	scan := lexer{sql: sql}
-	if !strings.EqualFold(scan.nextSignificant().text, "INSERT") ||
-		!strings.EqualFold(scan.nextSignificant().text, "INTO") {
+	if !scan.nextSignificant().matches("INSERT") ||
+		!scan.nextSignificant().matches("INTO") {
 		return stmt
 	}
 	next := scan.nextSignificant()
-	if strings.EqualFold(next.text, "TABLE") {
+	if next.matches("TABLE") {
 		next = scan.nextSignificant()
 	}
 	var end int
@@ -32,15 +32,8 @@ func NativeBatchSQL(stmt string) string {
 		next = scan.nextSignificant()
 	}
 	if next.kind == '(' {
-		for depth := 1; depth > 0; {
-			switch scan.nextSignificant().kind {
-			case '(':
-				depth++
-			case ')':
-				depth--
-			case endOfSQL:
-				return stmt
-			}
+		if !scan.skipParens(nil) {
+			return stmt
 		}
 		end = scan.pos
 		next = scan.nextSignificant()
@@ -48,7 +41,7 @@ func NativeBatchSQL(stmt string) string {
 	if next.kind == endOfSQL {
 		return sql[:end] + " FORMAT Native" + sql[end:]
 	}
-	if strings.EqualFold(next.text, "FORMAT") &&
+	if next.matches("FORMAT") &&
 		strings.EqualFold(strings.Trim(scan.nextSignificant().text, "\"`"), "Native") &&
 		scan.nextSignificant().kind == endOfSQL {
 		return sql

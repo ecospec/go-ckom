@@ -173,9 +173,9 @@ func decimalOwned(coef *big.Int, scale int32) (Decimal, error) {
 		return Decimal{i64: coef.Int64(), scale: scale}, nil
 	}
 	if coef.BitLen() <= 128 {
-		var buf [16]byte
-		coef.FillBytes(buf[:])
-		return decimalMagnitude(binary.BigEndian.Uint64(buf[:8]), binary.BigEndian.Uint64(buf[8:]), coef.Sign() < 0, scale), nil
+		var limbs [2]uint64
+		readMagnitude(limbs[:], coef)
+		return decimalMagnitude(limbs[1], limbs[0], coef.Sign() < 0, scale), nil
 	}
 	if coef.CmpAbs(decimalLimit) >= 0 {
 		return Decimal{}, ErrDecimalBudget
@@ -201,6 +201,11 @@ func ParseDecimal(s string) (Decimal, error) {
 	if len(s) > MaxDecimalInput {
 		return Decimal{}, ErrDecimalBudget
 	}
+	if len(s) <= 18 {
+		if d, ok := parseShortDecimal(s); ok {
+			return d, nil
+		}
+	}
 	if s == "" {
 		return Decimal{}, ErrDecimalSyntax
 	}
@@ -208,95 +213,123 @@ func ParseDecimal(s string) (Decimal, error) {
 	if neg || s[0] == '+' {
 		s = s[1:]
 	}
-	i, digits, fraction := 0, 0, 0
-	leadingZero := s != "" && s[0] == '0'
-	dot := false
-	for i < len(s) {
-		c := s[i]
+	var limbs [2]uint64
+	var overflow bool
+	dot, digits, end := -1, 0, 0
+	for ; end < len(s); end++ {
+		c := s[end]
 		if digit(c) {
 			digits++
-			if dot {
-				fraction++
+			if !overflow {
+				overflow = mulLimbs(limbs[:], 10, uint64(c-'0')) != 0
 			}
-		} else if c == '.' && !dot {
-			dot = true
+		} else if c == '.' && dot == -1 {
+			dot = end
 		} else {
 			break
 		}
-		i++
 	}
 	if digits == 0 {
 		return Decimal{}, ErrDecimalSyntax
 	}
-	mantissa := s[:i]
-	exponent := 0
-	if i != len(s) {
-		if s[i] != 'e' && s[i] != 'E' {
-			return Decimal{}, ErrDecimalSyntax
-		}
-		e := s[i+1:]
-		negative := len(e) > 0 && e[0] == '-'
-		if len(e) > 0 && (negative || e[0] == '+') {
-			e = e[1:]
-		}
-		if e == "" {
-			return Decimal{}, ErrDecimalSyntax
-		}
-		for j := range len(e) {
-			if !digit(e[j]) {
-				return Decimal{}, ErrDecimalSyntax
-			}
-			if exponent <= MaxDecimalInput {
-				exponent = 10*exponent + int(e[j]-'0')
-			}
-		}
-		if negative {
-			exponent = -exponent
+	scale := 0
+	if dot >= 0 {
+		scale = end - dot - 1
+		// The conventional zero before the decimal point is budget-free.
+		if dot == 1 && s[0] == '0' {
+			digits--
 		}
 	}
-	scale := fraction - exponent
+	if end < len(s) {
+		if s[end] != 'e' && s[end] != 'E' {
+			return Decimal{}, ErrDecimalSyntax
+		}
+		exp, err := decimalExponent(s[end+1:])
+		if err != nil {
+			return Decimal{}, err
+		}
+		scale -= exp
+	}
 	zeros := max(0, -scale)
-	// A leading zero before the decimal point does not consume a coefficient digit.
-	if leadingZero && dot && len(mantissa) >= 2 && mantissa[1] == '.' {
-		digits--
-		mantissa = mantissa[1:]
-	}
 	if scale > MaxDecimalScale || digits+zeros > MaxDecimalDigits {
 		return Decimal{}, ErrDecimalBudget
 	}
 	scale = max(0, scale)
-	// Every coefficient with at most 38 decimal digits fits in two limbs.
-	if digits+zeros <= 38 {
-		var hi, lo uint64
-		for j := range len(mantissa) + zeros {
-			var n byte
-			if j < len(mantissa) {
-				if mantissa[j] == '.' {
-					continue
-				}
-				n = mantissa[j] - '0'
-			}
-			carry, low := bits.Mul64(lo, 10)
-			var overflow uint64
-			lo, overflow = bits.Add64(low, uint64(n), 0)
-			hi = hi*10 + carry + overflow
-		}
-		return decimalMagnitude(hi, lo, neg, int32(scale)), nil
+	if !overflow && (zeros == 0 || growDecimal(limbs[:], int32(zeros))) {
+		return decimalMagnitude(limbs[1], limbs[0], neg, int32(scale)), nil
 	}
-	buf := make([]byte, 0, digits+zeros)
-	for j := range len(mantissa) {
-		if mantissa[j] != '.' {
-			buf = append(buf, mantissa[j])
-		}
+	mantissa := s[:end]
+	if dot >= 0 {
+		mantissa = mantissa[:dot] + mantissa[dot+1:]
 	}
-	for range zeros {
-		buf = append(buf, '0')
+	coef, _ := new(big.Int).SetString(mantissa, 10)
+	if zeros != 0 {
+		coef.Mul(coef, pow10(int32(zeros)))
 	}
-	coef, _ := new(big.Int).SetString(string(buf), 10)
 	if neg {
 		coef.Neg(coef)
 	}
 	return decimalOwned(coef, int32(scale))
+}
+
+func decimalExponent(s string) (int, error) {
+	if s == "" {
+		return 0, ErrDecimalSyntax
+	}
+	neg := s[0] == '-'
+	if neg || s[0] == '+' {
+		s = s[1:]
+	}
+	if s == "" {
+		return 0, ErrDecimalSyntax
+	}
+	var n int
+	for i := range len(s) {
+		if !digit(s[i]) {
+			return 0, ErrDecimalSyntax
+		}
+		if n <= MaxDecimalInput {
+			n = 10*n + int(s[i]-'0')
+		}
+	}
+	if neg {
+		n = -n
+	}
+	return n, nil
+}
+
+// A sign or decimal point leaves at most 18 digits, which fit in int64.
+func parseShortDecimal(s string) (Decimal, bool) {
+	if s == "" {
+		return Decimal{}, false
+	}
+	neg := s[0] == '-'
+	if neg || s[0] == '+' {
+		s = s[1:]
+
+	}
+	var coef int64
+	dot := -1
+	for i := range len(s) {
+		if c := s[i]; digit(c) {
+			coef = coef*10 + int64(c-'0')
+		} else if c == '.' && dot == -1 {
+			dot = i
+		} else {
+			return Decimal{}, false
+		}
+	}
+	if s == "" || s == "." {
+		return Decimal{}, false
+	}
+	if neg {
+		coef = -coef
+	}
+	var scale int32
+	if dot >= 0 {
+		scale = int32(len(s) - dot - 1)
+	}
+	return Decimal{i64: coef, scale: scale}, true
 }
 
 // MustParseDecimal parses s and panics if it is invalid.
@@ -311,14 +344,7 @@ func (d Decimal) Coefficient() *big.Int {
 	case decInt64:
 		return big.NewInt(d.i64)
 	case decInt128:
-		var buf [16]byte
-		binary.BigEndian.PutUint64(buf[:8], d.limbs[1])
-		binary.BigEndian.PutUint64(buf[8:], d.limbs[0])
-		out := new(big.Int).SetBytes(buf[:])
-		if d.neg {
-			out.Neg(out)
-		}
-		return out
+		return limbsBigInt(d.limbs[:], d.neg)
 	default:
 		return new(big.Int).Set(d.large)
 	}
@@ -328,14 +354,7 @@ func (d Decimal) Coefficient() *big.Int {
 func (d Decimal) Sign() int {
 	switch d.kind {
 	case decInt64:
-		switch {
-		case d.i64 < 0:
-			return -1
-		case d.i64 > 0:
-			return 1
-		default:
-			return 0
-		}
+		return cmp.Compare(d.i64, 0)
 	case decInt128:
 		if d.neg {
 			return -1
@@ -362,14 +381,14 @@ func (d Decimal) Normalize() Decimal {
 		return d
 	}
 	coef := d.Coefficient()
-	rem := new(big.Int)
+	q, rem := new(big.Int), new(big.Int)
 	ten := big.NewInt(10)
 	for d.scale > 0 {
-		q, _ := new(big.Int).QuoRem(coef, ten, rem)
+		q.QuoRem(coef, ten, rem)
 		if rem.Sign() != 0 {
 			break
 		}
-		coef = q
+		coef, q = q, coef
 		d.scale--
 	}
 	return must(decimalOwned(coef, d.scale))
@@ -377,7 +396,8 @@ func (d Decimal) Normalize() Decimal {
 
 // String returns plain decimal text with exactly Scale fractional digits.
 func (d Decimal) String() string {
-	out, _ := d.AppendText(nil)
+	var buf [80]byte
+	out, _ := d.AppendText(buf[:0])
 	return string(out)
 }
 
@@ -389,16 +409,7 @@ func (d Decimal) AppendText(dst []byte) ([]byte, error) {
 	case decInt64:
 		digits = strconv.AppendUint(buf[:0], magnitude(d.i64), 10)
 	case decInt128:
-		i := len(buf)
-		lo, hi := d.limbs[0], d.limbs[1]
-		for hi != 0 || lo != 0 {
-			var rem uint64
-			hi, rem = hi/10, hi%10
-			lo, rem = bits.Div64(rem, lo, 10)
-			i--
-			buf[i] = byte('0' + rem)
-		}
-		digits = buf[i:]
+		digits = wideText(buf[:0], d.limbs[:], false)
 	default:
 		digits = d.large.Append(nil, 10)
 		if digits[0] == '-' {
@@ -431,12 +442,34 @@ func magnitude(v int64) uint64 {
 	return uint64(v)
 }
 
+func (d Decimal) fixedMagnitude() ([2]uint64, bool) {
+	if d.kind == decInt128 {
+		return d.limbs, d.neg
+	}
+	return [2]uint64{magnitude(d.i64)}, d.i64 < 0
+}
+
+// growDecimal aligns a nonnegative magnitude to a higher scale.
+func growDecimal(limbs []uint64, delta int32) bool {
+	if wideSign(limbs, false) == 0 {
+		return true
+	}
+	for delta > 0 {
+		step := min(delta, 18)
+		if mulLimbs(limbs, uint64(smallPowers[step]), 0) != 0 {
+			return false
+		}
+		delta -= step
+	}
+	return true
+}
+
 func scaledInt64(d Decimal, scale int32) (int64, bool) {
 	if d.kind != decInt64 {
 		return 0, false
 	}
-	if d.i64 == 0 {
-		return 0, true
+	if d.scale == scale || d.i64 == 0 {
+		return d.i64, true
 	}
 	delta := scale - d.scale
 	if delta >= int32(len(smallPowers)) {
@@ -483,11 +516,37 @@ func (d Decimal) addSub(r Decimal, sub bool) (Decimal, error) {
 			}
 		}
 	}
+	if d.kind != decBig && r.kind != decBig {
+		a, an := d.fixedMagnitude()
+		b, bn := r.fixedMagnitude()
+		if growDecimal(a[:], scale-d.scale) && growDecimal(b[:], scale-r.scale) {
+			if result, ok := addMagnitudes(a, b, an, bn != sub, scale); ok {
+				return result, nil
+			}
+		}
+	}
 	a, b := d.scaledCoefficient(scale), r.scaledCoefficient(scale)
 	if sub {
 		return decimalOwned(a.Sub(a, b), scale)
 	}
 	return decimalOwned(a.Add(a, b), scale)
+}
+
+func addMagnitudes(a, b [2]uint64, an, bn bool, scale int32) (Decimal, bool) {
+	if an == bn {
+		lo, carry := bits.Add64(a[0], b[0], 0)
+		hi, carry := bits.Add64(a[1], b[1], carry)
+		if carry != 0 {
+			return Decimal{}, false
+		}
+		return decimalMagnitude(hi, lo, an, scale), true
+	}
+	if wideCompare(a[:], b[:], false) < 0 {
+		a, b, an = b, a, bn
+	}
+	lo, borrow := bits.Sub64(a[0], b[0], 0)
+	hi, _ := bits.Sub64(a[1], b[1], borrow)
+	return decimalMagnitude(hi, lo, an, scale), true
 }
 
 // Mul returns the exact product with the sum of the operand scales.
@@ -496,9 +555,17 @@ func (d Decimal) Mul(r Decimal) (Decimal, error) {
 	if err := checkDecimalScale(scale); err != nil {
 		return Decimal{}, err
 	}
-	if d.kind == decInt64 && r.kind == decInt64 {
-		hi, lo := bits.Mul64(magnitude(d.i64), magnitude(r.i64))
-		return decimalMagnitude(hi, lo, (d.i64 < 0) != (r.i64 < 0), scale), nil
+	if d.kind != decBig && r.kind != decBig {
+		a, an := d.fixedMagnitude()
+		b, bn := r.fixedMagnitude()
+		hi, lo := bits.Mul64(a[0], b[0])
+		crossA, carryA := bits.Mul64(a[1], b[0])
+		crossB, carryB := bits.Mul64(a[0], b[1])
+		hi, overflowA := bits.Add64(hi, carryA, 0)
+		hi, overflowB := bits.Add64(hi, carryB, 0)
+		if crossA|crossB|overflowA|overflowB == 0 && (a[1] == 0 || b[1] == 0) {
+			return decimalMagnitude(hi, lo, an != bn, scale), nil
+		}
 	}
 	a := d.Coefficient()
 	return decimalOwned(a.Mul(a, r.Coefficient()), scale)
@@ -622,8 +689,7 @@ func (d *Decimal) UnmarshalText(data []byte) error {
 }
 
 func (d *Decimal) parse(s string) error {
-	v, err := ParseDecimal(s)
-	return setDecoded(d, v, err)
+	return parseInto(d, s, ParseDecimal)
 }
 
 // MarshalJSON encodes decimal text as a JSON string.
@@ -655,30 +721,82 @@ func (d Decimal) Value() (driver.Value, error) { return d.String(), nil }
 
 // Scan accepts exact integer, decimal, and textual values.
 func (d *Decimal) Scan(src any) error {
-	if raw, ok := src.([]byte); ok {
-		return d.UnmarshalText(raw)
+	return scanInteger(d, src, ParseDecimal, d.UnmarshalText)
+}
+
+var decimalWirePowers = func() [77]UInt256 {
+	var powers [77]UInt256
+	powers[0][0] = 1
+	for i := 1; i < len(powers); i++ {
+		powers[i] = powers[i-1]
+		mulLimbs(powers[i][:], 10, 0)
 	}
-	if text, ok := integerText(src); ok {
-		return d.parse(text)
-	}
-	return scanText(d, src, d.parse)
+	return powers
+}()
+
+func (s DecimalSpec) overflow() error {
+	return fmt.Errorf("cktype: coefficient exceeds Decimal(%d,%d)", s.Precision, s.Scale)
 }
 
 // AppendBinary appends one exactly representable ClickHouse Decimal field.
 func (s DecimalSpec) AppendBinary(dst []byte, v Decimal) ([]byte, error) {
+	p := s.Precision
+	if p > 0 && p <= 18 && s.Scale <= p && v.kind == decInt64 && v.scale == int32(s.Scale) {
+		if v.i64 <= -smallPowers[p] || v.i64 >= smallPowers[p] {
+			return dst, s.overflow()
+		}
+		if p <= 9 {
+			return binary.LittleEndian.AppendUint32(dst, uint32(v.i64)), nil
+		}
+		return binary.LittleEndian.AppendUint64(dst, uint64(v.i64)), nil
+	}
+	return s.appendBinary(dst, v)
+}
+
+func (s DecimalSpec) appendBinary(dst []byte, v Decimal) ([]byte, error) {
 	width, err := s.ByteWidth()
 	if err != nil {
 		return dst, err
 	}
-	v, err = v.Quantize(int32(s.Scale), RoundExact)
-	if err != nil {
-		return dst, err
+	var limbs UInt256
+	var neg bool
+	if v.kind == decBig {
+		v, err = v.Quantize(int32(s.Scale), RoundExact)
+		if err != nil {
+			return dst, err
+		}
 	}
-	coef := v.Coefficient()
-	if coef.CmpAbs(pow10(int32(s.Precision))) >= 0 {
-		return dst, fmt.Errorf("cktype: coefficient exceeds Decimal(%d,%d)", s.Precision, s.Scale)
+	if v.kind == decBig {
+		if v.large.BitLen() > 256 {
+			return dst, s.overflow()
+		}
+		readMagnitude(limbs[:], v.large)
+		neg = v.large.Sign() < 0
+	} else {
+		mag, negative := v.fixedMagnitude()
+		limbs[0], limbs[1], neg = mag[0], mag[1], negative
+		delta := int32(s.Scale) - v.scale
+		if !growDecimal(limbs[:], delta) {
+			return dst, s.overflow()
+		}
+		for delta < 0 && !limbs.IsZero() {
+			step := min(-delta, 18)
+			if divLimbs(limbs[:2], uint64(smallPowers[step])) != 0 {
+				return dst, ErrDecimalInexact
+			}
+			delta += step
+		}
 	}
-	return appendSignedLE(dst, coef, width), nil
+	if limbs.Cmp(decimalWirePowers[s.Precision]) >= 0 {
+		return dst, s.overflow()
+	}
+	if neg {
+		negateLimbs(limbs[:])
+	}
+	if width == 4 {
+		return binary.LittleEndian.AppendUint32(dst, uint32(limbs[0])), nil
+	}
+	return appendLimbs(dst, limbs[:width/8]), nil
 }
 
 // ReadBinary reads one ClickHouse Decimal field and checks its declared precision.
@@ -690,10 +808,30 @@ func (s DecimalSpec) ReadBinary(src []byte) (Decimal, int, error) {
 	if len(src) < width {
 		return Decimal{}, 0, io.ErrUnexpectedEOF
 	}
-	coef := bigFromLE(src[:width], true)
-	if coef.CmpAbs(pow10(int32(s.Precision))) >= 0 {
-		return Decimal{}, 0, fmt.Errorf("cktype: coefficient exceeds Decimal(%d,%d)", s.Precision, s.Scale)
+	if width <= 8 {
+		var n int64
+		if width == 4 {
+			n = int64(int32(binary.LittleEndian.Uint32(src)))
+		} else {
+			n = int64(binary.LittleEndian.Uint64(src))
+		}
+		if magnitude(n) >= uint64(smallPowers[s.Precision]) {
+			return Decimal{}, 0, s.overflow()
+		}
+		return Decimal{i64: n, scale: int32(s.Scale)}, width, nil
 	}
-	v, err := decimalOwned(coef, int32(s.Scale))
-	return v, width, err
+	var limbs UInt256
+	readLimbs(limbs[:width/8], src)
+	neg := src[width-1]&0x80 != 0
+	if neg {
+		negateLimbs(limbs[:width/8])
+	}
+	if limbs.Cmp(decimalWirePowers[s.Precision]) >= 0 {
+		return Decimal{}, 0, s.overflow()
+	}
+	if limbs[2]|limbs[3] == 0 {
+		return decimalMagnitude(limbs[1], limbs[0], neg, int32(s.Scale)), width, nil
+	}
+	coef := limbsBigInt(limbs[:], neg)
+	return Decimal{large: coef, scale: int32(s.Scale), kind: decBig}, width, nil
 }

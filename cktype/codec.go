@@ -3,9 +3,12 @@ package cktype
 
 import (
 	"bytes"
+	"database/sql/driver"
+	"encoding/binary"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"fmt"
+	"io"
 	"reflect"
 	"strconv"
 )
@@ -24,6 +27,36 @@ func setDecoded[T any](dst *T, v T, err error) error {
 		*dst = v
 	}
 	return err
+}
+
+func parseInto[T any](dst *T, s string, parse func(string) (T, error)) error {
+	v, err := parse(s)
+	return setDecoded(dst, v, err)
+}
+
+func consumeBinary[T any](dst *T, src []byte, read func([]byte) (T, int, error)) (int, error) {
+	v, n, err := read(src)
+	return n, setDecoded(dst, v, err)
+}
+
+func readUint16[T ~uint16](dst *T, src []byte) (int, error) {
+	if len(src) < 2 {
+		return 0, io.ErrUnexpectedEOF
+	}
+	*dst = T(binary.LittleEndian.Uint16(src))
+	return 2, nil
+}
+
+func readFixed[T any](src []byte, width int, decode func([]byte) (T, error)) (T, int, error) {
+	if len(src) < width {
+		var zero T
+		return zero, 0, io.ErrUnexpectedEOF
+	}
+	out, err := decode(src)
+	if err != nil {
+		return out, 0, err
+	}
+	return out, width, nil
 }
 
 // jsonString requires a JSON string, including when called outside a JSON decoder.
@@ -51,23 +84,54 @@ func unmarshalString(data []byte, parse func(string) error) error {
 	return parse(s)
 }
 
-// scanText handles the text and exact-type forms common to SQL codecs.
-func scanText[T any](dst *T, src any, parse func(string) error) error {
+func exactScanValue[T any](src any) (T, bool) {
 	switch v := src.(type) {
-	case string:
-		return parse(v)
-	case []byte:
-		return parse(string(v))
 	case T:
-		*dst = v
-		return nil
+		return v, true
 	case *T:
 		if v != nil {
-			*dst = *v
-			return nil
+			return *v, true
 		}
 	}
+	var zero T
+	return zero, false
+}
+
+// scanWith handles SQL text, bytes and exact values without mutating on error.
+func scanWith[T any](dst *T, src any, text func(string) error, raw func([]byte) error, check func(T) error) error {
+	switch v := src.(type) {
+	case string:
+		return text(v)
+	case []byte:
+		if raw != nil {
+			return raw(v)
+		}
+		return text(string(v))
+	}
+	if v, ok := exactScanValue[T](src); ok {
+		if check != nil {
+			return setDecoded(dst, v, check(v))
+		}
+		*dst = v
+		return nil
+	}
 	return fmt.Errorf("cktype: cannot scan %T into %T", src, dst)
+}
+
+func scanText[T any](dst *T, src any, parse func(string) error) error {
+	return scanWith(dst, src, parse, nil, nil)
+}
+
+func scanJSON[T any](dst *T, src any, parse func([]byte) error, check func(T) error) error {
+	return scanWith(dst, src, func(s string) error { return parse([]byte(s)) }, parse, check)
+}
+
+func jsonSQLValue(g jsonv2.Marshaler) (driver.Value, error) {
+	raw, err := g.MarshalJSON()
+	if err != nil {
+		return nil, err
+	}
+	return string(raw), nil
 }
 
 func integerText(src any) (string, bool) {

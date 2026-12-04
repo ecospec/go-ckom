@@ -8,7 +8,6 @@ import (
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"fmt"
-	"io"
 	"math"
 	"reflect"
 	"slices"
@@ -339,15 +338,12 @@ func (p Point) AppendBinary(dst []byte) ([]byte, error) {
 
 // ReadBinary consumes exactly two Float64 coordinates.
 func (p *Point) ReadBinary(src []byte) (int, error) {
-	if len(src) < 16 {
-		return 0, io.ErrUnexpectedEOF
-	}
-	v, err := NewPoint(math.Float64frombits(binary.LittleEndian.Uint64(src)), math.Float64frombits(binary.LittleEndian.Uint64(src[8:])))
-	if err != nil {
-		return 0, err
-	}
-	*p = v
-	return 16, nil
+	v, n, err := readFixed(src, 16, func(b []byte) (Point, error) {
+		x := math.Float64frombits(binary.LittleEndian.Uint64(b))
+		y := math.Float64frombits(binary.LittleEndian.Uint64(b[8:]))
+		return NewPoint(x, y)
+	})
+	return n, setDecoded(p, v, err)
 }
 
 // MarshalJSON encodes a two-element coordinate array.
@@ -390,18 +386,10 @@ func (p Point) MarshalText() ([]byte, error) { return p.MarshalJSON() }
 func (p *Point) UnmarshalText(data []byte) error { return p.UnmarshalJSON(data) }
 
 // Value supplies a JSON coordinate array to database/sql.
-func (p Point) Value() (driver.Value, error) { return geometryValue(p) }
+func (p Point) Value() (driver.Value, error) { return jsonSQLValue(p) }
 
 // Scan accepts a Point or JSON coordinate array.
-func (p *Point) Scan(src any) error { return scanGeometry(p, src, p.UnmarshalJSON) }
-
-func geometryValue(g jsonv2.Marshaler) (driver.Value, error) {
-	raw, err := g.MarshalJSON()
-	if err != nil {
-		return nil, err
-	}
-	return string(raw), nil
-}
+func (p *Point) Scan(src any) error { return scanJSON(p, src, p.UnmarshalJSON, Point.Validate) }
 
 func validateParts[P interface{ Validate() error }](parts []P) error {
 	for i, part := range parts {
@@ -412,17 +400,10 @@ func validateParts[P interface{ Validate() error }](parts []P) error {
 	return nil
 }
 
-func scanGeometry[G interface{ Validate() error }](dst *G, src any, parse func([]byte) error) error {
-	var out G
-	err := scanText(&out, src, func(s string) error { return parse([]byte(s)) })
-	switch src.(type) {
-	case string, []byte:
-		return err
-	}
-	if err != nil {
-		return err
-	}
-	return setDecoded(dst, out, out.Validate())
+func decodeGeometry[S ~[]P, P any](dst *S, raw []byte) error {
+	var parts []P
+	err := unmarshalArray(raw, &parts)
+	return setDecoded(dst, S(parts), err)
 }
 
 // Ring is a sequence of points defining a ring.
@@ -435,17 +416,13 @@ func (g Ring) Validate() error { return validateParts(g) }
 func (g Ring) MarshalJSON() ([]byte, error) { return jsonv2.Marshal([]Point(g)) }
 
 // UnmarshalJSON decodes an array of geometry elements.
-func (g *Ring) UnmarshalJSON(raw []byte) error {
-	var out []Point
-	err := unmarshalArray(raw, &out)
-	return setDecoded(g, Ring(out), err)
-}
+func (g *Ring) UnmarshalJSON(raw []byte) error { return decodeGeometry(g, raw) }
 
 // Value supplies the JSON array to database/sql.
-func (g Ring) Value() (driver.Value, error) { return geometryValue(g) }
+func (g Ring) Value() (driver.Value, error) { return jsonSQLValue(g) }
 
 // Scan accepts a Ring or a JSON geometry array.
-func (g *Ring) Scan(src any) error { return scanGeometry(g, src, g.UnmarshalJSON) }
+func (g *Ring) Scan(src any) error { return scanJSON(g, src, g.UnmarshalJSON, Ring.Validate) }
 
 // LineString is an ordered sequence of points.
 type LineString []Point
@@ -457,17 +434,15 @@ func (g LineString) Validate() error { return validateParts(g) }
 func (g LineString) MarshalJSON() ([]byte, error) { return jsonv2.Marshal([]Point(g)) }
 
 // UnmarshalJSON decodes an array of geometry elements.
-func (g *LineString) UnmarshalJSON(raw []byte) error {
-	var out []Point
-	err := unmarshalArray(raw, &out)
-	return setDecoded(g, LineString(out), err)
-}
+func (g *LineString) UnmarshalJSON(raw []byte) error { return decodeGeometry(g, raw) }
 
 // Value supplies the JSON array to database/sql.
-func (g LineString) Value() (driver.Value, error) { return geometryValue(g) }
+func (g LineString) Value() (driver.Value, error) { return jsonSQLValue(g) }
 
 // Scan accepts a LineString or a JSON geometry array.
-func (g *LineString) Scan(src any) error { return scanGeometry(g, src, g.UnmarshalJSON) }
+func (g *LineString) Scan(src any) error {
+	return scanJSON(g, src, g.UnmarshalJSON, LineString.Validate)
+}
 
 // MultiLineString is a sequence of line strings.
 type MultiLineString []LineString
@@ -479,17 +454,15 @@ func (g MultiLineString) Validate() error { return validateParts(g) }
 func (g MultiLineString) MarshalJSON() ([]byte, error) { return jsonv2.Marshal([]LineString(g)) }
 
 // UnmarshalJSON decodes an array of geometry elements.
-func (g *MultiLineString) UnmarshalJSON(raw []byte) error {
-	var out []LineString
-	err := unmarshalArray(raw, &out)
-	return setDecoded(g, MultiLineString(out), err)
-}
+func (g *MultiLineString) UnmarshalJSON(raw []byte) error { return decodeGeometry(g, raw) }
 
 // Value supplies the JSON array to database/sql.
-func (g MultiLineString) Value() (driver.Value, error) { return geometryValue(g) }
+func (g MultiLineString) Value() (driver.Value, error) { return jsonSQLValue(g) }
 
 // Scan accepts a MultiLineString or a JSON geometry array.
-func (g *MultiLineString) Scan(src any) error { return scanGeometry(g, src, g.UnmarshalJSON) }
+func (g *MultiLineString) Scan(src any) error {
+	return scanJSON(g, src, g.UnmarshalJSON, MultiLineString.Validate)
+}
 
 // Polygon is a sequence of rings.
 type Polygon []Ring
@@ -501,17 +474,13 @@ func (g Polygon) Validate() error { return validateParts(g) }
 func (g Polygon) MarshalJSON() ([]byte, error) { return jsonv2.Marshal([]Ring(g)) }
 
 // UnmarshalJSON decodes an array of geometry elements.
-func (g *Polygon) UnmarshalJSON(raw []byte) error {
-	var out []Ring
-	err := unmarshalArray(raw, &out)
-	return setDecoded(g, Polygon(out), err)
-}
+func (g *Polygon) UnmarshalJSON(raw []byte) error { return decodeGeometry(g, raw) }
 
 // Value supplies the JSON array to database/sql.
-func (g Polygon) Value() (driver.Value, error) { return geometryValue(g) }
+func (g Polygon) Value() (driver.Value, error) { return jsonSQLValue(g) }
 
 // Scan accepts a Polygon or a JSON geometry array.
-func (g *Polygon) Scan(src any) error { return scanGeometry(g, src, g.UnmarshalJSON) }
+func (g *Polygon) Scan(src any) error { return scanJSON(g, src, g.UnmarshalJSON, Polygon.Validate) }
 
 // MultiPolygon is a sequence of polygons.
 type MultiPolygon []Polygon
@@ -523,17 +492,15 @@ func (g MultiPolygon) Validate() error { return validateParts(g) }
 func (g MultiPolygon) MarshalJSON() ([]byte, error) { return jsonv2.Marshal([]Polygon(g)) }
 
 // UnmarshalJSON decodes an array of geometry elements.
-func (g *MultiPolygon) UnmarshalJSON(raw []byte) error {
-	var out []Polygon
-	err := unmarshalArray(raw, &out)
-	return setDecoded(g, MultiPolygon(out), err)
-}
+func (g *MultiPolygon) UnmarshalJSON(raw []byte) error { return decodeGeometry(g, raw) }
 
 // Value supplies the JSON array to database/sql.
-func (g MultiPolygon) Value() (driver.Value, error) { return geometryValue(g) }
+func (g MultiPolygon) Value() (driver.Value, error) { return jsonSQLValue(g) }
 
 // Scan accepts a MultiPolygon or a JSON geometry array.
-func (g *MultiPolygon) Scan(src any) error { return scanGeometry(g, src, g.UnmarshalJSON) }
+func (g *MultiPolygon) Scan(src any) error {
+	return scanJSON(g, src, g.UnmarshalJSON, MultiPolygon.Validate)
+}
 
 // QBitElement is one of ClickHouse's floating-point QBit element types.
 type QBitElement interface{ BFloat16 | float32 | float64 }
@@ -620,13 +587,7 @@ func (q *QBit[T]) UnmarshalJSON(raw []byte) error {
 }
 
 // Value supplies JSON vector text to database/sql.
-func (q QBit[T]) Value() (driver.Value, error) {
-	raw, err := q.MarshalJSON()
-	if err != nil {
-		return nil, err
-	}
-	return string(raw), nil
-}
+func (q QBit[T]) Value() (driver.Value, error) { return jsonSQLValue(q) }
 
 // Scan accepts JSON vector text, a QBit, or copies a slice of its element type.
 func (q *QBit[T]) Scan(src any) error {
@@ -634,5 +595,5 @@ func (q *QBit[T]) Scan(src any) error {
 		v, err := NewQBit(values)
 		return setDecoded(q, v, err)
 	}
-	return scanText(q, src, func(s string) error { return q.UnmarshalJSON([]byte(s)) })
+	return scanJSON(q, src, q.UnmarshalJSON, nil)
 }

@@ -80,19 +80,16 @@ func MustParseJSONDoc(raw []byte) JSONDoc { return must(ParseJSONDoc(raw)) }
 func (d JSONDoc) Bytes() []byte { return d.AppendJSON(nil) }
 
 // AppendJSON appends the original JSON object.
-func (d JSONDoc) AppendJSON(dst []byte) []byte {
-	if d.IsZero() {
-		return append(dst, "{}"...)
-	}
-	return append(dst, d.raw...)
-}
+func (d JSONDoc) AppendJSON(dst []byte) []byte { return append(dst, d.payload()...) }
 
 // String returns the original JSON object.
-func (d JSONDoc) String() string {
+func (d JSONDoc) String() string { return string(d.payload()) }
+
+func (d JSONDoc) payload() []byte {
 	if d.IsZero() {
-		return "{}"
+		return []byte("{}")
 	}
-	return string(d.raw)
+	return d.raw
 }
 
 // IsZero reports whether d is the zero Go value.
@@ -101,10 +98,7 @@ func (d JSONDoc) IsZero() bool { return d.raw == nil }
 // Path looks up nested object keys. JSON null returns a value with ok true.
 // Traversal through a missing key or non-object returns ok false.
 func (d JSONDoc) Path(path ...string) (value jsontext.Value, ok bool, err error) {
-	raw := jsontext.Value(d.raw)
-	if d.IsZero() {
-		raw = jsontext.Value("{}")
-	}
+	raw := jsontext.Value(d.payload())
 	for _, key := range path {
 		if raw.Kind() != '{' {
 			return nil, false, nil
@@ -159,21 +153,12 @@ func (d *JSONDoc) UnmarshalText(raw []byte) error { return d.UnmarshalJSON(raw) 
 func (d JSONDoc) Value() (driver.Value, error) { return d.String(), nil }
 
 // Scan accepts a JSON object as bytes, text, or a JSONDoc.
-func (d *JSONDoc) Scan(src any) error {
-	if raw, ok := src.([]byte); ok {
-		return d.UnmarshalJSON(raw)
-	}
-	return scanText(d, src, func(s string) error { return d.UnmarshalJSON([]byte(s)) })
-}
+func (d *JSONDoc) Scan(src any) error { return scanJSON(d, src, d.UnmarshalJSON, nil) }
 
 // JSONAs decodes d into T with the given JSON v2 options.
 func JSONAs[T any](d JSONDoc, opts ...jsonv2.Options) (T, error) {
 	var out T
-	raw := d.raw
-	if d.IsZero() {
-		raw = []byte("{}")
-	}
-	if err := jsonv2.Unmarshal(raw, &out, opts...); err != nil {
+	if err := jsonv2.Unmarshal(d.payload(), &out, opts...); err != nil {
 		var zero T
 		return zero, err
 	}

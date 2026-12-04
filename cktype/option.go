@@ -102,12 +102,7 @@ func (o *Option[T]) UnmarshalJSON(data []byte) error {
 		*o = Null[T]()
 		return nil
 	}
-	var v T
-	if err := jsonv2.Unmarshal(data, &v); err != nil {
-		return err
-	}
-	*o = Some(v)
-	return nil
+	return o.decodePresent(func(v *T) error { return jsonv2.Unmarshal(data, v) })
 }
 
 // UnmarshalJSONFrom decodes one value from the JSON v2 decoder.
@@ -119,8 +114,12 @@ func (o *Option[T]) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 		*o = Null[T]()
 		return nil
 	}
+	return o.decodePresent(func(v *T) error { return jsonv2.UnmarshalDecode(dec, v) })
+}
+
+func (o *Option[T]) decodePresent(decode func(*T) error) error {
 	var v T
-	if err := jsonv2.UnmarshalDecode(dec, &v); err != nil {
+	if err := decode(&v); err != nil {
 		return err
 	}
 	*o = Some(v)
@@ -145,16 +144,12 @@ func (o *Option[T]) Scan(src any) error {
 		*o = Null[T]()
 		return nil
 	}
-	var v T
-	if scanner, ok := any(&v).(sql.Scanner); ok {
-		if err := scanner.Scan(src); err != nil {
-			return err
+	return o.decodePresent(func(v *T) error {
+		if scanner, ok := any(v).(sql.Scanner); ok {
+			return scanner.Scan(src)
 		}
-	} else if err := scanPrimitive(reflect.ValueOf(&v).Elem(), reflect.ValueOf(src)); err != nil {
-		return err
-	}
-	*o = Some(v)
-	return nil
+		return scanPrimitive(reflect.ValueOf(v).Elem(), reflect.ValueOf(src))
+	})
 }
 
 func scanPrimitive(dst, src reflect.Value) error {
@@ -214,7 +209,15 @@ func scanPrimitive(dst, src reflect.Value) error {
 	case unsigned:
 		s = strconv.FormatUint(src.Uint(), 10)
 	case floating:
-		s = strconv.FormatFloat(src.Float(), 'g', -1, src.Type().Bits())
+		f := src.Float()
+		if dstKind == signed || dstKind == unsigned {
+			if f != math.Trunc(f) || math.Signbit(f) && f == 0 {
+				return fail()
+			}
+			s = strconv.FormatFloat(f, 'f', 0, 64)
+		} else {
+			s = strconv.FormatFloat(f, 'g', -1, src.Type().Bits())
+		}
 	case text:
 		s = src.String()
 	case bytes:
@@ -229,24 +232,12 @@ func scanPrimitive(dst, src reflect.Value) error {
 
 	switch dstKind {
 	case signed:
-		if srcKind == floating {
-			s = strconv.FormatFloat(src.Float(), 'f', 0, 64)
-			if src.Float() != math.Trunc(src.Float()) || math.Signbit(src.Float()) && src.Float() == 0 {
-				return fail()
-			}
-		}
 		v, err := strconv.ParseInt(s, 10, dst.Type().Bits())
 		if err != nil {
 			return fail()
 		}
 		dst.SetInt(v)
 	case unsigned:
-		if srcKind == floating {
-			s = strconv.FormatFloat(src.Float(), 'f', 0, 64)
-			if src.Float() != math.Trunc(src.Float()) {
-				return fail()
-			}
-		}
 		v, err := strconv.ParseUint(s, 10, dst.Type().Bits())
 		if err != nil {
 			return fail()

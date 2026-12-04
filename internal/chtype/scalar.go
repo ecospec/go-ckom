@@ -36,9 +36,6 @@ func integerText(val any) string {
 	return ""
 }
 
-func signedBits(k Kind) int   { return 8 << (k - Int8) }
-func unsignedBits(k Kind) int { return 8 << (k - UInt8) }
-
 var decimalFloat = regexp.MustCompile(`^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$`)
 
 func floatValue(val any, bits int) (float64, error) {
@@ -187,34 +184,38 @@ func datetimeText(d TypeDesc, val any, sql bool) (string, error) {
 	return "", valueError(d, val)
 }
 
+func exactOrParse[T any](val any, parse func(string) (T, error)) (T, error) {
+	if v, ok := val.(T); ok {
+		return v, nil
+	}
+	return parse(integerText(val))
+}
+
 // scalarValue normalizes input into the exact Go carrier for the declared type.
 func scalarValue(d TypeDesc, val any) (any, error) {
 	k := d.Kind()
+	if k >= Int8 && k <= UInt64 && k != Int128 && k != Int256 {
+		spec := typeSpecs[k]
+		if spec.signed {
+			if v, ok := val.(int64); ok && spec.bits == 64 {
+				return v, nil
+			}
+			return strconv.ParseInt(integerText(val), 10, spec.bits)
+		}
+		if v, ok := val.(uint64); ok && spec.bits == 64 {
+			return v, nil
+		}
+		return strconv.ParseUint(integerText(val), 10, spec.bits)
+	}
 	switch k {
-	case Int8, Int16, Int32, Int64:
-		return strconv.ParseInt(integerText(val), 10, signedBits(k))
-	case UInt8, UInt16, UInt32, UInt64:
-		return strconv.ParseUint(integerText(val), 10, unsignedBits(k))
 	case Int128:
-		if v, ok := val.(cktype.Int128); ok {
-			return v, nil
-		}
-		return cktype.ParseInt128(integerText(val))
+		return exactOrParse(val, cktype.ParseInt128)
 	case UInt128:
-		if v, ok := val.(cktype.UInt128); ok {
-			return v, nil
-		}
-		return cktype.ParseUInt128(integerText(val))
+		return exactOrParse(val, cktype.ParseUInt128)
 	case Int256:
-		if v, ok := val.(cktype.Int256); ok {
-			return v, nil
-		}
-		return cktype.ParseInt256(integerText(val))
+		return exactOrParse(val, cktype.ParseInt256)
 	case UInt256:
-		if v, ok := val.(cktype.UInt256); ok {
-			return v, nil
-		}
-		return cktype.ParseUInt256(integerText(val))
+		return exactOrParse(val, cktype.ParseUInt256)
 	case Decimal:
 		var v cktype.Decimal
 		err := v.Scan(val)

@@ -5,7 +5,6 @@ import (
 	"database/sql/driver"
 	"encoding/binary"
 	"fmt"
-	"io"
 	"math"
 	"strconv"
 )
@@ -92,13 +91,7 @@ func (b BFloat16) AppendBinary(dst []byte) ([]byte, error) {
 }
 
 // ReadBinary consumes one raw bfloat16 pattern.
-func (b *BFloat16) ReadBinary(src []byte) (int, error) {
-	if len(src) < 2 {
-		return 0, io.ErrUnexpectedEOF
-	}
-	*b = BFloat16FromBits(binary.LittleEndian.Uint16(src))
-	return 2, nil
-}
+func (b *BFloat16) ReadBinary(src []byte) (int, error) { return readUint16(b, src) }
 
 // Value supplies a float64 to database/sql.
 func (b BFloat16) Value() (driver.Value, error) { return float64(b.Float32()), nil }

@@ -54,6 +54,13 @@ func valueError(d TypeDesc, val any) error {
 	return fmt.Errorf("chtype: invalid %s value of Go type %T", d.Kind(), val)
 }
 
+func (d TypeDesc) item(i int) TypeDesc {
+	if d.Kind() == Tuple {
+		return d.fields[i].Type
+	}
+	return d.Elem()
+}
+
 func sequence(d TypeDesc, val any) (reflect.Value, error) {
 	if d.Kind() == QBit {
 		switch v := val.(type) {

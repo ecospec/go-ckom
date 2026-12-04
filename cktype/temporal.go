@@ -1,10 +1,10 @@
 package cktype
 
 import (
+	"cmp"
 	"database/sql/driver"
 	"encoding/binary"
 	"fmt"
-	"io"
 	"math"
 	"math/bits"
 	"strconv"
@@ -73,7 +73,7 @@ func fixedDigits(s string) (int, bool) {
 	return n, true
 }
 
-func parseCivil(s string) (int64, time.Month, int, error) {
+func parseDays(s string) (int64, error) {
 	if len(s) >= 10 && len(s) <= 19 {
 		i := len(s) - 6
 		if s[i] == '-' && s[i+3] == '-' {
@@ -83,11 +83,11 @@ func parseCivil(s string) (int64, time.Month, int, error) {
 			m, monthOK := fixedDigits(s[i+1 : i+3])
 			d, dayOK := fixedDigits(s[i+4:])
 			if monthOK && dayOK && err == nil && (!sign && len(year) == 4 || sign && len(year)-1 >= 4) {
-				return y, time.Month(m), d, nil
+				return civilDays(y, time.Month(m), d)
 			}
 		}
 	}
-	return 0, 0, 0, fmt.Errorf("cktype: expected YYYY-MM-DD civil date")
+	return 0, fmt.Errorf("cktype: expected YYYY-MM-DD civil date")
 }
 
 // Date counts unsigned days since 1970-01-01.
@@ -99,6 +99,10 @@ func NewDate(year int, month time.Month, day int) (Date, error) {
 	if err != nil {
 		return 0, err
 	}
+	return dateFromDays(n)
+}
+
+func dateFromDays(n int64) (Date, error) {
 	if n < 0 || n > math.MaxUint16 {
 		return 0, fmt.Errorf("cktype: Date day count out of range: %d", n)
 	}
@@ -113,11 +117,11 @@ func ParseDate(s string) (Date, error) {
 	if len(s) != len(dateLayout) {
 		return 0, fmt.Errorf("cktype: expected YYYY-MM-DD civil date")
 	}
-	y, m, d, err := parseCivil(s)
+	n, err := parseDays(s)
 	if err != nil {
 		return 0, err
 	}
-	return NewDate(int(y), m, d)
+	return dateFromDays(n)
 }
 
 // MustParseDate parses s and panics on error.
@@ -135,13 +139,7 @@ func (d Date) AppendBinary(dst []byte) ([]byte, error) {
 }
 
 // ReadBinary consumes an unsigned little-endian day count.
-func (d *Date) ReadBinary(src []byte) (int, error) {
-	if len(src) < 2 {
-		return 0, io.ErrUnexpectedEOF
-	}
-	*d = Date(binary.LittleEndian.Uint16(src))
-	return 2, nil
-}
+func (d *Date) ReadBinary(src []byte) (int, error) { return readUint16(d, src) }
 
 // Date32 counts signed days since 1970-01-01.
 type Date32 int32
@@ -175,11 +173,7 @@ func Date32FromTime(t time.Time, opts ...DateOption) (Date32, error) {
 
 // ParseDate32 parses a civil date. Expanded years use a leading sign.
 func ParseDate32(s string, opts ...DateOption) (Date32, error) {
-	y, m, d, err := parseCivil(s)
-	if err != nil {
-		return 0, err
-	}
-	n, err := civilDays(y, m, d)
+	n, err := parseDays(s)
 	if err != nil {
 		return 0, err
 	}
@@ -208,27 +202,29 @@ func (d *Date32) ReadBinary(src []byte) (int, error) {
 
 // ReadDate32Binary consumes one Date32 with the given range policy.
 func ReadDate32Binary(src []byte, opts ...DateOption) (Date32, int, error) {
-	if len(src) < 4 {
-		return 0, 0, io.ErrUnexpectedEOF
+	return readFixed(src, 4, func(b []byte) (Date32, error) {
+		return date32FromDays(int64(int32(binary.LittleEndian.Uint32(b))), opts)
+	})
+}
+
+func civilString(t time.Time) string {
+	var buf [48]byte
+	return string(appendCivil(buf[:0], t))
+}
+
+func appendCivil(dst []byte, t time.Time) []byte {
+	if t.Year() > 9999 {
+		dst = append(dst, '+')
 	}
-	d, err := date32FromDays(int64(int32(binary.LittleEndian.Uint32(src))), opts)
-	if err != nil {
-		return 0, 0, err
-	}
-	return d, 4, nil
+	return t.AppendFormat(dst, dateLayout)
 }
 
 // String returns the civil date.
-func (d Date) String() string {
-	out, _ := d.AppendText(nil)
-	return string(out)
-}
+func (d Date) String() string { return civilString(d.Time()) }
 
 // AppendText appends the civil date using ISO year-month-day order.
 func (d Date) AppendText(dst []byte) ([]byte, error) {
-	t := d.Time()
-
-	return t.AppendFormat(dst, dateLayout), nil
+	return appendCivil(dst, d.Time()), nil
 }
 
 // MarshalText returns the civil date.
@@ -238,8 +234,7 @@ func (d Date) MarshalText() ([]byte, error) { return d.AppendText(nil) }
 func (d *Date) UnmarshalText(src []byte) error { return d.parse(string(src)) }
 
 func (d *Date) parse(s string) error {
-	v, err := ParseDate(s)
-	return setDecoded(d, v, err)
+	return parseInto(d, s, ParseDate)
 }
 
 // MarshalJSON encodes the civil date as a JSON string.
@@ -252,30 +247,14 @@ func (d *Date) UnmarshalJSON(data []byte) error { return unmarshalString(data, d
 func (d Date) Value() (driver.Value, error) { return d.String(), nil }
 
 // Scan accepts civil date text, time.Time, or a Date value in the default range.
-func (d *Date) Scan(src any) error {
-
-	if t, ok := src.(time.Time); ok {
-		v, err := DateFromTime(t)
-		return setDecoded(d, v, err)
-	}
-	return scanText(d, src, d.parse)
-}
+func (d *Date) Scan(src any) error { return scanDate(d, src, d.parse, DateFromTime, nil) }
 
 // String returns the civil date.
-func (d Date32) String() string {
-	out, _ := d.AppendText(nil)
-	return string(out)
-}
+func (d Date32) String() string { return civilString(d.Time()) }
 
 // AppendText appends the civil date using ISO year-month-day order.
 func (d Date32) AppendText(dst []byte) ([]byte, error) {
-	t := d.Time()
-
-	if t.Year() > 9999 {
-		dst = append(dst, '+')
-	}
-
-	return t.AppendFormat(dst, dateLayout), nil
+	return appendCivil(dst, d.Time()), nil
 }
 
 // MarshalText returns the civil date.
@@ -300,22 +279,18 @@ func (d Date32) Value() (driver.Value, error) { return d.String(), nil }
 
 // Scan accepts civil date text, time.Time, or a Date32 value in the default range.
 func (d *Date32) Scan(src any) error {
+	return scanDate(d, src, d.parse, func(t time.Time) (Date32, error) { return Date32FromTime(t) }, func(v Date32) error {
+		_, err := date32FromDays(int64(v), nil)
+		return err
+	})
+}
 
-	switch v := src.(type) {
-	case Date32:
-		out, err := date32FromDays(int64(v), nil)
-		return setDecoded(d, out, err)
-	case *Date32:
-		if v != nil {
-			return d.Scan(*v)
-		}
-	}
-
+func scanDate[T any](dst *T, src any, parse func(string) error, fromTime func(time.Time) (T, error), check func(T) error) error {
 	if t, ok := src.(time.Time); ok {
-		v, err := Date32FromTime(t)
-		return setDecoded(d, v, err)
+		v, err := fromTime(t)
+		return setDecoded(dst, v, err)
 	}
-	return scanText(d, src, d.parse)
+	return scanWith(dst, src, parse, nil, check)
 }
 
 type dateTime64Options struct {
@@ -448,12 +423,7 @@ func (d DateTime64) Ticks() int64 { return d.ticks }
 func (d DateTime64) Precision() uint8 { return d.precision }
 
 // Location returns the display location, which defaults to UTC.
-func (d DateTime64) Location() *time.Location {
-	if d.loc == nil {
-		return time.UTC
-	}
-	return d.loc
-}
+func (d DateTime64) Location() *time.Location { return cmp.Or(d.loc, time.UTC) }
 
 // In returns the same instant with a different display location.
 func (d DateTime64) In(loc *time.Location) DateTime64 {
@@ -528,11 +498,8 @@ func utcOffset(s string) (int, error) {
 				}
 			}
 		}
-		h, hourOK := fixedDigits(hour)
-		m, minOK := fixedDigits(min)
-		n, secOK := fixedDigits(sec)
-		if hour != "" && hourOK && minOK && secOK && h < 24 && m < 60 && n < 60 {
-			return sign * (3600*h + 60*m + n), nil
+		if seconds, ok := clockSeconds(hour, min, sec); hour != "" && ok && seconds < secondsPerDay {
+			return sign * int(seconds), nil
 		}
 	}
 	return 0, fmt.Errorf("cktype: invalid UTC offset %q", s)
@@ -543,27 +510,19 @@ func parseDateTime64(s string, precision uint8, cfg dateTime64Options) (DateTime
 	if sep < 10 || len(s)-sep < 9 {
 		return DateTime64{}, fmt.Errorf("cktype: expected ISO date and time")
 	}
-	y, m, d, err := parseCivil(s[:sep])
-	if err != nil {
-		return DateTime64{}, err
-	}
-	days, err := civilDays(y, m, d)
+	days, err := parseDays(s[:sep])
 	if err != nil {
 		return DateTime64{}, err
 	}
 	clock := s[sep+1:]
-	hour, hourOK := fixedDigits(clock[:2])
-	minute, minuteOK := fixedDigits(clock[3:5])
-	second, secondOK := fixedDigits(clock[6:8])
-	if clock[2] != ':' || clock[5] != ':' || !hourOK || !minuteOK || !secondOK ||
-		hour >= 24 || minute >= 60 || second >= 60 {
+	secondOfDay, ok := clockSeconds(clock[:2], clock[3:5], clock[6:8])
+	if clock[2] != ':' || clock[5] != ':' || !ok || secondOfDay >= secondsPerDay {
 		return DateTime64{}, fmt.Errorf("cktype: invalid wall-clock time")
 	}
 	nano, _, zone, err := splitFraction(clock[8:])
 	if err != nil {
 		return DateTime64{}, err
 	}
-	secondOfDay := int64(hour*3600 + minute*60 + second)
 	var offset int
 	if zone != "" {
 		offset, err = utcOffset(zone)
@@ -627,7 +586,8 @@ func resolveWallTime(days, secondOfDay int64, loc *time.Location) (int64, error)
 
 // String returns an offset-bearing ISO timestamp at exactly Precision digits.
 func (d DateTime64) String() string {
-	out, _ := d.AppendText(nil)
+	var buf [48]byte
+	out, _ := d.AppendText(buf[:0])
 	return string(out)
 }
 
@@ -711,11 +671,9 @@ func (d DateTime64) Value() (driver.Value, error) { return d.String(), nil }
 
 // Scan accepts timestamp text, a time.Time, or a DateTime64.
 func (d *DateTime64) Scan(src any) error {
-	if t, ok := src.(time.Time); ok {
-		v, err := NewDateTime64(t, d.precision, WithLocation(d.loc))
-		return setDecoded(d, v, err)
-	}
-	return scanText(d, src, d.parse)
+	return scanDate(d, src, d.parse, func(t time.Time) (DateTime64, error) {
+		return dateTimeFromTime(t, d.precision, dateTime64Options{loc: d.loc})
+	}, nil)
 }
 
 // DateTime64Spec is the precision, zone and range policy for a binary column.
@@ -739,14 +697,9 @@ func (s DateTime64Spec) AppendBinary(dst []byte, v DateTime64) ([]byte, error) {
 
 // ReadBinary reads one signed tick count with the column's precision and location.
 func (s DateTime64Spec) ReadBinary(src []byte) (DateTime64, int, error) {
-	if len(src) < 8 {
-		return DateTime64{}, 0, io.ErrUnexpectedEOF
-	}
-	d, err := dateTimeFromTicks(int64(binary.LittleEndian.Uint64(src)), s.Precision, dateTime64Options{loc: s.Location, wide: s.WideRange})
-	if err != nil {
-		return DateTime64{}, 0, err
-	}
-	return d, 8, nil
+	return readFixed(src, 8, func(b []byte) (DateTime64, error) {
+		return dateTimeFromTicks(int64(binary.LittleEndian.Uint64(b)), s.Precision, dateTime64Options{loc: s.Location, wide: s.WideRange})
+	})
 }
 
 const maxTimeSeconds = 3599999
@@ -793,15 +746,10 @@ func (t Time) AppendBinary(dst []byte) ([]byte, error) {
 
 // ReadBinary consumes one signed seconds count.
 func (t *Time) ReadBinary(src []byte) (int, error) {
-	if len(src) < 4 {
-		return 0, io.ErrUnexpectedEOF
-	}
-	v, err := NewTime(int32(binary.LittleEndian.Uint32(src)))
-	if err != nil {
-		return 0, err
-	}
-	*t = v
-	return 4, nil
+	v, n, err := readFixed(src, 4, func(b []byte) (Time, error) {
+		return NewTime(int32(binary.LittleEndian.Uint32(b)))
+	})
+	return n, setDecoded(t, v, err)
 }
 
 // Time64 holds a signed clock value or duration with up to nine fractional digits.
@@ -832,14 +780,18 @@ func parseClock(s string) (seconds int64, negative bool, tail string, err error)
 	if !ok || len(hour) < 2 || len(hour) > 3 || len(rest) < 5 || rest[2] != ':' {
 		return 0, false, "", fmt.Errorf("cktype: expected HH:MM:SS")
 	}
-	h, hourOK := fixedDigits(hour)
-	m, minuteOK := fixedDigits(rest[:2])
-	n, secondOK := fixedDigits(rest[3:5])
-	if !hourOK || !minuteOK || !secondOK || m >= 60 || n >= 60 {
+	seconds, ok = clockSeconds(hour, rest[:2], rest[3:5])
+	if !ok {
 		return 0, false, "", fmt.Errorf("cktype: invalid clock time")
 	}
-	tail = rest[5:]
-	return int64(3600*h + 60*m + n), negative, tail, nil
+	return seconds, negative, rest[5:], nil
+}
+
+func clockSeconds(hour, minute, second string) (int64, bool) {
+	h, hourOK := fixedDigits(hour)
+	m, minuteOK := fixedDigits(minute)
+	s, secondOK := fixedDigits(second)
+	return int64(3600*h + 60*m + s), hourOK && minuteOK && secondOK && m < 60 && s < 60
 }
 
 // ParseTime64 parses signed HH:MM:SS[.fraction], optionally followed by Z.
@@ -889,7 +841,12 @@ func appendClock(dst []byte, ticks int64, precision uint8) []byte {
 	}
 	units := smallPowers[precision]
 	seconds := ticks / units
-	dst = fmt.Appendf(dst, "%02d:%02d:%02d", seconds/3600, seconds/60%60, seconds%60)
+	if seconds < 36000 {
+		dst = append(dst, '0')
+	}
+	dst = strconv.AppendInt(dst, seconds/3600, 10)
+	m, s := byte(seconds/60%60), byte(seconds%60)
+	dst = append(dst, ':', '0'+m/10, '0'+m%10, ':', '0'+s/10, '0'+s%10)
 	return appendFraction(dst, ticks%units, precision)
 }
 
@@ -907,8 +864,7 @@ func (t Time64) AppendText(dst []byte) ([]byte, error) {
 }
 
 func (t *Time) parse(s string) error {
-	v, err := ParseTime(s)
-	return setDecoded(t, v, err)
+	return parseInto(t, s, ParseTime)
 }
 
 func (t *Time64) parse(s string) error {
@@ -928,16 +884,10 @@ func (t *Time64) parse(s string) error {
 
 // Scan accepts signed clock text or a valid Time.
 func (t *Time) Scan(src any) error {
-	switch v := src.(type) {
-	case Time:
-		val, err := NewTime(v.Seconds())
-		return setDecoded(t, val, err)
-	case *Time:
-		if v != nil {
-			return t.Scan(*v)
-		}
-	}
-	return scanText(t, src, t.parse)
+	return scanWith(t, src, t.parse, nil, func(v Time) error {
+		_, err := NewTime(v.Seconds())
+		return err
+	})
 }
 
 // Scan accepts signed clock text or a Time64.
@@ -1021,12 +971,7 @@ func (s Time64Spec) AppendBinary(dst []byte, v Time64) ([]byte, error) {
 
 // ReadBinary reads one Time64 at the column precision.
 func (s Time64Spec) ReadBinary(src []byte) (Time64, int, error) {
-	if len(src) < 8 {
-		return Time64{}, 0, io.ErrUnexpectedEOF
-	}
-	t, err := NewTime64(int64(binary.LittleEndian.Uint64(src)), s.Precision)
-	if err != nil {
-		return Time64{}, 0, err
-	}
-	return t, 8, nil
+	return readFixed(src, 8, func(b []byte) (Time64, error) {
+		return NewTime64(int64(binary.LittleEndian.Uint64(b)), s.Precision)
+	})
 }

@@ -90,11 +90,22 @@ func UncompressBlock(src, dst []byte) (int, error) {
 		if mLen > len(dst)-di {
 			return 0, ErrInvalidSourceShortBuffer
 		}
-		from, end := di-offset, di+mLen
-		// Each copy makes more of the repeated pattern available for the next.
-		for di < end {
-			di += copy(dst[di:end], dst[from:di])
+		match := dst[di-offset : di+mLen]
+		if offset >= 8 && mLen >= 8 && mLen <= 32 {
+			// Copy only within the match so dst after the decoded bytes
+			// is untouched. Each word reads eight initialized bytes.
+			for i := 0; i+8 <= mLen; i += 8 {
+				word := binary.NativeEndian.Uint64(match[i:])
+				binary.NativeEndian.PutUint64(match[offset+i:], word)
+			}
+			i := mLen &^ 7
+			copy(match[offset+i:], match[i:i+mLen%8])
+		} else {
+			for i := offset; i < len(match); {
+				i += copy(match[i:], match[:i])
+			}
 		}
+		di += mLen
 	}
 	return di, nil
 }

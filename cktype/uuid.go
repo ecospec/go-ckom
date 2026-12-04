@@ -56,8 +56,7 @@ func (u UUID) MarshalText() ([]byte, error) { return u.AppendText(nil) }
 func (u *UUID) UnmarshalText(data []byte) error { return u.parse(string(data)) }
 
 func (u *UUID) parse(s string) error {
-	v, err := ParseUUID(s)
-	return setDecoded(u, v, err)
+	return parseInto(u, s, ParseUUID)
 }
 
 // MarshalJSON encodes the canonical UUID as a JSON string.
@@ -93,8 +92,7 @@ func (u UUID) AppendClickHouseBinary(dst []byte) []byte {
 
 // ReadClickHouseBinary consumes one ClickHouse UUID field.
 func (u *UUID) ReadClickHouseBinary(src []byte) (int, error) {
-	v, n, err := ReadUUIDClickHouseBinary(src)
-	return n, setDecoded(u, v, err)
+	return consumeBinary(u, src, ReadUUIDClickHouseBinary)
 }
 
 // ReadUUIDClickHouseBinary reads a ClickHouse UUID into RFC byte order.

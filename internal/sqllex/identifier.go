@@ -9,11 +9,11 @@ import (
 )
 
 func isDigit(c byte) bool {
-	return '0' <= c && c <= '9'
+	return c-'0' <= '9'-'0'
 }
 
 func isIdentifierStart(c byte) bool {
-	return c == '_' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
+	return c == '_' || (c|32)-'a' <= 'z'-'a'
 }
 
 func isWordByte(c byte) bool {
@@ -21,15 +21,7 @@ func isWordByte(c byte) bool {
 }
 
 func isIdentifier(name string) bool {
-	if name == "" || !isIdentifierStart(name[0]) {
-		return false
-	}
-	for i := range len(name) {
-		if !isWordByte(name[i]) {
-			return false
-		}
-	}
-	return true
+	return name != "" && isIdentifierStart(name[0]) && wordEnd(name, false) == len(name)
 }
 
 // ValidateIdentifier checks the ASCII identifier grammar.
@@ -58,7 +50,7 @@ func QuoteIdentifier(name string) (string, error) {
 	if err := ValidateIdentifier(name); err != nil {
 		return "", err
 	}
-	return QuoteBacktick(name)
+	return "`" + name + "`", nil
 }
 
 var backtickEscaper = strings.NewReplacer(`\`, `\\`, "`", "``")

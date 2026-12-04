@@ -32,8 +32,7 @@ func StripLeadingComments(stmt string) string {
 func HasLeadingWords(stmt string, words ...string) bool {
 	scan := lexer{sql: stmt}
 	for _, expected := range words {
-		actual := scan.nextSignificant()
-		if actual.kind != word || !strings.EqualFold(actual.text, expected) {
+		if !scan.nextSignificant().matches(expected) {
 			return false
 		}
 	}
@@ -51,29 +50,19 @@ func ClassifyOperation(stmt string) string {
 	case "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "CALL", "CREATE", "ALTER", "DROP", "TRUNCATE":
 		return op
 	case "WITH":
-		depth := 0
 		for {
 			t := scan.nextSignificant()
 			switch t.kind {
-			case endOfSQL:
+			case endOfSQL, ';', ')':
 				return "QUERY"
-			case ';':
-				if depth == 0 {
-					return "QUERY"
-				}
 			case '(':
-				depth++
-			case ')':
-				if depth == 0 {
+				if !scan.skipParens(nil) {
 					return "QUERY"
 				}
-				depth--
 			case word:
-				if depth == 0 {
-					switch op := strings.ToUpper(t.text); op {
-					case "SELECT", "INSERT", "UPDATE", "DELETE":
-						return op
-					}
+				switch op := strings.ToUpper(t.text); op {
+				case "SELECT", "INSERT", "UPDATE", "DELETE":
+					return op
 				}
 			}
 		}
@@ -104,21 +93,8 @@ func paramEnd(scan lexer) int {
 	}
 	next := scan.nextSignificant()
 	if next.kind == '(' {
-		depth := 1
-		for depth > 0 {
-			t := scan.nextSignificant()
-			if t.unterminated {
-				return 0
-			}
-			switch t.kind {
-			case '(':
-				depth++
-			case ')':
-				depth--
-			case word, number, '\'', '"', '`', ',', '=', '+', '-':
-			default:
-				return 0
-			}
+		if !scan.skipParens(isTypeArgument) {
+			return 0
 		}
 		next = scan.nextSignificant()
 	}
@@ -126,6 +102,14 @@ func paramEnd(scan lexer) int {
 		return scan.pos
 	}
 	return 0
+}
+
+func isTypeArgument(t token) bool {
+	switch t.kind {
+	case word, number, '\'', '"', '`', ',', '=', '+', '-':
+		return !t.unterminated
+	}
+	return false
 }
 
 // RedactSQL removes comments and masks single-quoted, heredoc and numeric

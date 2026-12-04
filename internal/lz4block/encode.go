@@ -46,20 +46,12 @@ import (
 )
 
 const (
-	// The following constants are used to setup the compression algorithm.
-	minMatch   = 4  // the minimum size of the match sequence size (4 bytes)
-	winSizeLog = 16 // LZ4 64Kb window size limit
-	winSize    = 1 << winSizeLog
-	winMask    = winSize - 1
-
-	// hashLog determines the size of the hash table used to quickly find a previous match position.
-	// Its value influences the compression speed and memory usage, the lower the faster,
-	// but at the expense of the compression ratio.
-	// 16 seems to be the best compromise for fast compression.
-	hashLog = 16
-	htSize  = 1 << hashLog
-
-	mfLimit = 10 + minMatch // The last match cannot start within the last 14 bytes.
+	minMatch = 4
+	winSize  = 1 << 16
+	winMask  = winSize - 1
+	hashLog  = 16
+	htSize   = 1 << hashLog
+	mfLimit  = 10 + minMatch // The last match cannot start in the final 14 bytes.
 )
 
 // blockHash hashes the lower 6 bytes into a value < htSize.
@@ -83,20 +75,8 @@ func CompressBlockBound(n int) int {
 // Compressor reuses its match table across independent raw blocks.
 // A Compressor is ready to use at its zero value and is not safe for concurrent use.
 type Compressor struct {
-	// Offsets are at most 64kiB, so we can store only the lower 16 bits of
-	// match positions: effectively, an offset from some 64kiB block boundary.
-	//
-	// When we retrieve such an offset, we interpret it as relative to the last
-	// block boundary si &^ 0xffff, or the one before, (si &^ 0xffff) - 0x10000,
-	// depending on which of these is inside the current window. If a table
-	// entry was generated more than 64kiB back in the input, we find out by
-	// inspecting the input stream.
-	table [htSize]uint16
-
-	// Bitmap indicating which positions in the table are in use.
-	// This allows us to quickly reset the table for reuse,
-	// without having to zero everything.
-	inUse [htSize / 32]uint32
+	table [htSize]uint16      // Low 16 bits of a position, interpreted relative to the current window.
+	inUse [htSize / 32]uint32 // Occupancy bitmap allows resetting without clearing table.
 }
 
 // get returns the position of a presumptive match for the hash h.
@@ -139,35 +119,16 @@ func CompressBlock(src, dst []byte) (int, error) {
 // CompressBlockBound(len(src)) bytes guarantees space, including for a
 // literal-only block. With a smaller destination, (0, nil) means incompressible.
 func (c *Compressor) CompressBlock(src, dst []byte) (int, error) {
-	// Zero out reused table to avoid non-deterministic output (issue #65).
 	c.Reset()
-
-	// Return 0, nil only if the destination buffer size is < CompressBlockBound.
 	bound := CompressBlockBound(len(src))
 	if bound < 0 {
 		return 0, ErrInvalidSourceShortBuffer
 	}
-	isNotCompressible := len(dst) < bound
-
-	// adaptSkipLog sets how quickly the compressor begins skipping blocks when data is incompressible.
-	// This significantly speeds up incompressible data and usually has very small impact on compression.
-	// bytes to skip =  1 + (bytes since last match >> adaptSkipLog)
+	shortDst := len(dst) < bound
 	const adaptSkipLog = 7
-
-	// si: Current position of the search.
-	// anchor: Position of the current literals.
 	var si, di, anchor int
 	sn := len(src) - mfLimit
-	if sn <= 0 {
-		goto lastLiterals
-	}
-	// All loads are within src: positions searched stop mfLimit bytes before
-	// its end, and candidates are earlier positions, as the table only holds
-	// positions stored by this call (unused entries read as zero).
-
-	// Fast scan strategy: the hash table only stores the last 4 bytes sequences.
 	for si < sn {
-		// Hash the next 6 bytes (sequence)...
 		match := binary.LittleEndian.Uint64(src[si : si+8])
 		h := blockHash(match)
 		h2 := blockHash(match >> 8)
@@ -181,7 +142,7 @@ func (c *Compressor) CompressBlock(src, dst []byte) (int, error) {
 
 		offset := si - ref
 
-		if offset <= 0 || offset >= winSize || uint32(match) != binary.LittleEndian.Uint32(src[ref:ref+4]) {
+		if !validMatch(src, ref, offset, uint32(match)) {
 			// No match. Start calculating another hash.
 			// The processor can usually do this out-of-order.
 			h = blockHash(match >> 16)
@@ -191,13 +152,13 @@ func (c *Compressor) CompressBlock(src, dst []byte) (int, error) {
 			si += 1
 			offset = si - ref2
 
-			if offset <= 0 || offset >= winSize || uint32(match>>8) != binary.LittleEndian.Uint32(src[ref2:ref2+4]) {
+			if !validMatch(src, ref2, offset, uint32(match>>8)) {
 				// No match. Check the third match at si+2
 				si += 1
 				offset = si - ref3
 				c.put(h, si)
 
-				if offset <= 0 || offset >= winSize || uint32(match>>16) != binary.LittleEndian.Uint32(src[ref3:ref3+4]) {
+				if !validMatch(src, ref3, offset, uint32(match>>16)) {
 					// Skip one extra byte (at si+3) before we check 3 matches again.
 					si += min(sn-si, 2+(si-anchor)>>adaptSkipLog)
 					continue
@@ -208,7 +169,7 @@ func (c *Compressor) CompressBlock(src, dst []byte) (int, error) {
 		// Match found.
 		lLen := si - anchor // Literal length.
 		// We already matched 4 bytes.
-		mLen := 4
+		mLen := minMatch
 
 		// Extend backwards if we can, reducing literals.
 		tOff := si - offset - 1
@@ -239,29 +200,12 @@ func (c *Compressor) CompressBlock(src, dst []byte) (int, error) {
 		if di >= len(dst) {
 			return 0, ErrInvalidSourceShortBuffer
 		}
-		// Token: literal length in the high nibble, match length in the low.
-		tok := byte(0xF)
-		if mLen < 0xF {
-			tok = byte(mLen)
+		dst[di] = byte(min(mLen, 15)) | byte(min(lLen, 15)<<4)
+		var ok bool
+		di, ok = writeLength(dst, di+1, lLen)
+		if !ok {
+			return 0, ErrInvalidSourceShortBuffer
 		}
-
-		// Encode literals length.
-		if lLen < 0xF {
-			dst[di] = tok | byte(lLen<<4)
-		} else {
-			dst[di] = tok | 0xF0
-			di++
-			l := lLen - 0xF
-			for ; l >= 0xFF && di < len(dst); l -= 0xFF {
-				dst[di] = 0xFF
-				di++
-			}
-			if di >= len(dst) {
-				return 0, ErrInvalidSourceShortBuffer
-			}
-			dst[di] = byte(l)
-		}
-		di++
 
 		// Literals.
 		if lLen > len(dst)-di {
@@ -278,17 +222,9 @@ func (c *Compressor) CompressBlock(src, dst []byte) (int, error) {
 		binary.LittleEndian.PutUint16(dst[di:di+2], uint16(offset))
 		di += 2
 
-		// Encode match length part 2.
-		if mLen >= 0xF {
-			for mLen -= 0xF; mLen >= 0xFF && di < len(dst); mLen -= 0xFF {
-				dst[di] = 0xFF
-				di++
-			}
-			if di >= len(dst) {
-				return 0, ErrInvalidSourceShortBuffer
-			}
-			dst[di] = byte(mLen)
-			di++
+		di, ok = writeLength(dst, di, mLen)
+		if !ok {
+			return 0, ErrInvalidSourceShortBuffer
 		}
 		// Check if we can load next values.
 		if si >= sn {
@@ -299,8 +235,7 @@ func (c *Compressor) CompressBlock(src, dst []byte) (int, error) {
 		c.put(h, si-2)
 	}
 
-lastLiterals:
-	if isNotCompressible && anchor == 0 {
+	if shortDst && anchor == 0 {
 		// Incompressible.
 		return 0, nil
 	}
@@ -309,25 +244,14 @@ lastLiterals:
 	if di >= len(dst) {
 		return 0, ErrInvalidSourceShortBuffer
 	}
-	lLen := len(src) - anchor
-	if lLen < 0xF {
-		dst[di] = byte(lLen << 4)
-	} else {
-		dst[di] = 0xF0
-		di++
-		for lLen -= 0xF; lLen >= 0xFF && di < len(dst); lLen -= 0xFF {
-			dst[di] = 0xFF
-			di++
-		}
-		if di >= len(dst) {
-			return 0, ErrInvalidSourceShortBuffer
-		}
-		dst[di] = byte(lLen)
+	dst[di] = byte(min(len(src)-anchor, 15) << 4)
+	di, ok := writeLength(dst, di+1, len(src)-anchor)
+	if !ok {
+		return 0, ErrInvalidSourceShortBuffer
 	}
-	di++
 
 	// Write the last literals.
-	if isNotCompressible && di >= anchor {
+	if shortDst && di >= anchor {
 		// Incompressible.
 		return 0, nil
 	}
@@ -336,4 +260,25 @@ lastLiterals:
 	}
 	di += copy(dst[di:], src[anchor:])
 	return di, nil
+}
+
+func validMatch(src []byte, pos, offset int, sample uint32) bool {
+	return offset > 0 && offset < winSize && sample == binary.LittleEndian.Uint32(src[pos:])
+}
+
+// writeLength emits the LZ4 extension for a saturated token nibble.
+func writeLength(dst []byte, pos, length int) (int, bool) {
+	if length < 15 {
+		return pos, true
+	}
+	length -= 15
+	if length/255 >= len(dst)-pos {
+		return 0, false
+	}
+	for ; length >= 255; length -= 255 {
+		dst[pos] = 255
+		pos++
+	}
+	dst[pos] = byte(length)
+	return pos + 1, true
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/MunMunMiao/go-ckom/cktype"
 	"github.com/MunMunMiao/go-ckom/internal/sqllex"
+	"github.com/MunMunMiao/go-ckom/internal/wire"
 )
 
 // MaxNestingDepth counts type edges below the root declaration.
@@ -74,25 +75,86 @@ const (
 	MultiPolygon
 )
 
-var kindNames = [...]string{
-	Invalid: "", Nothing: "Nothing", Null: "Null", Bool: "Bool",
-	Int8: "Int8", Int16: "Int16", Int32: "Int32", Int64: "Int64", Int128: "Int128", Int256: "Int256",
-	UInt8: "UInt8", UInt16: "UInt16", UInt32: "UInt32", UInt64: "UInt64", UInt128: "UInt128", UInt256: "UInt256",
-	Float32: "Float32", Float64: "Float64", BFloat16: "BFloat16", String: "String", FixedString: "FixedString",
-	UUID: "UUID", IPv4: "IPv4", IPv6: "IPv6", Date: "Date", Date32: "Date32", DateTime: "DateTime",
-	DateTime64: "DateTime64", Time: "Time", Time64: "Time64", Decimal: "Decimal", Enum8: "Enum8", Enum16: "Enum16",
-	Nullable: "Nullable", LowCardinality: "LowCardinality", Array: "Array", Tuple: "Tuple", Map: "Map",
-	Nested: "Nested", Variant: "Variant", Dynamic: "Dynamic", JSON: "JSON", Object: "Object", QBit: "QBit",
-	SimpleAggregateFunction: "SimpleAggregateFunction", AggregateFunction: "AggregateFunction",
-	Point: "Point", Ring: "Ring", LineString: "LineString", MultiLineString: "MultiLineString",
-	Polygon: "Polygon", MultiPolygon: "MultiPolygon",
+type typeFlags uint8
+
+const (
+	requiresArgs typeFlags = 1 << iota
+	noNullable
+	noLowCardinality
+	qbitElement
+	instant
+	acceptsNull
+)
+
+type typeSpec struct {
+	name   string
+	bits   int
+	flags  typeFlags
+	signed bool
+	read   func(*wire.Reader, int) (any, error)
 }
 
+var typeSpecs = [...]typeSpec{
+	Nothing:                 {name: "Nothing", flags: acceptsNull},
+	Null:                    {name: "Null", flags: acceptsNull},
+	Bool:                    {name: "Bool", read: readPrimitive((*wire.Reader).ReadBool)},
+	Int8:                    {name: "Int8", bits: 8, signed: true, read: readPrimitive((*wire.Reader).ReadInt8)},
+	Int16:                   {name: "Int16", bits: 16, signed: true, read: readPrimitive((*wire.Reader).ReadInt16)},
+	Int32:                   {name: "Int32", bits: 32, signed: true, read: readPrimitive((*wire.Reader).ReadInt32)},
+	Int64:                   {name: "Int64", bits: 64, signed: true, read: readPrimitive((*wire.Reader).ReadInt64)},
+	Int128:                  {name: "Int128", bits: 128, signed: true, read: fixedRead(cktype.ReadInt128Binary)},
+	Int256:                  {name: "Int256", bits: 256, signed: true, read: fixedRead(cktype.ReadInt256Binary)},
+	UInt8:                   {name: "UInt8", bits: 8, read: readPrimitive((*wire.Reader).ReadUInt8)},
+	UInt16:                  {name: "UInt16", bits: 16, read: readPrimitive((*wire.Reader).ReadUInt16)},
+	UInt32:                  {name: "UInt32", bits: 32, read: readPrimitive((*wire.Reader).ReadUInt32)},
+	UInt64:                  {name: "UInt64", bits: 64, read: readPrimitive((*wire.Reader).ReadUInt64)},
+	UInt128:                 {name: "UInt128", bits: 128, read: fixedRead(cktype.ReadUInt128Binary)},
+	UInt256:                 {name: "UInt256", bits: 256, read: fixedRead(cktype.ReadUInt256Binary)},
+	Float32:                 {name: "Float32", flags: qbitElement, read: readPrimitive((*wire.Reader).ReadFloat32)},
+	Float64:                 {name: "Float64", flags: qbitElement, read: readPrimitive((*wire.Reader).ReadFloat64)},
+	BFloat16:                {name: "BFloat16", flags: qbitElement},
+	String:                  {name: "String"},
+	FixedString:             {name: "FixedString", flags: requiresArgs},
+	UUID:                    {name: "UUID", bits: 128, read: fixedRead(cktype.ReadUUIDClickHouseBinary)},
+	IPv4:                    {name: "IPv4"},
+	IPv6:                    {name: "IPv6"},
+	Date:                    {name: "Date"},
+	Date32:                  {name: "Date32", bits: 32, read: fixedRead(readDate32)},
+	DateTime:                {name: "DateTime", flags: instant},
+	DateTime64:              {name: "DateTime64", flags: requiresArgs | instant},
+	Time:                    {name: "Time"},
+	Time64:                  {name: "Time64", flags: requiresArgs},
+	Decimal:                 {name: "Decimal", flags: requiresArgs},
+	Enum8:                   {name: "Enum8", bits: 8, signed: true, flags: requiresArgs},
+	Enum16:                  {name: "Enum16", bits: 16, signed: true, flags: requiresArgs},
+	Nullable:                {name: "Nullable", flags: requiresArgs | noNullable | acceptsNull},
+	LowCardinality:          {name: "LowCardinality", flags: requiresArgs | noLowCardinality},
+	Array:                   {name: "Array", flags: requiresArgs | noNullable | noLowCardinality},
+	Tuple:                   {name: "Tuple", flags: requiresArgs | noNullable | noLowCardinality},
+	Map:                     {name: "Map", flags: requiresArgs | noNullable | noLowCardinality},
+	Nested:                  {name: "Nested", flags: requiresArgs | noNullable | noLowCardinality},
+	Variant:                 {name: "Variant", flags: requiresArgs | noNullable | noLowCardinality | acceptsNull},
+	Dynamic:                 {name: "Dynamic", flags: noNullable | noLowCardinality | acceptsNull},
+	JSON:                    {name: "JSON", flags: noLowCardinality},
+	Object:                  {name: "Object", flags: requiresArgs},
+	QBit:                    {name: "QBit", flags: requiresArgs},
+	SimpleAggregateFunction: {name: "SimpleAggregateFunction", flags: requiresArgs},
+	AggregateFunction:       {name: "AggregateFunction", flags: requiresArgs},
+	Point:                   {name: "Point"},
+	Ring:                    {name: "Ring"},
+	LineString:              {name: "LineString"},
+	MultiLineString:         {name: "MultiLineString"},
+	Polygon:                 {name: "Polygon"},
+	MultiPolygon:            {name: "MultiPolygon"},
+}
+
+func (k Kind) has(flags typeFlags) bool { return typeSpecs[k].flags&flags != 0 }
+
 func (k Kind) String() string {
-	if int(k) >= len(kindNames) {
+	if int(k) >= len(typeSpecs) {
 		return ""
 	}
-	return kindNames[k]
+	return typeSpecs[k].name
 }
 
 type Field struct {
@@ -134,32 +196,25 @@ type typeNode struct {
 	regexps        []string
 }
 
-func (d TypeDesc) Kind() Kind {
+var invalidNode typeNode
+
+func (d TypeDesc) node() *typeNode {
 	if d.typeNode == nil {
-		return Invalid
+		return &invalidNode
 	}
-	return d.kind
+	return d.typeNode
 }
 
-func (d TypeDesc) Precision() uint8 {
-	if d.typeNode == nil {
-		return 0
-	}
-	return d.precision
-}
+func (d TypeDesc) Kind() Kind       { return d.node().kind }
+func (d TypeDesc) Precision() uint8 { return d.node().precision }
 
-func (d TypeDesc) Scale() uint8 {
-	if d.Kind() != Decimal {
-		return 0
-	}
-	return d.scale
-}
+func (d TypeDesc) Scale() uint8 { return d.node().scale }
 
 func (d TypeDesc) DecimalSpec() cktype.DecimalSpec {
-	if d.Kind() != Decimal {
-		return cktype.DecimalSpec{}
+	if d.Kind() == Decimal {
+		return cktype.DecimalSpec{Precision: d.precision, Scale: d.scale}
 	}
-	return cktype.DecimalSpec{Precision: d.precision, Scale: d.scale}
+	return cktype.DecimalSpec{}
 }
 
 func (d TypeDesc) CanonicalDecimal() TypeDesc {
@@ -178,12 +233,7 @@ func (d TypeDesc) FixedLen() int {
 	return d.number
 }
 
-func (d TypeDesc) Timezone() string {
-	if d.typeNode == nil {
-		return ""
-	}
-	return d.timezone
-}
+func (d TypeDesc) Timezone() string { return d.node().timezone }
 
 func (d TypeDesc) Location() (*time.Location, error) {
 	if d.typeNode == nil || d.loadLocation == nil {
@@ -207,12 +257,7 @@ func (d TypeDesc) DateTime64Spec() (cktype.DateTime64Spec, error) {
 	return cktype.DateTime64Spec{Precision: d.Precision(), Location: loc}, err
 }
 
-func (d TypeDesc) EnumMembers() []EnumMember {
-	if d.typeNode == nil {
-		return nil
-	}
-	return slices.Clone(d.enum)
-}
+func (d TypeDesc) EnumMembers() []EnumMember { return slices.Clone(d.node().enum) }
 
 func (d TypeDesc) Elem() TypeDesc {
 	switch d.Kind() {
@@ -258,45 +303,20 @@ func (d TypeDesc) Variants() []TypeDesc {
 }
 
 // MaxDynamicTypes returns the configured limit, or zero when it is omitted.
-func (d TypeDesc) MaxDynamicTypes() int {
-	if d.typeNode == nil {
-		return 0
-	}
-	return d.dynamicTypes
-}
+func (d TypeDesc) MaxDynamicTypes() int { return d.node().dynamicTypes }
 
 // MaxDynamicPaths returns the configured limit, or zero when it is omitted.
-func (d TypeDesc) MaxDynamicPaths() int {
-	if d.typeNode == nil {
-		return 0
-	}
-	return d.dynamicPaths
-}
+func (d TypeDesc) MaxDynamicPaths() int { return d.node().dynamicPaths }
 
 func (d TypeDesc) HasMaxDynamicPaths() bool {
 	return d.Kind() == JSON && d.hasDynamicPath
 }
 
-func (d TypeDesc) JSONHints() []JSONHint {
-	if d.Kind() != JSON {
-		return nil
-	}
-	return slices.Clone(d.hints)
-}
+func (d TypeDesc) JSONHints() []JSONHint { return slices.Clone(d.node().hints) }
 
-func (d TypeDesc) JSONSkips() []string {
-	if d.Kind() != JSON {
-		return nil
-	}
-	return slices.Clone(d.skips)
-}
+func (d TypeDesc) JSONSkips() []string { return slices.Clone(d.node().skips) }
 
-func (d TypeDesc) JSONSkipRegexps() []string {
-	if d.Kind() != JSON {
-		return nil
-	}
-	return slices.Clone(d.regexps)
-}
+func (d TypeDesc) JSONSkipRegexps() []string { return slices.Clone(d.node().regexps) }
 
 func (d TypeDesc) QBitDim() int {
 	if d.Kind() != QBit {
@@ -305,12 +325,7 @@ func (d TypeDesc) QBitDim() int {
 	return d.number
 }
 
-func (d TypeDesc) AggFunc() string {
-	if d.typeNode == nil {
-		return ""
-	}
-	return d.agg
-}
+func (d TypeDesc) AggFunc() string { return d.node().agg }
 
 func (d TypeDesc) AggArgs() []TypeDesc {
 	switch d.Kind() {
@@ -327,15 +342,17 @@ func (d TypeDesc) Equal(other TypeDesc) bool {
 	return d == other || d.canonicalFormat() == other.canonicalFormat()
 }
 
-func (d TypeDesc) Format() string {
-	var out strings.Builder
-	d.format(&out, false)
-	return out.String()
-}
+func (d TypeDesc) Format() string { return d.formatString(false) }
 
-func (d TypeDesc) canonicalFormat() string {
+func (d TypeDesc) canonicalFormat() string { return d.formatString(true) }
+
+func (d TypeDesc) formatString(canonical bool) string {
+	k := d.Kind()
+	if d.typeNode == &bareTypes[k] {
+		return k.String()
+	}
 	var out strings.Builder
-	d.format(&out, true)
+	d.format(&out, canonical)
 	return out.String()
 }
 

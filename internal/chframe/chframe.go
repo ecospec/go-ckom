@@ -14,6 +14,7 @@ package chframe
 import (
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/MunMunMiao/go-ckom/internal/cityhash"
 )
@@ -137,6 +138,29 @@ func (o zstdOption) applyWriter(w *FrameWriter) {
 // WithZSTD registers Zstandard hooks. A nil callback leaves that direction unregistered.
 func WithZSTD(encode func(dst, src []byte) ([]byte, error), decode func(dst, src []byte, uncompressedSize int) ([]byte, error)) zstdOption {
 	return zstdOption{encode, decode}
+}
+
+var frameBuffers sync.Pool
+
+// resizeBuiltin reuses a private frame buffer in steady state. It exchanges
+// buffers only when growing, so correctness never depends on pool retention.
+func resizeBuiltin(buf []byte, size int) []byte {
+	if cap(buf) >= size {
+		return buf[:size]
+	}
+	if size <= 2*DefaultMaxChunkSize {
+		if pooled, ok := frameBuffers.Get().(*[]byte); ok && cap(*pooled) >= size {
+			buf, *pooled = *pooled, buf
+			if cap(*pooled) != 0 {
+				frameBuffers.Put(pooled)
+			}
+			return buf[:size]
+		}
+	}
+	if cap(buf) != 0 && cap(buf) <= 2*DefaultMaxChunkSize {
+		frameBuffers.Put(new(buf))
+	}
+	return make([]byte, size)
 }
 
 func resize(buf []byte, size int) []byte {

@@ -11,6 +11,7 @@
 package chframe
 
 import (
+	"cmp"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -144,14 +145,14 @@ func (w *FrameWriter) encodeFrame(src []byte) ([]byte, error) {
 		if err := checkPayloadSize(n); err != nil {
 			return nil, err
 		}
-		w.frame = resize(w.frame, HeaderSize+n)
+		w.frame = resizeBuiltin(w.frame, HeaderSize+n)
 		copy(w.frame[HeaderSize:], src)
 	case MethodLZ4:
 		bound := lz4block.CompressBlockBound(len(src))
 		if bound < 0 || bound > math.MaxInt-HeaderSize {
 			return nil, ErrSizeLimitExceeded
 		}
-		w.frame = resize(w.frame, HeaderSize+bound)
+		w.frame = resizeBuiltin(w.frame, HeaderSize+bound)
 		var err error
 		n, err = w.lz4.CompressBlock(src, w.frame[HeaderSize:])
 		if err != nil {
@@ -174,7 +175,8 @@ func (w *FrameWriter) encodeFrame(src []byte) ([]byte, error) {
 		copy(w.frame[HeaderSize:], payload)
 	}
 
-	frame := w.frame[:HeaderSize+n]
+	size := HeaderSize + n
+	frame := w.frame[:size:size]
 	frame[methodOffset] = byte(w.method)
 	binary.LittleEndian.PutUint32(frame[compressedSizeOffset:], uint32(n+SubHeaderSize))
 	binary.LittleEndian.PutUint32(frame[uncompressedSizeOffset:], uint32(len(src)))
@@ -212,12 +214,7 @@ func (w *FrameWriter) Write(p []byte) (int, error) {
 	return written, nil
 }
 
-func (w *FrameWriter) writeError() error {
-	if w.configErr != nil {
-		return w.configErr
-	}
-	return w.streamErr
-}
+func (w *FrameWriter) writeError() error { return cmp.Or(w.configErr, w.streamErr) }
 
 // Flush emits the pending partial chunk. Stream errors are sticky until Reset.
 func (w *FrameWriter) Flush() error {
@@ -227,10 +224,7 @@ func (w *FrameWriter) Flush() error {
 	if len(w.staged) == 0 {
 		return nil
 	}
-	frame, err := w.encodeFrame(w.staged)
-	if err == nil {
-		_, err = wire.WriteFull(w.dst, frame)
-	}
+	_, err := w.WriteBlock(w.dst, w.staged)
 	w.staged = w.staged[:0]
 	w.streamErr = err
 	return err

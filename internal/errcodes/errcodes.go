@@ -20,22 +20,6 @@ const (
 	HTTPStatusCount      = 64
 )
 
-var clickHouseErrorNames = func() map[int]string {
-	names := make(map[int]string, len(clickHouseEntries))
-	for _, entry := range clickHouseEntries {
-		names[entry.Code] = entry.Name
-	}
-	return names
-}()
-
-var httpStatusCodes = func() map[int]bool {
-	statuses := make(map[int]bool, len(assignedHTTPStatuses))
-	for _, status := range assignedHTTPStatuses {
-		statuses[status] = true
-	}
-	return statuses
-}()
-
 // ClickHouseErrorNames is a mutable snapshot. Use LookupClickHouseError for
 // canonical lookups regardless of caller changes to the snapshot.
 var ClickHouseErrorNames = maps.Clone(clickHouseErrorNames)

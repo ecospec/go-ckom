@@ -3,18 +3,19 @@ package chtype
 import (
 	"cmp"
 	"fmt"
-	"math"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/MunMunMiao/go-ckom/internal/sqllex"
 )
 
 var kindsByName = func() map[string]Kind {
-	m := make(map[string]Kind, len(kindNames)-1)
+	m := make(map[string]Kind, len(typeSpecs)-1)
 	for k := Nothing; k <= MultiPolygon; k++ {
 		m[k.String()] = k
 	}
@@ -25,8 +26,93 @@ var decimalPrecisions = map[string]int{
 	"Decimal32": 9, "Decimal64": 18, "Decimal128": 38, "Decimal256": 76,
 }
 
+var bareTypes = func() [len(typeSpecs)]typeNode {
+	var types [len(typeSpecs)]typeNode
+	for k := Nothing; k <= MultiPolygon; k++ {
+		if !k.has(requiresArgs) {
+			types[k].kind = k
+		}
+	}
+	return types
+}()
+
+func bareKind(name string) Kind {
+	switch name {
+	case "Bool":
+		return Bool
+	case "Int64":
+		return Int64
+	case "UInt64":
+		return UInt64
+	case "Float32":
+		return Float32
+	case "Float64":
+		return Float64
+	case "BFloat16":
+		return BFloat16
+	case "String":
+		return String
+	case "UUID":
+		return UUID
+	case "IPv4":
+		return IPv4
+	case "IPv6":
+		return IPv6
+	case "Date":
+		return Date
+	case "Date32":
+		return Date32
+	case "DateTime":
+		return DateTime
+	}
+	return Invalid
+}
+
+const (
+	parseCacheEntries  = 4096
+	parseCacheKeyBytes = 128
+)
+
+type typeCache struct {
+	entries sync.Map
+	count   atomic.Uint32
+}
+
+var parseCache typeCache
+
+func (c *typeCache) store(key string, d TypeDesc) TypeDesc {
+	for {
+		n := c.count.Load()
+		if n >= parseCacheEntries {
+			return d
+		}
+		if c.count.CompareAndSwap(n, n+1) {
+			break
+		}
+	}
+	actual, loaded := c.entries.LoadOrStore(key, d)
+	if loaded {
+		c.count.Add(^uint32(0))
+	}
+	return actual.(TypeDesc)
+}
+
 // Parse validates a type declaration and builds its canonical descriptor.
 func Parse(typeExpr string) (TypeDesc, error) {
+	if k := bareKind(typeExpr); k != Invalid {
+		return TypeDesc{&bareTypes[k]}, nil
+	}
+	cacheable := len(typeExpr) <= parseCacheKeyBytes
+	if cacheable {
+		if cached, ok := parseCache.entries.Load(typeExpr); ok {
+			return cached.(TypeDesc), nil
+		}
+		cacheable = parseCache.count.Load() < parseCacheEntries
+		if cacheable {
+			// Descriptor substrings must not retain a larger caller buffer.
+			typeExpr = strings.Clone(typeExpr)
+		}
+	}
 	p := newParser(typeExpr)
 	d, err := p.parseType(0)
 	if err == nil && p.token.kind != endToken {
@@ -34,6 +120,9 @@ func Parse(typeExpr string) (TypeDesc, error) {
 	}
 	if err != nil {
 		return TypeDesc{}, err
+	}
+	if cacheable && d.String() == typeExpr {
+		d = parseCache.store(typeExpr, d)
 	}
 	return d, nil
 }
@@ -88,7 +177,7 @@ func newParser(s string) *parser {
 		p.err = fmt.Errorf("chtype: type expression must be valid UTF-8")
 		return p
 	}
-	if i := strings.IndexFunc(s, func(r rune) bool { return r < 32 || r == 127 }); i >= 0 {
+	if i := strings.IndexFunc(s, typeControl); i >= 0 {
 		p.token = token{kind: badToken, pos: i}
 		p.err = p.fail("control character in type expression")
 	} else {
@@ -146,6 +235,8 @@ func (p *parser) next() {
 func atomByte(c byte) bool {
 	return digit(c) || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == '.' || c == '+' || c == '-'
 }
+
+func typeControl(r rune) bool { return r < 32 || r == 127 }
 
 func digit(c byte) bool { return c >= '0' && c <= '9' }
 
@@ -246,15 +337,13 @@ func (p *parser) namedType(name string, depth int) (TypeDesc, error) {
 	if k == Invalid {
 		return TypeDesc{}, p.fail(fmt.Sprintf("unsupported type %q", name))
 	}
-	n := &typeNode{kind: k}
 	if !p.eat('(') {
-		switch k {
-		case FixedString, Decimal, DateTime64, Time64, Enum8, Enum16, Nullable, LowCardinality,
-			Array, Tuple, Map, Nested, Variant, Object, QBit, SimpleAggregateFunction, AggregateFunction:
+		if bareTypes[k].kind == Invalid {
 			return TypeDesc{}, p.fail("expected arguments for " + name)
 		}
-		return TypeDesc{n}, nil
+		return TypeDesc{&bareTypes[k]}, nil
 	}
+	n := &typeNode{kind: k}
 	if (k == JSON || k == Dynamic) && p.eat(')') {
 		return TypeDesc{n}, nil
 	}
@@ -342,10 +431,7 @@ func (p *parser) arguments(n *typeNode, name string, aliasPrecision, depth int) 
 
 func (p *parser) enumMembers(n *typeNode) error {
 	labels, values := make(map[string]bool), make(map[int]bool)
-	minimum, maximum := math.MinInt16, math.MaxInt16
-	if n.kind == Enum8 {
-		minimum, maximum = math.MinInt8, math.MaxInt8
-	}
+	limit := 1 << (typeSpecs[n.kind].bits - 1)
 	for {
 		name, err := p.take(quotedToken, "single-quoted enum label")
 		if err != nil {
@@ -354,7 +440,7 @@ func (p *parser) enumMembers(n *typeNode) error {
 		if err := p.require('='); err != nil {
 			return err
 		}
-		value, err := p.integer(minimum, maximum)
+		value, err := p.integer(-limit, limit-1)
 		if err != nil {
 			return err
 		}
@@ -377,13 +463,11 @@ func (p *parser) container(n *typeNode, depth int) error {
 	n.args = []TypeDesc{elem}
 	switch n.kind {
 	case Nullable:
-		switch storageCore(elem).Kind() {
-		case Array, Map, Tuple, Nullable, Variant, Dynamic, Nested:
+		if storageCore(elem).Kind().has(noNullable) {
 			return p.fail("unsupported Nullable element " + elem.Kind().String())
 		}
 	case LowCardinality:
-		switch elem.Kind() {
-		case LowCardinality, Array, Map, Tuple, Nested, Variant, Dynamic, JSON:
+		if elem.Kind().has(noLowCardinality) {
 			return p.fail("unsupported LowCardinality element " + elem.Kind().String())
 		}
 	case Map, QBit:
@@ -391,13 +475,11 @@ func (p *parser) container(n *typeNode, depth int) error {
 			return err
 		}
 		if n.kind == QBit {
-			switch elem.Kind() {
-			case Float32, Float64, BFloat16:
-				n.number, err = p.integer(1, 1<<20)
-				return err
-			default:
+			if !elem.Kind().has(qbitElement) {
 				return p.fail("unsupported QBit element " + elem.Kind().String())
 			}
+			n.number, err = p.integer(1, 1<<20)
+			return err
 		}
 		if UnwrapStorage(elem).Kind() == Nullable {
 			return p.fail("Map key cannot be Nullable")
@@ -562,7 +644,7 @@ func validateUnquotedJSONPath(path string) error {
 
 func addJSONPath(p *parser, paths map[string]bool, path string, quoted bool) error {
 	if quoted {
-		if path == "" || !utf8.ValidString(path) || strings.IndexFunc(path, func(r rune) bool { return r < 32 || r == 127 }) >= 0 {
+		if path == "" || !utf8.ValidString(path) || strings.IndexFunc(path, typeControl) >= 0 {
 			return p.fail("invalid quoted JSON path")
 		}
 	} else if err := validateUnquotedJSONPath(path); err != nil {

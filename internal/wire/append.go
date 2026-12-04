@@ -5,7 +5,19 @@ import (
 	"math"
 )
 
-func AppendUVarInt(dst []byte, v uint64) []byte { return binary.AppendUvarint(dst, v) }
+type wireInt interface {
+	int8 | uint8 | int16 | uint16 | int32 | uint32 | int64 | uint64
+}
+
+// AppendVarint appends a ClickHouse unsigned wire varint.
+func AppendVarint(dst []byte, v uint64) []byte {
+	if v < 0x80 {
+		return append(dst, byte(v))
+	}
+	return binary.AppendUvarint(dst, v)
+}
+
+func AppendUVarInt(dst []byte, v uint64) []byte { return AppendVarint(dst, v) }
 
 func AppendString(dst []byte, s string) []byte {
 	return append(AppendUVarInt(dst, uint64(len(s))), s...)

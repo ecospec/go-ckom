@@ -83,20 +83,20 @@ func chMurmur(s []byte, seed U128) U128 {
 		c = b*k1 + ch0to16(s, length)
 
 		if length >= 8 {
-			d = shiftMix(a + binary.LittleEndian.Uint64(s))
+			d = shiftMix(a + load64(s))
 		} else {
 			d = shiftMix(a + c)
 		}
 	} else { // length > 16
-		c = ch16(binary.LittleEndian.Uint64(s[length-8:])+k1, a)
-		d = ch16(b+uint64(length), c+binary.LittleEndian.Uint64(s[length-16:]))
+		c = ch16(load64(s[length-8:])+k1, a)
+		d = ch16(b+uint64(length), c+load64(s[length-16:]))
 		a += d
 
 		for remaining := length; remaining > 16; remaining -= 16 {
-			a ^= shiftMix(binary.LittleEndian.Uint64(s)*k1) * k1
+			a ^= shiftMix(load64(s)*k1) * k1
 			a *= k1
 			b ^= a
-			c ^= shiftMix(binary.LittleEndian.Uint64(s[8:])*k1) * k1
+			c ^= shiftMix(load64(s[8:])*k1) * k1
 			c *= k1
 			d ^= c
 			s = s[16:]
@@ -111,15 +111,15 @@ func chMurmur(s []byte, seed U128) U128 {
 func CH128(s []byte) U128 {
 	if len(s) >= 16 {
 		return CH128WithSeed(s[16:], U128{
-			Low:  binary.LittleEndian.Uint64(s[0:8:8]) ^ k3,
-			High: binary.LittleEndian.Uint64(s[8 : 8+8 : 8+8]),
+			Low:  load64(s[0:8:8]) ^ k3,
+			High: load64(s[8 : 8+8 : 8+8]),
 		})
 	}
 	if len(s) >= 8 {
 		l := uint64(len(s))
 		return CH128WithSeed(nil, U128{
-			Low:  binary.LittleEndian.Uint64(s) ^ (l * k0),
-			High: binary.LittleEndian.Uint64(s[l-8:]) ^ k1,
+			Low:  load64(s) ^ (l * k0),
+			High: load64(s[l-8:]) ^ k1,
 		})
 	}
 	return CH128WithSeed(s, U128{Low: k0, High: k1})
@@ -141,42 +141,23 @@ func CH128WithSeed(s []byte, seed U128) U128 {
 	y := seed.High
 	z := uint64(len(s)) * k1
 
-	{
-		subSlice := (*[96]byte)(s[0:])
-		v.Low = rot64(y^k1, 49)*k1 + binary.LittleEndian.Uint64(subSlice[0:])
-		v.High = rot64(v.Low, 42)*k1 + binary.LittleEndian.Uint64(subSlice[8:])
-		w.Low = rot64(y+z, 35)*k1 + x
-		w.High = rot64(x+binary.LittleEndian.Uint64(subSlice[88:]), 53) * k1
-	}
+	head := (*[96]byte)(s)
+	v.Low = rot64(y^k1, 49)*k1 + load64(head[:])
+	v.High = rot64(v.Low, 42)*k1 + load64(head[8:])
+	w.Low = rot64(y+z, 35)*k1 + x
+	w.High = rot64(x+load64(head[88:]), 53) * k1
 
-	// This is the same inner loop as CH64(), manually unrolled.
 	for len(s) >= 128 {
-		// Roll 1.
-		{
-			x = rot64(x+y+v.Low+binary.LittleEndian.Uint64(s[16:16+8:16+8]), 37) * k1
-			y = rot64(y+v.High+binary.LittleEndian.Uint64(s[48:48+8:48+8]), 42) * k1
-
+		for chunk := range 2 {
+			block := (*[64]byte)(s[chunk*64:])
+			x = rot64(x+y+v.Low+load64(block[16:]), 37) * k1
+			y = rot64(y+v.High+load64(block[48:]), 42) * k1
 			x ^= w.High
 			y ^= v.Low
-
 			z = rot64(z^w.Low, 33)
-			v = weakHash32SeedsByte(s, v.High*k1, x+w.Low)
-			w = weakHash32SeedsByte(s[32:], z+w.High, y)
-			z, x = x, z
-		}
-
-		// Roll 2.
-		{
-			const offset = 64
-			x = rot64(x+y+v.Low+binary.LittleEndian.Uint64(s[offset+16:offset+16+8:offset+16+8]), 37) * k1
-			y = rot64(y+v.High+binary.LittleEndian.Uint64(s[offset+48:offset+48+8:offset+48+8]), 42) * k1
-			x ^= w.High
-			y ^= v.Low
-
-			z = rot64(z^w.Low, 33)
-			v = weakHash32SeedsByte(s[offset:], v.High*k1, x+w.Low)
-			w = weakHash32SeedsByte(s[offset+32:], z+w.High, y)
-			z, x = x, z
+			v = weakHash(block[:], v.High*k1, x+w.Low)
+			w = weakHash(block[32:], z+w.High, y)
+			x, z = z, x
 		}
 		s = s[128:]
 	}
@@ -188,10 +169,10 @@ func CH128WithSeed(s []byte, seed U128) U128 {
 	for i := 0; i < len(s); {
 		i += 32
 		y = rot64(y-x, 42)*k0 + v.High
-		w.Low += binary.LittleEndian.Uint64(t[len(t)-i+16:])
+		w.Low += load64(t[len(t)-i+16:])
 		x = rot64(x, 49)*k0 + w.Low
 		w.Low += v.Low
-		v = weakHash32SeedsByte(t[len(t)-i:], v.Low, v.High)
+		v = weakHash(t[len(t)-i:], v.Low, v.High)
 	}
 
 	// At this point our 48 bytes of state should contain more than
@@ -209,17 +190,22 @@ func CH128WithSeed(s []byte, seed U128) U128 {
 const k3 uint64 = 0xc949d7c7509e6557
 
 func ch16(u, v uint64) uint64 {
-	return hash128to64(U128{u, v})
+	const mul = uint64(0x9ddfea08eb382d69)
+	a := (u ^ v) * mul
+	a ^= a >> 47
+	b := (v ^ a) * mul
+	return (b ^ (b >> 47)) * mul
 }
+
 func ch0to16(s []byte, length int) uint64 {
 	if length > 8 {
-		a := binary.LittleEndian.Uint64(s)
-		b := binary.LittleEndian.Uint64(s[length-8:])
+		a := load64(s)
+		b := load64(s[length-8:])
 		return ch16(a, rot64(b+uint64(length), uint(length))) ^ b
 	}
 	if length >= 4 {
-		a := uint64(fetch32(s))
-		return ch16(uint64(length)+(a<<3), uint64(fetch32(s[length-4:])))
+		a := uint64(binary.LittleEndian.Uint32(s))
+		return ch16(uint64(length)+(a<<3), uint64(binary.LittleEndian.Uint32(s[length-4:])))
 	}
 	if length > 0 {
 		a := s[0]
@@ -241,41 +227,14 @@ func shiftMix(val uint64) uint64 {
 	return val ^ (val >> 47)
 }
 
-func hash128to64(x U128) uint64 {
-	const mul = uint64(0x9ddfea08eb382d69)
-	a := (x.Low ^ x.High) * mul
-	a ^= a >> 47
-	b := (x.High ^ a) * mul
-	b ^= b >> 47
-	b *= mul
-	return b
-}
-
-// Return a 16-byte hash of four 64-bit words.
-// callers do best to use "random-looking" values for a and b.
-func weakHash32Seeds(w, x, y, z, a, b uint64) U128 {
-	a += w
+func weakHash(s []byte, a, b uint64) U128 {
+	_ = s[31]
+	z := load64(s[24:])
+	a += load64(s)
 	b = rot64(b+a+z, 21)
 	c := a
-	a += x
-	a += y
-	b += rot64(a, 44)
-	return U128{a + z, b + c}
+	a += load64(s[8:]) + load64(s[16:])
+	return U128{a + z, b + rot64(a, 44) + c}
 }
 
-// Return a 16-byte hash for s[0] ... s[31], a, and b. Quick and dirty.
-func weakHash32SeedsByte(s []byte, a, b uint64) U128 {
-	_ = s[31]
-	return weakHash32Seeds(
-		binary.LittleEndian.Uint64(s[0:0+8:0+8]),
-		binary.LittleEndian.Uint64(s[8:8+8:8+8]),
-		binary.LittleEndian.Uint64(s[16:16+8:16+8]),
-		binary.LittleEndian.Uint64(s[24:24+8:24+8]),
-		a,
-		b,
-	)
-}
-
-func fetch32(p []byte) uint32 {
-	return binary.LittleEndian.Uint32(p)
-}
+func load64(p []byte) uint64 { return binary.LittleEndian.Uint64(p) }

@@ -4,6 +4,7 @@ import (
 	"io"
 	"math"
 	"math/bits"
+	"unsafe"
 )
 
 // Writer buffers protocol values and retains the first error until reset.
@@ -83,11 +84,15 @@ func (w *Writer) WriteLen(n int) error {
 	return w.WriteUVarInt(uint64(n))
 }
 
-func (w *Writer) WriteString(s string) error {
-	if len(s) > w.limits.maxStringLen {
+func (w *Writer) reserveField(n, limit int) error {
+	if n > limit {
 		return w.fail(ErrSizeLimitExceeded)
 	}
-	if err := w.reserve(len(s), varintSize(uint64(len(s)))); err != nil {
+	return w.reserve(n, varintSize(uint64(n)))
+}
+
+func (w *Writer) WriteString(s string) error {
+	if err := w.reserveField(len(s), w.limits.maxStringLen); err != nil {
 		return err
 	}
 	w.buf = AppendString(w.buf, s)
@@ -95,10 +100,7 @@ func (w *Writer) WriteString(s string) error {
 }
 
 func (w *Writer) WriteBytes(b []byte) error {
-	if len(b) > w.limits.maxBytesLen {
-		return w.fail(ErrSizeLimitExceeded)
-	}
-	if err := w.reserve(len(b), varintSize(uint64(len(b)))); err != nil {
+	if err := w.reserveField(len(b), w.limits.maxBytesLen); err != nil {
 		return err
 	}
 	w.buf = AppendBytes(w.buf, b)
@@ -120,44 +122,51 @@ func (w *Writer) WriteBool(v bool) error {
 	return w.WriteUInt8(0)
 }
 
-func (w *Writer) WriteUInt8(v uint8) error {
-	if err := w.reserve(1, 0); err != nil {
+func writeInt[T wireInt](w *Writer, v T) error {
+	width := int(unsafe.Sizeof(v))
+	if err := w.reserve(width, 0); err != nil {
 		return err
 	}
-	w.buf = AppendUInt8(w.buf, v)
+	switch width {
+	case 1:
+		w.buf = AppendUInt8(w.buf, uint8(v))
+	case 2:
+		w.buf = AppendUInt16(w.buf, uint16(v))
+	case 4:
+		w.buf = AppendUInt32(w.buf, uint32(v))
+	default:
+		w.buf = AppendUInt64(w.buf, uint64(v))
+	}
 	return nil
 }
 
-func (w *Writer) WriteUInt16(v uint16) error {
-	if err := w.reserve(2, 0); err != nil {
-		return err
-	}
-	w.buf = AppendUInt16(w.buf, v)
-	return nil
-}
-
-func (w *Writer) WriteUInt32(v uint32) error {
-	if err := w.reserve(4, 0); err != nil {
-		return err
-	}
-	w.buf = AppendUInt32(w.buf, v)
-	return nil
-}
-
-func (w *Writer) WriteUInt64(v uint64) error {
-	if err := w.reserve(8, 0); err != nil {
-		return err
-	}
-	w.buf = AppendUInt64(w.buf, v)
-	return nil
-}
-
-func (w *Writer) WriteInt8(v int8) error       { return w.WriteUInt8(uint8(v)) }
-func (w *Writer) WriteInt16(v int16) error     { return w.WriteUInt16(uint16(v)) }
-func (w *Writer) WriteInt32(v int32) error     { return w.WriteUInt32(uint32(v)) }
-func (w *Writer) WriteInt64(v int64) error     { return w.WriteUInt64(uint64(v)) }
+func (w *Writer) WriteUInt8(v uint8) error     { return writeInt(w, v) }
+func (w *Writer) WriteUInt16(v uint16) error   { return writeInt(w, v) }
+func (w *Writer) WriteUInt32(v uint32) error   { return writeInt(w, v) }
+func (w *Writer) WriteUInt64(v uint64) error   { return writeInt(w, v) }
+func (w *Writer) WriteInt8(v int8) error       { return writeInt(w, v) }
+func (w *Writer) WriteInt16(v int16) error     { return writeInt(w, v) }
+func (w *Writer) WriteInt32(v int32) error     { return writeInt(w, v) }
+func (w *Writer) WriteInt64(v int64) error     { return writeInt(w, v) }
 func (w *Writer) WriteFloat32(v float32) error { return w.WriteUInt32(math.Float32bits(v)) }
 func (w *Writer) WriteFloat64(v float64) error { return w.WriteUInt64(math.Float64bits(v)) }
+
+// WriteUint64s appends a vector of little-endian words without a length prefix.
+func (w *Writer) WriteUint64s(src []uint64) error {
+	if len(src) > (w.maxBufferLen-len(w.buf))/8 {
+		return w.fail(ErrBufferLimitExceeded)
+	}
+	if littleEndian {
+		return w.WriteRaw(uint64Bytes(src))
+	}
+	if err := w.reserve(len(src)*8, 0); err != nil {
+		return err
+	}
+	for _, v := range src {
+		w.buf = AppendUInt64(w.buf, v)
+	}
+	return nil
+}
 
 func (w *Writer) Write(p []byte) (int, error) {
 	if err := w.WriteRaw(p); err != nil {

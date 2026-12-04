@@ -223,10 +223,7 @@ func (b *rowBuffer) encode(d TypeDesc, val any, budget *int) error {
 			}
 		}
 		for i := range items.Len() {
-			elem := d.Elem()
-			if d.Kind() == Tuple {
-				elem = d.fields[i].Type
-			}
+			elem := d.item(i)
 			if err := b.encode(elem, items.Index(i).Interface(), budget); err != nil {
 				return fmt.Errorf("chtype: %s item %d: %w", d.Kind(), i, err)
 			}
@@ -296,7 +293,7 @@ func (b *rowBuffer) encodeEntry(d TypeDesc, e cktype.MapEntry[any, any], budget 
 func (b *rowBuffer) scalar(d TypeDesc, v any) error {
 	var scratch [32]byte
 	buf := scratch[:0]
-	if d.Kind() == DateTime || d.Kind() == DateTime64 {
+	if d.Kind().has(instant) {
 		data, err := appendDatetime(buf, d, v)
 		if err != nil {
 			return err
@@ -313,9 +310,9 @@ func (b *rowBuffer) scalar(d TypeDesc, v any) error {
 	case bool:
 		buf = wire.AppendBool(buf, v)
 	case int64:
-		buf = appendUInt(buf, uint64(v), signedBits(d.Kind()))
+		buf = appendUInt(buf, uint64(v), typeSpecs[d.Kind()].bits)
 	case uint64:
-		buf = appendUInt(buf, v, unsignedBits(d.Kind()))
+		buf = appendUInt(buf, v, typeSpecs[d.Kind()].bits)
 	case float32:
 		buf = wire.AppendFloat32(buf, v)
 	case float64:
@@ -337,11 +334,7 @@ func (b *rowBuffer) scalar(d TypeDesc, v any) error {
 	case cktype.Time64:
 		buf = wire.AppendInt64(buf, v.Ticks())
 	case EnumMember:
-		if d.Kind() == Enum8 {
-			buf = wire.AppendInt8(buf, int8(v.Value))
-		} else {
-			buf = wire.AppendInt16(buf, v.Value)
-		}
+		buf = appendUInt(buf, uint64(v.Value), typeSpecs[d.Kind()].bits)
 	case interface{ AppendBinary([]byte) ([]byte, error) }:
 		buf, err = v.AppendBinary(buf)
 	default:
@@ -456,10 +449,7 @@ func readValue(r *wire.Reader, d TypeDesc, budget *rowReadBudget) (any, error) {
 		}
 		out := make([]any, 0, min(n, 64))
 		for i := range n {
-			elem := d.Elem()
-			if d.Kind() == Tuple {
-				elem = d.fields[i].Type
-			}
+			elem := d.item(i)
 			v, err := readValue(r, elem, budget)
 			if err != nil {
 				return nil, fmt.Errorf("chtype: %s item %d: %w", d.Kind(), i, err)
@@ -504,30 +494,22 @@ func readBoundedString(r *wire.Reader, remaining *int) (string, error) {
 	return s, nil
 }
 
+func readPrimitive[T any](read func(*wire.Reader) (T, error)) func(*wire.Reader, int) (any, error) {
+	return func(r *wire.Reader, _ int) (any, error) { return read(r) }
+}
+
+func fixedRead[T any](decode func([]byte) (T, int, error)) func(*wire.Reader, int) (any, error) {
+	return func(r *wire.Reader, width int) (any, error) { return readBinary(r, width, decode) }
+}
+
+func readDate32(b []byte) (cktype.Date32, int, error) { return cktype.ReadDate32Binary(b) }
+
 func readScalar(r *wire.Reader, d TypeDesc, remaining *int) (any, error) {
-	switch d.Kind() {
-	case Bool:
-		return r.ReadBool()
-	case Int8:
-		return r.ReadInt8()
-	case Int16:
-		return r.ReadInt16()
-	case Int32:
-		return r.ReadInt32()
-	case Int64:
-		return r.ReadInt64()
-	case UInt8:
-		return r.ReadUInt8()
-	case UInt16:
-		return r.ReadUInt16()
-	case UInt32:
-		return r.ReadUInt32()
-	case UInt64:
-		return r.ReadUInt64()
-	case Float32:
-		return r.ReadFloat32()
-	case Float64:
-		return r.ReadFloat64()
+	k := d.Kind()
+	if spec := typeSpecs[k]; spec.read != nil {
+		return spec.read(r, spec.bits/8)
+	}
+	switch k {
 	case BFloat16:
 		b, err := r.ReadUInt16()
 		return cktype.BFloat16FromBits(b), err
@@ -557,14 +539,6 @@ func readScalar(r *wire.Reader, d TypeDesc, remaining *int) (any, error) {
 		}
 		m, err := enumValue(d, code)
 		return m.Name, err
-	case Int128:
-		return readBinary(r, 16, cktype.ReadInt128Binary)
-	case UInt128:
-		return readBinary(r, 16, cktype.ReadUInt128Binary)
-	case Int256:
-		return readBinary(r, 32, cktype.ReadInt256Binary)
-	case UInt256:
-		return readBinary(r, 32, cktype.ReadUInt256Binary)
 	case Decimal:
 		spec := d.DecimalSpec()
 		n, err := spec.ByteWidth()
@@ -572,8 +546,6 @@ func readScalar(r *wire.Reader, d TypeDesc, remaining *int) (any, error) {
 			return nil, err
 		}
 		return readBinary(r, n, spec.ReadBinary)
-	case UUID:
-		return readBinary(r, 16, cktype.ReadUUIDClickHouseBinary)
 	case IPv4:
 		ip, err := r.ReadUInt32()
 		var b [4]byte
@@ -588,8 +560,6 @@ func readScalar(r *wire.Reader, d TypeDesc, remaining *int) (any, error) {
 	case Date:
 		days, err := r.ReadUInt16()
 		return cktype.Date(days), err
-	case Date32:
-		return readBinary(r, 4, func(b []byte) (cktype.Date32, int, error) { return cktype.ReadDate32Binary(b) })
 	case DateTime:
 		loc, err := d.Location()
 		if err != nil {

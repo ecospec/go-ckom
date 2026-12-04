@@ -72,11 +72,7 @@ func (l *lexer) next() token {
 	case c == '\'' || c == '"' || c == '`':
 		return l.take(tokenKind(c), quoteEnd(s, c))
 	case c == '$':
-		end := 1
-		for end < len(s) && isWordByte(s[end]) {
-			end++
-		}
-		if end < len(s) && s[end] == '$' {
+		if end := 1 + wordEnd(s[1:], false); end < len(s) && s[end] == '$' {
 			delimiter := s[:end+1]
 			closing := strings.Index(s[len(delimiter):], delimiter)
 			if closing < 0 {
@@ -95,34 +91,59 @@ func (l *lexer) next() token {
 			return l.take(number, end)
 		}
 	}
-	if identifier := isIdentifierStart(c); identifier || isDigit(c) {
-		// A dollar inside an identifier cannot start a heredoc. A completed
-		// heredoc ends its token, allowing another one to start immediately.
-		end := 1
-		for end < len(s) && (isWordByte(s[end]) || identifier && s[end] == '$') {
-			end++
-		}
-		return l.take(word, end)
+	if isWordByte(c) {
+		// A dollar inside an identifier cannot start a heredoc.
+		return l.take(word, wordEnd(s, isIdentifierStart(c)))
 	}
 	_, size := utf8.DecodeRuneInString(s)
 	return l.take(tokenKind(c), size)
 }
 
+func wordEnd(s string, dollar bool) int {
+	for i := range len(s) {
+		if !isWordByte(s[i]) && !(dollar && s[i] == '$') {
+			return i
+		}
+	}
+	return len(s)
+}
+
+func (t token) matches(expected string) bool {
+	return t.kind == word && strings.EqualFold(t.text, expected)
+}
+
+func (l *lexer) skipParens(allow func(token) bool) bool {
+	for depth := 1; depth > 0; {
+		t := l.nextSignificant()
+		switch t.kind {
+		case '(':
+			depth++
+		case ')':
+			depth--
+		case endOfSQL:
+			return false
+		default:
+			if allow != nil && !allow(t) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func blockCommentEnd(s string) int {
 	depth := 1
-	for i := 2; i+1 < len(s); {
+	for i := 2; i+1 < len(s); i++ {
 		switch s[i : i+2] {
 		case "/*":
 			depth++
-			i += 2
+			i++
 		case "*/":
 			depth--
-			i += 2
-			if depth == 0 {
-				return i
-			}
-		default:
 			i++
+			if depth == 0 {
+				return i + 1
+			}
 		}
 	}
 	return -1
@@ -156,14 +177,17 @@ func ValidateCompiledStatement(stmt string) (string, error) {
 }
 
 func hasOnlyCompiledMarkers(stmt string) bool {
-	for i := range len(stmt) {
-		if stmt[i] == 0 {
-			if i == 0 || stmt[i-1] != '{' || !strings.HasPrefix(stmt[i+1:], "orm_param") {
-				return false
-			}
+	for start := 0; ; {
+		offset := strings.IndexByte(stmt[start:], 0)
+		if offset < 0 {
+			return true
 		}
+		i := start + offset
+		if i == 0 || stmt[i-1] != '{' || !strings.HasPrefix(stmt[i+1:], "orm_param") {
+			return false
+		}
+		start = i + 1
 	}
-	return true
 }
 
 func validateSingleStatement(stmt string, allowCompiledMarker bool) (string, error) {
@@ -172,7 +196,7 @@ func validateSingleStatement(stmt string, allowCompiledMarker bool) (string, err
 		return "", errors.New("SQL statement must be valid UTF-8 without NUL bytes")
 	}
 	var normalized strings.Builder
-	var sawCode, sawSemicolon bool
+	var sawCode bool
 	keepFrom := 0
 	scan := lexer{sql: stmt}
 	for {
@@ -183,7 +207,7 @@ func validateSingleStatement(stmt string, allowCompiledMarker bool) (string, err
 			if !sawCode {
 				return "", errors.New("SQL statement is empty")
 			}
-			if !sawSemicolon {
+			if keepFrom == 0 {
 				return strings.TrimFunc(stmt, isSpace), nil
 			}
 			normalized.WriteString(stmt[keepFrom:])
@@ -191,7 +215,7 @@ func validateSingleStatement(stmt string, allowCompiledMarker bool) (string, err
 		case space:
 		case lineComment:
 			// Removing a terminator must not turn a preceding '-' into a comment.
-			if sawSemicolon && start == keepFrom && strings.HasPrefix(t.text, "--") && strings.HasSuffix(normalized.String(), "-") {
+			if keepFrom != 0 && start == keepFrom && strings.HasPrefix(t.text, "--") && strings.HasSuffix(normalized.String(), "-") {
 				normalized.WriteByte(' ')
 			}
 		case blockComment:
@@ -199,13 +223,12 @@ func validateSingleStatement(stmt string, allowCompiledMarker bool) (string, err
 				return "", errors.New("unterminated block comment in SQL statement")
 			}
 		case ';':
-			sawSemicolon = true
 			normalized.WriteString(stmt[keepFrom:start])
 			keepFrom = scan.pos
 		case '\\':
 			return "", errors.New("unexpected backslash in SQL statement")
 		default:
-			if sawSemicolon {
+			if keepFrom != 0 {
 				return "", errors.New("SQL contains multiple statements")
 			}
 			if t.kind == '*' && strings.HasPrefix(stmt[scan.pos:], "/") && !strings.HasPrefix(stmt[scan.pos:], "/*") {
