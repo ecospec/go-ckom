@@ -11,7 +11,7 @@ go-ckom 是 Go 的 ClickHouse 查询与建模库，提供类型化接口。用 G
 - 用生命周期插件、`slog` 和零依赖的 `otel` 追踪接口为查询插桩。可选模块 `contrib/otel` 提供 OpenTelemetry 桥接。
 - 用 `sqlcompat` 接入 `database/sql` 工具，或执行非事务迁移。用 `cmd/ckgen` 从 Go 模式声明生成可选的行类型和类型化批处理辅助函数。
 
-<!-- src:README.md:a7987a8b -->
+<!-- src:README.md:33ceea42 -->
 
 ## 安装
 
@@ -114,7 +114,7 @@ alpha 3.30003
 
 ## 测试与基准结果
 
-实测套件使用 ClickHouse `26.3.76.2`（修订号 `54583`）。堆内存数据来自 100 万行流式读取测试，取采样记录中的最大增量。[端到端测试指南](e2e/README.md)
+此前的端到端测试使用 ClickHouse `26.3.76.2`（修订号 `54583`）。堆内存数据来自 100 万行流式读取测试，取采样记录中的最大增量。[端到端测试指南](e2e/README.md)
 
 | 检查项 | 记录结果 |
 | --- | --- |
@@ -124,18 +124,17 @@ alpha 3.30003
 | 代理、HTTPS、Native TLS 和 mTLS · `bash ./e2e/run-proxy.sh` | 通过 23 项断言（4 项顶层测试、19 项子测试） |
 | `TestLoadStreamingMillion` | HTTP 耗时 3.94 s，堆内存增长 2.76 MB。Native 耗时 6.68 s，堆内存增长 2.54 MB。 |
 
-实测基准使用 Apple M1 Max（`darwin/arm64`）、`ckom-bench-26-3`，运行参数为 `-benchtime=2x -benchmem`。每次操作处理 100,000 行。写入测试使用会话内的 `ENGINE = Null` 表。读取测试使用相同的投影，各 API 构造结果行和转换数据的工作量不同。[基准测试指南](e2e/bench/README.md)
+五库实机基准测试在 Apple M1 Max 上对比了五个 Go 库，使用 Go `1.27.4` 和 Docker ClickHouse `26.3.77.6`（修订版 `54584`）。各个用例使用同一套 `Memory` 表结构和测试数据，每次操作处理 100,000 行。每组运行三次，每次运行迭代三轮，表中取耗时居中的样本。 运行 `make bench` 可复现离线和实机基准。[完整结果及复现步骤](e2e/bench/README.md)
 
 | 方式 | 写入行数/秒 | 读取行数/秒 |
 | --- | ---: | ---: |
-| go-ckom Native `TypedBatch` / Native `ScanStructs` | 642,609（155.6 ms） | 578,469（172.9 ms） |
-| go-ckom Native `BatchWriter` / Native `RowBinder` | 346,620 | 268,448 |
-| go-ckom HTTP Native 格式 | 346,407 | |
-| go-ckom HTTP `JSONEachRow` 写入 / HTTP JSON 读取 | 48,618 | 160,863 |
-| go-ckom `sqlcompat`（Native 传输） | 14,810 | 680,284（147.0 ms） |
-| go-ckom `sqlcompat`（HTTP 传输） | 15,060 | 256,732 |
-| `clickhouse-go/v2` Native `PrepareBatch` + `Append` / Native `Query` | 1,009,339（99.1 ms） | 2,101,320（47.6 ms） |
-| `clickhouse-go/v2` `database/sql` `OpenDB` | 935,269 | 1,149,260 |
+| go-ckom Native TypedBatch / ScanStructs | 1,293,266 | 2,477,912 |
+| go-ckom Native BatchWriter / RowBinder | 968,686 | 952,239 |
+| go-ckom sqlcompat Native TxBatch / 扫描 | 817,533 | 1,303,808 |
+| ch-go Proto （无压缩） | 1,179,543 | 4,414,153 |
+| clickhouse-go/v2 Native Batch / Select | 1,100,826 | 1,980,446 |
+| Uptrace Insert / Select | 1,153,230 | 2,711,562 |
+| GORM CreateInBatches / Find | 701,343 | 1,146,667 |
 
 ## 文档
 

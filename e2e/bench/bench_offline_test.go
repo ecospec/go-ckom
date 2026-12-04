@@ -1,14 +1,17 @@
 package bench_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	ckom "github.com/MunMunMiao/go-ckom"
 	"github.com/MunMunMiao/go-ckom/cktype"
@@ -19,6 +22,70 @@ const (
 	amountText = "12345.6789"
 	timeText   = "2025-01-02 03:04:05"
 )
+
+type benchmarkRow struct {
+	ID        uint64         `ch:"id"`
+	Label     string         `ch:"label"`
+	Flags     []uint8        `ch:"flags"`
+	CreatedAt time.Time      `ch:"created_at"`
+	Amount    cktype.Decimal `ch:"amount"`
+}
+
+func bindRow(id ckom.Expr[uint64], label ckom.Expr[string], flags ckom.Expr[[]uint8],
+	createdAt ckom.Expr[time.Time], amount ckom.Expr[cktype.Decimal]) func(*ckom.RowBinder, *benchmarkRow) {
+	return func(bind *ckom.RowBinder, row *benchmarkRow) {
+		bind.Bind(id, &row.ID)
+		bind.Bind(label, &row.Label)
+		bind.Bind(flags, &row.Flags)
+		bind.Bind(createdAt, &row.CreatedAt)
+		bind.Bind(amount, &row.Amount)
+	}
+}
+
+type benchmarkInputs struct {
+	id        []uint64
+	label     []string
+	flags     [][]uint8
+	createdAt []time.Time
+	amount    []cktype.Decimal
+}
+
+func newInputs(n int) benchmarkInputs {
+	input := benchmarkInputs{
+		id: make([]uint64, n), label: make([]string, n), flags: make([][]uint8, n),
+		createdAt: make([]time.Time, n), amount: make([]cktype.Decimal, n),
+	}
+	flags := []uint8{1, 2, 255}
+	instant := time.Date(2025, time.January, 2, 3, 4, 5, 0, time.UTC)
+	amount := cktype.MustParseDecimal(amountText)
+	for i := range n {
+		input.id[i] = uint64(i)
+		input.label[i] = "bench-" + strconv.Itoa(i)
+		input.flags[i] = flags
+		input.createdAt[i] = instant
+		input.amount[i] = amount
+	}
+	return input
+}
+
+type benchmarkTable struct {
+	table     ckom.Table[ckom.NullEngine]
+	id        ckom.WritableCol[uint64]
+	label     ckom.WritableCol[string]
+	flags     ckom.WritableCol[[]uint8]
+	createdAt ckom.WritableCol[time.Time]
+	amount    ckom.WritableCol[cktype.Decimal]
+}
+
+func newBenchmarkTable(name string) benchmarkTable {
+	builder := ckom.NewTableBuilder(name, ckom.NewNullEngine())
+	id := ckom.AddColumn(builder, ckom.Column("id", ckom.UInt64()))
+	label := ckom.AddColumn(builder, ckom.Column("label", ckom.String()))
+	flags := ckom.AddColumn(builder, ckom.Column("flags", ckom.Array(ckom.UInt8())))
+	createdAt := ckom.AddColumn(builder, ckom.Column("created_at", ckom.DateTime("UTC")))
+	amount := ckom.AddColumn(builder, ckom.Column("amount", ckom.Decimal(18, 4)))
+	return benchmarkTable{builder.Build(), id, label, flags, createdAt, amount}
+}
 
 var (
 	decimalSink cktype.Decimal
@@ -210,5 +277,63 @@ func BenchmarkOfflineTypedBatchBuild(b *testing.B) {
 		return ckom.TransportResponse{}, nil
 	}))(&cfg)
 	client := openClient(b, cfg)
-	measureRows(b, len(input.id), func() { sendTypedBatch(b, client, table, input) })
+	measureRows(b, len(input.id), func() { sendOfflineTypedBatch(b, client, table, input) })
+}
+
+func sendOfflineTypedBatch(b *testing.B, client *ckom.Client, table benchmarkTable, input benchmarkInputs) {
+	ctx := b.Context()
+	batch, err := ckom.NewTypedBatch(ctx, client, table.table)
+	check(b, err)
+	defer func() { check(b, batch.Abort(ctx)) }()
+	appendTyped(b, batch, table.id, input.id)
+	appendTyped(b, batch, table.label, input.label)
+	appendTyped(b, batch, table.flags, input.flags)
+	appendTyped(b, batch, table.createdAt, input.createdAt)
+	appendTyped(b, batch, table.amount, input.amount)
+	checkCount(b, batch.Rows(), len(input.id))
+	check(b, batch.Send(ctx))
+}
+
+func appendTyped[T any](b *testing.B, batch *ckom.TypedBatch, col ckom.WritableCol[T], values []T) {
+	bound, err := ckom.BindBatchColumn(batch, col)
+	check(b, err)
+	check(b, bound.AppendSlice(values))
+}
+
+func BenchmarkOfflineLZ4CityHash(b *testing.B) {
+	payload := strings.Repeat("2025-01-02T03:04:05Z bench-event user=12345 latency=1.25\n", 4_096)
+	cfg := ckom.Config{
+		Protocol: ckom.ProtocolHTTP, Endpoints: []string{"http://offline.invalid"},
+		Compression: ckom.CompressionLZ4, RequestCompression: ckom.CompressionLZ4,
+		RoundTripper: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			frame, err := io.ReadAll(req.Body)
+			closeErr := req.Body.Close()
+			if err != nil {
+				return nil, err
+			}
+			if closeErr != nil {
+				return nil, closeErr
+			}
+			// The first byte after the 16-byte CityHash128 is the method (0x82 for LZ4).
+			if len(frame) <= 16 || frame[16] != 0x82 || len(frame) >= len(payload) {
+				return nil, fmt.Errorf("expected a compressed LZ4 frame, got %d bytes", len(frame))
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(frame)), Request: req}, nil
+		}),
+	}
+	transport, err := ckom.NewHTTPTransport(cfg)
+	check(b, err)
+	b.Cleanup(func() { check(b, transport.(io.Closer).Close()) })
+	request := ckom.TransportRequest{SQL: "INSERT INTO offline_frames", Format: "Native", Body: payload}
+	ctx := b.Context()
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	for b.Loop() {
+		response, err := transport.Execute(ctx, request)
+		check(b, err)
+		binarySink = response.Body
+	}
+	if !bytes.Equal(binarySink, []byte(payload)) {
+		b.Fatal("LZ4 frame roundtrip changed the payload")
+	}
 }

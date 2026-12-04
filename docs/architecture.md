@@ -57,7 +57,7 @@ The table lists direct project imports in topological order for the core and too
 
 The 18 example commands use the public packages `ckom`, `cktype`, `fn`, `cksql`, and `otel` as needed. The tagged E2E tests exercise the client and transport behavior against a live server through public APIs.
 
-`contrib/otel/go.mod` isolates the optional OpenTelemetry SDK v1.47.0 bridge. `e2e/bench/go.mod` isolates the comparative benchmarks and their pinned `clickhouse-go/v2` v2.52.0 dependency. Both modules import go-ckom through their own module graphs. Run their checks with `GOWORK=off` to verify them independently of the root graph.
+`contrib/otel/go.mod` isolates the optional OpenTelemetry SDK v1.47.0 bridge. `e2e/bench/go.mod` isolates the five-library comparative benchmarks and pins ch-go, clickhouse-go/v2, Uptrace, and the GORM ClickHouse driver. Both modules import go-ckom through their own module graphs. Run their checks with `GOWORK=off` to verify them independently of the root graph.
 
 ### In-tree source and provenance
 
@@ -159,7 +159,7 @@ The adapter implements `driver.ExecerContext`, `driver.QueryerContext`, `driver.
 
 For `IN (...)` and `NOT IN (...)`, lists of at least two plain placeholders such as `?` or `$1` collapse into one bound `Array(T)` when all values are non-nil and share an inferred scalar type. Mixed types, nulls, and expressions keep their scalar bindings.
 
-Transaction requests return `sqlcompat.ErrTransactionsUnsupported`. The live suite exercises Goose-style DDL and version-table queries over both transports. Use Goose's ClickHouse dialect and mark SQL migrations with `-- +goose NO TRANSACTION`. The adapter exposes `driver.ErrBadConn` only at safe retry points. Once a request may have reached ClickHouse, it preserves the original failure and suppresses automatic replay. [Live benchmark results](#6-verification-and-zero-rot-documentation)
+Native `BeginTx` with default options supports preparing a single insert shape, appending rows, and submitting the batch at commit. Transactions outside this insert batch contract return `sqlcompat.ErrTransactionsUnsupported`. The live suite exercises Goose-style DDL and version-table queries over both transports. Use Goose's ClickHouse dialect and mark SQL migrations with `-- +goose NO TRANSACTION`. The adapter exposes `driver.ErrBadConn` only at safe retry points. Once a request may have reached ClickHouse, it preserves the original failure and suppresses automatic replay. [Live benchmark results](#6-verification-and-zero-rot-documentation)
 
 ## 4. Go 1.27 type system and dual-path query and write architecture
 
@@ -279,18 +279,22 @@ The earlier Docker reference audit used ClickHouse `26.3.76.2` on `linux/arm64`,
 | `check-zerodep` | Reject `require` directives or any output beyond the exact root module line with `GOWORK=off`. Build with `CGO_ENABLED=0`. |
 | `e2e` | Run the Compose harness through `bash ./e2e/run.sh`. Execute the same behavioral contract against Native and HTTP. |
 | `e2e-proxy` | Run `bash ./e2e/run-proxy.sh` for TLS, mTLS, proxy routing, RBAC, and failure paths. |
+| `bench` | Run the isolated five-library suite, validate live row counts on ClickHouse 26.3, and capture raw metrics and environment metadata. |
 | `docs-check` | Run `go run ./cmd/docgen --check`, `go run ./cmd/docgen --check-i18n`, and `go test ./docs/...`. |
 
 ### Live 100,000-row benchmarks
 
-The recorded run used an Apple M1 Max (`darwin/arm64`), `ckom-bench-26-3`, and `-benchtime=2x -benchmem`. Writes use temporary `ENGINE = Null` tables. Reads fully consume the same projection. The API paths perform different row conversion and materialization work, so these figures describe the measured workloads. [Benchmark guide](../e2e/bench/README.md)
+Five-library benchmarks ran on Apple M1 Max with Go `1.27.4` and Docker ClickHouse `26.3.77.6` (revision `54584`). Each operation processes 100,000 rows using the same `Memory` schema and fixture. The table reports the median-time sample from three runs of three iterations. Each write is independently counted and truncated outside the timing window. The timed reads distinguish full row materialization, row-by-row scan, and reusable column buffers. [Full benchmark results and raw samples](../e2e/bench/README.md)
 
-| Workload | go-ckom | `clickhouse-go/v2` |
-| --- | --- | --- |
-| Native write | `TypedBatch` 642,609 rows/s (155.6 ms) | `PrepareBatch` + `Append` 1,009,339 rows/s (99.1 ms) |
-| Native read | `ScanStructs` 578,469 rows/s (172.9 ms) | `Query` 2,101,320 rows/s (47.6 ms) |
-| Native `database/sql` write | `sqlcompat` 14,810 rows/s | `OpenDB` 935,269 rows/s |
-| Native `database/sql` read | `sqlcompat` 680,284 rows/s (147.0 ms) | `OpenDB` 1,149,260 rows/s |
+| Path | Write rows/s | Read rows/s |
+| --- | ---: | ---: |
+| go-ckom Native TypedBatch / ScanStructs | 1,293,266 | 2,477,912 |
+| go-ckom Native BatchWriter / RowBinder | 968,686 | 952,239 |
+| go-ckom sqlcompat Native TxBatch / scan | 817,533 | 1,303,808 |
+| ch-go Proto (uncompressed) | 1,179,543 | 4,414,153 |
+| clickhouse-go/v2 Native Batch / Select | 1,100,826 | 1,980,446 |
+| Uptrace Insert / Select | 1,153,230 | 2,711,562 |
+| GORM CreateInBatches / Find | 701,343 | 1,146,667 |
 
 ### Documentation checks
 

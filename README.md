@@ -112,7 +112,7 @@ alpha 3.30003
 
 ## Verified test and benchmark snapshot
 
-The live suites ran against ClickHouse `26.3.76.2` (revision `54583`). Heap values are peak sampled growth for the one-million-row streaming test. [E2E guide](e2e/README.md)
+The earlier E2E suites ran against ClickHouse `26.3.76.2` (revision `54583`). Heap values are peak sampled growth for the one-million-row streaming test. [E2E guide](e2e/README.md)
 
 | Check | Recorded result |
 | --- | --- |
@@ -122,18 +122,17 @@ The live suites ran against ClickHouse `26.3.76.2` (revision `54583`). Heap valu
 | Proxy, HTTPS, Native TLS, and mTLS · `bash ./e2e/run-proxy.sh` | 23 passing assertions (4 top-level, 19 subtests) |
 | `TestLoadStreamingMillion` | HTTP 3.94 s / 2.76 MB heap growth. Native 6.68 s / 2.54 MB heap growth. |
 
-Live benchmarks used an Apple M1 Max (`darwin/arm64`), `ckom-bench-26-3`, and `-benchtime=2x -benchmem`. Each operation processed 100,000 rows. The write cases use session-scoped `ENGINE = Null` tables. The read cases consume the same projection, with different row materialization and conversion work by API. [Benchmark guide](e2e/bench/README.md)
+Five-library benchmarks ran on Apple M1 Max with Go `1.27.4` and Docker ClickHouse `26.3.77.6` (revision `54584`). Each operation processes 100,000 rows using the same `Memory` schema and fixture. The table reports the median-time sample from three runs of three iterations. Run `make bench` to reproduce the offline and live runs. [Full results and reproduction steps](e2e/bench/README.md)
 
 | Path | Write rows/s | Read rows/s |
 | --- | ---: | ---: |
-| go-ckom Native `TypedBatch` / Native `ScanStructs` | 642,609 (155.6 ms) | 578,469 (172.9 ms) |
-| go-ckom Native `BatchWriter` / Native `RowBinder` | 346,620 | 268,448 |
-| go-ckom HTTP Native | 346,407 | |
-| go-ckom HTTP `JSONEachRow` write / HTTP JSON read | 48,618 | 160,863 |
-| go-ckom `sqlcompat` over Native | 14,810 | 680,284 (147.0 ms) |
-| go-ckom `sqlcompat` over HTTP | 15,060 | 256,732 |
-| `clickhouse-go/v2` Native `PrepareBatch` + `Append` / Native `Query` | 1,009,339 (99.1 ms) | 2,101,320 (47.6 ms) |
-| `clickhouse-go/v2` `database/sql` `OpenDB` | 935,269 | 1,149,260 |
+| go-ckom Native TypedBatch / ScanStructs | 1,293,266 | 2,477,912 |
+| go-ckom Native BatchWriter / RowBinder | 968,686 | 952,239 |
+| go-ckom sqlcompat Native TxBatch / scan | 817,533 | 1,303,808 |
+| ch-go Proto (uncompressed) | 1,179,543 | 4,414,153 |
+| clickhouse-go/v2 Native Batch / Select | 1,100,826 | 1,980,446 |
+| Uptrace Insert / Select | 1,153,230 | 2,711,562 |
+| GORM CreateInBatches / Find | 701,343 | 1,146,667 |
 
 ## Documentation
 

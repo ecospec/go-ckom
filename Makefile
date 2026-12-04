@@ -1,4 +1,4 @@
-.PHONY: test race cover vet check-zerodep e2e e2e-proxy docs-check
+.PHONY: test race cover vet check-zerodep e2e e2e-proxy bench docs-check
 
 test vet:
 	@packages=$$(go list ./...) || exit $$?; \
@@ -29,6 +29,9 @@ e2e:
 
 e2e-proxy:
 	bash ./e2e/run-proxy.sh
+
+bench:
+	bash ./e2e/bench/run.sh
 
 docs-check:
 	go run ./cmd/docgen --check && go run ./cmd/docgen --check-i18n && go test ./docs/...

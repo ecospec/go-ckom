@@ -5190,7 +5190,7 @@ SELECT toUInt8(1) AS ready, hostName() AS node, currentDatabase() AS database
 
 ## Compatibility and benchmarks
 
-go-ckom targets ClickHouse 24.x–26.x with a Native TCP client baseline of revision `54460`. The root module requires Go 1.27 and has zero external module dependencies. Check the server release, transport, and serialization mode for individual features. The Phase 4 live verification used ClickHouse `26.3.76.2`, server revision `54583`, from `clickhouse/clickhouse-server:26.3`.
+go-ckom targets ClickHouse 24.x–26.x with a Native TCP client baseline of revision `54460`. The root module requires Go 1.27 and has zero external module dependencies. Check the server release, transport, and serialization mode for individual features. The earlier E2E verification used ClickHouse `26.3.76.2`, server revision `54583`, from `clickhouse/clickhouse-server:26.3`.
 
 ### Protocol compatibility
 
@@ -5227,7 +5227,7 @@ Check the server's feature settings as well as its release. For Native output, t
 
 ### Verified test and coverage snapshot
 
-These figures record the Phase 4 run. The live harness probes HTTP and Native capabilities on the test server before seeding data. It covers both protocols, cancellation and recovery, and the industry fixtures and examples. [E2E guide](../e2e/README.md)
+These figures come from the earlier E2E verification run. The live harness probes HTTP and Native capabilities on the test server before seeding data. It covers both protocols, cancellation and recovery, and the industry fixtures and examples. [E2E guide](../e2e/README.md)
 
 | Suite | Recorded result |
 | --- | --- |
@@ -5240,51 +5240,46 @@ These figures record the Phase 4 run. The live harness probes HTTP and Native ca
 
 ### Comparative 100,000-row benchmarks
 
-The recorded run used an Apple M1 Max (`darwin/arm64`), the `ckom-bench-26-3` container running `clickhouse/clickhouse-server:26.3`, and `-benchtime=2x -benchmem` in `e2e/bench/`. Each operation reads or writes 100,000 rows. The tables report milliseconds per operation and Go benchmark allocation metrics. [Benchmark guide](../e2e/bench/README.md)
+Five-library benchmarks ran on Apple M1 Max with Go `1.27.4` and Docker ClickHouse `26.3.77.6` (revision `54584`). Each operation processes 100,000 rows using the same `Memory` schema and fixture. The table reports the median-time sample from three runs of three iterations. [Benchmark guide and raw samples](../e2e/bench/README.md)
 
 #### Write 100,000 rows
 
-| Case | rows/s | ms/op | B/op | allocs/op |
+| Case | rows/s | ns/op | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: |
-| `go-ckom/Native-TypedBatch` | 642,609 | 155.6 | 141,426,520 | 3,700,675 |
-| `go-ckom/Native-BatchWriter` | 346,620 | 288.5 | 358,428,984 | 5,900,413 |
-| `go-ckom/HTTP-Native` | 346,407 | 288.7 | 289,931,576 | 4,500,519 |
-| `go-ckom/HTTP-JSONEachRow` | 48,618 | 2,056.8 | 254,417,460 | 5,909,827 |
-| `go-ckom/sqlcompat/Native` | 14,810 | 6,752.4 | 27,434,548 | 20,109 |
-| `go-ckom/sqlcompat/HTTP` | 15,060 | 6,640.1 | 13,359,412 | 23,694 |
-| `clickhouse-go-v2/Native-PrepareBatch-Append` | 1,009,339 | 99.1 | 62,927,568 | 1,000,188 |
-| `clickhouse-go-v2/Native-PrepareBatch-AppendStruct` | 935,924 | 106.8 | 62,929,612 | 1,000,443 |
-| `clickhouse-go-v2/database-sql-OpenDB` | 935,269 | 106.9 | 96,528,420 | 1,400,196 |
+| `go-ckom/Native-TypedBatch` | 1,293,266 | 77,323,625 | 4,626,018 | 188 |
+| `go-ckom/Native-BatchWriter` | 968,686 | 103,232,625 | 29,702,986 | 487,253 |
+| `go-ckom/HTTP-Native` | 985,512 | 101,470,097 | 29,814,770 | 487,492 |
+| `go-ckom/HTTP-JSONEachRow` | 67,439 | 1,482,824,055 | 21,728,152 | 1,800,353 |
+| `go-ckom/sqlcompat-Native-TxBatch` | 817,533 | 122,319,208 | 55,305,138 | 787,294 |
+| `go-ckom/sqlcompat-Values` | 15,388 | 6,498,404,139 | 37,764,237 | 601,382 |
+| `ch-go/Proto` | 1,179,543 | 84,778,583 | 8,992 | 102 |
+| `ch-go/Proto-LZ4` | 1,366,468 | 73,181,361 | 9,304 | 99 |
+| `clickhouse-go-v2/Native-Batch` | 1,100,826 | 90,840,875 | 42,806,192 | 587,340 |
+| `clickhouse-go-v2/AppendStruct` | 964,334 | 103,698,472 | 42,910,298 | 600,408 |
+| `clickhouse-go-v2/OpenDB` | 900,801 | 111,012,305 | 76,406,160 | 987,346 |
+| `uptrace-go-clickhouse/Insert` | 1,153,230 | 86,712,958 | 36,604,064 | 100,189 |
+| `gorm-clickhouse/CreateInBatches` | 701,343 | 142,583,597 | 96,722,370 | 1,100,459 |
 
-Writes use session-scoped `ENGINE = Null` tables, which discard the inserted rows and leave storage and merges outside the workload. The `sqlcompat` writer executes 100 prebuilt statements of 1,000 rows each. The comparison driver's `OpenDB` writer uses its transaction-style batch submission path, so the two SQL adapters do different work. Within go-ckom, `TypedBatch` appends typed columns in bulk. The measured `BatchWriter` path calls `AppendRow` with boxed arguments for each row. [Inserts and batches](reference/09-inserts-and-batches.md)
+Each case warms up with a complete operation. The timer excludes server-side row counts and truncation after each batch. `sqlcompat-Values` builds and executes 100 statements of 1,000 rows each within the timed operation. Both `database/sql` batch adapters submit their inserts at transaction commit. [Inserts and batches](reference/09-inserts-and-batches.md)
 
 #### Read 100,000 rows
 
-| Case | rows/s | ms/op | B/op | allocs/op |
+| Case | rows/s | ns/op | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: |
-| `go-ckom/Native-ScanStructs` | 578,469 | 172.9 | 211,977,272 | 3,600,434 |
-| `go-ckom/sqlcompat/Native` | 680,284 | 147.0 | 110,485,264 | 3,799,995 |
-| `go-ckom/Native-RowBinder` | 268,448 | 372.5 | 330,377,328 | 5,400,437 |
-| `go-ckom/sqlcompat/HTTP` | 256,732 | 389.5 | 169,641,532 | 5,901,621 |
-| `go-ckom/HTTP-JSON` | 160,863 | 621.6 | 387,198,632 | 8,002,177 |
-| `clickhouse-go-v2/Native-Query` | 2,101,320 | 47.6 | 24,787,260 | 2,100,221 |
-| `clickhouse-go-v2/database-sql-OpenDB` | 1,149,260 | 87.0 | 45,587,576 | 3,399,976 |
+| `go-ckom/Native-RowBinder` | 952,239 | 105,015,680 | 367,380,450 | 504,813 |
+| `go-ckom/Native-ScanStructs` | 2,477,912 | 40,356,555 | 64,624,834 | 1,814 |
+| `go-ckom/HTTP-JSON` | 470,970 | 212,327,917 | 424,961,784 | 504,812 |
+| `go-ckom/sqlcompat-Native` | 1,303,808 | 76,698,431 | 61,770,400 | 1,568,986 |
+| `ch-go/Proto` | 4,414,153 | 22,654,403 | 6,856 | 91 |
+| `ch-go/Proto-LZ4` | 9,007,792 | 11,101,500 | 7,672 | 92 |
+| `clickhouse-go-v2/Native-Query` | 3,419,128 | 29,247,222 | 15,448,978 | 200,203 |
+| `clickhouse-go-v2/Native-Select` | 1,980,446 | 50,493,681 | 58,760,781 | 400,233 |
+| `clickhouse-go-v2/OpenDB` | 2,287,352 | 43,718,667 | 28,144,688 | 1,187,139 |
+| `uptrace-go-clickhouse/Select` | 2,711,562 | 36,879,111 | 45,038,984 | 300,195 |
+| `gorm-clickhouse/Find` | 1,146,667 | 87,209,305 | 69,898,386 | 1,787,266 |
 
-Every read runs one streaming query with the same projection from `numbers(100000)`. RowBinder and `ScanStructs` materialize a slice. The SQL adapter and the comparison driver scan one row at a time, and `sqlcompat` scans the array and decimal as text. Fixture preparation, setup, and cleanup are outside the timed loops. The root module uses in-tree protocol and codec implementations to stay dependency-free. The benchmark module pulls in the comparison driver separately. Each measurement includes the chosen client path's wire, conversion, and materialization costs, so it cannot isolate the cost of the dependency choice.
+All paths read the same prefilled table and validate the number of rows consumed. ch-go decodes into reusable column buffers. Native Query and `database/sql` scan into a reusable row. RowBinder, ScanStructs, Native Select, Uptrace Select, GORM Find, and HTTP JSON materialize a slice of structs.
 
 ### Reproduce the benchmarks
 
-From the repository root, enter the standalone benchmark module. The offline run needs no ClickHouse server. Decode fixtures contain 1,024 rows, and the offline TypedBatch case builds and serializes 10,000 rows.
-
-```sh
-cd e2e/bench
-GOWORK=off go test -run='^$' -bench='^BenchmarkOffline' -benchtime=100ms -benchmem ./...
-```
-
-For the live run, stay in `e2e/bench/` and use an existing ClickHouse server. Configure both transports to run the full comparison. Each case skips when its endpoint is unset. Set `CKOM_BENCH_DATABASE`, `CKOM_BENCH_USER`, and `CKOM_BENCH_PASSWORD` as needed. The benchmark user needs permission to create temporary tables and insert into them. [Benchmark guide](../e2e/bench/README.md)
-
-```sh
-export CKOM_BENCH_NATIVE_ADDR=127.0.0.1:9000
-export CKOM_BENCH_HTTP_URL=http://127.0.0.1:8123
-GOWORK=off go test -run='^$' -bench='^BenchmarkLive(Write|Read)100k$' -benchtime=2x -benchmem ./...
-```
+From the repository root, use `make bench` or `bash ./e2e/bench/run.sh`. The runner starts a dedicated Compose project, checks HTTP and Native endpoints, captures full output and environment metadata, and removes the project on exit. Offline cases run five times and can be run without Docker. Live cases use `-benchtime=3x -count=3`. The separate `e2e/bench` module pins every competitor. [Existing-server mode, image digest, and offline baseline reproduction](../e2e/bench/README.md)

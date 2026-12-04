@@ -5219,7 +5219,7 @@ SELECT toUInt8(1) AS ready, hostName() AS node, currentDatabase() AS database
 
 ## 兼容性与基准测试
 
-go-ckom 面向 ClickHouse 24.x–26.x，Native TCP 客户端的协议修订版基线为 `54460`。根模块要求 Go 1.27，没有外部模块依赖。要确认某项特性是否可用，查看服务器版本、传输方式和序列化模式。第 4 阶段在 ClickHouse `26.3.76.2` 上做了实机验证。服务器协议修订版为 `54583`，镜像为 `clickhouse/clickhouse-server:26.3`。
+go-ckom 面向 ClickHouse 24.x–26.x，Native TCP 客户端的协议修订版基线为 `54460`。根模块要求 Go 1.27，没有外部模块依赖。要确认某项特性是否可用，查看服务器版本、传输方式和序列化模式。此前的端到端测试使用 ClickHouse `26.3.76.2`。服务器协议修订版为 `54583`，镜像为 `clickhouse/clickhouse-server:26.3`。
 
 
 ### 协议兼容性
@@ -5257,7 +5257,7 @@ ClickHouse 压缩帧由 16 字节的 CityHash128 校验和（`CH128`，低位字
 
 ### 已验证的测试与覆盖率
 
-下表记录第 4 阶段的测试结果。实机测试脚本先探测测试服务器的 HTTP 和 Native 能力，再填充初始数据。测试覆盖两种协议、取消与恢复、行业场景的测试数据和示例。[端到端测试指南](../../e2e/README.md)
+下表记录此前的端到端测试结果。实机测试脚本先探测测试服务器的 HTTP 和 Native 能力，再填充初始数据。测试覆盖两种协议、取消与恢复、行业场景的测试数据和示例。[端到端测试指南](../../e2e/README.md)
 
 | 测试套件 | 记录结果 |
 | --- | --- |
@@ -5270,51 +5270,46 @@ ClickHouse 压缩帧由 16 字节的 CityHash128 校验和（`CH128`，低位字
 
 ### 100,000 行基准对比
 
-本次测试在 Apple M1 Max（`darwin/arm64`）上运行，使用 `ckom-bench-26-3` 容器中的 `clickhouse/clickhouse-server:26.3`，用 `-benchtime=2x -benchmem` 运行 `e2e/bench/` 下的测试。每次操作读或写 100,000 行。表中列出每次操作的毫秒数和 Go 基准测试的内存分配指标。[基准测试指南](../../e2e/bench/README.md)
+五库实机基准测试在 Apple M1 Max 上对比了五个 Go 库，使用 Go `1.27.4` 和 Docker ClickHouse `26.3.77.6`（修订版 `54584`）。各个用例使用同一套 `Memory` 表结构和测试数据，每次操作处理 100,000 行。每组运行三次，每次运行迭代三轮，表中取耗时居中的样本。 [基准测试指南和原始数据](../../e2e/bench/README.md)
 
 #### 写入 100,000 行
 
-| 测试项 | 行/秒 | 毫秒/次 | 字节/次 | 每次操作的分配次数 |
+| 测试项 | 行/秒 | 纳秒/次 | 字节/次 | 分配次数/次 |
 | --- | ---: | ---: | ---: | ---: |
-| `go-ckom/Native-TypedBatch` | 642,609 | 155.6 | 141,426,520 | 3,700,675 |
-| `go-ckom/Native-BatchWriter` | 346,620 | 288.5 | 358,428,984 | 5,900,413 |
-| `go-ckom/HTTP-Native` | 346,407 | 288.7 | 289,931,576 | 4,500,519 |
-| `go-ckom/HTTP-JSONEachRow` | 48,618 | 2,056.8 | 254,417,460 | 5,909,827 |
-| `go-ckom/sqlcompat/Native` | 14,810 | 6,752.4 | 27,434,548 | 20,109 |
-| `go-ckom/sqlcompat/HTTP` | 15,060 | 6,640.1 | 13,359,412 | 23,694 |
-| `clickhouse-go-v2/Native-PrepareBatch-Append` | 1,009,339 | 99.1 | 62,927,568 | 1,000,188 |
-| `clickhouse-go-v2/Native-PrepareBatch-AppendStruct` | 935,924 | 106.8 | 62,929,612 | 1,000,443 |
-| `clickhouse-go-v2/database-sql-OpenDB` | 935,269 | 106.9 | 96,528,420 | 1,400,196 |
+| `go-ckom/Native-TypedBatch` | 1,293,266 | 77,323,625 | 4,626,018 | 188 |
+| `go-ckom/Native-BatchWriter` | 968,686 | 103,232,625 | 29,702,986 | 487,253 |
+| `go-ckom/HTTP-Native` | 985,512 | 101,470,097 | 29,814,770 | 487,492 |
+| `go-ckom/HTTP-JSONEachRow` | 67,439 | 1,482,824,055 | 21,728,152 | 1,800,353 |
+| `go-ckom/sqlcompat-Native-TxBatch` | 817,533 | 122,319,208 | 55,305,138 | 787,294 |
+| `go-ckom/sqlcompat-Values` | 15,388 | 6,498,404,139 | 37,764,237 | 601,382 |
+| `ch-go/Proto` | 1,179,543 | 84,778,583 | 8,992 | 102 |
+| `ch-go/Proto-LZ4` | 1,366,468 | 73,181,361 | 9,304 | 99 |
+| `clickhouse-go-v2/Native-Batch` | 1,100,826 | 90,840,875 | 42,806,192 | 587,340 |
+| `clickhouse-go-v2/AppendStruct` | 964,334 | 103,698,472 | 42,910,298 | 600,408 |
+| `clickhouse-go-v2/OpenDB` | 900,801 | 111,012,305 | 76,406,160 | 987,346 |
+| `uptrace-go-clickhouse/Insert` | 1,153,230 | 86,712,958 | 36,604,064 | 100,189 |
+| `gorm-clickhouse/CreateInBatches` | 701,343 | 142,583,597 | 96,722,370 | 1,100,459 |
 
-写入使用会话内的 `ENGINE = Null` 表。表会丢弃插入的行，因此测试负载不包含存储和合并。`sqlcompat` 写入路径执行 100 条预先构建的语句，每条写入 1,000 行。对照驱动的 `OpenDB` 写入路径以类似事务的方式提交批次，所以两个 SQL 适配器执行的工作不同。在 go-ckom 中，`TypedBatch` 批量追加带类型的列。本次测试中的 `BatchWriter` 路径为每行调用 `AppendRow`，并把参数装箱后传入。[插入与批量写入](../src/zh-hans/09-inserts-and-batches.md)
+每个用例先完整预热一轮。每轮写入后在计时之外通过 `count()` 核对行数，再清空测试表。`sqlcompat-Values` 的计时包含构造和执行 100 条语句，每条写入 1,000 行。两个 `database/sql` 批量写入用例都通过事务提交批次。 [插入与批量写入](../src/zh-hans/09-inserts-and-batches.md)
 
 #### 读取 100,000 行
 
-| 测试项 | 行/秒 | 毫秒/次 | 字节/次 | 每次操作的分配次数 |
+| 测试项 | 行/秒 | 纳秒/次 | 字节/次 | 分配次数/次 |
 | --- | ---: | ---: | ---: | ---: |
-| `go-ckom/Native-ScanStructs` | 578,469 | 172.9 | 211,977,272 | 3,600,434 |
-| `go-ckom/sqlcompat/Native` | 680,284 | 147.0 | 110,485,264 | 3,799,995 |
-| `go-ckom/Native-RowBinder` | 268,448 | 372.5 | 330,377,328 | 5,400,437 |
-| `go-ckom/sqlcompat/HTTP` | 256,732 | 389.5 | 169,641,532 | 5,901,621 |
-| `go-ckom/HTTP-JSON` | 160,863 | 621.6 | 387,198,632 | 8,002,177 |
-| `clickhouse-go-v2/Native-Query` | 2,101,320 | 47.6 | 24,787,260 | 2,100,221 |
-| `clickhouse-go-v2/database-sql-OpenDB` | 1,149,260 | 87.0 | 45,587,576 | 3,399,976 |
+| `go-ckom/Native-RowBinder` | 952,239 | 105,015,680 | 367,380,450 | 504,813 |
+| `go-ckom/Native-ScanStructs` | 2,477,912 | 40,356,555 | 64,624,834 | 1,814 |
+| `go-ckom/HTTP-JSON` | 470,970 | 212,327,917 | 424,961,784 | 504,812 |
+| `go-ckom/sqlcompat-Native` | 1,303,808 | 76,698,431 | 61,770,400 | 1,568,986 |
+| `ch-go/Proto` | 4,414,153 | 22,654,403 | 6,856 | 91 |
+| `ch-go/Proto-LZ4` | 9,007,792 | 11,101,500 | 7,672 | 92 |
+| `clickhouse-go-v2/Native-Query` | 3,419,128 | 29,247,222 | 15,448,978 | 200,203 |
+| `clickhouse-go-v2/Native-Select` | 1,980,446 | 50,493,681 | 58,760,781 | 400,233 |
+| `clickhouse-go-v2/OpenDB` | 2,287,352 | 43,718,667 | 28,144,688 | 1,187,139 |
+| `uptrace-go-clickhouse/Select` | 2,711,562 | 36,879,111 | 45,038,984 | 300,195 |
+| `gorm-clickhouse/Find` | 1,146,667 | 87,209,305 | 69,898,386 | 1,787,266 |
 
-每次读取都执行一次流式查询，从 `numbers(100000)` 读取同样的投影列。RowBinder 和 `ScanStructs` 将结果读入切片。SQL 适配器和对照驱动逐行扫描，`sqlcompat` 把数组和十进制数扫描为文本。准备测试数据、初始化和清理都在计时循环之外。根模块使用仓库内的协议与编解码实现，保持零依赖。基准测试模块单独引入对照驱动。每项测量都包含所选客户端路径的传输、转换和结果物化开销，因此无法单独衡量依赖选择带来的成本。
+各个用例读取同一个已填充的表，完整消费结果并校验行数。ch-go 将结果解码到可复用的列缓冲区。Native Query 和 `database/sql` 逐行扫描，复用目标变量。RowBinder、ScanStructs、Native Select、Uptrace Select、GORM Find 和 HTTP JSON 将结果读入结构体切片。
 
 ### 复现基准测试
 
-从仓库根目录进入独立的基准测试模块。离线测试无需 ClickHouse 服务器。解码测试数据包含 1,024 行，离线 TypedBatch 测试构建并序列化 10,000 行。
-
-```sh
-cd e2e/bench
-GOWORK=off go test -run='^$' -bench='^BenchmarkOffline' -benchtime=100ms -benchmem ./...
-```
-
-要运行实机测试，留在 `e2e/bench/`，连接到现有的 ClickHouse 服务器。配置两种传输才能跑完整对比。未设置某项测试所需的端点时，会跳过该项。按需设置 `CKOM_BENCH_DATABASE`、`CKOM_BENCH_USER` 和 `CKOM_BENCH_PASSWORD`。运行基准测试的账号需要创建临时表并向表中插入数据的权限。[基准测试指南](../../e2e/bench/README.md)
-
-```sh
-export CKOM_BENCH_NATIVE_ADDR=127.0.0.1:9000
-export CKOM_BENCH_HTTP_URL=http://127.0.0.1:8123
-GOWORK=off go test -run='^$' -bench='^BenchmarkLive(Write|Read)100k$' -benchtime=2x -benchmem ./...
-```
+从仓库根目录运行 `make bench` 或 `bash ./e2e/bench/run.sh`。脚本启动独立的 Docker Compose 项目，检查 HTTP 和 Native 端点，记录完整输出与环境信息，并在退出时清理该项目。离线基准无需 ClickHouse，运行五次。实机基准使用 `-benchtime=3x -count=3`。独立模块 `e2e/bench` 固定了对照库版本。 [指定服务器、镜像摘要与离线基线的复现步骤](../../e2e/bench/README.md)

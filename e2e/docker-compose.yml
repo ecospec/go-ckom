@@ -1,6 +1,6 @@
 services:
   clickhouse:
-    image: clickhouse/clickhouse-server:${CKOM_E2E_CLICKHOUSE_VERSION:-26.3}
+    image: ${CKOM_E2E_CLICKHOUSE_IMAGE:-clickhouse/clickhouse-server:${CKOM_E2E_CLICKHOUSE_VERSION:-26.3}}
     restart: "no"
     ports:
       - "127.0.0.1:${CKOM_E2E_HTTP_PORT:-18123}:8123"

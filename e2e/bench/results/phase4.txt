@@ -1,0 +1,166 @@
+UTC: 2026-12-04T16:06:40Z
+Git HEAD: 5877eb6c04573192ab9256f4deeaff6fa2873274
+Compose project: ckom-bench-23puou-55316
+go version go1.27.4 darwin/arm64
+GOMAXPROCS: auto
+Darwin 27.2.0 arm64
+ProductName:		macOS
+ProductVersion:		27.2.1
+BuildVersion:		26B131
+Host CPU: Apple M1 Max
+Host logical CPUs: 10
+Host memory bytes: 34359738368
+Docker server: 29.9.3 Docker Desktop aarch64 CPUs=10 MemoryBytes=8319438848
+Docker Compose version v5.7.1
+github.com/MunMunMiao/go-ckom v0.0.0 => ../..
+github.com/ClickHouse/ch-go v0.76.0
+github.com/ClickHouse/clickhouse-go/v2 v2.52.0
+github.com/uptrace/go-clickhouse v0.3.1
+gorm.io/driver/clickhouse v0.7.0
+gorm.io/gorm v1.31.2
+ Network ckom-bench-23puou-55316_default Creating
+ Network ckom-bench-23puou-55316_default Created
+ Container ckom-bench-23puou-55316-clickhouse-1 Creating
+ Container ckom-bench-23puou-55316-clickhouse-1 Created
+ Container ckom-bench-23puou-55316-clickhouse-1 Starting
+ Container ckom-bench-23puou-55316-clickhouse-1 Started
+ Container ckom-bench-23puou-55316-clickhouse-1 Waiting
+ Container ckom-bench-23puou-55316-clickhouse-1 Healthy
+ClickHouse image: clickhouse/clickhouse-server:26.3 (sha256:87196df3ffd59b4dc2652951cca8f7e4ba11440e5a261964603bac49d6ddccdf)
+ClickHouse image digests: clickhouse/clickhouse-server@sha256:87196df3ffd59b4dc2652951cca8f7e4ba11440e5a261964603bac49d6ddccdf
+Published endpoints: HTTP http://127.0.0.1:55002, Native 127.0.0.1:55003
+ClickHouse (version, revision, timezone): 26.3.77.6	54584	UTC
+Offline: -benchtime=100ms -count=5 -benchmem
+goos: darwin
+goarch: arm64
+pkg: github.com/MunMunMiao/go-ckom/e2e/bench
+cpu: Apple M1 Max
+BenchmarkOfflineDecimalParse/Parse-10 	 6918237	        17.39 ns/op	       0 B/op	       0 allocs/op
+BenchmarkOfflineDecimalParse/Parse-10 	 6983917	        18.21 ns/op	       0 B/op	       0 allocs/op
+BenchmarkOfflineDecimalParse/Parse-10 	 7101852	        17.02 ns/op	       0 B/op	       0 allocs/op
+BenchmarkOfflineDecimalParse/Parse-10 	 7054672	        17.10 ns/op	       0 B/op	       0 allocs/op
+BenchmarkOfflineDecimalParse/Parse-10 	 7121062	        17.06 ns/op	       0 B/op	       0 allocs/op
+BenchmarkOfflineDecimalParse/Add-10   	 9023940	        12.93 ns/op	       0 B/op	       0 allocs/op
+BenchmarkOfflineDecimalParse/Add-10   	 9581922	        12.84 ns/op	       0 B/op	       0 allocs/op
+BenchmarkOfflineDecimalParse/Add-10   	 9461296	        12.85 ns/op	       0 B/op	       0 allocs/op
+BenchmarkOfflineDecimalParse/Add-10   	 8898308	        13.07 ns/op	       0 B/op	       0 allocs/op
+BenchmarkOfflineDecimalParse/Add-10   	 8742080	        12.65 ns/op	       0 B/op	       0 allocs/op
+BenchmarkOfflineDecimalParse/AppendBinary-10         	26130502	         4.714 ns/op	       0 B/op	       0 allocs/op
+BenchmarkOfflineDecimalParse/AppendBinary-10         	27445302	         4.566 ns/op	       0 B/op	       0 allocs/op
+BenchmarkOfflineDecimalParse/AppendBinary-10         	27061560	         4.558 ns/op	       0 B/op	       0 allocs/op
+BenchmarkOfflineDecimalParse/AppendBinary-10         	24811114	         4.533 ns/op	       0 B/op	       0 allocs/op
+BenchmarkOfflineDecimalParse/AppendBinary-10         	26497623	         4.561 ns/op	       0 B/op	       0 allocs/op
+BenchmarkOfflineIRCompile-10                         	    7446	     13473 ns/op	   15015 B/op	      95 allocs/op
+BenchmarkOfflineIRCompile-10                         	   10000	     13501 ns/op	   15013 B/op	      95 allocs/op
+BenchmarkOfflineIRCompile-10                         	   10000	     13728 ns/op	   15014 B/op	      95 allocs/op
+BenchmarkOfflineIRCompile-10                         	   10000	     13489 ns/op	   15014 B/op	      95 allocs/op
+BenchmarkOfflineIRCompile-10                         	   10000	     13712 ns/op	   15013 B/op	      95 allocs/op
+BenchmarkOfflineRowBinderDecode/JSON-10              	     109	   1117532 ns/op	  99.00 MB/s	    916304 rows/s	  943783 B/op	     189 allocs/op
+BenchmarkOfflineRowBinderDecode/JSON-10              	     100	   1079365 ns/op	 102.51 MB/s	    948706 rows/s	  947735 B/op	     193 allocs/op
+BenchmarkOfflineRowBinderDecode/JSON-10              	     100	   1060606 ns/op	 104.32 MB/s	    965486 rows/s	  942506 B/op	     187 allocs/op
+BenchmarkOfflineRowBinderDecode/JSON-10              	     100	   1020488 ns/op	 108.42 MB/s	   1003442 rows/s	  942652 B/op	     188 allocs/op
+BenchmarkOfflineRowBinderDecode/JSON-10              	     120	    990518 ns/op	 111.70 MB/s	   1033802 rows/s	  942106 B/op	     187 allocs/op
+BenchmarkOfflineRowBinderDecode/Native-10            	     393	    309948 ns/op	 135.50 MB/s	   3303777 rows/s	  528859 B/op	     173 allocs/op
+BenchmarkOfflineRowBinderDecode/Native-10            	     385	    307637 ns/op	 136.52 MB/s	   3328602 rows/s	  528027 B/op	     173 allocs/op
+BenchmarkOfflineRowBinderDecode/Native-10            	     360	    337802 ns/op	 124.33 MB/s	   3031362 rows/s	  528481 B/op	     173 allocs/op
+BenchmarkOfflineRowBinderDecode/Native-10            	     354	    331480 ns/op	 126.70 MB/s	   3089173 rows/s	  529126 B/op	     173 allocs/op
+BenchmarkOfflineRowBinderDecode/Native-10            	     332	    372977 ns/op	 112.60 MB/s	   2745478 rows/s	  529274 B/op	     173 allocs/op
+BenchmarkOfflineTypedBatchBuild-10                   	     392	    289569 ns/op	  34534034 rows/s	  491744 B/op	      28 allocs/op
+BenchmarkOfflineTypedBatchBuild-10                   	     402	    304465 ns/op	  32844535 rows/s	  491621 B/op	      28 allocs/op
+BenchmarkOfflineTypedBatchBuild-10                   	     391	    307452 ns/op	  32525386 rows/s	  491757 B/op	      28 allocs/op
+BenchmarkOfflineTypedBatchBuild-10                   	     414	    327099 ns/op	  30571781 rows/s	  496163 B/op	      28 allocs/op
+BenchmarkOfflineTypedBatchBuild-10                   	     342	    367644 ns/op	  27200235 rows/s	  492474 B/op	      28 allocs/op
+BenchmarkOfflineLZ4CityHash-10                       	      62	   1617812 ns/op	 144.31 MB/s	 1079795 B/op	     178 allocs/op
+BenchmarkOfflineLZ4CityHash-10                       	      80	   1570739 ns/op	 148.64 MB/s	 1066862 B/op	     178 allocs/op
+BenchmarkOfflineLZ4CityHash-10                       	      81	   1572465 ns/op	 148.48 MB/s	 1067070 B/op	     179 allocs/op
+BenchmarkOfflineLZ4CityHash-10                       	      73	   1622114 ns/op	 143.93 MB/s	 1066073 B/op	     178 allocs/op
+BenchmarkOfflineLZ4CityHash-10                       	      74	   1733072 ns/op	 134.72 MB/s	 1065445 B/op	     178 allocs/op
+PASS
+ok  	github.com/MunMunMiao/go-ckom/e2e/bench	5.571s
+Live: -benchtime=3x -count=3 -benchmem
+goos: darwin
+goarch: arm64
+pkg: github.com/MunMunMiao/go-ckom/e2e/bench
+cpu: Apple M1 Max
+BenchmarkLiveWrite100k/go-ckom/Native-TypedBatch-10         	       3	  81496723 ns/op	   1227043 rows/s	 4627962 B/op	     190 allocs/op
+BenchmarkLiveWrite100k/go-ckom/Native-TypedBatch-10         	       3	  75794542 ns/op	   1319356 rows/s	 4627738 B/op	     190 allocs/op
+BenchmarkLiveWrite100k/go-ckom/Native-TypedBatch-10         	       3	  77323625 ns/op	   1293266 rows/s	 4626018 B/op	     188 allocs/op
+BenchmarkLiveWrite100k/go-ckom/Native-BatchWriter-10        	       3	 105516431 ns/op	    947720 rows/s	29703008 B/op	  487253 allocs/op
+BenchmarkLiveWrite100k/go-ckom/Native-BatchWriter-10        	       3	 103232625 ns/op	    968686 rows/s	29702986 B/op	  487253 allocs/op
+BenchmarkLiveWrite100k/go-ckom/Native-BatchWriter-10        	       3	 100489903 ns/op	    995125 rows/s	29702960 B/op	  487253 allocs/op
+BenchmarkLiveWrite100k/go-ckom/HTTP-Native-10               	       3	 101470097 ns/op	    985512 rows/s	29814770 B/op	  487492 allocs/op
+BenchmarkLiveWrite100k/go-ckom/HTTP-Native-10               	       3	 100857431 ns/op	    991499 rows/s	29803106 B/op	  487488 allocs/op
+BenchmarkLiveWrite100k/go-ckom/HTTP-Native-10               	       3	 102118375 ns/op	    979256 rows/s	29815530 B/op	  487488 allocs/op
+BenchmarkLiveWrite100k/go-ckom/HTTP-JSONEachRow-10          	       3	1675363097 ns/op	     59689 rows/s	21725829 B/op	 1800336 allocs/op
+BenchmarkLiveWrite100k/go-ckom/HTTP-JSONEachRow-10          	       3	1449066333 ns/op	     69010 rows/s	21738637 B/op	 1800339 allocs/op
+BenchmarkLiveWrite100k/go-ckom/HTTP-JSONEachRow-10          	       3	1482824055 ns/op	     67439 rows/s	21728152 B/op	 1800353 allocs/op
+BenchmarkLiveWrite100k/go-ckom/sqlcompat-Native-TxBatch-10  	       3	 122319208 ns/op	    817533 rows/s	55305138 B/op	  787294 allocs/op
+BenchmarkLiveWrite100k/go-ckom/sqlcompat-Native-TxBatch-10  	       3	 123344569 ns/op	    810737 rows/s	55305133 B/op	  787294 allocs/op
+BenchmarkLiveWrite100k/go-ckom/sqlcompat-Native-TxBatch-10  	       3	 121692473 ns/op	    821744 rows/s	55305170 B/op	  787294 allocs/op
+BenchmarkLiveWrite100k/go-ckom/sqlcompat-Values-10          	       3	6513334806 ns/op	     15353 rows/s	37754202 B/op	  601361 allocs/op
+BenchmarkLiveWrite100k/go-ckom/sqlcompat-Values-10          	       3	6498404139 ns/op	     15388 rows/s	37764237 B/op	  601382 allocs/op
+BenchmarkLiveWrite100k/go-ckom/sqlcompat-Values-10          	       3	6473105986 ns/op	     15449 rows/s	37727322 B/op	  601345 allocs/op
+BenchmarkLiveWrite100k/ch-go/Proto-10                       	       3	  86404889 ns/op	   1157342 rows/s	    8997 B/op	     102 allocs/op
+BenchmarkLiveWrite100k/ch-go/Proto-10                       	       3	  83347472 ns/op	   1199796 rows/s	    8912 B/op	     101 allocs/op
+BenchmarkLiveWrite100k/ch-go/Proto-10                       	       3	  84778583 ns/op	   1179543 rows/s	    8992 B/op	     102 allocs/op
+BenchmarkLiveWrite100k/ch-go/Proto-LZ4-10                   	       3	  73181361 ns/op	   1366468 rows/s	    9304 B/op	      99 allocs/op
+BenchmarkLiveWrite100k/ch-go/Proto-LZ4-10                   	       3	  76429958 ns/op	   1308387 rows/s	    9384 B/op	     100 allocs/op
+BenchmarkLiveWrite100k/ch-go/Proto-LZ4-10                   	       3	  70839347 ns/op	   1411645 rows/s	    9378 B/op	     100 allocs/op
+BenchmarkLiveWrite100k/clickhouse-go-v2/Native-Batch-10     	       3	  90840875 ns/op	   1100826 rows/s	42806192 B/op	  587340 allocs/op
+BenchmarkLiveWrite100k/clickhouse-go-v2/Native-Batch-10     	       3	  91519403 ns/op	   1092664 rows/s	42805818 B/op	  587340 allocs/op
+BenchmarkLiveWrite100k/clickhouse-go-v2/Native-Batch-10     	       3	  89675972 ns/op	   1115126 rows/s	42805658 B/op	  587339 allocs/op
+BenchmarkLiveWrite100k/clickhouse-go-v2/AppendStruct-10     	       3	 105481625 ns/op	    948032 rows/s	42911018 B/op	  600410 allocs/op
+BenchmarkLiveWrite100k/clickhouse-go-v2/AppendStruct-10     	       3	 103698472 ns/op	    964334 rows/s	42910298 B/op	  600408 allocs/op
+BenchmarkLiveWrite100k/clickhouse-go-v2/AppendStruct-10     	       3	 101924306 ns/op	    981120 rows/s	42910229 B/op	  600408 allocs/op
+BenchmarkLiveWrite100k/clickhouse-go-v2/OpenDB-10           	       3	 111517986 ns/op	    896716 rows/s	76406458 B/op	  987346 allocs/op
+BenchmarkLiveWrite100k/clickhouse-go-v2/OpenDB-10           	       3	 104339208 ns/op	    958412 rows/s	76406128 B/op	  987346 allocs/op
+BenchmarkLiveWrite100k/clickhouse-go-v2/OpenDB-10           	       3	 111012305 ns/op	    900801 rows/s	76406160 B/op	  987346 allocs/op
+BenchmarkLiveWrite100k/uptrace-go-clickhouse/Insert-10      	       3	  86712958 ns/op	   1153230 rows/s	36604064 B/op	  100189 allocs/op
+BenchmarkLiveWrite100k/uptrace-go-clickhouse/Insert-10      	       3	  92747556 ns/op	   1078196 rows/s	36604117 B/op	  100189 allocs/op
+BenchmarkLiveWrite100k/uptrace-go-clickhouse/Insert-10      	       3	  84791805 ns/op	   1179359 rows/s	36604384 B/op	  100189 allocs/op
+BenchmarkLiveWrite100k/gorm-clickhouse/CreateInBatches-10   	       3	 142820222 ns/op	    700181 rows/s	96723298 B/op	 1100462 allocs/op
+BenchmarkLiveWrite100k/gorm-clickhouse/CreateInBatches-10   	       3	 142583597 ns/op	    701343 rows/s	96722370 B/op	 1100459 allocs/op
+BenchmarkLiveWrite100k/gorm-clickhouse/CreateInBatches-10   	       3	 126762833 ns/op	    788875 rows/s	96722392 B/op	 1100459 allocs/op
+BenchmarkLiveRead100k/go-ckom/Native-RowBinder-10           	       3	 105015680 ns/op	    952239 rows/s	367380450 B/op	  504813 allocs/op
+BenchmarkLiveRead100k/go-ckom/Native-RowBinder-10           	       3	 116284042 ns/op	    859963 rows/s	367380365 B/op	  504813 allocs/op
+BenchmarkLiveRead100k/go-ckom/Native-RowBinder-10           	       3	 102991222 ns/op	    970957 rows/s	367380301 B/op	  504812 allocs/op
+BenchmarkLiveRead100k/go-ckom/Native-ScanStructs-10         	       3	  40356555 ns/op	   2477912 rows/s	64624834 B/op	    1814 allocs/op
+BenchmarkLiveRead100k/go-ckom/Native-ScanStructs-10         	       3	  38119778 ns/op	   2623310 rows/s	64624781 B/op	    1814 allocs/op
+BenchmarkLiveRead100k/go-ckom/Native-ScanStructs-10         	       3	  40714528 ns/op	   2456126 rows/s	64624664 B/op	    1814 allocs/op
+BenchmarkLiveRead100k/go-ckom/HTTP-JSON-10                  	       3	 212063292 ns/op	    471557 rows/s	424961858 B/op	  504812 allocs/op
+BenchmarkLiveRead100k/go-ckom/HTTP-JSON-10                  	       3	 217378653 ns/op	    460027 rows/s	424962120 B/op	  504815 allocs/op
+BenchmarkLiveRead100k/go-ckom/HTTP-JSON-10                  	       3	 212327917 ns/op	    470970 rows/s	424961784 B/op	  504812 allocs/op
+BenchmarkLiveRead100k/go-ckom/sqlcompat-Native-10           	       3	  75858569 ns/op	   1318243 rows/s	61770373 B/op	 1568986 allocs/op
+BenchmarkLiveRead100k/go-ckom/sqlcompat-Native-10           	       3	  76698431 ns/op	   1303808 rows/s	61770400 B/op	 1568986 allocs/op
+BenchmarkLiveRead100k/go-ckom/sqlcompat-Native-10           	       3	  76770653 ns/op	   1302581 rows/s	61770506 B/op	 1568987 allocs/op
+BenchmarkLiveRead100k/ch-go/Proto-10                        	       3	  23226611 ns/op	   4305406 rows/s	    7229 B/op	      93 allocs/op
+BenchmarkLiveRead100k/ch-go/Proto-10                        	       3	  22292625 ns/op	   4485788 rows/s	    7160 B/op	      92 allocs/op
+BenchmarkLiveRead100k/ch-go/Proto-10                        	       3	  22654403 ns/op	   4414153 rows/s	    6856 B/op	      91 allocs/op
+BenchmarkLiveRead100k/ch-go/Proto-LZ4-10                    	       3	  11101500 ns/op	   9007792 rows/s	    7672 B/op	      92 allocs/op
+BenchmarkLiveRead100k/ch-go/Proto-LZ4-10                    	       3	  10964319 ns/op	   9120493 rows/s	    7837 B/op	      92 allocs/op
+BenchmarkLiveRead100k/ch-go/Proto-LZ4-10                    	       3	  11120570 ns/op	   8992345 rows/s	    7538 B/op	      91 allocs/op
+BenchmarkLiveRead100k/clickhouse-go-v2/Native-Query-10      	       3	  25564083 ns/op	   3911738 rows/s	15448824 B/op	  200203 allocs/op
+BenchmarkLiveRead100k/clickhouse-go-v2/Native-Query-10      	       3	  29247222 ns/op	   3419128 rows/s	15448978 B/op	  200203 allocs/op
+BenchmarkLiveRead100k/clickhouse-go-v2/Native-Query-10      	       3	  34384431 ns/op	   2908293 rows/s	15449112 B/op	  200204 allocs/op
+BenchmarkLiveRead100k/clickhouse-go-v2/Native-Select-10     	       3	  50493681 ns/op	   1980446 rows/s	58760781 B/op	  400233 allocs/op
+BenchmarkLiveRead100k/clickhouse-go-v2/Native-Select-10     	       3	  54978875 ns/op	   1818880 rows/s	58760458 B/op	  400232 allocs/op
+BenchmarkLiveRead100k/clickhouse-go-v2/Native-Select-10     	       3	  47151805 ns/op	   2120810 rows/s	58760133 B/op	  400232 allocs/op
+BenchmarkLiveRead100k/clickhouse-go-v2/OpenDB-10            	       3	  42712306 ns/op	   2341246 rows/s	28144485 B/op	 1187139 allocs/op
+BenchmarkLiveRead100k/clickhouse-go-v2/OpenDB-10            	       3	  43718667 ns/op	   2287352 rows/s	28144688 B/op	 1187139 allocs/op
+BenchmarkLiveRead100k/clickhouse-go-v2/OpenDB-10            	       3	  46028320 ns/op	   2172576 rows/s	28144469 B/op	 1187139 allocs/op
+BenchmarkLiveRead100k/uptrace-go-clickhouse/Select-10       	       3	  36879111 ns/op	   2711562 rows/s	45038984 B/op	  300195 allocs/op
+BenchmarkLiveRead100k/uptrace-go-clickhouse/Select-10       	       3	  36633111 ns/op	   2729771 rows/s	46524528 B/op	  300199 allocs/op
+BenchmarkLiveRead100k/uptrace-go-clickhouse/Select-10       	       3	  37800125 ns/op	   2645494 rows/s	46524509 B/op	  300199 allocs/op
+BenchmarkLiveRead100k/gorm-clickhouse/Find-10               	       3	  84869583 ns/op	   1178278 rows/s	69905680 B/op	 1787298 allocs/op
+BenchmarkLiveRead100k/gorm-clickhouse/Find-10               	       3	  87209305 ns/op	   1146667 rows/s	69898386 B/op	 1787266 allocs/op
+BenchmarkLiveRead100k/gorm-clickhouse/Find-10               	       3	  87811139 ns/op	   1138808 rows/s	69905202 B/op	 1787297 allocs/op
+PASS
+ok  	github.com/MunMunMiao/go-ckom/e2e/bench	119.536s
+
+Samples recorded: 40 offline, 39 writes, 33 reads.
+ Container ckom-bench-23puou-55316-clickhouse-1 Stopping
+ Container ckom-bench-23puou-55316-clickhouse-1 Stopped
+ Container ckom-bench-23puou-55316-clickhouse-1 Removing
+ Container ckom-bench-23puou-55316-clickhouse-1 Removed
+ Network ckom-bench-23puou-55316_default Removing
+ Network ckom-bench-23puou-55316_default Removed
