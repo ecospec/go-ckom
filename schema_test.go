@@ -5,6 +5,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/MunMunMiao/go-ckom/cktype"
 )
 
 func requireValidation(t *testing.T, err error, contains string) {
@@ -227,4 +229,130 @@ func TestSchemaRegistrationAndSnapshot(t *testing.T) {
 	}
 	_, err := CompileCreateMaterializedView(NewMaterializedView("bad", MaterializedViewOptions{To: table, Select: nil}))
 	requireValidation(t, err, "missing SELECT")
+}
+
+func TestExtendedSchemaFeatures(t *testing.T) {
+	tb := NewTableBuilder("orders", NewCustomEngine("MergeTree"))
+	id := AddColumn(tb, Column("id", UInt64()))
+	amt := AddColumn(tb, Column("amt", Int64()))
+	tbl := tb.Build(TableOptions{
+		OrReplace: true,
+		Constraints: []Constraint{
+			CheckConstraint("chk_pos", GtExpr(amt, Literal(Int64(), 0))),
+			AssumeConstraint("assume_id", GtExpr(id, Literal(UInt64(), 0))),
+		},
+		OrderBy: []AnyExpr{id},
+	})
+	q, err := CompileCreateTable(tbl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"CREATE OR REPLACE TABLE `orders`",
+		"CONSTRAINT `chk_pos` CHECK (`amt` > 0)",
+		"CONSTRAINT `assume_id` ASSUME (`id` > 0)",
+		"ENGINE = MergeTree",
+	} {
+		if !strings.Contains(q.Statement, want) {
+			t.Fatalf("missing %q in %s", want, q.Statement)
+		}
+	}
+
+	// CustomEngine with arguments
+	ce := NewTable("ext", NewCustomEngine("GenerateRandom", Literal(UInt64(), 1)), TableOptions{
+		Columns: []AnyColumn{Column("id", UInt64())},
+	})
+	cq, err := CompileCreateTable(ce)
+	if err != nil || !strings.Contains(cq.Statement, "ENGINE = GenerateRandom(1)") {
+		t.Fatalf("unexpected custom engine SQL: %s, %v", cq.Statement, err)
+	}
+
+	// CLONE AS / EMPTY AS / AS table / AS table_fn / AS SELECT
+	ref := TableRef{Database: "prod", Name: "src"}
+	tf := NewTableFn("numbers", Literal(UInt64(), 5))
+	for _, tc := range []struct {
+		tbl  Table[Engine]
+		want string
+	}{
+		{NewTable[Engine]("c1", nil, TableOptions{CloneAs: &ref}), "CREATE TABLE `c1` CLONE AS `prod`.`src`"},
+		{NewTable[Engine]("c2", nil, TableOptions{EmptyAs: &ref}), "CREATE TABLE `c2` EMPTY AS `prod`.`src`"},
+		{NewTable[Engine]("c3", nil, TableOptions{AsTable: &ref}), "CREATE TABLE `c3` AS `prod`.`src`"},
+		{NewTable[Engine]("c4", nil, TableOptions{AsTableFn: &tf}), "CREATE TABLE `c4` AS numbers(5)"},
+		{NewTable[Engine]("c5", Memory{}, TableOptions{AsSelect: From(tbl).Select(id)}), "CREATE TABLE `c5`\nENGINE = Memory\nAS SELECT `orders`.`id` FROM `orders`"},
+	} {
+		got, err := CompileCreateTable(tc.tbl)
+		if err != nil || !strings.Contains(got.Statement, tc.want) {
+			t.Fatalf("got %q (err=%v), want substring %q", got.Statement, err, tc.want)
+		}
+	}
+
+	// CustomEngine{Name: ""} allowed when CloneAs/EmptyAs/AsTable/AsTableFn omits ENGINE,
+	// and still rejected when ENGINE is required or Args are provided without a Name.
+	for _, tc := range []struct {
+		tbl  Table[CustomEngine]
+		want string
+	}{
+		{NewTable("ce1", CustomEngine{}, TableOptions{CloneAs: &ref}), "CREATE TABLE `ce1` CLONE AS `prod`.`src`"},
+		{NewTable("ce2", CustomEngine{}, TableOptions{EmptyAs: &ref}), "CREATE TABLE `ce2` EMPTY AS `prod`.`src`"},
+		{NewTable("ce3", CustomEngine{}, TableOptions{AsTable: &ref}), "CREATE TABLE `ce3` AS `prod`.`src`"},
+		{NewTable("ce4", CustomEngine{}, TableOptions{AsTableFn: &tf}), "CREATE TABLE `ce4` AS numbers(5)"},
+	} {
+		got, err := CompileCreateTable(tc.tbl)
+		if err != nil || got.Statement != tc.want {
+			t.Fatalf("got %q (err=%v), want %q", got.Statement, err, tc.want)
+		}
+	}
+	_, err = CompileCreateTable(NewTable("ce_no_src", CustomEngine{}, TableOptions{Columns: []AnyColumn{Column("id", UInt64())}}))
+	requireValidation(t, err, "engine")
+	_, err = CompileCreateTable(NewTable("ce_args_no_name", CustomEngine{Args: []AnyExpr{LiteralAny(1)}}, TableOptions{CloneAs: &ref}))
+	requireValidation(t, err, "engine")
+
+	// Refreshable MV
+	iv := cktype.MustNewInterval(5, cktype.Minute)
+	offset := cktype.MustNewInterval(1, cktype.Minute)
+	randIv := cktype.MustNewInterval(10, cktype.Second)
+	mv := NewMaterializedView("mv_ref", MaterializedViewOptions{
+		OrReplace: true,
+		To:        tbl.Ref(),
+		Select:    From(tbl).Select(id, amt),
+		Refresh: &RefreshOptions{
+			Mode:      RefreshEvery,
+			Interval:  iv,
+			Offset:    &offset,
+			Randomize: &randIv,
+			DependsOn: []TableRef{tbl.Ref()},
+			Settings:  []Setting{SettingKV("refresh_retries", 2)},
+			Append:    true,
+		},
+	})
+	mq, err := CompileCreateMaterializedView(mv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"CREATE OR REPLACE MATERIALIZED VIEW `mv_ref`",
+		"REFRESH EVERY 5 MINUTE OFFSET 1 MINUTE RANDOMIZE FOR 10 SECOND DEPENDS ON `orders` SETTINGS refresh_retries = 2 APPEND",
+		"TO `orders`",
+	} {
+		if !strings.Contains(mq.Statement, want) {
+			t.Fatalf("missing %q in %s", want, mq.Statement)
+		}
+	}
+
+	// Validation: bound param / unbound col in constraint, Format in AsSelect, invalid CustomEngine name
+	_, err = CompileCreateTable(NewTable("bad_con", Memory{}, TableOptions{
+		Columns:     []AnyColumn{Column("id", UInt64())},
+		Constraints: []Constraint{CheckConstraint("c", Gt(Column("missing", UInt64()), uint64(0)))},
+	}))
+	requireValidation(t, err, "unknown DDL column")
+
+	_, err = CompileCreateTable(NewTable("bad_sel", Memory{}, TableOptions{
+		AsSelect: From(tbl).Select(id).Format("JSON"),
+	}))
+	requireValidation(t, err, "FORMAT is only allowed")
+
+	_, err = CompileCreateTable(NewTable("bad_eng", NewCustomEngine("bad engine"), TableOptions{
+		Columns: []AnyColumn{Column("id", UInt64())},
+	}))
+	requireValidation(t, err, "engine")
 }

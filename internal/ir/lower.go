@@ -86,7 +86,8 @@ func (r *renderer) lower(q *SelectPlan) *sourceScope {
 	seenSubID := make(map[uint64]bool)
 	lastRight := -1
 	for i, j := range q.Joins {
-		if j.Kind == JoinRight || j.Kind == JoinFull {
+		if (j.Kind == JoinRight || j.Kind == JoinFull) &&
+			j.Strictness != StrictnessSemi && j.Strictness != StrictnessAnti {
 			lastRight = i + 1
 		}
 	}
@@ -97,6 +98,9 @@ func (r *renderer) lower(q *SelectPlan) *sourceScope {
 			cte, ok := s.findCTE(src.CTE)
 			if !ok {
 				r.fail("undefined CTE %q", src.CTE.Name)
+			}
+			if cte.cte.Scalar || (cte.cte.Query == nil && cte.cte.Expr != nil) {
+				r.fail("FROM CTE %q requires a query CTE", cte.name)
 			}
 			if src.Alias == "" {
 				name = cte.name
@@ -122,9 +126,12 @@ func (r *renderer) lower(q *SelectPlan) *sourceScope {
 
 		nullable := i < lastRight
 		if i > 0 && q.From != nil {
-			switch q.Joins[i-1].Kind {
-			case JoinLeft, JoinFull, JoinAsofLeft:
-				nullable = true
+			j := q.Joins[i-1]
+			if j.Strictness != StrictnessSemi && j.Strictness != StrictnessAnti {
+				switch j.Kind {
+				case JoinLeft, JoinFull, JoinAsofLeft:
+					nullable = true
+				}
 			}
 		}
 		b := sourceBinding{name: name, id: id, nullable: nullable}
@@ -318,14 +325,48 @@ func (r *renderer) writeCTEs(w sqlWriter, s *sourceScope) {
 	if len(s.ctes) == 0 {
 		return
 	}
-	w.WriteString("WITH ")
-	// ClickHouse exposes only earlier CTE declarations in each definition.
+	recursive := false
+	for _, c := range s.ctes {
+		if c.cte.Recursive {
+			recursive = true
+			break
+		}
+	}
+	if recursive {
+		w.WriteString("WITH RECURSIVE ")
+	} else {
+		w.WriteString("WITH ")
+	}
+	// ClickHouse exposes earlier CTE declarations (plus self for RECURSIVE CTEs).
 	for i, c := range s.ctes {
 		w.separator(i)
-		r.scope = &sourceScope{parent: s.parent, ctes: s.ctes[:i]}
-		r.writeIdent(w, c.name)
-		w.WriteString(" AS ")
-		r.writeSubquery(w, c.cte.Query)
+		limit := i
+		if c.cte.Recursive {
+			limit = i + 1
+		}
+		r.scope = &sourceScope{parent: s.parent, ctes: s.ctes[:limit]}
+		isScalar := c.cte.Scalar || (c.cte.Query == nil && c.cte.Expr != nil)
+		if isScalar {
+			if c.cte.Query != nil {
+				r.fail("scalar CTE %q cannot also specify a Query", c.name)
+				return
+			}
+			if c.cte.Expr == nil {
+				r.fail("scalar CTE %q requires an expression", c.name)
+				return
+			}
+			r.writeRequired(w, c.cte.Expr)
+			w.WriteString(" AS ")
+			r.writeIdent(w, c.name)
+		} else {
+			if c.cte.Query == nil {
+				r.fail("CTE %q requires a Query", c.name)
+				return
+			}
+			r.writeIdent(w, c.name)
+			w.WriteString(" AS ")
+			r.writeSubquery(w, c.cte.Query)
+		}
 	}
 	r.scope = s
 	w.WriteByte(' ')

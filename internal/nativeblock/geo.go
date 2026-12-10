@@ -75,6 +75,7 @@ func (c *ColPoint) DecodeColumn(r *wire.Reader, rows int) error {
 
 type ColRing = geoArray[cktype.Ring, cktype.Point, ColPoint]
 type ColLineString = geoArray[cktype.LineString, cktype.Point, ColPoint]
+type ColMultiPoint = geoArray[cktype.MultiPoint, cktype.Point, ColPoint]
 type ColMultiLineString = geoArray[cktype.MultiLineString, cktype.LineString, ColLineString]
 type ColPolygon = geoArray[cktype.Polygon, cktype.Ring, ColRing]
 type ColMultiPolygon = geoArray[cktype.MultiPolygon, cktype.Polygon, ColPolygon]
@@ -97,6 +98,8 @@ func (*geoArray[G, E, C]) Type() string {
 		return "Ring"
 	case cktype.LineString:
 		return "LineString"
+	case cktype.MultiPoint:
+		return "MultiPoint"
 	case cktype.MultiLineString:
 		return "MultiLineString"
 	case cktype.Polygon:
@@ -148,4 +151,87 @@ func (*geoArray[G, E, C]) jsonValue(raw jsontext.Value) (any, error) {
 	var v G
 	err := json.Unmarshal(raw, &v)
 	return v, err
+}
+
+// ColGeometry encodes and decodes ClickHouse Geometry columns using the fixed
+// Variant(LineString, MultiLineString, MultiPolygon, Point, Polygon, Ring, MultiPoint) wire layout.
+type ColGeometry struct {
+	denseColumns
+}
+
+func (c *ColGeometry) init() {
+	if len(c.columns) == 0 {
+		c.columns = []Column{
+			&ColLineString{},      // 0
+			&ColMultiLineString{}, // 1
+			&ColMultiPolygon{},    // 2
+			&ColPoint{},           // 3
+			&ColPolygon{},         // 4
+			&ColRing{},            // 5
+			&ColMultiPoint{},      // 6
+		}
+	}
+}
+
+func (*ColGeometry) Type() string            { return "Geometry" }
+func (c *ColGeometry) Rows() int               { return c.denseColumns.Rows() }
+func (c *ColGeometry) Reset()                { c.init(); c.denseColumns.Reset() }
+func (c *ColGeometry) truncate(n int)        { c.denseColumns.truncate(n) }
+func (c *ColGeometry) appendDefault() error  { c.init(); return c.denseColumns.appendDefault() }
+func (c *ColGeometry) At(row int) cktype.Geometry {
+	return c.RowAny(row).(cktype.Geometry)
+}
+func (c *ColGeometry) RowAny(row int) any {
+	_, v := c.row(row)
+	if v == nil {
+		return cktype.NullGeometry()
+	}
+	g, _ := cktype.NewGeometry(v)
+	return g
+}
+func (c *ColGeometry) AppendAny(v any) error {
+	c.init()
+	if v == nil {
+		return c.appendDefault()
+	}
+	if g, ok := v.(cktype.Geometry); ok {
+		if g.IsNull() {
+			return c.appendDefault()
+		}
+		v = g.Value()
+	}
+	switch x := v.(type) {
+	case cktype.LineString:
+		return c.appendMember(0, x)
+	case cktype.MultiLineString:
+		return c.appendMember(1, x)
+	case cktype.MultiPolygon:
+		return c.appendMember(2, x)
+	case cktype.Point:
+		return c.appendMember(3, x)
+	case cktype.Polygon:
+		return c.appendMember(4, x)
+	case cktype.Ring:
+		return c.appendMember(5, x)
+	case cktype.MultiPoint:
+		return c.appendMember(6, x)
+	default:
+		return badValue(c.Type(), v)
+	}
+}
+func (c *ColGeometry) encode(w output) error {
+	c.init()
+	return c.encodeBody(w, variantLayout())
+}
+func (c *ColGeometry) DecodeColumn(r *wire.Reader, rows int) error {
+	c.init()
+	return c.decodeBody(r, rows, variantLayout())
+}
+func (c *ColGeometry) encodeState(w output) error {
+	c.init()
+	return encodeStateMode(w, 0, c.columns...)
+}
+func (c *ColGeometry) decodeState(r *wire.Reader, depth int) error {
+	c.init()
+	return decodeStateMode(r, depth, "Geometry", 0, c.columns...)
 }

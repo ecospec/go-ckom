@@ -1,12 +1,31 @@
 package ir
 
-import "github.com/MunMunMiao/go-ckom/internal/chtype"
+import (
+	"strings"
+
+	"github.com/MunMunMiao/go-ckom/cktype"
+	"github.com/MunMunMiao/go-ckom/internal/chtype"
+)
+
+type ConstraintKind uint8
+
+const (
+	ConstraintCheck ConstraintKind = iota + 1
+	ConstraintAssume
+)
+
+type ConstraintDef struct {
+	Name string
+	Kind ConstraintKind
+	Expr ExprNode
+}
 
 type TableDef struct {
 	Engine                              EngineDef
 	Database, Name, Alias, OriginalName string
 	SourceID                            uint64
 	Columns                             []ColumnDef
+	Constraints                         []ConstraintDef
 	OrderBy                             []ExprNode
 	HasOrderBy                          bool
 	PartitionBy, PrimaryKey             []ExprNode
@@ -18,6 +37,12 @@ type TableDef struct {
 	Projections                         []ProjectionDef
 	Comment                             string
 	Temporary                           bool
+	OrReplace                           bool
+	CloneAs                             *TableRef
+	EmptyAs                             *TableRef
+	AsTable                             *TableRef
+	AsTableFunc                         *FuncCall
+	AsSelect                            *SelectPlan
 	DependsOn                           []TableRef
 }
 
@@ -74,6 +99,7 @@ const (
 	EngineDistributed
 	EngineBuffer
 	EngineNull
+	EngineCustom
 )
 
 type EngineDef struct {
@@ -88,19 +114,35 @@ type EngineDef struct {
 	DistributedPolicy                                                                                           string
 	BufferDatabase, BufferTable                                                                                 string
 	BufferNumLayers, BufferMinTime, BufferMaxTime, BufferMinRows, BufferMaxRows, BufferMinBytes, BufferMaxBytes uint64
+	CustomName                                                                                                  string
+	CustomArgs                                                                                                  []ExprNode
 }
 
 func (e EngineDef) IsZero() bool { return e.Kind == 0 }
 func (e EngineDef) IsMergeTreeFamily() bool {
+	if e.Kind == EngineCustom {
+		return strings.HasSuffix(e.CustomName, "MergeTree")
+	}
 	return e.Kind >= EngineMergeTree && e.Kind <= EngineCoalescingMergeTree
 }
 func (e EngineDef) SupportsFinal() bool {
+	if e.Kind == EngineCustom {
+		return strings.Contains(e.CustomName, "ReplacingMergeTree") ||
+			strings.Contains(e.CustomName, "AggregatingMergeTree") ||
+			strings.Contains(e.CustomName, "SummingMergeTree") ||
+			strings.Contains(e.CustomName, "CollapsingMergeTree") ||
+			strings.Contains(e.CustomName, "VersionedCollapsingMergeTree")
+	}
 	return e.Kind >= EngineReplacingMergeTree && e.Kind <= EngineVersionedCollapsingMergeTree
 }
-func (e EngineDef) SupportsSampling() bool   { return e.IsMergeTreeFamily() }
-func (e EngineDef) SupportsPrewhere() bool   { return e.IsMergeTreeFamily() }
-func (e EngineDef) IsReplicated() bool       { return e.Replicated }
-func (e EngineDef) AllowedInTemporary() bool { return !e.Replicated && e.Kind <= EngineNull }
+func (e EngineDef) SupportsSampling() bool { return e.IsMergeTreeFamily() }
+func (e EngineDef) SupportsPrewhere() bool { return e.IsMergeTreeFamily() }
+func (e EngineDef) IsReplicated() bool {
+	return e.Replicated || (e.Kind == EngineCustom && strings.HasPrefix(e.CustomName, "Replicated"))
+}
+func (e EngineDef) AllowedInTemporary() bool {
+	return !e.IsReplicated() && (e.Kind <= EngineNull || e.Kind == EngineCustom)
+}
 
 type IndexDef struct {
 	Name        string
@@ -123,12 +165,30 @@ type Setting struct {
 	Expr  ExprNode
 }
 type TableRef struct{ Database, Name string }
+type RefreshMode uint8
+
+const (
+	RefreshEvery RefreshMode = iota + 1
+	RefreshAfter
+)
+
+type RefreshClause struct {
+	Mode      RefreshMode
+	Interval  cktype.Interval
+	Offset    *cktype.Interval
+	Randomize *cktype.Interval
+	DependsOn []TableRef
+	Settings  []Setting
+	Append    bool
+}
+
 type MaterializedViewDef struct {
 	Database, Name, ToDatabase, ToTable string
 	Engine                              EngineDef
 	Select                              *SelectPlan
-	Populate, IfNotExists               bool
+	Populate, IfNotExists, OrReplace    bool
 	OnCluster                           string
+	Refresh                             *RefreshClause
 	Settings                            []Setting
 	Comment                             string
 }

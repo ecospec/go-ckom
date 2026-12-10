@@ -144,6 +144,7 @@ func TestRowBinaryContainers(t *testing.T) {
 		{"Map(String, Tuple(UInt8, String))", "020161010178017a020179",
 			map[string][2]any{"z": {2, "y"}, "a": {1, "x"}},
 			[]anyEntry{{Key: "a", Value: []any{uint8(1), "x"}}, {Key: "z", Value: []any{uint8(2), "y"}}}},
+		{"QBit(Int8, 2)", "02fd7f", cktype.MustNewQBit([]int8{-3, 127}), []any{int8(-3), int8(127)}},
 		{"QBit(Float32, 1)", "010000a03f", []float32{1.25}, []any{float32(1.25)}},
 		{"QBit(Float64, 2)", "02010000000000f03f0000000000000080", cktype.MustNewQBit([]float64{1.0000000000000002, negZero}), []any{1.0000000000000002, negZero}},
 		{"QBit(BFloat16, 2)", "02c03f0080", []cktype.BFloat16{0x3fc0, 0x8000}, []any{cktype.BFloat16(0x3fc0), cktype.BFloat16(0x8000)}},
@@ -392,5 +393,104 @@ func TestRowBinaryCumulativeReadBudget(t *testing.T) {
 		if _, err := readValue(rowReader([]byte(tc.data)), MustParse(tc.decl), &budget); !errors.Is(err, wire.ErrSizeLimitExceeded) {
 			t.Errorf("%s exceeded byte budget: %v", tc.decl, err)
 		}
+	}
+}
+
+func TestRowBinaryIntervalAndGeo(t *testing.T) {
+	mustGeo := func(v any) cktype.Geometry {
+		g, err := cktype.NewGeometry(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	p1, p2 := cktype.Point{1.5, -2.5}, cktype.Point{3, 4}
+	cases := []struct {
+		decl string
+		val  any
+	}{
+		{"IntervalNanosecond", cktype.MustNewInterval(-5, cktype.Nanosecond)},
+		{"IntervalMicrosecond", cktype.MustNewInterval(10, cktype.Microsecond)},
+		{"IntervalMillisecond", cktype.MustNewInterval(20, cktype.Millisecond)},
+		{"IntervalSecond", cktype.MustNewInterval(30, cktype.Second)},
+		{"IntervalMinute", cktype.MustNewInterval(40, cktype.Minute)},
+		{"IntervalHour", cktype.MustNewInterval(50, cktype.Hour)},
+		{"IntervalDay", cktype.MustNewInterval(60, cktype.Day)},
+		{"IntervalWeek", cktype.MustNewInterval(70, cktype.Week)},
+		{"IntervalMonth", cktype.MustNewInterval(80, cktype.Month)},
+		{"IntervalQuarter", cktype.MustNewInterval(90, cktype.Quarter)},
+		{"IntervalYear", cktype.MustNewInterval(100, cktype.Year)},
+		{"DateTime32('UTC')", time.Unix(1700000000, 0).UTC()},
+		{"Point", p1},
+		{"Ring", cktype.Ring{p1, p2}},
+		{"LineString", cktype.LineString{p1, p2}},
+		{"MultiPoint", cktype.MultiPoint{p1, p2}},
+		{"MultiLineString", cktype.MultiLineString{{p1, p2}}},
+		{"Polygon", cktype.Polygon{{p1, p2}}},
+		{"MultiPolygon", cktype.MultiPolygon{{{p1, p2}}}},
+		{"Geometry", cktype.NullGeometry()},
+		{"Geometry", mustGeo(cktype.LineString{p1, p2})},
+		{"Geometry", mustGeo(cktype.MultiLineString{{p1, p2}})},
+		{"Geometry", mustGeo(cktype.MultiPolygon{{{p1, p2}}})},
+		{"Geometry", mustGeo(p1)},
+		{"Geometry", mustGeo(cktype.Polygon{{p1, p2}})},
+		{"Geometry", mustGeo(cktype.Ring{p1, p2})},
+		{"Geometry", mustGeo(cktype.MultiPoint{p1, p2})},
+	}
+	for _, tc := range cases {
+		t.Run(tc.decl, func(t *testing.T) {
+			d := MustParse(tc.decl)
+			encoded, err := AppendRowBinaryValue(nil, d, tc.val)
+			if err != nil {
+				t.Fatalf("AppendRowBinaryValue(%s): %v", tc.decl, err)
+			}
+			r := rowReader(encoded)
+			got, err := ReadRowBinaryValue(r, d)
+			if err != nil {
+				t.Fatalf("ReadRowBinaryValue(%s): %v", tc.decl, err)
+			}
+			if _, tailErr := r.ReadByte(); tailErr != io.EOF {
+				t.Fatalf("%s left unread bytes after decode: %v (encoded len=%d)", tc.decl, tailErr, len(encoded))
+			}
+			if !reflect.DeepEqual(got, tc.val) {
+				t.Fatalf("%s roundtrip = %#v, want %#v", tc.decl, got, tc.val)
+			}
+		})
+	}
+	// DateTime32 RowBinary is 4-byte UInt32 and truncates subsecond time.Time values like DateTime.
+	dt32 := MustParse("DateTime32('UTC')")
+	subsec := time.Unix(1700000000, 123456789).UTC()
+	wantSec := time.Unix(1700000000, 0).UTC()
+	for _, in := range []any{
+		subsec,
+		cktype.MustParseDateTime64("2023-11-14 22:13:20.999Z", 3),
+		"2023-11-14 22:13:20.500",
+	} {
+		encoded, err := AppendRowBinaryValue(nil, dt32, in)
+		if err != nil {
+			t.Fatalf("AppendRowBinaryValue(DateTime32, %T): %v", in, err)
+		}
+		if len(encoded) != 4 {
+			t.Fatalf("DateTime32(%T) encoded %d bytes, want 4", in, len(encoded))
+		}
+		r := rowReader(encoded)
+		got, err := ReadRowBinaryValue(r, dt32)
+		if err != nil {
+			t.Fatalf("ReadRowBinaryValue(DateTime32, %T): %v", in, err)
+		}
+		if _, tailErr := r.ReadByte(); tailErr != io.EOF {
+			t.Fatalf("DateTime32(%T) left unread bytes: %v", in, tailErr)
+		}
+		if !reflect.DeepEqual(got, wantSec) {
+			t.Fatalf("DateTime32(%T) = %v, want %v", in, got, wantSec)
+		}
+	}
+	// Mismatched interval unit rejected
+	if _, err := AppendRowBinaryValue(nil, MustParse("IntervalDay"), cktype.MustNewInterval(1, cktype.Hour)); err == nil {
+		t.Fatal("accepted mismatched interval unit")
+	}
+	// Invalid Geometry tag rejected
+	if _, err := ReadRowBinaryValue(rowReader([]byte{7}), MustParse("Geometry")); err == nil {
+		t.Fatal("accepted invalid Geometry tag 7")
 	}
 }

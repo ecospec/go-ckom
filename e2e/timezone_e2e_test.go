@@ -285,8 +285,14 @@ func TestTimezoneDateTimeMembership(t *testing.T) {
 				t.Errorf("%s matched %d, want %d (error: %v)", tc.name, got, tc.want, err)
 			}
 		}
-		_, err = query.Where(ckom.In(ts, []time.Time{fraction})).Select1(id).All(ctx, client)
-		sddlServerError(t, err, "TYPE_MISMATCH", 53)
+		matched, err := query.Where(ckom.In(ts, []time.Time{fraction})).Select1(id).All(ctx, client)
+		if e2eCapabilities.DateTimeINAllowsSubsecond {
+			if err != nil || len(matched) != 0 {
+				t.Fatalf("DateTime IN DateTime64 got (%v, %v), want ([], nil)", matched, err)
+			}
+		} else {
+			sddlServerError(t, err, "TYPE_MISMATCH", 53)
+		}
 	})
 }
 

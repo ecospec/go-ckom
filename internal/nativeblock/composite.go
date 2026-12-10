@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/MunMunMiao/go-ckom/cktype"
+	"github.com/MunMunMiao/go-ckom/internal/sqllex"
 	"github.com/MunMunMiao/go-ckom/internal/wire"
 )
 
@@ -249,7 +250,11 @@ func (c *ColTuple) Type() string {
 	for i, f := range c.Fields {
 		parts[i] = f.Column.Type()
 		if f.Name != "" {
-			parts[i] = f.Name + " " + parts[i]
+			name := f.Name
+			if sqllex.ValidateIdentifier(name) != nil {
+				name, _ = sqllex.QuoteBacktick(name)
+			}
+			parts[i] = name + " " + parts[i]
 		}
 	}
 	return "Tuple(" + strings.Join(parts, ", ") + ")"

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/MunMunMiao/go-ckom/cktype"
 	"github.com/MunMunMiao/go-ckom/internal/chtype"
 )
 
@@ -336,4 +337,108 @@ func TestDDLWriterAndForcedViewSettings(t *testing.T) {
 	view.Settings = []Setting{{Key: "join_use_nulls", Value: 0}}
 	_, err = (DDLCompiler{}).CompileCreateMaterializedView(view)
 	requireError(t, err, "join_use_nulls conflicts")
+}
+
+func TestExtendedTableAndMVDDL(t *testing.T) {
+	t.Parallel()
+	dc := DDLCompiler{}
+
+	t.Run("ConstraintsAndCustomEngine", func(t *testing.T) {
+		t.Parallel()
+		tbl := TableDef{
+			Name:      "events",
+			OrReplace: true,
+			Columns:   []ColumnDef{{Name: "id", Type: intType}},
+			Constraints: []ConstraintDef{
+				{Name: "pos_id", Kind: ConstraintCheck, Expr: Binary{Op: BinaryGt, Left: ColumnRef{Name: "id"}, Right: Literal{Value: 0}}},
+				{Name: "ok_id", Kind: ConstraintAssume, Expr: Binary{Op: BinaryGe, Left: ColumnRef{Name: "id"}, Right: Literal{Value: 1}}},
+			},
+			Engine: EngineDef{Kind: EngineCustom, CustomName: "Kafka", CustomArgs: []ExprNode{Literal{Value: "localhost:9092"}}},
+		}
+		q, err := dc.CompileCreateTable(tbl, ExportOptions{})
+		q = requireQuery(t, q, err)
+		requireSQL(t, q.Statement,
+			"CREATE OR REPLACE TABLE `events`",
+			"CONSTRAINT `pos_id` CHECK (`id` > 0)",
+			"CONSTRAINT `ok_id` ASSUME (`id` >= 1)",
+			"ENGINE = Kafka('localhost:9092')",
+		)
+	})
+
+	t.Run("CloneEmptyAsTableFuncAsSelect", func(t *testing.T) {
+		t.Parallel()
+		clone := TableDef{Name: "t_clone", CloneAs: &TableRef{Database: "db", Name: "src"}}
+		q, err := dc.CompileCreateTable(clone, ExportOptions{IfNotExists: true})
+		q = requireQuery(t, q, err)
+		requireSQL(t, q.Statement, "CREATE TABLE IF NOT EXISTS `t_clone` CLONE AS `db`.`src`")
+
+		empty := TableDef{Name: "t_empty", EmptyAs: &TableRef{Name: "src"}}
+		q, err = dc.CompileCreateTable(empty, ExportOptions{})
+		q = requireQuery(t, q, err)
+		requireSQL(t, q.Statement, "CREATE TABLE `t_empty` EMPTY AS `src`")
+
+		asTable := TableDef{Name: "t_like", AsTable: &TableRef{Name: "src"}}
+		q, err = dc.CompileCreateTable(asTable, ExportOptions{})
+		q = requireQuery(t, q, err)
+		requireSQL(t, q.Statement, "CREATE TABLE `t_like` AS `src`")
+
+		asFunc := TableDef{Name: "t_func", AsTableFunc: &FuncCall{Name: "file", Args: []ExprNode{Literal{Value: "data.parquet"}}}}
+		q, err = dc.CompileCreateTable(asFunc, ExportOptions{})
+		q = requireQuery(t, q, err)
+		requireSQL(t, q.Statement, "CREATE TABLE `t_func` AS file('data.parquet')")
+
+		ctas := TableDef{
+			Name:     "t_ctas",
+			Engine:   EngineDef{Kind: EngineMergeTree},
+			OrderBy:  []ExprNode{ColumnRef{Name: "id"}},
+			AsSelect: &SelectPlan{Projections: []Projection{{Expr: Alias{Alias: "id", Expr: one}}}},
+		}
+		q, err = dc.CompileCreateTable(ctas, ExportOptions{})
+		q = requireQuery(t, q, err)
+		requireSQL(t, q.Statement, "CREATE TABLE `t_ctas`", "ENGINE = MergeTree", "ORDER BY `id`", "AS SELECT 1 AS `id`")
+
+		badCTAS := ctas
+		badCTAS.AsSelect = &SelectPlan{Projections: []Projection{{Expr: one}}, Format: "JSON"}
+		_, err = dc.CompileCreateTable(badCTAS, ExportOptions{})
+		requireError(t, err, "FORMAT")
+	})
+
+	t.Run("RefreshableMaterializedView", func(t *testing.T) {
+		t.Parallel()
+		offset := cktype.MustNewInterval(5, cktype.Minute)
+		randIv := cktype.MustNewInterval(30, cktype.Second)
+		mv := MaterializedViewDef{
+			Name:      "mv_ref",
+			OrReplace: true,
+			ToTable:   "dest",
+			Refresh: &RefreshClause{
+				Mode:      RefreshEvery,
+				Interval:  cktype.MustNewInterval(1, cktype.Hour),
+				Offset:    &offset,
+				Randomize: &randIv,
+				DependsOn: []TableRef{{Name: "upstream"}},
+				Settings:  []Setting{{Key: "refresh_retries", Value: 3}},
+				Append:    true,
+			},
+			Select: selectOf(one),
+		}
+		q, err := dc.CompileCreateMaterializedView(mv)
+		q = requireQuery(t, q, err)
+		requireSQL(t, q.Statement,
+			"CREATE OR REPLACE MATERIALIZED VIEW `mv_ref`",
+			"REFRESH EVERY 1 HOUR OFFSET 5 MINUTE RANDOMIZE FOR 30 SECOND DEPENDS ON `upstream` SETTINGS refresh_retries = 3 APPEND",
+			"TO `dest`",
+			"AS SELECT 1",
+		)
+
+		mvAfter := MaterializedViewDef{
+			Name:    "mv_after",
+			ToTable: "dest",
+			Refresh: &RefreshClause{Mode: RefreshAfter, Interval: cktype.MustNewInterval(10, cktype.Minute)},
+			Select:  selectOf(one),
+		}
+		q, err = dc.CompileCreateMaterializedView(mvAfter)
+		q = requireQuery(t, q, err)
+		requireSQL(t, q.Statement, "REFRESH AFTER 10 MINUTE")
+	})
 }

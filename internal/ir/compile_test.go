@@ -437,3 +437,124 @@ func TestSettingsAndParameterCollectorErrors(t *testing.T) {
 	_, err := compiler.CompileSelect(p)
 	requireError(t, err, "duplicate setting")
 }
+
+func TestExtendedExpressionsAndInference(t *testing.T) {
+	t.Parallel()
+	strType := chtype.MustParse("String")
+	strCol := ColumnRef{Name: "s", Type: strType}
+	sub := &SelectPlan{
+		From:        &TableSource{TableRef: TableRef{Name: "other"}},
+		Projections: []Projection{{Expr: column}},
+	}
+	exprs := []struct {
+		name string
+		expr ExprNode
+		want []string
+	}{
+		{"TryCast", TryCast{Expr: strCol, TargetType: intType}, []string{"accurateCastOrNull(", "'Int64')"}},
+		{"CaseSearched", CaseExpr{Whens: []CaseWhen{{When: Binary{Op: BinaryGt, Left: column, Right: one}, Then: two}}, Else: one}, []string{"CASE WHEN", "THEN", "ELSE", "END"}},
+		{"CaseSimple", CaseExpr{Target: column, Whens: []CaseWhen{{When: one, Then: two}}}, []string{"CASE ", "WHEN 1 THEN 2 END"}},
+		{"IntervalExpr", IntervalExpr{Value: Literal{Value: 7}, Unit: cktype.Day}, []string{"INTERVAL (7) DAY"}},
+		{"ExtractExpr", ExtractExpr{Part: "YEAR", Expr: ColumnRef{Name: "ts"}}, []string{"EXTRACT(YEAR FROM `ts`)"}},
+		{"NotBetween", NotBetween{Expr: column, Low: one, High: two}, []string{"NOT BETWEEN 1 AND 2"}},
+		{"GlobalIn", InValues{Left: column, ElemType: intType, Values: []any{1, 2}, Global: true}, []string{"GLOBAL IN {orm_param1:Array(Int64)}"}},
+		{"GlobalNotIn", NotInValues{Left: column, ElemType: intType, Values: []any{1}, Global: true}, []string{"GLOBAL NOT IN {orm_param1:Array(Int64)}"}},
+		{"GlobalInSubquery", InSubquery{Left: column, Query: sub, Global: true}, []string{"GLOBAL IN (SELECT"}},
+		{"GlobalNotInSubquery", NotInSubquery{Left: column, Query: sub, Global: true}, []string{"GLOBAL NOT IN (SELECT"}},
+		{"IsDistinctFrom", Binary{Op: BinaryIsDistinctFrom, Left: column, Right: one}, []string{"IS DISTINCT FROM 1"}},
+		{"IsNotDistinctFrom", Binary{Op: BinaryIsNotDistinctFrom, Left: column, Right: one}, []string{"IS NOT DISTINCT FROM 1"}},
+		{"IsTrue", IsTrue{Expr: column}, []string{"IS TRUE"}},
+		{"IsFalse", IsFalse{Expr: column}, []string{"IS FALSE"}},
+		{"IsUnknown", IsUnknown{Expr: column}, []string{"IS UNKNOWN"}},
+		{"IsNotTrue", IsNotTrue{Expr: column}, []string{"IS NOT TRUE"}},
+		{"IsNotFalse", IsNotFalse{Expr: column}, []string{"IS NOT FALSE"}},
+		{"IsNotUnknown", IsNotUnknown{Expr: column}, []string{"IS NOT UNKNOWN"}},
+		{"Regexp", Binary{Op: BinaryRegexp, Left: strCol, Right: Literal{Value: "^a"}}, []string{"REGEXP '^a'"}},
+		{"NotRegexp", Binary{Op: BinaryNotRegexp, Left: strCol, Right: Literal{Value: "^a"}}, []string{"NOT (", "REGEXP '^a')"}},
+		{"SimilarTo", Binary{Op: BinarySimilarTo, Left: strCol, Right: Literal{Value: "a%"}}, []string{"SIMILAR TO 'a%'"}},
+		{"NotSimilarTo", Binary{Op: BinaryNotSimilarTo, Left: strCol, Right: Literal{Value: "a%"}}, []string{"NOT SIMILAR TO 'a%'"}},
+		{"QuantifiedAny", SubqueryQuantified{Left: column, Op: BinaryEq, Quantifier: QuantifierAny, Query: sub}, []string{"= ANY (SELECT"}},
+		{"QuantifiedAll", SubqueryQuantified{Left: column, Op: BinaryGt, Quantifier: QuantifierAll, Query: sub}, []string{"> ALL (SELECT"}},
+		{"IntDiv", Binary{Op: BinaryIntDiv, Left: column, Right: two}, []string{"DIV 2"}},
+		{"ModKW", Binary{Op: BinaryModKW, Left: column, Right: two}, []string{"MOD 2"}},
+		{"IndexExpr", IndexExpr{Target: ColumnRef{Name: "arr"}, Index: one}, []string{"`arr`[1]"}},
+		{"ArrayLiteral", ArrayLiteral{Elements: []ExprNode{one, two}}, []string{"[1, 2]"}},
+		{"Lambda", Lambda{Params: []string{"x"}, Body: Binary{Op: BinaryAdd, Left: ColumnRef{Name: "x"}, Right: one}}, []string{"(x) -> (`x` + 1)"}},
+		{"LambdaMulti", Lambda{Params: []string{"x", "y"}, Body: Binary{Op: BinaryAdd, Left: ColumnRef{Name: "x"}, Right: ColumnRef{Name: "y"}}}, []string{"(x, y) -> (`x` + `y`)"}},
+		{"KeywordExpr", KeywordExpr("CURRENT_TIMESTAMP"), []string{"CURRENT_TIMESTAMP"}},
+		{"AggregateFilter", AggregateFilter{Call: FuncCall{Name: "count", Args: []ExprNode{column}}, Where: Binary{Op: BinaryGt, Left: column, Right: one}}, []string{"count(`value`) FILTER (WHERE (`value` > 1))"}},
+		{"WindowIgnoreNulls", WindowCall{Call: WindowNullTreatment{Call: FuncCall{Name: "first_value", Args: []ExprNode{column}}, Treatment: NullTreatmentIgnoreNulls}, Spec: WindowSpec{WindowName: "w"}}, []string{"first_value(`value`) IGNORE NULLS OVER `w`"}},
+		{"WindowRespectNullsGroups", WindowCall{Call: WindowNullTreatment{Call: FuncCall{Name: "last_value", Args: []ExprNode{column}}, Treatment: NullTreatmentRespectNulls}, Spec: WindowSpec{OrderBy: []OrderExpr{{Expr: column}}, Frame: &WindowFrame{Mode: FrameGroups, Start: WindowBound{Kind: BoundPreceding, Offset: 1}, End: &WindowBound{Kind: BoundFollowing, Offset: 1}}}}, []string{"RESPECT NULLS OVER (ORDER BY `value` ASC GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING)"}},
+	}
+	for _, tc := range exprs {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			q, err := compiler.CompileSelect(selectOf(tc.expr))
+			q = requireQuery(t, q, err)
+			requireSQL(t, q.Statement, tc.want...)
+		})
+	}
+
+	t.Run("InferTypeGeoAndInterval", func(t *testing.T) {
+		t.Parallel()
+		mp := cktype.MultiPoint{{1, 2}, {3, 4}}
+		if got, err := InferType(mp); err != nil || got.String() != "MultiPoint" {
+			t.Fatalf("MultiPoint InferType = %v, %v", got, err)
+		}
+		geom, err := cktype.NewGeometry(cktype.Point{5, 6})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := InferType(geom); err != nil || got.String() != "Geometry" {
+			t.Fatalf("Geometry InferType = %v, %v", got, err)
+		}
+		iv := cktype.MustNewInterval(3, cktype.Day)
+		if got, err := InferType(iv); err != nil || got.String() != "IntervalDay" {
+			t.Fatalf("Interval InferType = %v, %v", got, err)
+		}
+		qb := cktype.MustNewQBit([]int8{-3, 0, 5, 127})
+		if got, err := InferType(qb); err != nil || got.String() != "QBit(Int8, 4)" {
+			t.Fatalf("QBit[int8] InferType = %v, %v", got, err)
+		}
+	})
+
+	t.Run("CompileRawModes", func(t *testing.T) {
+		t.Parallel()
+		for _, cmd := range []string{
+			"EXCHANGE TABLES t1 AND t2",
+			"KILL QUERY WHERE query_id = 'q1'",
+			"USE analytics",
+			"BACKUP TABLE t1 TO Disk('backups', '1.zip')",
+			"RESTORE TABLE t1 FROM Disk('backups', '1.zip')",
+			"BEGIN TRANSACTION",
+			"COMMIT",
+			"ROLLBACK",
+			"UNDROP TABLE t1",
+			"MOVE PARTITION '202601' TO TABLE t2",
+			"FREEZE TABLE t1",
+			"UNFREEZE WITH NAME 'f1'",
+		} {
+			q, err := compiler.CompileRaw(cmd)
+			q = requireQuery(t, q, err)
+			if q.Mode != ModeCommand || q.Statement != cmd {
+				t.Fatalf("got mode=%v stmt=%q, want %v %q", q.Mode, q.Statement, ModeCommand, cmd)
+			}
+		}
+		for _, qry := range []string{
+			"SHOW TABLES",
+			"DESCRIBE TABLE t1",
+			"DESC TABLE t1",
+			"EXPLAIN SELECT 1",
+			"EXISTS TABLE t1",
+			"CHECK TABLE t1",
+			"WATCH lv1",
+			"WITH x AS (SELECT 1) SELECT * FROM x",
+		} {
+			q, err := compiler.CompileRaw(qry)
+			q = requireQuery(t, q, err)
+			if q.Mode != ModeQuery || q.Statement != qry {
+				t.Fatalf("got mode=%v stmt=%q, want %v %q", q.Mode, q.Statement, ModeQuery, qry)
+			}
+		}
+	})
+}

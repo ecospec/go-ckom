@@ -646,7 +646,8 @@ func TestRealWorld23_FinalPrewhereRewriteAndSample(t *testing.T) {
 				explain := cksql.Build("EXPLAIN PLAN actions = 1 SELECT * FROM ", ckom.SubqueryFragment(implicit.Select(id)))
 				lines := advReadRows(t, client, explain, func(rows *ckom.RawRows, line *string) error { return rows.ScanRow(line) })
 				plan := strings.Join(lines, "\n")
-				if strings.Contains(plan, "Prewhere info") != (rewrite == 1) {
+				hasPrewhere := strings.Contains(plan, "Prewhere info") || strings.Contains(plan, "Prewhere filter")
+				if hasPrewhere != (rewrite == 1) {
 					t.Fatalf("unexpected PREWHERE plan for rewrite=%d:\n%s", rewrite, plan)
 				}
 			})

@@ -221,3 +221,116 @@ func TestNumbers(t *testing.T) {
 		}
 	}
 }
+
+func TestExtendedWindowArrayAndTableFunctions(t *testing.T) {
+	x := raw("x", ckom.String())
+	n := raw("n", ckom.UInt64())
+	a := raw("a", ckom.Array(ckom.UInt8()))
+	b := raw("b", ckom.Array(ckom.UInt8()))
+	m := raw("m", ckom.Map(ckom.String(), ckom.UInt8()))
+	lam := ckom.Lambda([]string{"v"}, ckom.Gt(raw[uint8]("v"), 0))
+	mapLam := ckom.Lambda([]string{"k", "v"}, ckom.Gt(raw[uint8]("v"), 0))
+
+	checkExprs(t,
+		expressionCase{Over(WindowIgnoreNulls(FirstValue(x))), "first_value(x) IGNORE NULLS OVER ()", "String"},
+		expressionCase{Over(WindowRespectNulls(LastValue(x)), Window(WindowName("w"))), "last_value(x) RESPECT NULLS OVER `w`", "String"},
+		expressionCase{Over(Lag(x, 1, "d")), "lag(x, 1, {orm_param1:String}) OVER ()", "String"},
+		expressionCase{Over(Lead(x, 1)), "lead(x, 1) OVER ()", "String"},
+		expressionCase{Over(NthValue(x, 2)), "nth_value(x, 2) OVER ()", "String"},
+		expressionCase{Over(Ntile(4)), "ntile(4) OVER ()", "UInt64"},
+		expressionCase{Over(PercentRank()), "percent_rank() OVER ()", "Float64"},
+		expressionCase{Over(CumeDist()), "cume_dist() OVER ()", "Float64"},
+		expressionCase{Over(ExponentialMovingAverage(0.5, n, n)), "exponentialMovingAverage(0.5)(n, n) OVER ()", "Float64"},
+		expressionCase{Over(NonNegativeDerivative(n, n)), "nonNegativeDerivative(n, n) OVER ()", "Float64"},
+		expressionCase{RunningDifference[int64](n), "runningDifference(n)", ""},
+		expressionCase{RunningDifferenceStartingWithFirstValue[int64](n), "runningDifferenceStartingWithFirstValue(n)", ""},
+		expressionCase{Neighbor(x, -1), "neighbor(x, -1)", "String"},
+		expressionCase{Array(ckom.Literal(ckom.UInt8(), 1), ckom.Literal(ckom.UInt8(), 2)), "array(1, 2)", "Array(UInt8)"},
+		expressionCase{ArrayAll(lam, a), "arrayAll((v) -> (v > {orm_param1:UInt8}), a)", "Bool"},
+		expressionCase{ArrayExists(lam, a), "arrayExists((v) -> (v > {orm_param1:UInt8}), a)", "Bool"},
+		expressionCase{ArrayCount(a), "arrayCount(a)", "UInt64"},
+		expressionCase{ArrayFirst(lam, a), "arrayFirst((v) -> (v > {orm_param1:UInt8}), a)", "UInt8"},
+		expressionCase{ArrayFirstIndex(lam, a), "arrayFirstIndex((v) -> (v > {orm_param1:UInt8}), a)", "UInt64"},
+		expressionCase{ArrayLast(lam, a), "arrayLast((v) -> (v > {orm_param1:UInt8}), a)", "UInt8"},
+		expressionCase{ArrayLastIndex(lam, a), "arrayLastIndex((v) -> (v > {orm_param1:UInt8}), a)", "UInt64"},
+		expressionCase{ArrayMin(a), "arrayMin(a)", "UInt8"},
+		expressionCase{ArrayMax(a), "arrayMax(a)", "UInt8"},
+		expressionCase{ArraySum[uint64](a), "arraySum(a)", ""},
+		expressionCase{ArrayAvg(a), "arrayAvg(a)", "Float64"},
+		expressionCase{ArrayCompact(a), "arrayCompact(a)", "Array(UInt8)"},
+		expressionCase{ArrayReverse(a), "arrayReverse(a)", "Array(UInt8)"},
+		expressionCase{ArrayReverseSort(a), "arrayReverseSort(a)", "Array(UInt8)"},
+		expressionCase{ArrayZip[ckom.Pair[uint8, uint8]](a, b), "arrayZip(a, b)", ""},
+		expressionCase{ArrayUniq(a), "arrayUniq(a)", "UInt64"},
+		expressionCase{ArrayShuffle(a, 1), "arrayShuffle(a, 1)", "Array(UInt8)"},
+		expressionCase{ArrayRandomSample(a, 2), "arrayRandomSample(a, 2)", "Array(UInt8)"},
+		expressionCase{ArrayResize(a, 5), "arrayResize(a, 5)", "Array(UInt8)"},
+		expressionCase{ArrayPopBack(a), "arrayPopBack(a)", "Array(UInt8)"},
+		expressionCase{ArrayPopFront(a), "arrayPopFront(a)", "Array(UInt8)"},
+		expressionCase{ArrayPushBack(a, ckom.Literal(ckom.UInt8(), 9)), "arrayPushBack(a, 9)", "Array(UInt8)"},
+		expressionCase{ArrayPushFront(a, ckom.Literal(ckom.UInt8(), 9)), "arrayPushFront(a, 9)", "Array(UInt8)"},
+		expressionCase{ArrayEnumerate(a), "arrayEnumerate(a)", "Array(UInt64)"},
+		expressionCase{ArrayEnumerateDense(a), "arrayEnumerateDense(a)", "Array(UInt64)"},
+		expressionCase{ArrayEnumerateUniq(a), "arrayEnumerateUniq(a)", "Array(UInt64)"},
+		expressionCase{ArrayDifference[int16](a), "arrayDifference(a)", ""},
+		expressionCase{ArrayCumSum[uint64](a), "arrayCumSum(a)", ""},
+		expressionCase{ArrayCumSumNonNegative[uint64](a), "arrayCumSumNonNegative(a)", ""},
+		expressionCase{ArrayProduct(a), "arrayProduct(a)", "Float64"},
+		expressionCase{ArrayIntersect(a, b), "arrayIntersect(a, b)", "Array(UInt8)"},
+		expressionCase{ArraySymmetricDifference(a, b), "arraySymmetricDifference(a, b)", "Array(UInt8)"},
+		expressionCase{ArrayFold(ckom.Lambda([]string{"acc", "v"}, ckom.Literal(ckom.UInt64(), 0)), a, ckom.Literal(ckom.UInt64(), 0)), "arrayFold((acc, v) -> 0, a, 0)", "UInt64"},
+		expressionCase{ArrayReduce[uint64]("sum", a), "arrayReduce('sum', a)", ""},
+		expressionCase{ArraySplit(lam, a), "arraySplit((v) -> (v > {orm_param1:UInt8}), a)", "Array(Array(UInt8))"},
+		expressionCase{ArrayReverseSplit(lam, a), "arrayReverseSplit((v) -> (v > {orm_param1:UInt8}), a)", "Array(Array(UInt8))"},
+		expressionCase{ArrayRotateLeft(a, 1), "arrayRotateLeft(a, 1)", "Array(UInt8)"},
+		expressionCase{ArrayRotateRight(a, 1), "arrayRotateRight(a, 1)", "Array(UInt8)"},
+		expressionCase{ArrayShiftLeft(a, 1), "arrayShiftLeft(a, 1)", "Array(UInt8)"},
+		expressionCase{ArrayShiftRight(a, 1), "arrayShiftRight(a, 1)", "Array(UInt8)"},
+		expressionCase{ArrayLevenshteinDistance(a, b), "arrayLevenshteinDistance(a, b)", "UInt64"},
+		expressionCase{Range[uint64](1, 5, 2), "range(1, 5, 2)", ""},
+		expressionCase{MapFromArrays(raw("ks", ckom.Array(ckom.String())), a), "mapFromArrays(ks, a)", ""},
+		expressionCase{MapConcat(m, m), "mapConcat(m, m)", "Map(String, UInt8)"},
+		expressionCase{MapUpdate(m, m), "mapUpdate(m, m)", "Map(String, UInt8)"},
+		expressionCase{MapFilter(mapLam, m), "mapFilter((k, v) -> (v > {orm_param1:UInt8}), m)", "Map(String, UInt8)"},
+		expressionCase{MapApply[string, uint8](mapLam, m), "mapApply((k, v) -> (v > {orm_param1:UInt8}), m)", ""},
+		expressionCase{MapExists(mapLam, m), "mapExists((k, v) -> (v > {orm_param1:UInt8}), m)", "Bool"},
+		expressionCase{MapAll(mapLam, m), "mapAll((k, v) -> (v > {orm_param1:UInt8}), m)", "Bool"},
+		expressionCase{MapContainsKeyLike(m, "a%"), "mapContainsKeyLike(m, {orm_param1:String})", "Bool"},
+		expressionCase{MapExtractKeyLike(m, "a%"), "mapExtractKeyLike(m, {orm_param1:String})", "Map(String, UInt8)"},
+		expressionCase{TupleConcat[ckom.Pair[uint8, uint8]](Tuple2(n, n)), "tupleConcat(tuple(n, n))", ""},
+		expressionCase{FlattenTuple[ckom.Pair[uint8, uint8]](Tuple2(n, n)), "flattenTuple(tuple(n, n))", ""},
+		expressionCase{TupleNames(Tuple2(n, n)), "tupleNames(tuple(n, n))", "Array(String)"},
+	)
+
+	for _, tc := range []struct {
+		tf   ckom.TableFunction
+		want string
+	}{
+		{TableFn("numbers", ckom.LiteralAny(3)), "SELECT 1 FROM numbers(3)"},
+		{NumbersMT(1, 5), "SELECT 1 FROM numbers_mt(1, 5)"},
+		{Zeros(4), "SELECT 1 FROM zeros(4)"},
+		{ZerosMT(4), "SELECT 1 FROM zeros_mt(4)"},
+		{Primes(5), "SELECT 1 FROM primes(5)"},
+		{GenerateSeries(1, 10, 2), "SELECT 1 FROM generateSeries(1, 10, 2)"},
+		{GenerateRandom("a UInt32", 1), "SELECT 1 FROM generateRandom('a UInt32', 1)"},
+		{Values("a UInt32", ckom.LiteralAny(1)), "SELECT 1 FROM values('a UInt32', 1)"},
+		{NullTable("a UInt32"), "SELECT 1 FROM null('a UInt32')"},
+		{ViewTable(ckom.Select(ckom.LiteralAny(1))), "SELECT 1 FROM view(SELECT 1)"},
+		{ViewTable(ckom.Select(ckom.Param(ckom.UInt8(), 7))), "SELECT 1 FROM view(SELECT {orm_param1:UInt8})"},
+		{Cluster("c", "db", "tbl"), "SELECT 1 FROM cluster('c', 'db', 'tbl')"},
+		{ClusterAllReplicas("c", "db", "tbl"), "SELECT 1 FROM clusterAllReplicas('c', 'db', 'tbl')"},
+		{Remote("localhost", "db", "tbl", "default"), "SELECT 1 FROM remote('localhost', 'db', 'tbl', 'default')"},
+		{RemoteSecure("localhost", "db", "tbl"), "SELECT 1 FROM remoteSecure('localhost', 'db', 'tbl')"},
+		{MergeTables("db", "^t_"), "SELECT 1 FROM merge('db', '^t_')"},
+		{FormatTable("JSONEachRow", `{"a":1}`), "SELECT 1 FROM format('JSONEachRow', '{\"a\":1}')"},
+		{FileTable("data.csv", "CSV"), "SELECT 1 FROM file('data.csv', 'CSV')"},
+		{URLTable("https://example.com/a.csv", "CSV"), "SELECT 1 FROM url('https://example.com/a.csv', 'CSV')"},
+		{DictionaryTable("dict"), "SELECT 1 FROM dictionary('dict')"},
+		{InputTable("a UInt32"), "SELECT 1 FROM input('a UInt32')"},
+	} {
+		out, err := ckom.FromTableFn(tc.tf).Select(ckom.LiteralAny(1)).ToSQL()
+		if err != nil || out.Statement != tc.want {
+			t.Errorf("table fn = %q, err=%v, want %q", out.Statement, err, tc.want)
+		}
+	}
+}

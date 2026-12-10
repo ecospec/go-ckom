@@ -116,6 +116,9 @@ func columnChildren(c Column, visit func(Column) error) error {
 		return visitNamedColumns(visit, x.Fields)
 	case *ColVariant:
 		children = x.columns
+	case *ColGeometry:
+		x.init()
+		children = x.columns
 	case *ColDynamic:
 		children = x.columns
 	case *ColJSON:

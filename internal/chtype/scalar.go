@@ -241,6 +241,21 @@ func scalarValue(d TypeDesc, val any) (any, error) {
 		}
 		return strconv.ParseUint(integerText(val), 10, spec.bits)
 	}
+	if unit, ok := k.IntervalUnit(); ok {
+		switch iv := val.(type) {
+		case cktype.Interval:
+			if iv.Unit() != unit {
+				return nil, fmt.Errorf("chtype: %s requires unit %s, got %s", k, unit, iv.Unit())
+			}
+			return iv, nil
+		default:
+			n, err := strconv.ParseInt(integerText(val), 10, 64)
+			if err != nil {
+				return nil, err
+			}
+			return cktype.NewInterval(n, unit)
+		}
+	}
 	switch k {
 	case Int128:
 		return exactOrParse(val, cktype.ParseInt128)
@@ -302,6 +317,109 @@ func scalarValue(d TypeDesc, val any) (any, error) {
 		if v, ok := val.(cktype.JSONDoc); ok {
 			return v, nil
 		}
+	case Point:
+		return pointValue(d, val)
+	case Ring:
+		return ringValue(d, val)
+	case LineString:
+		return lineStringValue(d, val)
+	case MultiPoint:
+		return multiPointValue(d, val)
+	case MultiLineString:
+		return multiLineStringValue(d, val)
+	case Polygon:
+		return polygonValue(d, val)
+	case MultiPolygon:
+		return multiPolygonValue(d, val)
+	case Geometry:
+		if g, ok := val.(cktype.Geometry); ok {
+			if err := g.Validate(); err != nil {
+				return nil, err
+			}
+			return g, nil
+		}
+		g, err := cktype.NewGeometry(val)
+		if err != nil {
+			return nil, valueError(d, val)
+		}
+		return g, nil
+	}
+	return nil, valueError(d, val)
+}
+
+func pointValue(d TypeDesc, val any) (cktype.Point, error) {
+	switch v := val.(type) {
+	case cktype.Point:
+		return v, v.Validate()
+	case [2]float64:
+		p := cktype.Point(v)
+		return p, p.Validate()
+	}
+	return cktype.Point{}, valueError(d, val)
+}
+
+func ringValue(d TypeDesc, val any) (cktype.Ring, error) {
+	switch v := val.(type) {
+	case cktype.Ring:
+		return v, v.Validate()
+	case []cktype.Point:
+		r := cktype.Ring(v)
+		return r, r.Validate()
+	}
+	return nil, valueError(d, val)
+}
+
+func lineStringValue(d TypeDesc, val any) (cktype.LineString, error) {
+	switch v := val.(type) {
+	case cktype.LineString:
+		return v, v.Validate()
+	case []cktype.Point:
+		ls := cktype.LineString(v)
+		return ls, ls.Validate()
+	}
+	return nil, valueError(d, val)
+}
+
+func multiPointValue(d TypeDesc, val any) (cktype.MultiPoint, error) {
+	switch v := val.(type) {
+	case cktype.MultiPoint:
+		return v, v.Validate()
+	case []cktype.Point:
+		mp := cktype.MultiPoint(v)
+		return mp, mp.Validate()
+	}
+	return nil, valueError(d, val)
+}
+
+func multiLineStringValue(d TypeDesc, val any) (cktype.MultiLineString, error) {
+	switch v := val.(type) {
+	case cktype.MultiLineString:
+		return v, v.Validate()
+	case []cktype.LineString:
+		mls := cktype.MultiLineString(v)
+		return mls, mls.Validate()
+	}
+	return nil, valueError(d, val)
+}
+
+func polygonValue(d TypeDesc, val any) (cktype.Polygon, error) {
+	switch v := val.(type) {
+	case cktype.Polygon:
+		return v, v.Validate()
+	case []cktype.Ring:
+		p := cktype.Polygon(v)
+		return p, p.Validate()
+	}
+	return nil, valueError(d, val)
+}
+
+func multiPolygonValue(d TypeDesc, val any) (cktype.MultiPolygon, error) {
+	switch v := val.(type) {
+	case cktype.MultiPolygon:
+		return v, v.Validate()
+	case []cktype.Polygon:
+		mp := cktype.MultiPolygon(v)
+		return mp, mp.Validate()
 	}
 	return nil, valueError(d, val)
 }

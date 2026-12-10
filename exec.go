@@ -22,12 +22,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/MunMunMiao/go-ckom/cktype"
 	"github.com/MunMunMiao/go-ckom/internal/chtype"
 	"github.com/MunMunMiao/go-ckom/internal/httpch"
 	"github.com/MunMunMiao/go-ckom/internal/ir"
 	"github.com/MunMunMiao/go-ckom/internal/nativeblock"
+	"github.com/MunMunMiao/go-ckom/internal/sqllex"
 	"github.com/MunMunMiao/go-ckom/internal/tcp"
 )
 
@@ -56,7 +58,40 @@ type RawRows struct {
 
 type missingColumn struct{}
 
+func canonicalQueryFormat(name string) (string, bool) {
+	switch {
+	case strings.EqualFold(name, "JSON"):
+		return "JSON", true
+	case strings.EqualFold(name, "JSONEachRow"):
+		return "JSONEachRow", true
+	case strings.EqualFold(name, "Native"):
+		return "Native", true
+	default:
+		return "", false
+	}
+}
+
 func (r runtimeAPI) openRows(ctx context.Context, o execOptions, q CompiledQuery, mode string, typed bool) (*RawRows, error) {
+	if r.root != nil && r.root.client != nil {
+		if existing, ok := sqllex.TrailingFormat(q.Statement); ok {
+			switch r.root.client.cfg.Protocol {
+			case ProtocolNative:
+				if !strings.EqualFold(existing, "Native") {
+					return nil, invalidConfig("unsupported query format")
+				}
+			case ProtocolHTTP:
+				canonical, valid := canonicalQueryFormat(existing)
+				if !valid {
+					return nil, invalidConfig("unsupported query format")
+				}
+				if o.request.Format == "" {
+					o.request.Format = canonical
+				} else if !strings.EqualFold(o.request.Format, canonical) {
+					return nil, invalidConfig("SQL FORMAT conflicts with the requested format")
+				}
+			}
+		}
+	}
 	req, err := r.request(ctx, o, q, mode)
 	if err != nil {
 		return nil, err
@@ -303,33 +338,120 @@ func (r *RawRows) finish(err error) {
 	})
 }
 
+const rawDateTimeSetting = "input_format_read_datetime_number_as_raw_value"
+
+func (t *httpTransport) observeMeta(m httpch.ResponseMeta) {
+	if t.sawLiveServer != nil && m.Headers.Get("X-ClickHouse-Summary") != "" {
+		t.sawLiveServer.Store(true)
+	}
+}
+
+func isUnknownRawDateTimeSetting(err error) bool {
+	e, ok := errors.AsType[*httpch.Error](err)
+	if !ok || e.ClickHouseCode != 115 {
+		return false
+	}
+	return strings.Contains(e.ResponseText, rawDateTimeSetting) || strings.Contains(e.Message, rawDateTimeSetting)
+}
+
+func insertHTTPBody(r TransportRequest) io.Reader {
+	if r.Source != nil {
+		return r.Source
+	}
+	if r.Body != "" {
+		return strings.NewReader(r.Body)
+	}
+	return nil
+}
+
+func cloneSettingsWithRawDateTime(s Settings) Settings {
+	cloned := s.Clone()
+	if cloned == nil {
+		cloned = make(Settings, 1)
+	}
+	cloned[rawDateTimeSetting] = "1"
+	return cloned
+}
+
+func (t *httpTransport) probeRawDateTimeSetting(ctx context.Context, r TransportRequest) int32 {
+	probeReq := r
+	probeReq.Mode = "query"
+	probeReq.SQL = "SELECT value FROM system.settings WHERE name = '" + rawDateTimeSetting + "'"
+	probeReq.Body = ""
+	probeReq.Source = nil
+	probeReq.Format = "JSON"
+	probeReq.Settings = nil
+	probeReq.Params = nil
+	probeReq.ParamTypes = nil
+	probeReq.HTTPParams = nil
+	probeReq.QueryID = ""
+	out, err := t.tr.QueryJSON(ctx, t.request(probeReq))
+	if err != nil {
+		return 0
+	}
+	t.observeMeta(out.MetaHeaders)
+	state := int32(-1)
+	if len(out.Data) > 0 {
+		state = 1
+	}
+	t.rawDateTimeState.Store(state)
+	return state
+}
+
 func (t *httpTransport) execute(ctx context.Context, r TransportRequest) (TransportResponse, error) {
-	req := t.request(r)
 	if r.Mode == "endpoint" {
-		out, err := t.tr.Endpoint(ctx, httpch.EndpointRequest{RequestOptions: req.RequestOptions, Path: "/ping"})
+		out, err := t.tr.Endpoint(ctx, httpch.EndpointRequest{RequestOptions: t.request(r).RequestOptions, Path: "/ping"})
 		if err != nil {
 			return TransportResponse{}, err
 		}
+		t.observeMeta(out.Meta)
 		return httpResponse(out.Body, out.Meta), nil
 	}
 	if r.Mode != "query" && r.Mode != "stream" {
-		body := r.Source
-		if body == nil && r.Body != "" {
-			body = strings.NewReader(r.Body)
+		attachedRawDateTime := false
+		if r.Mode == "insert" && t.sawLiveServer != nil && t.sawLiveServer.Load() &&
+			t.rawDateTimeState != nil && r.Settings[rawDateTimeSetting] == nil {
+			state := t.rawDateTimeState.Load()
+			if r.Source == nil {
+				if state != -1 {
+					r.Settings = cloneSettingsWithRawDateTime(r.Settings)
+					attachedRawDateTime = true
+				}
+			} else {
+				if state == 0 {
+					state = t.probeRawDateTimeSetting(ctx, r)
+				}
+				if state == 1 {
+					r.Settings = cloneSettingsWithRawDateTime(r.Settings)
+					attachedRawDateTime = true
+				}
+			}
 		}
+		req := t.request(r)
 		contentType := ""
 		if strings.HasSuffix(r.SQL, " FORMAT JSONEachRow") {
 			contentType = "application/x-ndjson"
 		}
-		out, err := t.tr.Command(ctx, httpch.CommandRequest{QueryRequest: req, Format: r.Format, Body: body, ContentType: contentType})
+		out, err := t.tr.Command(ctx, httpch.CommandRequest{QueryRequest: req, Format: r.Format, Body: insertHTTPBody(r), ContentType: contentType})
+		if err != nil && attachedRawDateTime && r.Source == nil && isUnknownRawDateTimeSetting(err) {
+			t.rawDateTimeState.Store(-1)
+			attachedRawDateTime = false
+			delete(r.Settings, rawDateTimeSetting)
+			out, err = t.tr.Command(ctx, httpch.CommandRequest{QueryRequest: t.request(r), Format: r.Format, Body: insertHTTPBody(r), ContentType: contentType})
+		}
 		if err != nil {
 			if e, ok := errors.AsType[*httpch.Error](err); ok && r.IgnoreErrorResponse && e.ExecutionState == httpch.StateRejected && e.Kind == httpch.KindRequestFailed {
 				return TransportResponse{Body: []byte(e.ResponseText), HTTPStatus: e.HTTPStatus}, nil
 			}
 			return TransportResponse{}, err
 		}
+		t.observeMeta(out.Meta)
+		if attachedRawDateTime {
+			t.rawDateTimeState.Store(1)
+		}
 		return httpResponse(out.Body, out.Meta), nil
 	}
+	req := t.request(r)
 	switch r.Format {
 	case "", "JSON":
 		if r.typedRows {
@@ -337,24 +459,28 @@ func (t *httpTransport) execute(ctx context.Context, r TransportRequest) (Transp
 			if err != nil {
 				return TransportResponse{}, err
 			}
+			t.observeMeta(out.MetaHeaders)
 			return rawJSONResponse(out)
 		}
 		out, err := t.tr.QueryJSON(ctx, req)
 		if err != nil {
 			return TransportResponse{}, err
 		}
+		t.observeMeta(out.MetaHeaders)
 		return jsonResponse(out)
 	case "JSONEachRow":
 		out, err := t.tr.QueryJSONEachRow(ctx, req)
 		if err != nil {
 			return TransportResponse{}, err
 		}
+		t.observeMeta(out.Meta())
 		return TransportResponse{Stream: &jsonRows{stream: out}}, nil
 	case "Native":
 		out, err := t.tr.QueryNative(ctx, req)
 		if err != nil {
 			return TransportResponse{}, err
 		}
+		t.observeMeta(out.Meta())
 		return TransportResponse{Stream: &blockRows{next: out.Next, block: out.Block, close: out.Close, err: out.Err}}, nil
 	}
 	return TransportResponse{}, invalidConfig("unsupported query format")
@@ -922,11 +1048,17 @@ func structTargets[R any](row *R, indices [][]int, out []any) error {
 func countTargets(row *uint64, _ []ProjectionInfo) ([]any, error) { return []any{row}, nil }
 
 func (q Query[E]) CountRows() QueryRows[uint64] {
-	if q.plan.Distinct || q.plan.WithTotals || len(q.plan.GroupBy)+len(q.plan.Having)+len(q.plan.Unions) != 0 {
+	if q.plan.Distinct || len(q.plan.DistinctOn) != 0 ||
+		q.plan.GroupByMode != ir.GroupByOrdinary || len(q.plan.GroupingSets) != 0 ||
+		q.plan.WithRollup || q.plan.WithCube || q.plan.WithTotals ||
+		len(q.plan.GroupBy)+len(q.plan.Having)+len(q.plan.Qualify)+len(q.plan.Unions) != 0 ||
+		q.plan.Format != "" {
 		return invalidRows[uint64](invalidConfig("CountRows requires an ungrouped, non-distinct query without UNION"))
 	}
-	q.plan.OrderBy, q.plan.LimitBy, q.plan.Limit, q.plan.Offset = nil, nil, nil, nil
-	q.limitByRefs, q.limitByErr, q.limitData, q.offsetData = nil, nil, expressionData{}, expressionData{}
+	q.plan.OrderBy, q.plan.OrderByAll, q.plan.OrderByAllDir, q.plan.OrderByAllNulls = nil, false, nil, ir.OrderNullsDefault
+	q.plan.Interpolate, q.plan.LimitBy, q.plan.Limit, q.plan.Offset, q.plan.LimitWithTies, q.plan.Fetch = nil, nil, nil, nil, false, nil
+	q.limitByRefs, q.limitByErr, q.interpolateRefs, q.interpolateErr = nil, nil, nil, nil
+	q.limitData, q.offsetData, q.fetchData = expressionData{}, expressionData{}, expressionData{}
 	q = q.Select(As(RawExpr[uint64](RawFragment("count()"), UInt64()), "count"))
 	return QueryRows[uint64]{q.ToSQL, countTargets, nil}
 }
@@ -942,6 +1074,68 @@ func (r QueryRows[T]) ToSQL(opts ...ToSQLOption) (CompiledQuery, error) {
 		return CompiledQuery{}, invalidConfig("missing rows query")
 	}
 	return r.compile(opts...)
+}
+
+func (c *Client) ExecCompiled(ctx context.Context, compiled CompiledQuery, opts ...ExecOption) (ExecResult, error) {
+	return c.api().execCompiled(ctx, compiled, opts)
+}
+
+func (s *Session) ExecCompiled(ctx context.Context, compiled CompiledQuery, opts ...ExecOption) (ExecResult, error) {
+	return s.api().execCompiled(ctx, compiled, opts)
+}
+
+func (q Query[E]) ExecRaw(ctx context.Context, runner Runner, opts ...ExecOption) (ExecResult, error) {
+	rt, err := runnerAPI(runner)
+	if err != nil {
+		return ExecResult{}, err
+	}
+	o := executionOptions(opts)
+	settings, err := rt.compilerSettings(o.request.Settings)
+	if err != nil {
+		return ExecResult{}, err
+	}
+	var compiled CompiledQuery
+	if settings == nil {
+		compiled, err = q.ToSQL()
+	} else {
+		compiled, err = q.ToSQL(settings)
+	}
+	if err != nil {
+		return ExecResult{}, err
+	}
+	return rt.execCompiled(ctx, compiled, opts)
+}
+
+func (r runtimeAPI) execCompiled(ctx context.Context, compiled CompiledQuery, opts []ExecOption) (ExecResult, error) {
+	if compiled.Statement == "" {
+		return ExecResult{}, invalidConfig("missing compiled SQL statement")
+	}
+	if !utf8.ValidString(compiled.Statement) || strings.ContainsRune(compiled.Statement, 0) {
+		return ExecResult{}, invalidConfig("invalid SQL text")
+	}
+	q := compiled
+	q.Params = maps.Clone(compiled.Params)
+	q.ParamTypes = maps.Clone(compiled.ParamTypes)
+	q.HTTPParams = maps.Clone(compiled.HTTPParams)
+	o := executionOptions(opts)
+	if err := r.addRequestParams(&q, o); err != nil {
+		return ExecResult{}, err
+	}
+	mode := "command"
+	if q.mode == ir.ModeInsert {
+		mode = "insert"
+		if q.Body != "" && strings.HasSuffix(q.Statement, " FORMAT Values") {
+			if o.request.Format != "" && o.request.Format != "Values" {
+				return ExecResult{}, invalidConfig("insert format conflicts with VALUES")
+			}
+			o.request.Format = "Values"
+		}
+	}
+	req, err := r.request(ctx, o, q, mode)
+	if err != nil {
+		return ExecResult{}, err
+	}
+	return r.executeCommand(ctx, req)
 }
 
 func (r QueryRows[T]) start(ctx context.Context, runner Runner, mode string, options []ExecOption, typed bool) (*RawRows, []ProjectionInfo, error) {
@@ -1171,7 +1365,7 @@ func decodeCell(dst reflect.Value, source any, typ TypeInfo) error {
 		}
 		if decoder, ok := dst.Addr().Interface().(interface{ UnmarshalJSON([]byte) error }); ok {
 			switch dst.Interface().(type) {
-			case cktype.Dynamic, cktype.Variant, cktype.JSONDoc:
+			case cktype.Dynamic, cktype.Variant, cktype.JSONDoc, cktype.Geometry:
 				return decoder.UnmarshalJSON([]byte("null"))
 			}
 		}
@@ -1263,6 +1457,9 @@ func decodeCell(dst reflect.Value, source any, typ TypeInfo) error {
 }
 
 func numberText(source any) (string, bool) {
+	if iv, ok := source.(cktype.Interval); ok {
+		return strconv.FormatInt(iv.Int64(), 10), true
+	}
 	v := reflect.ValueOf(source)
 	switch v.Kind() {
 	case reflect.String:
@@ -1360,6 +1557,33 @@ func decodeSpecial(dst reflect.Value, source any, raw jsontext.Value, typ TypeIn
 			v, err := netip.ParseAddr(text)
 			*p = v
 			return true, err
+		}
+	case *cktype.Interval:
+		unit, hasUnit := typ.UnwrapValue().desc.Kind().IntervalUnit()
+		if !hasUnit && p.Unit().Valid() {
+			unit, hasUnit = p.Unit(), true
+		}
+		if iv, ok := source.(cktype.Interval); ok {
+			if hasUnit && iv.Unit() != unit {
+				return true, fmt.Errorf("cannot decode %s into %s", iv.Unit().ClickHouseType(), typ)
+			}
+			*p = iv
+			return true, nil
+		}
+		if hasUnit {
+			tmp, _ := cktype.NewInterval(0, unit)
+			if raw != nil {
+				if err := tmp.UnmarshalJSON(raw); err != nil {
+					return true, err
+				}
+				*p = tmp
+				return true, nil
+			}
+			if err := tmp.Scan(source); err != nil {
+				return true, err
+			}
+			*p = tmp
+			return true, nil
 		}
 	}
 	if raw == nil && reflect.TypeOf(source).AssignableTo(dst.Type()) {

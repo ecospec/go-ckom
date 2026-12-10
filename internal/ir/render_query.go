@@ -36,6 +36,17 @@ func (r *renderer) writeSelect(w sqlWriter, q *SelectPlan, root bool) {
 		r.fail("missing SELECT plan")
 		return
 	}
+	if q.Format != "" {
+		if !root {
+			r.fail("FORMAT is only allowed on top-level SELECT")
+			return
+		}
+		r.check(sqllex.ValidateIdentifierRole(q.Format, "format"))
+	}
+	if q.Distinct && len(q.DistinctOn) != 0 {
+		r.fail("SELECT cannot combine DISTINCT and DISTINCT ON")
+		return
+	}
 	if q.From == nil && (len(q.Joins) != 0 || len(q.ArrayJoins) != 0) {
 		r.fail("joins require a FROM source")
 		return
@@ -51,6 +62,10 @@ func (r *renderer) writeSelect(w sqlWriter, q *SelectPlan, root bool) {
 	w.WriteString("SELECT ")
 	if q.Distinct {
 		w.WriteString("DISTINCT ")
+	} else if len(q.DistinctOn) != 0 {
+		w.WriteString("DISTINCT ON (")
+		r.writeList(w, q.DistinctOn)
+		w.WriteString(") ")
 	}
 	projections := effectiveProjections(q)
 	r.writeProjections(w, projections, root)
@@ -97,21 +112,50 @@ func (r *renderer) writeSelect(w sqlWriter, q *SelectPlan, root bool) {
 		return
 	}
 	r.writePredicateClause(w, " WHERE ", q.Where)
-	if len(q.GroupBy) != 0 {
-		w.WriteString(" GROUP BY ")
-		r.writeList(w, q.GroupBy)
-	}
-	if q.WithTotals {
-		if len(q.GroupBy) == 0 {
-			r.fail("WITH TOTALS requires GROUP BY")
+	r.writeGroupBy(w, q)
+	r.writePredicateClause(w, " HAVING ", q.Having)
+	r.writeNamedWindows(w, q.Windows)
+	r.writePredicateClause(w, " QUALIFY ", q.Qualify)
+	if q.OrderByAll {
+		if len(q.OrderBy) != 0 {
+			r.fail("ORDER BY ALL cannot combine with ORDER BY expressions")
 			return
 		}
-		w.WriteString(" WITH TOTALS")
-	}
-	r.writePredicateClause(w, " HAVING ", q.Having)
-	if len(q.OrderBy) != 0 {
+		w.WriteString(" ORDER BY ALL")
+		if q.OrderByAllDir != nil {
+			switch *q.OrderByAllDir {
+			case OrderAsc:
+				w.WriteString(" ASC")
+			case OrderDesc:
+				w.WriteString(" DESC")
+			default:
+				r.fail("invalid order direction")
+				return
+			}
+		}
+		if q.OrderByAllNulls != OrderNullsDefault {
+			r.writeOrderNulls(w, q.OrderByAllNulls)
+		}
+	} else if len(q.OrderBy) != 0 {
 		w.WriteString(" ORDER BY ")
 		r.writeOrder(w, q.OrderBy)
+	}
+	if q.Interpolate != nil {
+		if len(q.OrderBy) == 0 && !q.OrderByAll {
+			r.fail("INTERPOLATE requires ORDER BY")
+			return
+		}
+		w.WriteString(" INTERPOLATE")
+		if len(q.Interpolate.Items) != 0 {
+			w.WriteString(" (")
+			for i, item := range q.Interpolate.Items {
+				w.separator(i)
+				r.writeIdent(w, item.Column)
+				w.WriteString(" AS ")
+				r.writeRequired(w, item.Expr)
+			}
+			w.WriteByte(')')
+		}
 	}
 	if l := q.LimitBy; l != nil {
 		if len(l.By) == 0 {
@@ -125,10 +169,44 @@ func (r *renderer) writeSelect(w sqlWriter, q *SelectPlan, root bool) {
 		w.WriteString(" BY ")
 		r.writeList(w, l.By)
 	}
+	if q.Limit != nil && q.Fetch != nil {
+		r.fail("cannot combine LIMIT and FETCH")
+		return
+	}
+	if q.LimitWithTies && q.Limit == nil {
+		r.fail("WITH TIES requires LIMIT")
+		return
+	}
 	if q.Limit != nil {
 		r.writeLimit(w, " LIMIT ", q.Limit)
-	}
-	if q.Offset != nil {
+		if q.Offset != nil {
+			r.writeLimit(w, " OFFSET ", q.Offset)
+		}
+		if q.LimitWithTies {
+			w.WriteString(" WITH TIES")
+		}
+	} else if q.Fetch != nil {
+		if q.Offset != nil {
+			r.writeLimit(w, " OFFSET ", q.Offset)
+			w.WriteString(" ROWS")
+		}
+		w.WriteString(" FETCH ")
+		if q.Fetch.Next {
+			w.WriteString("NEXT ")
+		} else {
+			w.WriteString("FIRST ")
+		}
+		if q.Fetch.Count == nil {
+			r.fail("FETCH requires a row count")
+			return
+		}
+		r.writeLimit(w, "", q.Fetch.Count)
+		if q.Fetch.WithTies {
+			w.WriteString(" ROWS WITH TIES")
+		} else {
+			w.WriteString(" ROWS ONLY")
+		}
+	} else if q.Offset != nil {
 		r.writeLimit(w, " OFFSET ", q.Offset)
 	}
 	if len(q.Settings) != 0 {
@@ -136,6 +214,9 @@ func (r *renderer) writeSelect(w sqlWriter, q *SelectPlan, root bool) {
 	}
 
 	if len(q.Unions) == 0 {
+		if root && q.Format != "" {
+			w.write(" FORMAT ", q.Format)
+		}
 		return
 	}
 	w.WriteByte(')')
@@ -147,6 +228,20 @@ func (r *renderer) writeSelect(w sqlWriter, q *SelectPlan, root bool) {
 			w.WriteString(" UNION ALL ")
 		case UnionDistinct:
 			w.WriteString(" UNION DISTINCT ")
+		case UnionBare:
+			w.WriteString(" UNION ")
+		case UnionExceptAll:
+			w.WriteString(" EXCEPT ALL ")
+		case UnionExceptDistinct:
+			w.WriteString(" EXCEPT DISTINCT ")
+		case UnionExceptBare:
+			w.WriteString(" EXCEPT ")
+		case UnionIntersectAll:
+			w.WriteString(" INTERSECT ALL ")
+		case UnionIntersectDistinct:
+			w.WriteString(" INTERSECT DISTINCT ")
+		case UnionIntersectBare:
+			w.WriteString(" INTERSECT ")
 		default:
 			r.fail("invalid UNION kind")
 			return
@@ -161,6 +256,106 @@ func (r *renderer) writeSelect(w sqlWriter, q *SelectPlan, root bool) {
 			return
 		}
 		r.writeSubquery(w, u.Query)
+	}
+	if root && q.Format != "" {
+		w.write(" FORMAT ", q.Format)
+	}
+}
+
+func (r *renderer) writeGroupBy(w sqlWriter, q *SelectPlan) {
+	if q.WithRollup && q.WithCube {
+		r.fail("GROUP BY cannot combine WITH ROLLUP and WITH CUBE")
+		return
+	}
+	switch q.GroupByMode {
+	case GroupByOrdinary:
+		if len(q.GroupingSets) != 0 {
+			r.fail("GroupingSets requires GroupByGroupingSets mode")
+			return
+		}
+		if len(q.GroupBy) != 0 {
+			w.WriteString(" GROUP BY ")
+			r.writeList(w, q.GroupBy)
+		}
+	case GroupByAll:
+		if len(q.GroupBy) != 0 || len(q.GroupingSets) != 0 || q.WithRollup || q.WithCube {
+			r.fail("GROUP BY ALL cannot combine with expressions or modifiers")
+			return
+		}
+		w.WriteString(" GROUP BY ALL")
+	case GroupByRollup:
+		if len(q.GroupBy) == 0 || len(q.GroupingSets) != 0 || q.WithRollup || q.WithCube {
+			r.fail("GROUP BY ROLLUP requires expressions")
+			return
+		}
+		w.WriteString(" GROUP BY ROLLUP(")
+		r.writeList(w, q.GroupBy)
+		w.WriteByte(')')
+	case GroupByCube:
+		if len(q.GroupBy) == 0 || len(q.GroupingSets) != 0 || q.WithRollup || q.WithCube {
+			r.fail("GROUP BY CUBE requires expressions")
+			return
+		}
+		w.WriteString(" GROUP BY CUBE(")
+		r.writeList(w, q.GroupBy)
+		w.WriteByte(')')
+	case GroupByGroupingSets:
+		if len(q.GroupingSets) == 0 || len(q.GroupBy) != 0 || q.WithRollup || q.WithCube {
+			r.fail("GROUP BY GROUPING SETS requires sets")
+			return
+		}
+		w.WriteString(" GROUP BY GROUPING SETS (")
+		for i, set := range q.GroupingSets {
+			w.separator(i)
+			w.WriteByte('(')
+			r.writeList(w, set)
+			w.WriteByte(')')
+		}
+		w.WriteByte(')')
+	default:
+		r.fail("invalid GROUP BY mode")
+		return
+	}
+	if q.WithRollup {
+		if len(q.GroupBy) == 0 || q.GroupByMode != GroupByOrdinary {
+			r.fail("WITH ROLLUP requires GROUP BY expressions")
+			return
+		}
+		w.WriteString(" WITH ROLLUP")
+	}
+	if q.WithCube {
+		if len(q.GroupBy) == 0 || q.GroupByMode != GroupByOrdinary {
+			r.fail("WITH CUBE requires GROUP BY expressions")
+			return
+		}
+		w.WriteString(" WITH CUBE")
+	}
+	if q.WithTotals {
+		if len(q.GroupBy) == 0 && q.GroupByMode == GroupByOrdinary && len(q.GroupingSets) == 0 {
+			r.fail("WITH TOTALS requires GROUP BY")
+			return
+		}
+		w.WriteString(" WITH TOTALS")
+	}
+}
+
+func (r *renderer) writeNamedWindows(w sqlWriter, windows []NamedWindow) {
+	if len(windows) == 0 {
+		return
+	}
+	seen := make(map[string]bool, len(windows))
+	w.WriteString(" WINDOW ")
+	for i, win := range windows {
+		w.separator(i)
+		if seen[win.Name] {
+			r.fail("duplicate WINDOW %q", win.Name)
+			return
+		}
+		seen[win.Name] = true
+		r.writeIdent(w, win.Name)
+		w.WriteString(" AS (")
+		r.writeWindowSpecContent(w, win.Spec)
+		w.WriteByte(')')
 	}
 }
 
@@ -207,9 +402,14 @@ func (r *renderer) writeProjections(w sqlWriter, projections []Projection, root 
 			node = a.Expr
 		}
 		r.writeRequired(w, node)
-		if c, ok := nodeValue(node).(ColumnRef); alias != "" && (!ok || c.Name != alias || p.Alias != "") {
-			r.check(sqllex.ValidatePath(alias))
-			w.write(" AS `", alias, "`")
+		switch nodeValue(node).(type) {
+		case StarExpr, ColumnsExpr:
+			alias = ""
+		default:
+			if c, ok := nodeValue(node).(ColumnRef); alias != "" && (!ok || c.Name != alias || p.Alias != "") {
+				r.check(sqllex.ValidatePath(alias))
+				w.write(" AS `", alias, "`")
+			}
 		}
 		if root && r.err == nil {
 			r.metadata.Projections = append(r.metadata.Projections, r.projectionMetadata(p, key, alias))
@@ -259,6 +459,46 @@ func (r *renderer) writeOrder(w sqlWriter, items []OrderExpr) {
 		}
 		r.writeRequired(w, item.Expr)
 		w.WriteString(direction)
+		if item.Nulls != OrderNullsDefault {
+			r.writeOrderNulls(w, item.Nulls)
+		}
+		if item.Collate != "" {
+			if !sqllex.ValidPlainText(item.Collate) {
+				r.fail("invalid COLLATE locale")
+				return
+			}
+			w.write(" COLLATE ", sqllex.QuoteSQLString(item.Collate))
+		}
+		if f := item.WithFill; f != nil {
+			w.WriteString(" WITH FILL")
+			if f.From != nil {
+				w.WriteString(" FROM ")
+				r.writeRequired(w, f.From)
+			}
+			if f.To != nil {
+				w.WriteString(" TO ")
+				r.writeRequired(w, f.To)
+			}
+			if f.Step != nil {
+				w.WriteString(" STEP ")
+				r.writeRequired(w, f.Step)
+			}
+			if f.Staleness != nil {
+				w.WriteString(" STALENESS ")
+				r.writeRequired(w, f.Staleness)
+			}
+		}
+	}
+}
+
+func (r *renderer) writeOrderNulls(w sqlWriter, nulls OrderNulls) {
+	switch nulls {
+	case OrderNullsFirst:
+		w.WriteString(" NULLS FIRST")
+	case OrderNullsLast:
+		w.WriteString(" NULLS LAST")
+	default:
+		r.fail("invalid ORDER BY NULLS option")
 	}
 }
 
@@ -358,29 +598,79 @@ func (r *renderer) writeSource(w sqlWriter, s TableSource, b sourceBinding, mark
 }
 
 func (r *renderer) writeJoin(w sqlWriter, j JoinClause, b sourceBinding) {
-	if j.Kind > JoinAsofLeft || j.Strictness > StrictnessAll {
+	if j.Kind > JoinPaste || j.Strictness > StrictnessAnti {
 		r.fail("invalid JOIN kind or strictness")
 		return
 	}
-	if j.Strictness != StrictnessDefault && (j.Kind >= JoinCross || j.Kind == JoinFull && j.Strictness == StrictnessAny) {
-		r.fail("JOIN strictness is incompatible with this kind")
+	if j.Kind == JoinPaste {
+		if j.Global || j.Natural || j.Strictness != StrictnessDefault || j.On != nil || len(j.Using) != 0 {
+			r.fail("PASTE JOIN forbids GLOBAL, NATURAL, strictness, ON, and USING")
+			return
+		}
+		w.WriteString(" PASTE JOIN ")
+		r.writeSource(w, j.Source, b, j.MatchMarker)
 		return
 	}
-	switch j.Kind {
-	case JoinLeft, JoinRight, JoinFull, JoinAsofLeft:
-		r.force("join_use_nulls", 1)
+	if j.Strictness != StrictnessDefault {
+		switch j.Strictness {
+		case StrictnessAny, StrictnessAll:
+			if j.Kind >= JoinCross || j.Kind == JoinFull && j.Strictness == StrictnessAny {
+				r.fail("JOIN strictness is incompatible with this kind")
+				return
+			}
+		case StrictnessSemi, StrictnessAnti:
+			if j.Kind != JoinInner && j.Kind != JoinLeft && j.Kind != JoinRight {
+				r.fail("SEMI and ANTI strictness require INNER, LEFT, or RIGHT JOIN")
+				return
+			}
+		}
+	}
+	if j.Natural {
+		if j.Kind == JoinCross || j.Kind == JoinAsof || j.Kind == JoinAsofLeft {
+			r.fail("NATURAL JOIN is incompatible with CROSS or ASOF JOIN")
+			return
+		}
+		if j.On != nil || len(j.Using) != 0 {
+			r.fail("NATURAL JOIN forbids ON and USING")
+			return
+		}
+	}
+	if len(j.Using) != 0 && j.On != nil {
+		r.fail("JOIN cannot combine ON and USING")
+		return
+	}
+	if j.Strictness != StrictnessSemi && j.Strictness != StrictnessAnti {
+		switch j.Kind {
+		case JoinLeft, JoinRight, JoinFull, JoinAsofLeft:
+			r.force("join_use_nulls", 1)
+		}
 	}
 	w.WriteByte(' ')
 	if j.Global {
 		w.WriteString("GLOBAL ")
 	}
+	if j.Natural {
+		w.WriteString("NATURAL ")
+	}
 	w.write([...]string{"INNER", "LEFT", "RIGHT", "FULL", "CROSS", "ASOF", "LEFT ASOF"}[j.Kind],
-		[...]string{"", " ANY", " ALL"}[j.Strictness], " JOIN ")
+		[...]string{"", " ANY", " ALL", " SEMI", " ANTI"}[j.Strictness], " JOIN ")
 	r.writeSource(w, j.Source, b, j.MatchMarker)
 	if j.Kind == JoinCross {
-		if j.On != nil {
-			r.fail("CROSS JOIN forbids ON")
+		if j.On != nil || len(j.Using) != 0 {
+			r.fail("CROSS JOIN forbids ON and USING")
 		}
+		return
+	}
+	if j.Natural {
+		return
+	}
+	if len(j.Using) != 0 {
+		w.WriteString(" USING (")
+		for i, col := range j.Using {
+			w.separator(i)
+			r.writeIdent(w, col)
+		}
+		w.WriteByte(')')
 		return
 	}
 	w.WriteString(" ON ")

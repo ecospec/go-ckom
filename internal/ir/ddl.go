@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/MunMunMiao/go-ckom/cktype"
 	"github.com/MunMunMiao/go-ckom/internal/chtype"
 	"github.com/MunMunMiao/go-ckom/internal/sqllex"
 )
@@ -97,9 +98,26 @@ func (r *renderer) cluster(name string, temporary bool) string {
 func (r *renderer) createTable(table TableDef, opts ExportOptions) string {
 	ref := tableRef(&table)
 	r.metadata.TableName = ref.Name
-	if table.Alias != "" || table.Temporary && table.Database != "" || len(table.Columns) == 0 {
+	sourceSpecs := 0
+	for _, set := range []bool{table.CloneAs != nil, table.EmptyAs != nil, table.AsTable != nil, table.AsTableFunc != nil} {
+		if set {
+			sourceSpecs++
+		}
+	}
+	hasSpecial := sourceSpecs > 0 || table.AsSelect != nil
+	if sourceSpecs > 1 || (sourceSpecs > 0 && (table.AsSelect != nil || len(table.Columns) != 0)) {
+		return r.fail("conflicting CREATE TABLE AS/CLONE/EMPTY specifications")
+	}
+	if table.Alias != "" || table.Temporary && table.Database != "" || (!hasSpecial && len(table.Columns) == 0) {
 		return r.fail("invalid CREATE TABLE target or empty column list")
 	}
+	if table.OrReplace && table.Temporary {
+		return r.fail("temporary tables cannot use OR REPLACE")
+	}
+	if table.OrReplace && opts.IfNotExists && !opts.Plain {
+		return r.fail("CREATE OR REPLACE TABLE cannot combine with IF NOT EXISTS")
+	}
+	explicitOrCustomEngine := !table.Engine.IsZero()
 	engine := tableEngine(table)
 	if table.Temporary && !engine.AllowedInTemporary() {
 		return r.fail("engine is not allowed for a temporary table")
@@ -112,6 +130,9 @@ func (r *renderer) createTable(table TableDef, opts ExportOptions) string {
 	w := borrowSQL()
 	defer w.release()
 	w.WriteString("CREATE ")
+	if table.OrReplace {
+		w.WriteString("OR REPLACE ")
+	}
 	if table.Temporary {
 		w.WriteString("TEMPORARY ")
 	}
@@ -128,72 +149,113 @@ func (r *renderer) createTable(table TableDef, opts ExportOptions) string {
 		w.WriteString(r.cluster(cluster, table.Temporary))
 	}
 
-	w.WriteString(" (\n  ")
-	seen := make(map[string]bool, len(table.Columns))
-	for i, c := range table.Columns {
-		if i != 0 {
-			w.WriteString(",\n  ")
-		}
-		if seen[c.Name] {
-			return r.fail("duplicate column %q", c.Name)
-		}
-		seen[c.Name] = true
-		r.writeColumnDDL(w, c)
-	}
-	for _, c := range table.Columns {
-		for _, f := range nestedFields(c) {
-			name := c.Name + "." + f.Name
-			if seen[name] {
-				return r.fail("duplicate physical column %q", name)
-			}
-			seen[name] = true
-		}
-	}
-	indices := slices.Clone(table.Indices)
-	slices.SortFunc(indices, func(a, b IndexDef) int { return cmp.Compare(a.Name, b.Name) })
-	for i, idx := range indices {
-		if i > 0 && indices[i-1].Name == idx.Name || idx.Granularity == 0 {
-			return r.fail("duplicate index or invalid granularity for %q", idx.Name)
-		}
-		r.check(sqllex.ValidateIdentifierRole(idx.Type, "index type"))
-		w.write(",\n  INDEX ", r.ident(idx.Name), " ")
-		r.writeRequired(w, idx.Expr)
-		w.write(" TYPE ", idx.Type)
-		r.writeArguments(w, idx.Args)
-		w.write(" GRANULARITY ", strconv.FormatUint(idx.Granularity, 10))
-	}
-	projections := slices.Clone(table.Projections)
-	slices.SortFunc(projections, func(a, b ProjectionDef) int { return cmp.Compare(a.Name, b.Name) })
-	for i, p := range projections {
-		if i > 0 && projections[i-1].Name == p.Name {
-			return r.fail("duplicate table projection %q", p.Name)
-		}
-		w.write(",\n  PROJECTION ", r.ident(p.Name), " ")
-		r.writeSubquery(w, p.Select)
+	if table.CloneAs != nil {
+		r.relations[*table.CloneAs] = true
+		w.write(" CLONE AS ", r.relation(*table.CloneAs))
+		return w.String()
 	}
 
-	w.write("\n)\nENGINE = ", r.engine(engine))
-	for _, clause := range []struct {
-		name  string
-		exprs []ExprNode
-	}{
-		{"PARTITION BY", table.PartitionBy},
-		{"PRIMARY KEY", table.PrimaryKey},
-		{"ORDER BY", table.OrderBy},
-	} {
-		if len(clause.exprs) == 0 {
-			if clause.name == "ORDER BY" && engine.IsMergeTreeFamily() && (table.HasOrderBy || len(table.PrimaryKey) == 0) {
-				w.WriteString("\nORDER BY tuple()")
+	if len(table.Columns) != 0 {
+		w.WriteString(" (\n  ")
+		seen := make(map[string]bool, len(table.Columns))
+		for i, c := range table.Columns {
+			if i != 0 {
+				w.WriteString(",\n  ")
 			}
-			continue
+			if seen[c.Name] {
+				return r.fail("duplicate column %q", c.Name)
+			}
+			seen[c.Name] = true
+			r.writeColumnDDL(w, c)
 		}
-		w.write("\n", clause.name, " ")
-		if len(clause.exprs) > 1 {
-			w.WriteByte('(')
+		for _, c := range table.Columns {
+			for _, f := range nestedFields(c) {
+				name := c.Name + "." + f.Name
+				if seen[name] {
+					return r.fail("duplicate physical column %q", name)
+				}
+				seen[name] = true
+			}
 		}
-		r.writeList(w, clause.exprs)
-		if len(clause.exprs) > 1 {
-			w.WriteByte(')')
+		indices := slices.Clone(table.Indices)
+		slices.SortFunc(indices, func(a, b IndexDef) int { return cmp.Compare(a.Name, b.Name) })
+		for i, idx := range indices {
+			if i > 0 && indices[i-1].Name == idx.Name || idx.Granularity == 0 {
+				return r.fail("duplicate index or invalid granularity for %q", idx.Name)
+			}
+			r.check(sqllex.ValidateIdentifierRole(idx.Type, "index type"))
+			w.write(",\n  INDEX ", r.ident(idx.Name), " ")
+			r.writeRequired(w, idx.Expr)
+			w.write(" TYPE ", idx.Type)
+			r.writeArguments(w, idx.Args)
+			w.write(" GRANULARITY ", strconv.FormatUint(idx.Granularity, 10))
+		}
+		projections := slices.Clone(table.Projections)
+		slices.SortFunc(projections, func(a, b ProjectionDef) int { return cmp.Compare(a.Name, b.Name) })
+		for i, p := range projections {
+			if i > 0 && projections[i-1].Name == p.Name {
+				return r.fail("duplicate table projection %q", p.Name)
+			}
+			w.write(",\n  PROJECTION ", r.ident(p.Name), " ")
+			r.writeSubquery(w, p.Select)
+		}
+		constraints := slices.Clone(table.Constraints)
+		slices.SortFunc(constraints, func(a, b ConstraintDef) int { return cmp.Compare(a.Name, b.Name) })
+		for i, con := range constraints {
+			if i > 0 && constraints[i-1].Name == con.Name {
+				return r.fail("duplicate table constraint %q", con.Name)
+			}
+			var kind string
+			switch con.Kind {
+			case ConstraintCheck:
+				kind = " CHECK "
+			case ConstraintAssume:
+				kind = " ASSUME "
+			default:
+				return r.fail("invalid constraint kind for %q", con.Name)
+			}
+			w.write(",\n  CONSTRAINT ", r.ident(con.Name), kind)
+			r.writeRequired(w, con.Expr)
+		}
+		w.WriteString("\n)")
+	}
+
+	switch {
+	case table.EmptyAs != nil:
+		r.relations[*table.EmptyAs] = true
+		w.write(" EMPTY AS ", r.relation(*table.EmptyAs))
+	case table.AsTable != nil:
+		r.relations[*table.AsTable] = true
+		w.write(" AS ", r.relation(*table.AsTable))
+	case table.AsTableFunc != nil:
+		w.WriteString(" AS ")
+		r.writeRequired(w, table.AsTableFunc)
+	}
+
+	if sourceSpecs == 0 || explicitOrCustomEngine {
+		w.write("\nENGINE = ", r.engine(engine))
+		for _, clause := range []struct {
+			name  string
+			exprs []ExprNode
+		}{
+			{"PARTITION BY", table.PartitionBy},
+			{"PRIMARY KEY", table.PrimaryKey},
+			{"ORDER BY", table.OrderBy},
+		} {
+			if len(clause.exprs) == 0 {
+				if clause.name == "ORDER BY" && engine.IsMergeTreeFamily() && (table.HasOrderBy || len(table.PrimaryKey) == 0) {
+					w.WriteString("\nORDER BY tuple()")
+				}
+				continue
+			}
+			w.write("\n", clause.name, " ")
+			if len(clause.exprs) > 1 {
+				w.WriteByte('(')
+			}
+			r.writeList(w, clause.exprs)
+			if len(clause.exprs) > 1 {
+				w.WriteByte(')')
+			}
 		}
 	}
 	if table.SampleBy != nil {
@@ -206,6 +268,9 @@ func (r *renderer) createTable(table TableDef, opts ExportOptions) string {
 	}
 	if len(table.Settings) != 0 {
 		r.writeSettings(w, "\nSETTINGS ", table.Settings)
+	}
+	if table.AsSelect != nil {
+		w.write("\nAS ", r.selectSQL(table.AsSelect, false))
 	}
 	if table.Comment != "" {
 		w.write("\nCOMMENT ", sqllex.QuoteSQLString(table.Comment))
@@ -291,6 +356,21 @@ func (r *renderer) writeColumnDDL(w sqlWriter, c ColumnDef) {
 }
 
 func (r *renderer) engine(e EngineDef) string {
+	if e.Kind == EngineCustom {
+		if e.Replicated || e.ZooKeeperPath != "" || e.ReplicaName != "" {
+			return r.fail("custom engine does not support replica options")
+		}
+		r.check(sqllex.ValidateIdentifierRole(e.CustomName, "engine"))
+		if len(e.CustomArgs) == 0 {
+			return e.CustomName
+		}
+		w := borrowSQL()
+		defer w.release()
+		w.write(e.CustomName, "(")
+		r.writeList(w, e.CustomArgs)
+		w.WriteByte(')')
+		return w.String()
+	}
 	names := [...]string{
 		EngineMergeTree: "MergeTree", EngineReplacingMergeTree: "ReplacingMergeTree",
 		EngineAggregatingMergeTree: "AggregatingMergeTree", EngineSummingMergeTree: "SummingMergeTree",
@@ -374,15 +454,25 @@ func (r *renderer) engine(e EngineDef) string {
 func (r *renderer) createView(view MaterializedViewDef, opts ExportOptions) string {
 	ref := TableRef{Database: view.Database, Name: view.Name}
 	r.metadata.TableName = view.Name
+	if view.OrReplace && (view.IfNotExists || opts.IfNotExists) && !opts.Plain {
+		return r.fail("CREATE OR REPLACE MATERIALIZED VIEW cannot combine with IF NOT EXISTS")
+	}
 	w := borrowSQL()
 	defer w.release()
-	w.WriteString("CREATE MATERIALIZED VIEW ")
+	if view.OrReplace {
+		w.WriteString("CREATE OR REPLACE MATERIALIZED VIEW ")
+	} else {
+		w.WriteString("CREATE MATERIALIZED VIEW ")
+	}
 	if (view.IfNotExists || opts.IfNotExists) && !opts.Plain {
 		w.WriteString("IF NOT EXISTS ")
 	}
 	w.WriteString(r.relation(ref))
 	if !opts.Plain {
 		w.WriteString(r.cluster(cmp.Or(view.OnCluster, opts.OnCluster), false))
+	}
+	if view.Refresh != nil {
+		r.writeRefreshClause(w, view.Refresh)
 	}
 	if view.ToTable != "" {
 		if !view.Engine.IsZero() || view.Populate {
@@ -423,6 +513,50 @@ func (r *renderer) createView(view MaterializedViewDef, opts ExportOptions) stri
 		w.write("\nCOMMENT ", sqllex.QuoteSQLString(view.Comment))
 	}
 	return w.String()
+}
+
+func (r *renderer) writeRefreshInterval(w sqlWriter, prefix string, iv cktype.Interval) {
+	if err := iv.Validate(); err != nil {
+		r.check(err)
+		return
+	}
+	w.write(prefix, strconv.FormatInt(iv.Int64(), 10), " ", iv.Unit().SQLUnit())
+}
+
+func (r *renderer) writeRefreshClause(w sqlWriter, ref *RefreshClause) {
+	switch ref.Mode {
+	case RefreshEvery:
+		r.writeRefreshInterval(w, "\nREFRESH EVERY ", ref.Interval)
+	case RefreshAfter:
+		r.writeRefreshInterval(w, "\nREFRESH AFTER ", ref.Interval)
+	default:
+		r.fail("invalid materialized view refresh mode")
+		return
+	}
+	if ref.Offset != nil {
+		if ref.Mode != RefreshEvery {
+			r.fail("REFRESH OFFSET requires REFRESH EVERY")
+			return
+		}
+		r.writeRefreshInterval(w, " OFFSET ", *ref.Offset)
+	}
+	if ref.Randomize != nil {
+		r.writeRefreshInterval(w, " RANDOMIZE FOR ", *ref.Randomize)
+	}
+	if len(ref.DependsOn) != 0 {
+		w.WriteString(" DEPENDS ON ")
+		for i, dep := range ref.DependsOn {
+			w.separator(i)
+			r.relations[dep] = true
+			w.WriteString(r.relation(dep))
+		}
+	}
+	if len(ref.Settings) != 0 {
+		r.writeSettings(w, " SETTINGS ", ref.Settings)
+	}
+	if ref.Append {
+		w.WriteString(" APPEND")
+	}
 }
 
 type schemaObject struct {

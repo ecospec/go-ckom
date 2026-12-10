@@ -152,7 +152,8 @@ func TestAllColumns(t *testing.T) {
 		}{4, "x"}, []any{uint32(4), "x"}},
 		{"Map(String,Int32)", entries, nil}, {"Nested(a UInt32,b String)", []any{[]any{uint32(1), "z"}}, []any{[]any{uint32(1), "z"}}},
 		{"SimpleAggregateFunction(sum, UInt64)", uint64(42), nil}, {"Variant(String, UInt64)", v, nil}, {"Dynamic", d, nil},
-		{"JSON", j, nil}, {"QBit(BFloat16,2)", []cktype.BFloat16{0x8000, 0x7fc2}, nil},
+		{"JSON", j, nil}, {"QBit(Int8,4)", []int8{-3, 0, 5, 127}, nil},
+		{"QBit(BFloat16,2)", []cktype.BFloat16{0x8000, 0x7fc2}, nil},
 		{"QBit(Float32,1)", []float32{1.1}, nil}, {"QBit(Float64,2)", []float64{1.0000000000000002, -2.5}, nil},
 		{"Point", point, nil}, {"Ring", ring, nil}, {"LineString", line, nil}, {"Polygon", poly, nil},
 		{"MultiPolygon", cktype.MultiPolygon{poly}, nil}, {"MultiLineString", cktype.MultiLineString{line}, nil},
@@ -339,6 +340,28 @@ func TestComposites(t *testing.T) {
 		Y string
 	}{2, "b"}))
 	assertRows(t, tuple, []any{uint8(1), "a"})
+
+	quotedTuple := col(t, "Tuple(x Int64, `y.a` Int64, `y.b` Int64)")
+	if got := quotedTuple.Type(); got != "Tuple(x Int64, `y.a` Int64, `y.b` Int64)" {
+		t.Fatalf("quotedTuple.Type() = %q", got)
+	}
+	appendRows(t, quotedTuple, map[string]any{"x": int64(1), "y.a": int64(2), "y.b": int64(3)})
+	assertRows(t, quotedTuple, []any{int64(1), int64(2), int64(3)})
+	vJSON, err := jsonValue(quotedTuple, []byte(`{"x":1,"y.a":2,"y.b":3}`))
+	ok(t, err)
+	if !reflect.DeepEqual(vJSON, []any{int64(1), int64(2), int64(3)}) {
+		t.Fatalf("jsonValue(quotedTuple) = %#v", vJSON)
+	}
+	bQT, err := NewBlock(NamedColumn{Name: "c0", Column: quotedTuple})
+	ok(t, err)
+	bDec := &Block{}
+	var buf bytes.Buffer
+	ok(t, bQT.EncodeTo(&buf, RevisionTCP))
+	ok(t, bDec.Decode(reader(buf.Bytes()), RevisionTCP))
+	if bDec.Columns[0].Column.Type() != "Tuple(x Int64, `y.a` Int64, `y.b` Int64)" {
+		t.Fatalf("decoded Type() = %q", bDec.Columns[0].Column.Type())
+	}
+	assertRows(t, bDec.Columns[0].Column, []any{int64(1), int64(2), int64(3)})
 
 	m := col(t, "Map(String,UInt64)")
 	appendRows(t, m, []cktype.MapEntry[string, uint64]{{Key: "a", Value: 1}, {Key: "a", Value: 2}}, map[string]uint64{"q": 3})
@@ -634,6 +657,18 @@ func TestQBitPlanes(t *testing.T) {
 		_, err := NewColQBit(tc.element, tc.dim)
 		mustFail(t, err)
 	}
+
+	// Exact wire bytes from ClickHouse 26.11.15.10 for CAST([-3, 0, 5, 127], 'QBit(Int8, 4)') FORMAT Native.
+	i8Col, err := NewColQBit(chtype.Int8, 4)
+	ok(t, err)
+	appendRows(t, i8Col, cktype.MustNewQBit([]int8{-3, 0, 5, 127}))
+	wantI8 := []byte{0x01, 0x09, 0x09, 0x09, 0x09, 0x0d, 0x08, 0x0d}
+	if got := body(t, i8Col); !bytes.Equal(got, wantI8) {
+		t.Fatalf("QBit(Int8, 4) planes got %x, want %x", got, wantI8)
+	}
+	i8Dec := col(t, "QBit(Int8, 4)")
+	ok(t, i8Dec.DecodeColumn(reader(wantI8), 1))
+	assertRows(t, i8Dec, []int8{-3, 0, 5, 127})
 }
 
 func TestBlockGoldenAndMalformed(t *testing.T) {
@@ -1235,4 +1270,115 @@ func TestLegacyDynamicSortsWireNamesAndTaggedJSONValues(t *testing.T) {
 	appendRows(t, dc, d)
 	assertRows(t, vc, variant(t, "Int64", int64(-123)))
 	assertRows(t, dc, dynamic(t, "Array(UInt8)", []any{uint8(1), uint8(2)}))
+}
+
+func TestIntervalMultiPointGeometryAndDateTime32(t *testing.T) {
+	// 1. All 11 Interval* columns
+	for _, tc := range []struct {
+		typ  string
+		unit cktype.IntervalUnit
+	}{
+		{"IntervalNanosecond", cktype.Nanosecond},
+		{"IntervalMicrosecond", cktype.Microsecond},
+		{"IntervalMillisecond", cktype.Millisecond},
+		{"IntervalSecond", cktype.Second},
+		{"IntervalMinute", cktype.Minute},
+		{"IntervalHour", cktype.Hour},
+		{"IntervalDay", cktype.Day},
+		{"IntervalWeek", cktype.Week},
+		{"IntervalMonth", cktype.Month},
+		{"IntervalQuarter", cktype.Quarter},
+		{"IntervalYear", cktype.Year},
+	} {
+		c := col(t, tc.typ)
+		if c.Type() != tc.typ {
+			t.Fatalf("Type() = %q, want %q", c.Type(), tc.typ)
+		}
+		v1 := cktype.MustNewInterval(-7, tc.unit)
+		v2 := cktype.MustNewInterval(42, tc.unit)
+		appendRows(t, c, v1, v2)
+		raw := stateAndBody(t, c)
+		decoded := col(t, tc.typ)
+		ok(t, decodeStateAndBody(t, decoded, raw, 2))
+		assertRows(t, decoded, v1, v2)
+		// Reject mismatched unit
+		wrongUnit := cktype.Day
+		if tc.unit == cktype.Day {
+			wrongUnit = cktype.Hour
+		}
+		mustFail(t, c.AppendAny(cktype.MustNewInterval(1, wrongUnit)))
+		mustFail(t, c.AppendAny(int64(1)))
+	}
+
+	// 2. MultiPoint column
+	mpCol := col(t, "MultiPoint")
+	if mpCol.Type() != "MultiPoint" {
+		t.Fatalf("Type() = %q", mpCol.Type())
+	}
+	mp1 := cktype.MultiPoint{{1, 2}, {3.5, -4.5}}
+	mp2 := cktype.MultiPoint{}
+	appendRows(t, mpCol, mp1, mp2)
+	mpRaw := stateAndBody(t, mpCol)
+	mpDec := col(t, "MultiPoint")
+	ok(t, decodeStateAndBody(t, mpDec, mpRaw, 2))
+	assertRows(t, mpDec, mp1, mp2)
+
+	// 3. DateTime32 column
+	dt32 := col(t, "DateTime32('UTC')")
+	ts := time.Unix(1700000000, 0).UTC()
+	appendRows(t, dt32, ts)
+	dt32Raw := stateAndBody(t, dt32)
+	dt32Dec := col(t, "DateTime32('UTC')")
+	ok(t, decodeStateAndBody(t, dt32Dec, dt32Raw, 1))
+	assertRows(t, dt32Dec, ts)
+
+	// 4. Geometry column: all 7 members (0..6) + NULL (0xFF) and exact ClickHouse 26.11.15.10 wire bytes
+	mustGeo := func(v any) cktype.Geometry {
+		g, err := cktype.NewGeometry(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	p := cktype.Point{1.5, 2.5}
+	gCol := col(t, "Geometry")
+	if gCol.Type() != "Geometry" {
+		t.Fatalf("Type() = %q", gCol.Type())
+	}
+	vals := []any{
+		mustGeo(cktype.LineString{p}),
+		mustGeo(cktype.MultiLineString{{{1, 2}}}),
+		mustGeo(cktype.MultiPolygon{{{{1, 2}}}}),
+		mustGeo(p),
+		mustGeo(cktype.Polygon{{{1, 2}}}),
+		mustGeo(cktype.Ring{p}),
+		mustGeo(cktype.MultiPoint{p}),
+		cktype.NullGeometry(),
+	}
+	appendRows(t, gCol, vals...)
+	gRaw := stateAndBody(t, gCol)
+	gDec := col(t, "Geometry")
+	ok(t, decodeStateAndBody(t, gDec, gRaw, len(vals)))
+	for i, want := range vals {
+		got := gDec.RowAny(i).(cktype.Geometry)
+		w := want.(cktype.Geometry)
+		if got.Type() != w.Type() || !reflect.DeepEqual(got.Value(), w.Value()) {
+			t.Fatalf("Geometry row %d = (%s, %#v), want (%s, %#v)", i, got.Type(), got.Value(), w.Type(), w.Value())
+		}
+	}
+
+	// Verify exact wire bytes for Geometry(Point(1.5, 2.5)) matching live ClickHouse 26.11.15.10 Native block
+	single := col(t, "Geometry")
+	appendRows(t, single, mustGeo(p))
+	wireBytes := stateAndBody(t, single)
+	// Expected: 8-byte UInt64(0) Variant state + 1-byte disc 0x03 (Point) + 1.5 (f64 LE) + 2.5 (f64 LE)
+	wantWire := []byte{
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x03,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x3f,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x40,
+	}
+	if !bytes.Equal(wireBytes, wantWire) {
+		t.Fatalf("Geometry wire = %x, want %x", wireBytes, wantWire)
+	}
 }

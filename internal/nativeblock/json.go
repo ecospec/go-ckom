@@ -353,8 +353,14 @@ func jsonValue(c Column, raw jsontext.Value) (any, error) {
 			}
 		}
 		return nil, badValue(c.Type(), raw)
+	case *ColGeometry:
+		var g cktype.Geometry
+		err := json.Unmarshal(raw, &g)
+		return g, err
 	case *ColQBit:
 		switch x.Element {
+		case chtype.Int8:
+			return decodeJSONAs[[]int8](raw)
 		case chtype.BFloat16:
 			return decodeJSONAs[[]cktype.BFloat16](raw)
 		case chtype.Float32:
@@ -558,6 +564,8 @@ func projectJSON(v any) any {
 	case cktype.Dynamic:
 		return projectJSON(x.Value())
 	case cktype.Variant:
+		return projectJSON(x.Value())
+	case cktype.Geometry:
 		return projectJSON(x.Value())
 	case []any:
 		for i, v := range x {

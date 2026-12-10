@@ -2,6 +2,7 @@ package fn
 
 import (
 	"maps"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -137,4 +138,94 @@ func TestTuplesAndCalls(t *testing.T) {
 	invalid(t, CityHash64(), "at least one")
 	invalid(t, Call[string]("toString() --", n), "function")
 	invalid(t, ParametricCall[int]("bad;", []ckom.AnyExpr{n}, n), "function")
+}
+
+func TestMathStringHashGeoAndScalarWrappers(t *testing.T) {
+	x := raw("x", ckom.Float64())
+	y := raw("y", ckom.Float64())
+	u := raw("u", ckom.UInt64())
+	s := raw("s", ckom.String())
+	ns := raw("ns", ckom.Nullable(ckom.String()))
+	arr := raw("arr", ckom.Array(ckom.String()))
+	vec := raw("vec", ckom.Array(ckom.Float64()))
+	ip := raw("ip", ckom.IPv4())
+	ip6 := raw("ip6", ckom.IPv6())
+	poly := raw("poly", ckom.Polygon())
+	pt := raw("pt", ckom.Point())
+	b := raw("b", ckom.Bool())
+
+	checkExprs(t,
+		// math
+		expressionCase{Plus[float64](x, y), "plus(x, y)", ""},
+		expressionCase{Divide(x, y), "divide(x, y)", "Float64"},
+		expressionCase{DivideOrNull(x, y), "divideOrNull(x, y)", "Nullable(Float64)"},
+		expressionCase{Round[float64](x, 2), "round(x, 2)", ""},
+		expressionCase{Floor[float64](x), "floor(x)", ""},
+		expressionCase{Ceil[float64](x), "ceil(x)", ""},
+		expressionCase{Sqrt(x), "sqrt(x)", "Float64"},
+		expressionCase{Sin(x), "sin(x)", "Float64"},
+		expressionCase{Pi(), "pi()", "Float64"},
+		expressionCase{Euler(), "e()", "Float64"},
+		expressionCase{IsNaN(x), "isNaN(x)", "Bool"},
+		expressionCase{Rand(), "rand()", "UInt32"},
+		expressionCase{L2Distance(vec, vec), "L2Distance(vec, vec)", "Float64"},
+		expressionCase{CosineDistance(vec, vec), "cosineDistance(vec, vec)", "Float64"},
+		// string
+		expressionCase{LowerUTF8(s), "lowerUTF8(s)", "String"},
+		expressionCase{TrimBoth(s, " "), "trimBoth(s, {orm_param1:String})", "String"},
+		expressionCase{LeftPad(s, 4, "0"), "leftPad(s, 4, {orm_param1:String})", "String"},
+		expressionCase{PositionUTF8(s, "a"), "positionUTF8(s, {orm_param1:String})", "UInt64"},
+		expressionCase{Locate(s, "a", 2), "locate({orm_param1:String}, s, 2)", "UInt64"},
+		expressionCase{StartsWith(s, "pre"), "startsWith(s, {orm_param1:String})", "Bool"},
+		expressionCase{EndsWith(s, "suf"), "endsWith(s, {orm_param1:String})", "Bool"},
+		expressionCase{SplitByChar(",", s), "splitByChar({orm_param1:String}, s)", "Array(String)"},
+		expressionCase{FormatString("{} {}", s, u), "format({orm_param1:String}, s, u)", "String"},
+		expressionCase{EditDistance(s, "abc"), "editDistance(s, {orm_param1:String})", "UInt64"},
+		expressionCase{EncodeXMLComponent(s), "encodeXMLComponent(s)", "String"},
+		// hash/encoding/id
+		expressionCase{SHA256(s), "SHA256(s)", "FixedString(32)"},
+		expressionCase{BLAKE3(s), "BLAKE3(s)", "FixedString(32)"},
+		expressionCase{SipHash64(s, u), "sipHash64(s, u)", "UInt64"},
+		expressionCase{XxHash64(s), "xxHash64(s)", "UInt64"},
+		expressionCase{HMAC("sha256", s, "k"), "HMAC({orm_param1:String}, s, {orm_param2:String})", "String"},
+		expressionCase{GenerateUUIDv4(), "generateUUIDv4()", "UUID"},
+		expressionCase{GenerateULID(), "generateULID()", "String"},
+		expressionCase{GenerateSnowflakeID(), "generateSnowflakeID()", "UInt64"},
+		expressionCase{Base64Encode(s), "base64Encode(s)", "String"},
+		expressionCase{Hex(s), "hex(s)", "String"},
+		// geo
+		expressionCase{WKT(pt), "wkt(pt)", "String"},
+		expressionCase{PointInPolygon(pt, poly), "pointInPolygon(pt, poly)", "Bool"},
+		expressionCase{GeoDistance(x, y, x, y), "geoDistance(x, y, x, y)", "Float64"},
+		expressionCase{GeohashEncode(x, y, 5), "geohashEncode(x, y, 5)", "String"},
+		expressionCase{GeoToH3(x, y, 7), "geoToH3(x, y, 7)", "UInt64"},
+		expressionCase{H3KRing(u, 1), "h3kRing(u, 1)", "Array(UInt64)"},
+		expressionCase{GeoToS2(x, y), "geoToS2(x, y)", "UInt64"},
+		expressionCase{GeoToUTM(x, y), "geoToUTM(x, y)", "String"},
+		expressionCase{UTMToGeo(500000.0, 4649776.0, uint8(32), true), "UTMToGeo(500000.0, 4.649776e+06, 32, true)", "Point"},
+		// scalar conditional/bitwise/JSON/IP/URL/introspection
+		expressionCase{IfNull(ns, s), "ifNull(ns, s)", "String"},
+		expressionCase{AssumeNotNull(ns), "assumeNotNull(ns)", "String"},
+		expressionCase{ToNullable(s), "toNullable(s)", "Nullable(String)"},
+		expressionCase{Xor(b, b), "xor(b, b)", "Bool"},
+		expressionCase{BitAnd(u, u), "bitAnd(u, u)", "UInt64"},
+		expressionCase{BitShiftLeft(u, 2), "bitShiftLeft(u, 2)", "UInt64"},
+		expressionCase{BitCount(u), "bitCount(u)", "UInt8"},
+		expressionCase{JSONHas(s, "a"), "JSONHas(s, 'a')", "Bool"},
+		expressionCase{JSONArrayLength(s), "JSONArrayLength(s)", "Nullable(UInt64)"},
+		expressionCase{JSONExtractString(s, "a"), "JSONExtractString(s, 'a')", "String"},
+		expressionCase{JSONExtractKeysAndValues(s, ckom.UInt64(), "a"), "JSONExtractKeysAndValues(s, 'a', 'UInt64')", ""},
+		expressionCase{IsValidJSON(s), "isValidJSON(s)", "Bool"},
+		expressionCase{IPv4ToIPv6(ip), "IPv4ToIPv6(ip)", "IPv6"},
+		expressionCase{IPv4CIDRToRange(ip, 24), "IPv4CIDRToRange(ip, 24)", "Tuple(IPv4, IPv4)"},
+		expressionCase{IPv6CIDRToRange(ip6, 64), "IPv6CIDRToRange(ip6, 64)", "Tuple(IPv6, IPv6)"},
+		expressionCase{Domain(s), "domain(s)", "String"},
+		expressionCase{URLPath(s), "path(s)", "String"},
+		expressionCase{Version(), "version()", "String"},
+		expressionCase{TypeName(u), "toTypeName(u)", "String"},
+		expressionCase{FormatReadableSize(u), "formatReadableSize(u)", "String"},
+		expressionCase{Identity(u), "identity(u)", "UInt64"},
+		expressionCase{ArrayStringConcat(arr, ","), "arrayStringConcat(arr, {orm_param1:String})", "String"},
+	)
+	_ = netip.Addr{}
 }

@@ -64,6 +64,8 @@ func (d TypeDesc) item(i int) TypeDesc {
 func sequence(d TypeDesc, val any) (reflect.Value, error) {
 	if d.Kind() == QBit {
 		switch v := val.(type) {
+		case cktype.QBit[int8]:
+			val = v.Values()
 		case cktype.QBit[float32]:
 			val = v.Values()
 		case cktype.QBit[float64]:

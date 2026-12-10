@@ -74,6 +74,20 @@ const (
 	MultiLineString
 	Polygon
 	MultiPolygon
+	DateTime32
+	MultiPoint
+	Geometry
+	IntervalNanosecond
+	IntervalMicrosecond
+	IntervalMillisecond
+	IntervalSecond
+	IntervalMinute
+	IntervalHour
+	IntervalDay
+	IntervalWeek
+	IntervalMonth
+	IntervalQuarter
+	IntervalYear
 )
 
 type typeFlags uint8
@@ -99,7 +113,7 @@ var typeSpecs = [...]typeSpec{
 	Nothing:                 {name: "Nothing", flags: acceptsNull},
 	Null:                    {name: "Null", flags: acceptsNull},
 	Bool:                    {name: "Bool", read: readPrimitive((*wire.Reader).ReadBool)},
-	Int8:                    {name: "Int8", bits: 8, signed: true, read: readPrimitive((*wire.Reader).ReadInt8)},
+	Int8:                    {name: "Int8", bits: 8, signed: true, flags: qbitElement, read: readPrimitive((*wire.Reader).ReadInt8)},
 	Int16:                   {name: "Int16", bits: 16, signed: true, read: readPrimitive((*wire.Reader).ReadInt16)},
 	Int32:                   {name: "Int32", bits: 32, signed: true, read: readPrimitive((*wire.Reader).ReadInt32)},
 	Int64:                   {name: "Int64", bits: 64, signed: true, read: readPrimitive((*wire.Reader).ReadInt64)},
@@ -147,9 +161,39 @@ var typeSpecs = [...]typeSpec{
 	MultiLineString:         {name: "MultiLineString"},
 	Polygon:                 {name: "Polygon"},
 	MultiPolygon:            {name: "MultiPolygon"},
+	DateTime32:              {name: "DateTime32", flags: instant},
+	MultiPoint:              {name: "MultiPoint"},
+	Geometry:                {name: "Geometry", flags: noNullable | noLowCardinality | acceptsNull},
+	IntervalNanosecond:      {name: "IntervalNanosecond", bits: 64, signed: true, read: readInterval(cktype.Nanosecond)},
+	IntervalMicrosecond:     {name: "IntervalMicrosecond", bits: 64, signed: true, read: readInterval(cktype.Microsecond)},
+	IntervalMillisecond:     {name: "IntervalMillisecond", bits: 64, signed: true, read: readInterval(cktype.Millisecond)},
+	IntervalSecond:          {name: "IntervalSecond", bits: 64, signed: true, read: readInterval(cktype.Second)},
+	IntervalMinute:          {name: "IntervalMinute", bits: 64, signed: true, read: readInterval(cktype.Minute)},
+	IntervalHour:            {name: "IntervalHour", bits: 64, signed: true, read: readInterval(cktype.Hour)},
+	IntervalDay:             {name: "IntervalDay", bits: 64, signed: true, read: readInterval(cktype.Day)},
+	IntervalWeek:            {name: "IntervalWeek", bits: 64, signed: true, read: readInterval(cktype.Week)},
+	IntervalMonth:           {name: "IntervalMonth", bits: 64, signed: true, read: readInterval(cktype.Month)},
+	IntervalQuarter:         {name: "IntervalQuarter", bits: 64, signed: true, read: readInterval(cktype.Quarter)},
+	IntervalYear:            {name: "IntervalYear", bits: 64, signed: true, read: readInterval(cktype.Year)},
 }
 
 func (k Kind) has(flags typeFlags) bool { return typeSpecs[k].flags&flags != 0 }
+
+// IntervalUnit returns the cktype.IntervalUnit corresponding to an Interval* kind.
+func (k Kind) IntervalUnit() (cktype.IntervalUnit, bool) {
+	if k >= IntervalNanosecond && k <= IntervalYear {
+		return cktype.IntervalUnit(k - IntervalNanosecond + 1), true
+	}
+	return 0, false
+}
+
+// IntervalKind returns the chtype.Kind corresponding to u.
+func IntervalKind(u cktype.IntervalUnit) (Kind, bool) {
+	if !u.Valid() {
+		return Invalid, false
+	}
+	return IntervalNanosecond + Kind(u-cktype.Nanosecond), true
+}
 
 func (k Kind) String() string {
 	if int(k) >= len(typeSpecs) {
@@ -386,6 +430,9 @@ func (d TypeDesc) canonicalFormat() string { return d.formatString(true) }
 func (d TypeDesc) formatString(canonical bool) string {
 	k := d.Kind()
 	if d.typeNode == &bareTypes[k] {
+		if canonical && k == DateTime32 {
+			return DateTime.String()
+		}
 		return k.String()
 	}
 	if !canonical && d.node().formatted != "" {
@@ -400,6 +447,8 @@ func (d TypeDesc) format(out *strings.Builder, canonical bool) {
 	k := d.Kind()
 	if k == Decimal && d.decimalAlias != "" && !canonical {
 		out.WriteString(d.decimalAlias)
+	} else if k == DateTime32 && canonical {
+		out.WriteString(DateTime.String())
 	} else {
 		out.WriteString(k.String())
 	}
@@ -428,8 +477,8 @@ func (d TypeDesc) format(out *strings.Builder, canonical bool) {
 			num(int(d.precision))
 		}
 		num(int(d.scale))
-	case DateTime, DateTime64, Time64:
-		if k != DateTime {
+	case DateTime, DateTime32, DateTime64, Time64:
+		if k != DateTime && k != DateTime32 {
 			num(int(d.precision))
 		}
 		if d.timezone != "" {
@@ -446,7 +495,7 @@ func (d TypeDesc) format(out *strings.Builder, canonical bool) {
 		for _, field := range d.fields {
 			arg()
 			if field.Name != "" {
-				out.WriteString(field.Name)
+				out.WriteString(formatFieldName(field.Name))
 				out.WriteByte(' ')
 			}
 			field.Type.format(out, canonical)
@@ -508,6 +557,14 @@ func (d TypeDesc) format(out *strings.Builder, canonical bool) {
 	if count != 0 {
 		out.WriteByte(')')
 	}
+}
+
+func formatFieldName(name string) string {
+	if sqllex.ValidateIdentifier(name) == nil {
+		return name
+	}
+	quoted, _ := sqllex.QuoteBacktick(name)
+	return quoted
 }
 
 func formatJSONPath(path, keyword string) string {

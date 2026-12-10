@@ -235,3 +235,36 @@ func TestValidateSingleStatement(t *testing.T) {
 		}
 	}
 }
+
+func TestClauseAndFragmentHelpers(t *testing.T) {
+	sub := ckom.Select(ckom.LiteralAny(1))
+	expr := Join(" ",
+		Keyword("select"),
+		List(Alias(Literal(42), "n"), Alias(Subquery(sub), "s")),
+		Clause("where", Paren(Identifier("x"), Raw(">"), Param(ckom.UInt8(), 3))),
+		Keyword("with ties"),
+		Clause("format", Keyword("protobuf")),
+	)
+	out := compile(t, Expr(expr, ckom.Int64()),
+		"SELECT 42 AS `n`, (SELECT 1) AS `s` WHERE (`x` > {orm_param1:UInt8}) WITH TIES FORMAT Protobuf")
+	if out.Params["orm_param1"] != uint8(3) {
+		t.Fatalf("Params = %v", out.Params)
+	}
+	if info, ok := ckom.ExprTypeInfo(Expr(Keyword("select"), ckom.String())); !ok || info.Kind() != "String" {
+		t.Fatalf("type = %v, %v", info, ok)
+	}
+	for _, tc := range []struct {
+		frag ckom.Fragment
+		want string
+	}{
+		{Keyword("not_a_keyword"), "unknown ClickHouse keyword"},
+		{Clause("SELECT 1; DROP TABLE t", Raw("1")), "unknown ClickHouse keyword"},
+		{Clause("WHERE", ckom.Fragment{}), "missing expression"},
+		{Paren(), "Paren requires at least one fragment"},
+		{List(), "List requires at least one fragment"},
+		{Alias(Raw("1"), "bad.alias"), "identifier"},
+		{Literal(nil), "non-null value"},
+	} {
+		wantValidation(t, tc.frag, tc.want)
+	}
+}

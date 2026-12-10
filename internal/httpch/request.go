@@ -527,8 +527,6 @@ func queryParams(req QueryRequest) (url.Values, error) {
 	return params, nil
 }
 
-var trailingFormat = regexp.MustCompile("(?i)(?:^|[^a-z0-9_$])(FORMAT)( +[a-z_][a-z0-9_]*| *\"[a-z_][a-z0-9_]*\"| *`[a-z_][a-z0-9_]*`)$")
-
 func statementSQL(stmt, format string) (string, error) {
 	sql, err := sqllex.ValidateSingleStatement(stmt)
 	if err != nil || strings.ContainsRune(stmt, 0) {
@@ -540,47 +538,13 @@ func statementSQL(stmt, format string) (string, error) {
 	if sqllex.ValidateIdentifier(format) != nil {
 		return "", validation("invalid ClickHouse format")
 	}
-	// RedactSQL exposes the significant tokens without inspecting strings or comments.
-	code := sqllex.RedactSQL(sql, 0)
-	if match := trailingFormat.FindStringSubmatchIndex(code); match != nil &&
-		canPrecedeFormat(strings.TrimSpace(code[:match[2]])) {
-		if !strings.EqualFold(strings.Trim(code[match[4]:match[5]], " \"`"), format) {
+	if existing, ok := sqllex.TrailingFormat(sql); ok {
+		if !strings.EqualFold(existing, format) {
 			return "", validation("SQL FORMAT conflicts with the requested format")
 		}
 		return sql, nil
 	}
 	return sql + "\nFORMAT " + format, nil
-}
-
-func canPrecedeFormat(code string) bool {
-	switch lastSQLWord(code) {
-	case "", "SELECT", "DISTINCT", "ALL", "FROM", "JOIN", "AS", "BY", "WHERE", "PREWHERE",
-		"HAVING", "AND", "OR", "XOR", "NOT", "IN", "BETWEEN", "ON", "WHEN", "THEN", "ELSE",
-		",", ".", "=", "+", "-", "/", "%", "<", ">", "|", "&", "^":
-		return false
-	case "*":
-		switch lastSQLWord(strings.TrimSpace(code[:len(code)-1])) {
-		case "SELECT", "DISTINCT", "ALL", ".", ",":
-			return true
-		}
-		return false
-	default:
-		return true
-	}
-}
-
-func lastSQLWord(code string) string {
-	if code == "" {
-		return ""
-	}
-	tail := code[len(code)-1]
-	if strings.ContainsRune(",.=+-*/%<>|&^", rune(tail)) {
-		return string(tail)
-	}
-	if _, last, ok := strings.CutLast(code, " "); ok {
-		code = last
-	}
-	return strings.ToUpper(code)
 }
 
 func (t *Transport) statement(ctx context.Context, req QueryRequest, format string, streaming, eager, data bool) (*requestPlan, error) {

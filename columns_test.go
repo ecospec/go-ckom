@@ -43,6 +43,21 @@ func TestDataTypeBuilders(t *testing.T) {
 		{MultiLineString(), "MultiLineString"},
 		{Polygon(), "Polygon"},
 		{MultiPolygon(), "MultiPolygon"},
+		{MultiPoint(), "MultiPoint"},
+		{Geometry(), "Geometry"},
+		{DateTime32(), "DateTime32"},
+		{DateTime32("UTC"), "DateTime32('UTC')"},
+		{IntervalNanosecond(), "IntervalNanosecond"},
+		{IntervalMicrosecond(), "IntervalMicrosecond"},
+		{IntervalMillisecond(), "IntervalMillisecond"},
+		{IntervalSecond(), "IntervalSecond"},
+		{IntervalMinute(), "IntervalMinute"},
+		{IntervalHour(), "IntervalHour"},
+		{IntervalDay(), "IntervalDay"},
+		{IntervalWeek(), "IntervalWeek"},
+		{IntervalMonth(), "IntervalMonth"},
+		{IntervalQuarter(), "IntervalQuarter"},
+		{IntervalYear(), "IntervalYear"},
 		{FixedString(7), "FixedString(7)"},
 		{DateTime(), "DateTime"}, {DateTime("UTC"), "DateTime('UTC')"},
 		{DateTime64(6), "DateTime64(6)"}, {DateTime64(9, "Asia/Singapore"), "DateTime64(9, 'Asia/Singapore')"},
@@ -257,5 +272,39 @@ func TestTupleParameterNormalization(t *testing.T) {
 		out.HTTPParams["orm_param3"] != "[(7,'hello')]" || out.HTTPParams["orm_param4"] != "{'k':(7,'hello'),'k':(8,'two')}" ||
 		out.HTTPParams["orm_param5"] != "{'a':1,'b':2}" || !strings.Contains(out.Statement, "(1,2,3,4), (1,2,3,4,5)") {
 		t.Fatalf("unexpected tuple encoding: %+v", out)
+	}
+}
+
+func TestIntervalAndGeoColumns(t *testing.T) {
+	day := cktype.MustNewInterval(3, cktype.Day)
+	hour := cktype.MustNewInterval(2, cktype.Hour)
+	mp := cktype.MultiPoint{{1, 2}, {3, 4}}
+	geom, err := cktype.NewGeometry(cktype.Point{5, 6})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out := compileSQL(t, Select(
+		Param(IntervalDay(), day),
+		Literal(IntervalHour(), hour),
+		Param(MultiPoint(), mp),
+		Param(Geometry(), geom),
+	))
+	if out.HTTPParams["orm_param1"] != "3" || out.HTTPParams["orm_param2"] != "[(1,2),(3,4)]" ||
+		out.HTTPParams["orm_param3"] != "(5,6)" || !strings.Contains(out.Statement, "INTERVAL 2 HOUR") {
+		t.Fatalf("unexpected interval/geo encoding: %+v", out)
+	}
+
+	if _, err := IntervalDay().TypeInfo().ConvertNativeParameter(day); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := IntervalDay().TypeInfo().ConvertNativeParameter(hour); err == nil {
+		t.Fatal("expected unit mismatch error")
+	}
+	if _, err := Select(Param(IntervalDay(), hour)).ToSQL(); err == nil {
+		t.Fatal("expected Param unit mismatch error")
+	}
+	if _, err := Select(Literal(IntervalDay(), hour)).ToSQL(); err == nil {
+		t.Fatal("expected Literal unit mismatch error")
 	}
 }

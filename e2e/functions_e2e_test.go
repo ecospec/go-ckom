@@ -288,7 +288,6 @@ func TestFunctionsConversions(t *testing.T) {
 				ckom.ParamAny(7), ckom.ParamAny("good")), "7,\"good\""),
 			fnTestScalar("toLowCardinality", fn.Call[string]("toLowCardinality", ckom.ParamAny("vip")), "vip"),
 			fnTestScalar("toNullable", fn.Call[cktype.Option[string]]("toNullable", ckom.ParamAny("vip")), cktype.Some("vip")),
-			fnTestScalar("toTime", fn.Call[time.Time]("toTime", fn.ToDateTime(ckom.ParamAny("1970-01-01 12:34:56"), "UTC")), time.Unix(86400+45296, 0)),
 			fnTestScalar("toTimeOrNull", fn.Call[cktype.Option[cktype.Time]]("toTimeOrNull", bad), cktype.Null[cktype.Time]()),
 			fnTestScalar("toIntervalDay", fn.ToDate(fn.Call[cktype.Date]("plus", day, fn.Call[any]("toIntervalDay", ckom.LiteralAny(1)))),
 				cktype.MustParseDate("2026-01-02")),
@@ -301,6 +300,15 @@ func TestFunctionsConversions(t *testing.T) {
 		} {
 			check(t, client)
 		}
+		t.Run("toTime", func(t *testing.T) {
+			dt := fn.ToDateTime(ckom.ParamAny("1970-01-01 12:34:56"), "UTC")
+			if e2eCapabilities.DefaultSettings["enable_time_time64_type"] == "1" {
+				fnTestScalar("toTime", fn.Call[cktype.Time]("toTime", dt), cktype.MustParseTime("12:34:56"))(t, client)
+				fnTestScalar("toTimeWithFixedDate", fn.Call[time.Time]("toTimeWithFixedDate", dt), time.Unix(86400+45296, 0))(t, client)
+				return
+			}
+			fnTestScalar("toTime", fn.Call[time.Time]("toTime", dt), time.Unix(86400+45296, 0))(t, client)
+		})
 		t.Run("bare_time64", func(t *testing.T) {
 			if !e2eCapabilities.BareTime64JSON {
 				t.Skip("server appends a timezone suffix to Time64 JSON or lacks Time64")
@@ -846,11 +854,21 @@ func TestFunctionsArrayHelpers(t *testing.T) {
 			fnTestScalar("arrayResize", fn.Call[[]string]("arrayResize", text("vip"), n(2), pro), []string{"vip", "pro"}),
 			fnTestScalar("arrayRotateLeft", fn.Call[[]int64]("arrayRotateLeft", ascending, n(1)), []int64{2, 3, 1}),
 			fnTestScalar("arrayShiftLeft", fn.Call[[]int64]("arrayShiftLeft", ascending, n(1), n(0)), []int64{2, 3, 0}),
-			fnTestScalar("kql_array_sort_asc", fn.Call[[1][]int64]("kql_array_sort_asc", ints(3, 1, 2)), [1][]int64{{1, 2, 3}}),
-			fnTestScalar("kql_array_sort_desc", fn.Call[[1][]int64]("kql_array_sort_desc", ints(3, 1, 2)), [1][]int64{{3, 2, 1}}),
 		} {
 			check(t, client)
 		}
+
+		t.Run("kql_array_sort", func(t *testing.T) {
+			if !e2eCapabilities.KQLArraySort {
+				t.Skip("server lacks kql_array_sort_asc/desc")
+			}
+			for _, check := range []func(*testing.T, *ckom.Client){
+				fnTestScalar("kql_array_sort_asc", fn.Call[[1][]int64]("kql_array_sort_asc", ints(3, 1, 2)), [1][]int64{{1, 2, 3}}),
+				fnTestScalar("kql_array_sort_desc", fn.Call[[1][]int64]("kql_array_sort_desc", ints(3, 1, 2)), [1][]int64{{3, 2, 1}}),
+			} {
+				check(t, client)
+			}
+		})
 
 		t.Run("arrayExcept", func(t *testing.T) {
 			if !e2eCapabilities.ArrayExcept {

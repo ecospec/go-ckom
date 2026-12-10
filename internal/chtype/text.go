@@ -74,6 +74,9 @@ func appendText(out *strings.Builder, d TypeDesc, val any, mode textFormat) erro
 	if err != nil {
 		return err
 	}
+	if g, ok := v.(cktype.Geometry); ok && g.IsNull() {
+		v = nil
+	}
 	if v == nil {
 		if !IsNullable(d) {
 			return fmt.Errorf("chtype: %s does not accept NULL", d.Kind())
@@ -214,9 +217,62 @@ func scalarText(d TypeDesc, val any, mode textFormat) (string, error) {
 		return quoteValue(x, mode), nil
 	case EnumMember:
 		return quoteValue(x.Name, mode), nil
+	case cktype.Interval:
+		if mode == sqlText {
+			return "INTERVAL " + strconv.FormatInt(x.Int64(), 10) + " " + x.Unit().SQLUnit(), nil
+		}
+		return strconv.FormatInt(x.Int64(), 10), nil
+	case cktype.Point, cktype.Ring, cktype.LineString, cktype.MultiPoint, cktype.MultiLineString, cktype.Polygon, cktype.MultiPolygon:
+		return formatGeoText(x, mode), nil
+	case cktype.Geometry:
+		inner := formatGeoText(x.Value(), mode)
+		if mode == sqlText {
+			return "CAST(CAST(" + inner + ", '" + x.Type() + "'), 'Geometry')", nil
+		}
+		return inner, nil
 	default:
 		return quoteValue(fmt.Sprint(x), mode), nil
 	}
+}
+
+func formatGeoText(v any, mode textFormat) string {
+	var out strings.Builder
+	appendGeoText(&out, v, mode)
+	return out.String()
+}
+
+func appendGeoText(out *strings.Builder, v any, mode textFormat) {
+	switch x := v.(type) {
+	case cktype.Point:
+		out.WriteByte('(')
+		out.WriteString(floatText(x.X(), 64, mode))
+		out.WriteByte(',')
+		out.WriteString(floatText(x.Y(), 64, mode))
+		out.WriteByte(')')
+	case cktype.Ring:
+		appendGeoSlice(out, x, mode)
+	case cktype.LineString:
+		appendGeoSlice(out, x, mode)
+	case cktype.MultiPoint:
+		appendGeoSlice(out, x, mode)
+	case cktype.MultiLineString:
+		appendGeoSlice(out, x, mode)
+	case cktype.Polygon:
+		appendGeoSlice(out, x, mode)
+	case cktype.MultiPolygon:
+		appendGeoSlice(out, x, mode)
+	}
+}
+
+func appendGeoSlice[S ~[]E, E any](out *strings.Builder, items S, mode textFormat) {
+	out.WriteByte('[')
+	for i, item := range items {
+		if i > 0 {
+			out.WriteByte(',')
+		}
+		appendGeoText(out, item, mode)
+	}
+	out.WriteByte(']')
 }
 
 func floatText(v float64, bits int, mode textFormat) string {

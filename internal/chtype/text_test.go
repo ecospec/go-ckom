@@ -12,6 +12,14 @@ import (
 
 const uuidExample = "00112233-4455-6677-8899-aabbccddeeff"
 
+func mustGeo(v any) cktype.Geometry {
+	g, err := cktype.NewGeometry(v)
+	if err != nil {
+		panic(err)
+	}
+	return g
+}
+
 func TestSignedNaN(t *testing.T) {
 	for _, input := range []string{"NaN", "+nAn", "-NAN"} {
 		for _, bits := range []int{32, 64} {
@@ -136,6 +144,14 @@ func TestScalarText(t *testing.T) {
 		{"DateTime", "a'\\;", `a'\\;`, `'a\'\\;'`},
 		{"JSON", cktype.MustParseJSONDoc([]byte(`{"x": 18446744073709551615}`)), `{"x": 18446744073709551615}`, `'{"x": 18446744073709551615}'`},
 		{"Object('json')", cktype.JSONDoc{}, "{}", "'{}'"},
+		{"IntervalDay", cktype.MustNewInterval(5, cktype.Day), "5", "INTERVAL 5 DAY"},
+		{"IntervalHour", cktype.MustNewInterval(-3, cktype.Hour), "-3", "INTERVAL -3 HOUR"},
+		{"DateTime32('Asia/Shanghai')", epoch, "1970-01-01 00:00:00", "'1970-01-01 08:00:00'"},
+		{"Point", cktype.Point{1.5, -2.5}, "(1.5,-2.5)", "(1.5,-2.5)"},
+		{"MultiPoint", cktype.MultiPoint{{1, 2}, {3.5, 4}}, "[(1,2),(3.5,4)]", "[(1.0,2.0),(3.5,4.0)]"},
+		{"Geometry", cktype.NullGeometry(), `\N`, "NULL"},
+		{"Geometry", mustGeo(cktype.MultiPoint{{1, 2}}), "[(1,2)]", "CAST(CAST([(1.0,2.0)], 'MultiPoint'), 'Geometry')"},
+		{"Geometry", mustGeo(cktype.Point{1.5, 2.5}), "(1.5,2.5)", "CAST(CAST((1.5,2.5), 'Point'), 'Geometry')"},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
 			d := MustParse(tc.desc)
@@ -166,6 +182,7 @@ func TestContainerText(t *testing.T) {
 		{"Map(String, Bool)", []cktype.MapEntry[string, bool]{{Key: "z", Value: true}, {Key: "a", Value: false}, {Key: "z", Value: false}}, "{'z':TRUE,'a':FALSE,'z':FALSE}", "{'z':true,'a':false,'z':false}"},
 		{"Array(Nothing)", []any{}, "[]", "[]"},
 		{"Map(UInt8, String)", map[uint8]string(nil), "{}", "{}"},
+		{"QBit(Int8, 2)", cktype.MustNewQBit([]int8{-3, 127}), "[-3,127]", "[-3,127]"},
 		{"QBit(Float32, 2)", cktype.MustNewQBit([]float32{1.25, 2}), "[1.25,2]", "[1.25,2.0]"},
 		{"QBit(Float64, 1)", cktype.MustNewQBit([]float64{1.25}), "[1.25]", "[1.25]"},
 		{"QBit(BFloat16, 1)", cktype.MustNewQBit([]cktype.BFloat16{cktype.BFloat16FromFloat32(1.25)}), "[1.25]", "[1.25]"},
@@ -212,6 +229,10 @@ func TestTextValidationAndDefault(t *testing.T) {
 		{"Date", "1970-01-01"}, {"Date32", cktype.Date32(math.MinInt32)}, {"Time", cktype.Time(math.MaxInt32)},
 		{"Time64(2)", cktype.MustParseTime64("00:00:00.121", 3)}, {"Time64(2)", 12},
 		{"DateTime64(3)", 1}, {"JSON", "{}"},
+		{"IntervalDay", cktype.MustNewInterval(5, cktype.Hour)},
+		{"IntervalDay", cktype.Interval{}},
+		{"MultiPoint", cktype.MultiPoint{{math.NaN(), 0}}},
+		{"Geometry", "bad"},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
 			d := MustParse(tc.desc)

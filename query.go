@@ -27,12 +27,12 @@ type Relation interface {
 
 // Query is an immutable SELECT builder with engine-checked source modifiers.
 type Query[E Engine] struct {
-	plan                                          ir.SelectPlan
-	err                                           error
-	refs, projectionRefs, sampleRefs, limitByRefs []ir.ColumnRef
-	projectionErr, sampleErr, limitByErr          error
-	limitData, offsetData                         expressionData
-	autoCTE                                       *ir.CTE
+	plan                                                           ir.SelectPlan
+	err                                                            error
+	refs, projectionRefs, sampleRefs, limitByRefs, interpolateRefs []ir.ColumnRef
+	projectionErr, sampleErr, limitByErr, interpolateErr           error
+	limitData, offsetData, fetchData                               expressionData
+	autoCTE                                                        *ir.CTE
 }
 
 func planOf(q AnyQuery) (*ir.SelectPlan, error) {
@@ -75,12 +75,12 @@ func (q Query[E]) irPlan() (*ir.SelectPlan, error) {
 }
 
 func (q Query[E]) buildError() error {
-	return cmp.Or(q.err, q.projectionErr, q.sampleErr, q.limitByErr, q.limitData.err, q.offsetData.err)
+	return cmp.Or(q.err, q.projectionErr, q.sampleErr, q.limitByErr, q.interpolateErr, q.limitData.err, q.offsetData.err, q.fetchData.err)
 }
 
 func (q Query[E]) columnRefs() iter.Seq[ir.ColumnRef] {
 	return func(yield func(ir.ColumnRef) bool) {
-		for _, group := range [][]ir.ColumnRef{q.refs, q.projectionRefs, q.sampleRefs, q.limitByRefs, q.limitData.refs, q.offsetData.refs} {
+		for _, group := range [][]ir.ColumnRef{q.refs, q.projectionRefs, q.sampleRefs, q.limitByRefs, q.interpolateRefs, q.limitData.refs, q.offsetData.refs, q.fetchData.refs} {
 			for _, ref := range group {
 				if !yield(ref) {
 					return
@@ -183,6 +183,7 @@ type CTE struct {
 	def   *ir.CTE
 	alias string
 	id    uint64
+	refs  []ir.ColumnRef
 	err   error
 }
 
@@ -412,7 +413,11 @@ func (q Query[E]) OrderBy(orders ...Order) Query[E] {
 	out := slices.Grow(q.plan.OrderBy[:len(q.plan.OrderBy):len(q.plan.OrderBy)], len(orders))
 	for _, o := range orders {
 		out = append(out, o.node)
+		q.err = cmp.Or(q.err, o.err)
 		q = q.addData(dataOf(o.expr))
+		for _, f := range o.fill {
+			q = q.addData(dataOf(f))
+		}
 	}
 	q.plan.OrderBy = out
 	return q
@@ -421,18 +426,24 @@ func (q Query[E]) OrderBy(orders ...Order) Query[E] {
 func number(n uint64) Expr[uint64] { return Literal(UInt64(), n) }
 
 func (q Query[E]) LimitBy(limit uint64, by ...AnyExpr) Query[E] {
-	return q.limitBy(number(limit), nil, by)
+	return q.limitBy(number(limit), false, nil, by)
 }
 
 func (q Query[E]) LimitByOffset(limit, offset uint64, by ...AnyExpr) Query[E] {
-	return q.limitBy(number(limit), number(offset), by)
+	return q.limitBy(number(limit), true, number(offset), by)
 }
 
-func (q Query[E]) limitBy(limit, offset AnyExpr, by []AnyExpr) Query[E] {
+func (q Query[E]) limitBy(limit AnyExpr, hasOffset bool, offset AnyExpr, by []AnyExpr) Query[E] {
 	var refs []ir.ColumnRef
-	nodes, err := ddlExprs(by, &refs)
-	q.limitByRefs, q.limitByErr = refs, err
-	q.plan.LimitBy = &ir.LimitByClause{Limit: node(limit), Offset: node(offset), By: nodes}
+	var err error
+	limNode, err := ddlExpr(err, limit, &refs)
+	var offNode ir.ExprNode
+	if hasOffset {
+		offNode, err = ddlExpr(err, offset, &refs)
+	}
+	nodes, byErr := ddlExprs(by, &refs)
+	q.limitByRefs, q.limitByErr = refs, cmp.Or(err, byErr)
+	q.plan.LimitBy = &ir.LimitByClause{Limit: limNode, Offset: offNode, By: nodes}
 	return q
 }
 
@@ -466,6 +477,7 @@ func (q Query[E]) With(ctes ...CTE) Query[E] {
 			q.err = cmp.Or(q.err, fmt.Errorf("missing CTE definition"))
 		} else {
 			q.err = cmp.Or(q.err, c.err)
+			q.refs = concatRefs(q.refs, c.refs)
 			out = append(out, *c.def)
 		}
 	}
@@ -598,12 +610,16 @@ func SampleSourceExpr[E MergeTreeFamily](src TableSource[E], ratio AnyExpr, offs
 	return ModifiedTable[E]{TableSource: src, sample: clause, err: err}
 }
 
-// JoinOption configures join strictness, distribution or its match marker.
+// JoinOption configures join strictness, distribution, USING columns, NATURAL, or its match marker.
 type JoinOption struct {
 	strictness ir.JoinStrictness
 	global     bool
+	natural    bool
+	using      []string
+	hasUsing   bool
 	marker     string
 	hasMarker  bool
+	err        error
 }
 
 func Global() JoinOption                     { return JoinOption{global: true} }
@@ -661,12 +677,18 @@ func (q Query[E]) join(kind ir.JoinKind, rel Relation, on BoolExpr, opts []JoinO
 	src, err := sourceOf(rel)
 	scope := JoinScope{id: src.SourceID, name: sourceName(src), err: err}
 	join := ir.JoinClause{Kind: kind, Source: src}
-	if kind != ir.JoinCross {
-		q = q.addData(dataOf(on))
-		join.On = node(on)
-	}
+	hasUsing := false
 	for _, option := range opts {
+		err = cmp.Or(err, option.err)
 		join.Global = join.Global || option.global
+		join.Natural = join.Natural || option.natural
+		if option.hasUsing {
+			if hasUsing {
+				err = cmp.Or(err, fmt.Errorf("conflicting JOIN USING options"))
+			}
+			hasUsing = true
+			join.Using = slices.Clone(option.using)
+		}
 		if option.strictness != ir.StrictnessDefault {
 			if join.Strictness != ir.StrictnessDefault && join.Strictness != option.strictness {
 				err = cmp.Or(err, fmt.Errorf("conflicting JOIN strictness options"))
@@ -683,6 +705,11 @@ func (q Query[E]) join(kind ir.JoinKind, rel Relation, on BoolExpr, opts []JoinO
 	}
 	scope.marker, scope.err = join.MatchMarker, err
 	q.err = cmp.Or(q.err, err)
+	needsOn := kind != ir.JoinCross && kind != ir.JoinPaste && !join.Natural && !hasUsing
+	if needsOn || on != nil {
+		q = q.addData(dataOf(on))
+		join.On = node(on)
+	}
 	q.plan.Joins = slices.Concat(q.plan.Joins, []ir.JoinClause{join})
 	return q, scope
 }
@@ -793,6 +820,9 @@ func validateJoinProjections(p *ir.SelectPlan) error {
 	nullable := small[:0]
 	lastRight := -1
 	for i, j := range p.Joins {
+		if j.Strictness == ir.StrictnessSemi || j.Strictness == ir.StrictnessAnti {
+			continue
+		}
 		switch j.Kind {
 		case ir.JoinRight, ir.JoinFull:
 			lastRight = i
@@ -1014,10 +1044,11 @@ const prettySingleQuote = `'(?:''|\\.|[^'\\])*'`
 var prettyTokens = regexp.MustCompile(`(?s)` + prettySingleQuote +
 	`|"(?:""|\\.|[^"\\])*"|` + "`(?:``|\\\\.|[^`\\\\])*`" +
 	`|\{(?:` + prettySingleQuote + `|[^{}'])*\}` +
-	`| ((?:GLOBAL )?(?:INNER|LEFT ASOF|LEFT|RIGHT|FULL|CROSS|ASOF)(?: ANY| ALL)? JOIN|LEFT ARRAY JOIN|ARRAY JOIN|WITH TOTALS|FROM|PREWHERE|WHERE|GROUP BY|HAVING|ORDER BY|LIMIT|SETTINGS|UNION ALL|UNION DISTINCT)\b` +
+	`| ((?:GLOBAL )?(?:NATURAL )?(?:INNER|LEFT ASOF|LEFT|RIGHT|FULL|CROSS|ASOF)(?: ANY| ALL| SEMI| ANTI)? JOIN|PASTE JOIN|LEFT ARRAY JOIN|ARRAY JOIN|WITH (?:TOTALS|ROLLUP|CUBE|FILL)|FROM|PREWHERE|WHERE|GROUP BY|HAVING|WINDOW|QUALIFY|ORDER BY|INTERPOLATE|LIMIT|FETCH (?:FIRST|NEXT)|SETTINGS|(?:UNION|EXCEPT|INTERSECT)(?: ALL| DISTINCT)?|FORMAT)\b` +
 	`|(--|/\*|[#$])`)
 
 func prettySQL(statement string) string {
+	isInsert := strings.HasPrefix(statement, "INSERT ")
 	var b strings.Builder
 	start := 0
 	for _, match := range prettyTokens.FindAllStringSubmatchIndex(statement, -1) {
@@ -1026,6 +1057,13 @@ func prettySQL(statement string) string {
 			return statement
 		}
 		if match[2] == -1 {
+			continue
+		}
+		kw := statement[match[2]:match[3]]
+		if kw == "FORMAT" && isInsert {
+			continue
+		}
+		if kw == "EXCEPT" && match[3] < len(statement) && statement[match[3]] == '(' {
 			continue
 		}
 		b.WriteString(statement[start:match[0]])

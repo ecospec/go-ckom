@@ -57,6 +57,7 @@ var simpleColumns = [...]func() Column{
 	chtype.Point:           makeColumn[ColPoint],
 	chtype.Ring:            makeColumn[ColRing],
 	chtype.LineString:      makeColumn[ColLineString],
+	chtype.MultiPoint:      makeColumn[ColMultiPoint],
 	chtype.MultiLineString: makeColumn[ColMultiLineString],
 	chtype.Polygon:         makeColumn[ColPolygon],
 	chtype.MultiPolygon:    makeColumn[ColMultiPolygon],
@@ -68,13 +69,20 @@ func InferColumnDesc(d chtype.TypeDesc) (Column, error) {
 	if k := int(d.Kind()); k < len(simpleColumns) && simpleColumns[k] != nil {
 		return simpleColumns[k](), nil
 	}
+	if unit, ok := d.Kind().IntervalUnit(); ok {
+		return &ColInterval{Unit: unit}, nil
+	}
 	switch d.Kind() {
 	case chtype.FixedString:
 		c := &ColFixedString{Size: d.FixedLen()}
 		return c, c.size()
-	case chtype.DateTime:
+	case chtype.DateTime, chtype.DateTime32:
 		loc, err := descriptorLocation(d)
 		return &ColDateTime{Location: loc, decl: d.String()}, err
+	case chtype.Geometry:
+		c := &ColGeometry{}
+		c.init()
+		return c, nil
 	case chtype.DateTime64:
 		loc, err := descriptorLocation(d)
 		return &ColDateTime64{Precision: d.Precision(), Location: loc, zone: d.Timezone()}, err

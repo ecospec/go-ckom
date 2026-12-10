@@ -6,6 +6,7 @@ package ir
 import (
 	"slices"
 
+	"github.com/MunMunMiao/go-ckom/cktype"
 	"github.com/MunMunMiao/go-ckom/internal/chtype"
 )
 
@@ -60,19 +61,27 @@ type Unary struct {
 type BinaryOp string
 
 const (
-	BinaryEq         BinaryOp = "="
-	BinaryNe         BinaryOp = "!="
-	BinaryLt         BinaryOp = "<"
-	BinaryLe         BinaryOp = "<="
-	BinaryGt         BinaryOp = ">"
-	BinaryGe         BinaryOp = ">="
-	BinaryNullSafeEq BinaryOp = "<=>"
-	BinaryAdd        BinaryOp = "+"
-	BinarySub        BinaryOp = "-"
-	BinaryMul        BinaryOp = "*"
-	BinaryDiv        BinaryOp = "/"
-	BinaryMod        BinaryOp = "%"
-	BinaryConcat     BinaryOp = "||"
+	BinaryEq              BinaryOp = "="
+	BinaryNe              BinaryOp = "!="
+	BinaryLt              BinaryOp = "<"
+	BinaryLe              BinaryOp = "<="
+	BinaryGt              BinaryOp = ">"
+	BinaryGe              BinaryOp = ">="
+	BinaryNullSafeEq      BinaryOp = "<=>"
+	BinaryAdd             BinaryOp = "+"
+	BinarySub             BinaryOp = "-"
+	BinaryMul             BinaryOp = "*"
+	BinaryDiv             BinaryOp = "/"
+	BinaryMod             BinaryOp = "%"
+	BinaryConcat          BinaryOp = "||"
+	BinaryIntDiv          BinaryOp = "DIV"
+	BinaryModKW           BinaryOp = "MOD"
+	BinaryIsDistinctFrom  BinaryOp = "IS DISTINCT FROM"
+	BinaryIsNotDistinctFrom BinaryOp = "IS NOT DISTINCT FROM"
+	BinaryRegexp          BinaryOp = "REGEXP"
+	BinaryNotRegexp       BinaryOp = "NOT REGEXP"
+	BinarySimilarTo       BinaryOp = "SIMILAR TO"
+	BinaryNotSimilarTo    BinaryOp = "NOT SIMILAR TO"
 )
 
 type Binary struct {
@@ -96,12 +105,18 @@ type Cast struct {
 	TargetType chtype.TypeDesc
 }
 
+type TryCast struct {
+	Expr       ExprNode
+	TargetType chtype.TypeDesc
+}
+
 type WindowCall struct {
 	Call ExprNode
 	Spec WindowSpec
 }
 
 type WindowSpec struct {
+	WindowName  string
 	PartitionBy []ExprNode
 	OrderBy     []OrderExpr
 	Frame       *WindowFrame
@@ -112,7 +127,26 @@ type WindowFrameMode uint8
 const (
 	FrameRows WindowFrameMode = iota + 1
 	FrameRange
+	FrameGroups
 )
+
+type NullTreatment uint8
+
+const (
+	NullTreatmentDefault NullTreatment = iota
+	NullTreatmentIgnoreNulls
+	NullTreatmentRespectNulls
+)
+
+type AggregateFilter struct {
+	Call  ExprNode
+	Where ExprNode
+}
+
+type WindowNullTreatment struct {
+	Call      ExprNode
+	Treatment NullTreatment
+}
 
 type WindowFrame struct {
 	Mode  WindowFrameMode
@@ -184,14 +218,17 @@ type InValues struct {
 	ElemType chtype.TypeDesc
 	Values   []any
 	Exprs    []ExprNode
+	Global   bool
 }
 type NotInValues InValues
 type InSubquery struct {
-	Left  ExprNode
-	Query *SelectPlan
+	Left   ExprNode
+	Query  *SelectPlan
+	Global bool
 }
 type NotInSubquery InSubquery
 type Between struct{ Expr, Low, High ExprNode }
+type NotBetween struct{ Expr, Low, High ExprNode }
 type Like struct {
 	Expr        ExprNode
 	Pattern     string
@@ -211,6 +248,12 @@ type EndsWith Contains
 type EndsWithIgnoreCase Contains
 type IsNull struct{ Expr ExprNode }
 type IsNotNull IsNull
+type IsTrue IsNull
+type IsFalse IsNull
+type IsUnknown IsNull
+type IsNotTrue IsNull
+type IsNotFalse IsNull
+type IsNotUnknown IsNull
 type And struct{ Exprs []ExprNode }
 type Or And
 type Not IsNull
@@ -222,6 +265,71 @@ type Exists struct{ Query *SelectPlan }
 type NotExists Exists
 type OmittedSentinel struct{}
 
+type CaseWhen struct {
+	When ExprNode
+	Then ExprNode
+}
+
+type CaseExpr struct {
+	Target ExprNode
+	Whens  []CaseWhen
+	Else   ExprNode
+}
+
+type IntervalExpr struct {
+	Value ExprNode
+	Unit  cktype.IntervalUnit
+}
+
+type ExtractExpr struct {
+	Part string
+	Expr ExprNode
+}
+
+type QuantifierKind uint8
+
+const (
+	QuantifierAny QuantifierKind = iota + 1
+	QuantifierAll
+)
+
+type SubqueryQuantified struct {
+	Left       ExprNode
+	Op         BinaryOp
+	Quantifier QuantifierKind
+	Query      *SelectPlan
+}
+
+type IndexExpr struct {
+	Target ExprNode
+	Index  ExprNode
+}
+
+type ArrayLiteral struct {
+	Elements []ExprNode
+}
+
+type Lambda struct {
+	Params []string
+	Body   ExprNode
+}
+
+type KeywordExpr string
+
+type StarExpr struct {
+	SourceAlias string
+	Except      []string
+	Replace     []Alias
+	Apply       []string
+}
+
+type ColumnsExpr struct {
+	Pattern string
+	Except  []string
+	Replace []Alias
+	Apply   []string
+}
+
 func (ColumnRef) exprNode()            {}
 func (Alias) exprNode()                {}
 func (Param) exprNode()                {}
@@ -231,7 +339,10 @@ func (Binary) exprNode()               {}
 func (FuncCall) exprNode()             {}
 func (ParametricFuncCall) exprNode()   {}
 func (Cast) exprNode()                 {}
+func (TryCast) exprNode()              {}
 func (WindowCall) exprNode()           {}
+func (AggregateFilter) exprNode()      {}
+func (WindowNullTreatment) exprNode()  {}
 func (RawFragment) exprNode()          {}
 func (SubqueryExpr) exprNode()         {}
 func (TupleExpr) exprNode()            {}
@@ -244,6 +355,7 @@ func (NotInValues) exprNode()          {}
 func (InSubquery) exprNode()           {}
 func (NotInSubquery) exprNode()        {}
 func (Between) exprNode()              {}
+func (NotBetween) exprNode()           {}
 func (Like) exprNode()                 {}
 func (ILike) exprNode()                {}
 func (NotLike) exprNode()              {}
@@ -256,6 +368,12 @@ func (EndsWith) exprNode()             {}
 func (EndsWithIgnoreCase) exprNode()   {}
 func (IsNull) exprNode()               {}
 func (IsNotNull) exprNode()            {}
+func (IsTrue) exprNode()               {}
+func (IsFalse) exprNode()              {}
+func (IsUnknown) exprNode()            {}
+func (IsNotTrue) exprNode()            {}
+func (IsNotFalse) exprNode()           {}
+func (IsNotUnknown) exprNode()         {}
 func (And) exprNode()                  {}
 func (Or) exprNode()                   {}
 func (Not) exprNode()                  {}
@@ -266,3 +384,13 @@ func (ArrayHasSubstr) exprNode()       {}
 func (Exists) exprNode()               {}
 func (NotExists) exprNode()            {}
 func (OmittedSentinel) exprNode()      {}
+func (CaseExpr) exprNode()             {}
+func (IntervalExpr) exprNode()         {}
+func (ExtractExpr) exprNode()          {}
+func (SubqueryQuantified) exprNode()   {}
+func (IndexExpr) exprNode()            {}
+func (ArrayLiteral) exprNode()         {}
+func (Lambda) exprNode()               {}
+func (KeywordExpr) exprNode()          {}
+func (StarExpr) exprNode()             {}
+func (ColumnsExpr) exprNode()          {}

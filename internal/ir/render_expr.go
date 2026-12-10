@@ -181,8 +181,13 @@ func (r *renderer) writeExpr(w sqlWriter, n ExprNode) {
 	case Binary:
 		switch e.Op {
 		case BinaryEq, BinaryNe, BinaryLt, BinaryLe, BinaryGt, BinaryGe, BinaryNullSafeEq,
-			BinaryAdd, BinarySub, BinaryMul, BinaryDiv, BinaryMod, BinaryConcat:
+			BinaryAdd, BinarySub, BinaryMul, BinaryDiv, BinaryMod, BinaryConcat,
+			BinaryIntDiv, BinaryModKW, BinaryIsDistinctFrom, BinaryIsNotDistinctFrom,
+			BinaryRegexp, BinarySimilarTo, BinaryNotSimilarTo:
 			r.writeInfix(w, e.Left, " "+string(e.Op)+" ", e.Right)
+		case BinaryNotRegexp:
+			w.WriteString("NOT ")
+			r.writeInfix(w, e.Left, " REGEXP ", e.Right)
 		default:
 			r.fail("invalid binary operator %q", e.Op)
 		}
@@ -197,8 +202,16 @@ func (r *renderer) writeExpr(w sqlWriter, n ExprNode) {
 		w.WriteString("CAST(")
 		r.writeRequired(w, e.Expr)
 		w.write(" AS ", r.typ(e.TargetType), ")")
+	case TryCast:
+		w.WriteString("accurateCastOrNull(")
+		r.writeRequired(w, e.Expr)
+		w.write(", ", sqllex.QuoteSQLString(r.typ(e.TargetType)), ")")
 	case WindowCall:
 		r.writeWindow(w, e.Call, e.Spec)
+	case AggregateFilter:
+		r.writeAggregateFilter(w, e)
+	case WindowNullTreatment:
+		r.writeWindowNullTreatment(w, e)
 	case RawFragment:
 		start := w.Len()
 		for _, part := range e.Parts {
@@ -257,13 +270,29 @@ func (r *renderer) writeExpr(w sqlWriter, n ExprNode) {
 	case NotInValues:
 		r.writeInValues(w, InValues(e), true)
 	case InSubquery:
-		r.writeInSubquery(w, e.Left, " IN ", e.Query)
+		op := " IN "
+		if e.Global {
+			op = " GLOBAL IN "
+		}
+		r.writeInSubquery(w, e.Left, op, e.Query)
 	case NotInSubquery:
-		r.writeInSubquery(w, e.Left, " NOT IN ", e.Query)
+		op := " NOT IN "
+		if e.Global {
+			op = " GLOBAL NOT IN "
+		}
+		r.writeInSubquery(w, e.Left, op, e.Query)
 	case Between:
 		w.WriteByte('(')
 		r.writeRequired(w, e.Expr)
 		w.WriteString(" BETWEEN ")
+		r.writeRequired(w, e.Low)
+		w.WriteString(" AND ")
+		r.writeRequired(w, e.High)
+		w.WriteByte(')')
+	case NotBetween:
+		w.WriteByte('(')
+		r.writeRequired(w, e.Expr)
+		w.WriteString(" NOT BETWEEN ")
 		r.writeRequired(w, e.Low)
 		w.WriteString(" AND ")
 		r.writeRequired(w, e.High)
@@ -292,6 +321,18 @@ func (r *renderer) writeExpr(w sqlWriter, n ExprNode) {
 		r.writeNullTest(w, e.Expr, " IS NULL)")
 	case IsNotNull:
 		r.writeNullTest(w, e.Expr, " IS NOT NULL)")
+	case IsTrue:
+		r.writeNullTest(w, e.Expr, " IS TRUE)")
+	case IsFalse:
+		r.writeNullTest(w, e.Expr, " IS FALSE)")
+	case IsUnknown:
+		r.writeNullTest(w, e.Expr, " IS UNKNOWN)")
+	case IsNotTrue:
+		r.writeNullTest(w, e.Expr, " IS NOT TRUE)")
+	case IsNotFalse:
+		r.writeNullTest(w, e.Expr, " IS NOT FALSE)")
+	case IsNotUnknown:
+		r.writeNullTest(w, e.Expr, " IS NOT UNKNOWN)")
 	case And:
 		r.writePredicate(w, e.Exprs, " AND ")
 	case Or:
@@ -320,6 +361,52 @@ func (r *renderer) writeExpr(w sqlWriter, n ExprNode) {
 	case NotExists:
 		w.WriteString("NOT EXISTS ")
 		r.writeSubquery(w, e.Query)
+	case CaseExpr:
+		r.writeCase(w, e)
+	case IntervalExpr:
+		if !e.Unit.Valid() {
+			r.fail("invalid interval unit %d", e.Unit)
+			return
+		}
+		w.WriteString("INTERVAL (")
+		r.writeRequired(w, e.Value)
+		w.write(") ", e.Unit.SQLUnit())
+	case ExtractExpr:
+		r.check(sqllex.ValidateIdentifierRole(e.Part, "extract part"))
+		w.write("EXTRACT(", strings.ToUpper(e.Part), " FROM ")
+		r.writeRequired(w, e.Expr)
+		w.WriteByte(')')
+	case SubqueryQuantified:
+		r.writeSubqueryQuantified(w, e)
+	case IndexExpr:
+		r.writeRequired(w, e.Target)
+		w.WriteByte('[')
+		r.writeRequired(w, e.Index)
+		w.WriteByte(']')
+	case ArrayLiteral:
+		w.WriteByte('[')
+		r.writeList(w, e.Elements)
+		w.WriteByte(']')
+	case Lambda:
+		r.writeLambda(w, e)
+	case KeywordExpr:
+		switch strings.ToUpper(string(e)) {
+		case "CURRENT_DATE", "CURRENT_TIMESTAMP", "CURRENT_USER":
+			w.WriteString(strings.ToUpper(string(e)))
+		default:
+			r.fail("invalid SQL keyword expression %q", e)
+		}
+	case StarExpr:
+		if e.SourceAlias != "" {
+			r.writeIdent(w, e.SourceAlias)
+			w.WriteString(".*")
+		} else {
+			w.WriteByte('*')
+		}
+		r.writeColumnTransformers(w, e.Except, e.Replace, e.Apply)
+	case ColumnsExpr:
+		w.write("COLUMNS(", sqllex.QuoteSQLString(e.Pattern), ")")
+		r.writeColumnTransformers(w, e.Except, e.Replace, e.Apply)
 	case OmittedSentinel:
 	default:
 		r.fail("invalid expression %T", n)
@@ -415,6 +502,133 @@ func (r *renderer) writeSubquery(w sqlWriter, q *SelectPlan) {
 	w.WriteByte(')')
 }
 
+func (r *renderer) writeAggregateFilter(w sqlWriter, f AggregateFilter) {
+	switch nodeValue(f.Call).(type) {
+	case FuncCall, ParametricFuncCall:
+	default:
+		r.fail("FILTER requires a function call")
+		return
+	}
+	r.writeRequired(w, f.Call)
+	w.WriteString(" FILTER (WHERE ")
+	r.writeRequired(w, f.Where)
+	w.WriteByte(')')
+}
+
+func (r *renderer) writeWindowNullTreatment(w sqlWriter, t WindowNullTreatment) {
+	switch nodeValue(t.Call).(type) {
+	case FuncCall, ParametricFuncCall, AggregateFilter:
+	default:
+		r.fail("IGNORE/RESPECT NULLS requires a function call")
+		return
+	}
+	r.writeRequired(w, t.Call)
+	switch t.Treatment {
+	case NullTreatmentIgnoreNulls:
+		w.WriteString(" IGNORE NULLS")
+	case NullTreatmentRespectNulls:
+		w.WriteString(" RESPECT NULLS")
+	default:
+		r.fail("invalid window null treatment")
+	}
+}
+
+func (r *renderer) writeCase(w sqlWriter, c CaseExpr) {
+	if len(c.Whens) == 0 {
+		r.fail("CASE requires at least one WHEN branch")
+		return
+	}
+	w.WriteString("CASE ")
+	if c.Target != nil {
+		r.writeRequired(w, c.Target)
+		w.WriteByte(' ')
+	}
+	for i, wh := range c.Whens {
+		if i > 0 {
+			w.WriteByte(' ')
+		}
+		w.WriteString("WHEN ")
+		r.writeRequired(w, wh.When)
+		w.WriteString(" THEN ")
+		r.writeRequired(w, wh.Then)
+	}
+	if c.Else != nil {
+		w.WriteString(" ELSE ")
+		r.writeRequired(w, c.Else)
+	}
+	w.WriteString(" END")
+}
+
+func (r *renderer) writeSubqueryQuantified(w sqlWriter, q SubqueryQuantified) {
+	switch q.Op {
+	case BinaryEq, BinaryNe, BinaryLt, BinaryLe, BinaryGt, BinaryGe:
+	default:
+		r.fail("invalid quantified comparison operator %q", q.Op)
+		return
+	}
+	var quant string
+	switch q.Quantifier {
+	case QuantifierAny:
+		quant = " ANY "
+	case QuantifierAll:
+		quant = " ALL "
+	default:
+		r.fail("invalid subquery quantifier")
+		return
+	}
+	w.WriteByte('(')
+	r.writeRequired(w, q.Left)
+	w.write(" ", string(q.Op), quant)
+	r.writeSubquery(w, q.Query)
+	w.WriteByte(')')
+}
+
+func (r *renderer) writeLambda(w sqlWriter, l Lambda) {
+	if len(l.Params) == 0 {
+		r.fail("lambda requires at least one parameter")
+		return
+	}
+	seen := make(map[string]bool, len(l.Params))
+	w.WriteByte('(')
+	for i, p := range l.Params {
+		w.separator(i)
+		r.check(sqllex.ValidateIdentifier(p))
+		if seen[p] {
+			r.fail("duplicate lambda parameter %q", p)
+			return
+		}
+		seen[p] = true
+		w.WriteString(p)
+	}
+	w.WriteString(") -> ")
+	r.writeRequired(w, l.Body)
+}
+
+func (r *renderer) writeColumnTransformers(w sqlWriter, except []string, replace []Alias, apply []string) {
+	if len(except) != 0 {
+		w.WriteString(" EXCEPT(")
+		for i, col := range except {
+			w.separator(i)
+			r.writeIdent(w, col)
+		}
+		w.WriteByte(')')
+	}
+	if len(replace) != 0 {
+		w.WriteString(" REPLACE(")
+		for i, rep := range replace {
+			w.separator(i)
+			r.writeRequired(w, rep.Expr)
+			w.WriteString(" AS ")
+			r.writeIdent(w, rep.Alias)
+		}
+		w.WriteByte(')')
+	}
+	for _, fn := range apply {
+		r.check(sqllex.ValidateIdentifierRole(fn, "function"))
+		w.write(" APPLY(", fn, ")")
+	}
+}
+
 func (r *renderer) writeWindow(w sqlWriter, call ExprNode, spec WindowSpec) {
 	switch e := nodeValue(call).(type) {
 	case Cast:
@@ -425,15 +639,31 @@ func (r *renderer) writeWindow(w sqlWriter, call ExprNode, spec WindowSpec) {
 			r.depth--
 		}
 		return
-	case FuncCall, ParametricFuncCall:
+	case FuncCall, ParametricFuncCall, AggregateFilter, WindowNullTreatment:
 	default:
 		r.fail("OVER requires a function call")
 		return
 	}
 	r.writeRequired(w, call)
+	if spec.WindowName != "" && len(spec.PartitionBy) == 0 && len(spec.OrderBy) == 0 && spec.Frame == nil {
+		w.WriteString(" OVER ")
+		r.writeIdent(w, spec.WindowName)
+		return
+	}
 	w.WriteString(" OVER (")
+	r.writeWindowSpecContent(w, spec)
+	w.WriteByte(')')
+}
+
+func (r *renderer) writeWindowSpecContent(w sqlWriter, spec WindowSpec) {
 	start := w.Len()
+	if spec.WindowName != "" {
+		r.writeIdent(w, spec.WindowName)
+	}
 	if len(spec.PartitionBy) != 0 {
+		if w.Len() != start {
+			w.WriteByte(' ')
+		}
 		w.WriteString("PARTITION BY ")
 		r.writeList(w, spec.PartitionBy)
 	}
@@ -450,7 +680,6 @@ func (r *renderer) writeWindow(w sqlWriter, call ExprNode, spec WindowSpec) {
 		}
 		w.WriteString(r.frame(*spec.Frame))
 	}
-	w.WriteByte(')')
 }
 
 func (r *renderer) frame(f WindowFrame) string {
@@ -460,6 +689,8 @@ func (r *renderer) frame(f WindowFrame) string {
 		mode = "ROWS "
 	case FrameRange:
 		mode = "RANGE "
+	case FrameGroups:
+		mode = "GROUPS "
 	default:
 		return r.fail("invalid window frame mode")
 	}
@@ -507,6 +738,9 @@ func (r *renderer) writeInValues(w sqlWriter, e InValues, negated bool) {
 	op := " IN "
 	if negated {
 		op = " NOT IN "
+	}
+	if e.Global {
+		op = " GLOBAL" + op
 	}
 	w.WriteByte('(')
 	r.writeRequired(w, e.Left)

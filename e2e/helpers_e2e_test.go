@@ -23,12 +23,14 @@ import (
 )
 
 var e2eCapabilities struct {
-	Version         string
-	DefaultSettings map[string]string
-	QBit            bool
-	ArrayExcept     bool
-	ArrayRemove     bool
-	BareTime64JSON  bool
+	Version                   string
+	DefaultSettings           map[string]string
+	QBit                      bool
+	ArrayExcept               bool
+	ArrayRemove               bool
+	KQLArraySort              bool
+	DateTimeINAllowsSubsecond bool
+	BareTime64JSON            bool
 }
 
 var datasetCounts = struct {
@@ -149,12 +151,17 @@ func probeCapabilities(ctx context.Context, client *ckom.Client) error {
 		{"SELECT count() FROM system.data_type_families WHERE name = 'QBit'", &caps.QBit},
 		{"SELECT count() FROM system.functions WHERE name = 'arrayExcept'", &caps.ArrayExcept},
 		{"SELECT count() FROM system.functions WHERE name = 'arrayRemove'", &caps.ArrayRemove},
+		{"SELECT count() FROM system.functions WHERE name = 'kql_array_sort_asc'", &caps.KQLArraySort},
 	} {
 		var count uint64
 		if err := scanOne(ctx, client, cksql.Raw(probe.sql), &count); err != nil {
 			return err
 		}
 		*probe.dst = count != 0
+	}
+	var dtInCount uint64
+	if err := scanOne(ctx, client, cksql.Raw("SELECT count() FROM (SELECT toDateTime('2026-06-15 00:00:00', 'UTC') AS ts) WHERE ts IN (toDateTime64('2026-06-15 00:00:01.999', 3, 'UTC'))"), &dtInCount); err == nil {
+		caps.DateTimeINAllowsSubsecond = true
 	}
 	// Read the wire JSON so temporal decoding cannot normalize the suffix.
 	if _, ok := caps.DefaultSettings["enable_time_time64_type"]; ok {
@@ -417,4 +424,339 @@ func assertProtectedCanary(t testing.TB, client *ckom.Client) {
 	if err != nil || name != "alice" {
 		t.Fatalf("user 1 = %q, want alice (error: %v)", name, err)
 	}
+}
+
+func withClientSettings(settings ckom.Settings) ckom.Option {
+	return func(cfg *ckom.Config) {
+		if len(settings) == 0 {
+			return
+		}
+		merged, err := ckom.MergeSettings(cfg.Settings, settings)
+		if err != nil {
+			panic(err)
+		}
+		cfg.Settings = merged
+	}
+}
+
+func openClientWithSettings(t testing.TB, protocol ckom.Protocol, settings ckom.Settings, opts ...ckom.Option) *ckom.Client {
+	t.Helper()
+	allOpts := make([]ckom.Option, 0, len(opts)+1)
+	allOpts = append(allOpts, withClientSettings(settings))
+	allOpts = append(allOpts, opts...)
+	return openClient(t, baseConfig(protocol, os.Getenv("CKOM_E2E_DATABASE")), allOpts...)
+}
+
+func scanOneWithSettings(ctx context.Context, client *ckom.Client, query ckom.Fragment, settings ckom.Settings, destinations ...any) error {
+	var opts []ckom.ExecOption
+	if len(settings) > 0 {
+		opts = append(opts, ckom.WithExecSettings(settings))
+	}
+	rows, err := client.RawQueryFragment(ctx, query, opts...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return cmp.Or(rows.Err(), ckom.ErrNoRows)
+	}
+	if err := rows.ScanRow(destinations...); err != nil {
+		return err
+	}
+	if rows.Next() {
+		return ckom.ErrMultipleRows
+	}
+	return rows.Err()
+}
+
+func execWithSettings(ctx context.Context, client *ckom.Client, sql string, settings ckom.Settings) error {
+	if len(settings) == 0 {
+		return client.Exec(ctx, sql)
+	}
+	return client.Exec(ctx, sql, ckom.WithExecSettings(settings))
+}
+
+func execCleanup(t testing.TB, client *ckom.Client, sql string) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := client.Exec(ctx, sql); err != nil {
+			t.Errorf("cleanup %q: %v", sql, err)
+		}
+	})
+}
+
+func execCleanupFragment(t testing.TB, client *ckom.Client, query ckom.Fragment) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := client.ExecFragment(ctx, query); err != nil {
+			t.Errorf("cleanup fragment: %v", err)
+		}
+	})
+}
+
+func createTempTableWithCleanup(t testing.TB, client *ckom.Client, prefix, ddlSuffix string) string {
+	t.Helper()
+	name := uniqueTempName(prefix)
+	if err := ckom.ValidateIdentifier(name); err != nil {
+		t.Fatal(err)
+	}
+	execCleanupFragment(t, client, cksql.Build("DROP TABLE IF EXISTS ", cksql.Identifier(name), " SYNC"))
+	if err := client.ExecFragment(t.Context(), cksql.Build("CREATE TABLE ", cksql.Identifier(name), " ", ddlSuffix)); err != nil {
+		t.Fatal(err)
+	}
+	return name
+}
+
+type dictFixtures struct {
+	SourceTable      string
+	FlatDict         string
+	HierarchicalDict string
+	RegexpDict       string
+	NaiveBayesDict   string
+}
+
+func setupDictFixtures(t testing.TB, client *ckom.Client) dictFixtures {
+	t.Helper()
+	srcName := createTempTableWithCleanup(t, client, "dict_src",
+		`(id UInt64, parent_id UInt64, label String, score Float64,
+		  i8 Int8, i16 Int16, i32 Int32, i64 Int64,
+		  u8 UInt8, u16 UInt16, u32 UInt32, u64 UInt64,
+		  f32 Float32, d Date, dt DateTime('UTC'),
+		  uid UUID, ip4 IPv4, ip6 IPv6) ENGINE = Memory`)
+	if err := client.ExecFragment(t.Context(), cksql.Build(
+		"INSERT INTO ", cksql.Identifier(srcName),
+		` VALUES
+		(1, 0, 'root', 10.5, 1, 2, 3, 4, 1, 2, 3, 4, 1.5, '2026-01-01', '2026-01-01 00:00:00', '11111111-1111-1111-1111-111111111111', '127.0.0.1', '::1'),
+		(2, 1, 'child', 20.25, 2, 3, 4, 5, 2, 3, 4, 5, 2.5, '2026-01-02', '2026-01-02 00:00:00', '22222222-2222-2222-2222-222222222222', '127.0.0.2', '::2'),
+		(3, 2, 'leaf', 30.75, 3, 4, 5, 6, 3, 4, 5, 6, 3.5, '2026-01-03', '2026-01-03 00:00:00', '33333333-3333-3333-3333-333333333333', '127.0.0.3', '::3')`,
+	)); err != nil {
+		t.Fatal(err)
+	}
+
+	db := os.Getenv("CKOM_E2E_DATABASE")
+	user := os.Getenv("CKOM_E2E_USER")
+	password := os.Getenv("CKOM_E2E_PASSWORD")
+
+	flatName := uniqueTempName("flat_dict")
+	if err := ckom.ValidateIdentifier(flatName); err != nil {
+		t.Fatal(err)
+	}
+	execCleanupFragment(t, client, cksql.Build("DROP DICTIONARY IF EXISTS ", cksql.Identifier(flatName)))
+	flatDDL := cksql.Build(
+		"CREATE DICTIONARY ", cksql.Identifier(flatName), ` (
+		id UInt64,
+		parent_id UInt64,
+		label String DEFAULT 'missing',
+		score Float64 DEFAULT 0,
+		i8 Int8 DEFAULT 0,
+		i16 Int16 DEFAULT 0,
+		i32 Int32 DEFAULT 0,
+		i64 Int64 DEFAULT 0,
+		u8 UInt8 DEFAULT 0,
+		u16 UInt16 DEFAULT 0,
+		u32 UInt32 DEFAULT 0,
+		u64 UInt64 DEFAULT 0,
+		f32 Float32 DEFAULT 0,
+		d Date DEFAULT '1970-01-01',
+		dt DateTime('UTC') DEFAULT '1970-01-01 00:00:00',
+		uid UUID DEFAULT '00000000-0000-0000-0000-000000000000',
+		ip4 IPv4 DEFAULT '0.0.0.0',
+		ip6 IPv6 DEFAULT '::'
+	) PRIMARY KEY id
+	SOURCE(CLICKHOUSE(HOST '127.0.0.1' PORT 9000 USER `, cksql.Literal(user), ` PASSWORD `, cksql.Literal(password),
+		` DB `, cksql.Literal(db), ` TABLE `, cksql.Literal(srcName), `))
+	LAYOUT(FLAT())
+	LIFETIME(MIN 0 MAX 0)`,
+	)
+	if err := client.ExecFragment(t.Context(), flatDDL); err != nil {
+		t.Fatal(err)
+	}
+
+	hierName := uniqueTempName("hier_dict")
+	if err := ckom.ValidateIdentifier(hierName); err != nil {
+		t.Fatal(err)
+	}
+	execCleanupFragment(t, client, cksql.Build("DROP DICTIONARY IF EXISTS ", cksql.Identifier(hierName)))
+	hierDDL := cksql.Build(
+		"CREATE DICTIONARY ", cksql.Identifier(hierName), ` (
+		id UInt64,
+		parent_id UInt64 HIERARCHICAL,
+		label String DEFAULT 'missing',
+		score Float64 DEFAULT 0
+	) PRIMARY KEY id
+	SOURCE(CLICKHOUSE(HOST '127.0.0.1' PORT 9000 USER `, cksql.Literal(user), ` PASSWORD `, cksql.Literal(password),
+		` DB `, cksql.Literal(db), ` TABLE `, cksql.Literal(srcName), `))
+	LAYOUT(HASHED())
+	LIFETIME(MIN 0 MAX 0)`,
+	)
+	if err := client.ExecFragment(t.Context(), hierDDL); err != nil {
+		t.Fatal(err)
+	}
+
+	rtSrc := createTempTableWithCleanup(t, client, "rt_src",
+		"(id UInt64, parent_id UInt64, regexp String, keys Array(String), values Array(String)) ENGINE = Memory")
+	if err := client.ExecFragment(t.Context(), cksql.Build(
+		"INSERT INTO ", cksql.Identifier(rtSrc),
+		" VALUES (1, 0, 'foo', ['label'], ['matched_foo'])",
+	)); err != nil {
+		t.Fatal(err)
+	}
+	rtName := uniqueTempName("rt_dict")
+	if err := ckom.ValidateIdentifier(rtName); err != nil {
+		t.Fatal(err)
+	}
+	execCleanupFragment(t, client, cksql.Build("DROP DICTIONARY IF EXISTS ", cksql.Identifier(rtName)))
+	rtDDL := cksql.Build(
+		"CREATE DICTIONARY ", cksql.Identifier(rtName), ` (
+		regexp String,
+		label String
+	) PRIMARY KEY regexp
+	SOURCE(CLICKHOUSE(HOST '127.0.0.1' PORT 9000 USER `, cksql.Literal(user), ` PASSWORD `, cksql.Literal(password),
+		` DB `, cksql.Literal(db), ` TABLE `, cksql.Literal(rtSrc), `))
+	LAYOUT(REGEXP_TREE())
+	LIFETIME(MIN 0 MAX 0)`,
+	)
+	if err := client.ExecFragment(t.Context(), rtDDL); err != nil {
+		t.Fatal(err)
+	}
+
+	nbSrc := createTempTableWithCleanup(t, client, "nb_src",
+		"(word String, class UInt32, cnt UInt64) ENGINE = Memory")
+	if err := client.ExecFragment(t.Context(), cksql.Build(
+		"INSERT INTO ", cksql.Identifier(nbSrc),
+		" VALUES ('hello', 1, 5), ('bye', 2, 5)",
+	)); err != nil {
+		t.Fatal(err)
+	}
+	nbName := uniqueTempName("nb_dict")
+	if err := ckom.ValidateIdentifier(nbName); err != nil {
+		t.Fatal(err)
+	}
+	execCleanupFragment(t, client, cksql.Build("DROP DICTIONARY IF EXISTS ", cksql.Identifier(nbName)))
+	nbDDL := cksql.Build(
+		"CREATE DICTIONARY ", cksql.Identifier(nbName), ` (
+		word String,
+		class UInt32,
+		cnt UInt64
+	) PRIMARY KEY word
+	SOURCE(CLICKHOUSE(HOST '127.0.0.1' PORT 9000 USER `, cksql.Literal(user), ` PASSWORD `, cksql.Literal(password),
+		` DB `, cksql.Literal(db), ` TABLE `, cksql.Literal(nbSrc), `))
+	LAYOUT(NAIVE_BAYES(n 1 mode 'token' class_attribute 'class'))
+	LIFETIME(MIN 0 MAX 0)`,
+	)
+	if err := client.ExecFragment(t.Context(), nbDDL); err != nil {
+		t.Fatal(err)
+	}
+
+	return dictFixtures{
+		SourceTable:      srcName,
+		FlatDict:         flatName,
+		HierarchicalDict: hierName,
+		RegexpDict:       rtName,
+		NaiveBayesDict:   nbName,
+	}
+}
+
+type systemFunctionInfo struct {
+	Name            string
+	IsAggregate     uint8
+	CaseInsensitive uint8
+	AliasTo         string
+	Categories      string
+}
+
+type systemDataTypeInfo struct {
+	Name            string
+	CaseInsensitive uint8
+	AliasTo         string
+}
+
+type systemFormatInfo struct {
+	Name     string
+	IsInput  uint8
+	IsOutput uint8
+}
+
+func fetchSystemFunctions(ctx context.Context, client *ckom.Client) ([]systemFunctionInfo, error) {
+	rows, err := client.QueryRaw(ctx, "SELECT name, is_aggregate, case_insensitive, alias_to, categories FROM system.functions ORDER BY name")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []systemFunctionInfo
+	for rows.Next() {
+		var item systemFunctionInfo
+		if err := rows.ScanRow(&item.Name, &item.IsAggregate, &item.CaseInsensitive, &item.AliasTo, &item.Categories); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func fetchSystemNames(ctx context.Context, client *ckom.Client, query string) ([]string, error) {
+	rows, err := client.QueryRaw(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var name string
+		if err := rows.ScanRow(&name); err != nil {
+			return nil, err
+		}
+		out = append(out, name)
+	}
+	return out, rows.Err()
+}
+
+func fetchSystemKeywords(ctx context.Context, client *ckom.Client) ([]string, error) {
+	return fetchSystemNames(ctx, client, "SELECT keyword FROM system.keywords ORDER BY keyword")
+}
+
+func fetchSystemTableFunctions(ctx context.Context, client *ckom.Client) ([]string, error) {
+	return fetchSystemNames(ctx, client, "SELECT name FROM system.table_functions ORDER BY name")
+}
+
+func fetchSystemTableEngines(ctx context.Context, client *ckom.Client) ([]string, error) {
+	return fetchSystemNames(ctx, client, "SELECT name FROM system.table_engines ORDER BY name")
+}
+
+func fetchSystemDataTypeFamilies(ctx context.Context, client *ckom.Client) ([]systemDataTypeInfo, error) {
+	rows, err := client.QueryRaw(ctx, "SELECT name, case_insensitive, alias_to FROM system.data_type_families ORDER BY name")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []systemDataTypeInfo
+	for rows.Next() {
+		var item systemDataTypeInfo
+		if err := rows.ScanRow(&item.Name, &item.CaseInsensitive, &item.AliasTo); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func fetchSystemFormats(ctx context.Context, client *ckom.Client) ([]systemFormatInfo, error) {
+	rows, err := client.QueryRaw(ctx, "SELECT name, is_input, is_output FROM system.formats ORDER BY name")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []systemFormatInfo
+	for rows.Next() {
+		var item systemFormatInfo
+		if err := rows.ScanRow(&item.Name, &item.IsInput, &item.IsOutput); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
 }

@@ -116,6 +116,38 @@ func inferType(value any, depth int) (string, error) {
 		return "JSON", nil
 	case cktype.Point:
 		return "Point", nil
+	case cktype.MultiPoint:
+		return "MultiPoint", nil
+	case cktype.Geometry:
+		if err := v.Validate(); err != nil {
+			return "", err
+		}
+		return "Geometry", nil
+	case cktype.Interval:
+		if err := v.Validate(); err != nil {
+			return "", err
+		}
+		return v.Unit().ClickHouseType(), nil
+	case cktype.QBit[int8]:
+		if v.IsZero() {
+			return "", fmt.Errorf("ir: QBit requires at least one element")
+		}
+		return fmt.Sprintf("QBit(Int8, %d)", v.Dim()), nil
+	case cktype.QBit[cktype.BFloat16]:
+		if v.IsZero() {
+			return "", fmt.Errorf("ir: QBit requires at least one element")
+		}
+		return fmt.Sprintf("QBit(BFloat16, %d)", v.Dim()), nil
+	case cktype.QBit[float32]:
+		if v.IsZero() {
+			return "", fmt.Errorf("ir: QBit requires at least one element")
+		}
+		return fmt.Sprintf("QBit(Float32, %d)", v.Dim()), nil
+	case cktype.QBit[float64]:
+		if v.IsZero() {
+			return "", fmt.Errorf("ir: QBit requires at least one element")
+		}
+		return fmt.Sprintf("QBit(Float64, %d)", v.Dim()), nil
 	case []byte:
 		return "String", nil
 	default:

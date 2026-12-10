@@ -15,6 +15,10 @@ func TestParseCanonical(t *testing.T) {
 		{"Array ( Tuple(name String, score UInt8, at DateTime64(3,'UTC')) )", "Array(Tuple(name String, score UInt8, at DateTime64(3, 'UTC')))"},
 		{"Tuple(name String, UInt8, tag LowCardinality(String))", ""},
 		{"Tuple(String, name Array (UInt8), DateTime64(3, 'UTC'), Enum8('a,b' = 1))", "Tuple(String, name Array(UInt8), DateTime64(3, 'UTC'), Enum8('a,b' = 1))"},
+		{"Tuple(x Int64, `y.a` Int64, `y.b` Int64)", ""},
+		{"Tuple(`a``b` Int64, `x y` String)", ""},
+		{"Tuple(`x` Int64)", "Tuple(x Int64)"},
+		{"Nested(`a.b` Int64, c String)", ""},
 		{"Nullable(LowCardinality(String))", ""},
 		{"Nested(name String, score UInt8)", ""},
 		{"Map(String, Array(UInt8))", ""},
@@ -48,6 +52,7 @@ func TestParseCanonical(t *testing.T) {
 		{"SimpleAggregateFunction(sum, UInt64)", ""},
 		{"SimpleAggregateFunction(sum, UInt8, UInt64)", ""},
 		{"Object('json')", ""},
+		{"QBit(Int8, 4)", ""},
 		{"QBit(Float32, 128)", ""},
 		{"QBit(Float64, 9)", ""},
 		{"QBit(BFloat16, 1)", ""},
@@ -60,8 +65,12 @@ func TestParseCanonical(t *testing.T) {
 		{"Nullable(JSON)", ""},
 		{"JSON(SKIP z, z.b UInt8, SKIP REGEXP '^z', max_dynamic_types=255, a DateTime64(3, 'UTC'), SKIP a.b, SKIP REGEXP '^a', max_dynamic_paths = 0)",
 			"JSON(max_dynamic_paths=0, max_dynamic_types=255, a DateTime64(3, 'UTC'), z.b UInt8, SKIP a.b, SKIP z, SKIP REGEXP '^a', SKIP REGEXP '^z')"},
+		{"DateTime32('UTC')", ""},
+		{"MultiPoint", ""},
+		{"Geometry", ""},
+		{"GEOMETRY", "Geometry"},
 	}
-	for k := Nothing; k <= MultiPolygon; k++ {
+	for k := Nothing; k < Kind(len(typeSpecs)); k++ {
 		switch k {
 		case FixedString, DateTime64, Time64, Decimal, Enum8, Enum16, Nullable, LowCardinality, Array,
 			Tuple, Map, Nested, Variant, Object, QBit, SimpleAggregateFunction, AggregateFunction:
@@ -99,7 +108,9 @@ func TestParseRejects(t *testing.T) {
 		"Nullable(SimpleAggregateFunction(max, Nullable(DateTime)))",
 		"Nullable(LowCardinality(SimpleAggregateFunction(groupArrayArray, Array(UInt8))))",
 		"Tuple('bad name' UInt8)", "Tuple(Array(UInt8) value)", "Tuple(1bad UInt8)", "Tuple(name Unknown)",
-		"Tuple(x UInt8, x String)", "Nested(UInt8)", "Nested(name Unknown)", "Nested(x UInt8, x UInt8)",
+		"Tuple(x UInt8, x String)", "Tuple(`y.a` Int64, `y.a` String)", "Tuple(`x` Int64, x String)",
+		"Tuple(`` Int64)", "Tuple(`a\\xFFb` Int64)", "Tuple(`UInt8`)",
+		"Nested(UInt8)", "Nested(name Unknown)", "Nested(x UInt8, x UInt8)",
 		"Map(String)", "Map(Nullable(String), UInt8)", "Map(LowCardinality(Nullable(String)), UInt8)",
 		"Map(String, Unknown)", "Map(String, UInt8, UInt8)",
 		"FixedString()", "FixedString(1, 2)", "FixedString(-1)", "FixedString(0)", "FixedString(01)",
@@ -303,4 +314,190 @@ func FuzzParseRoundTrip(f *testing.F) {
 			t.Fatalf("round trip %q -> %q: %v", input, s, err)
 		}
 	})
+}
+
+func TestParseSQLAliasesAndCaseInsensitivity(t *testing.T) {
+	cases := []struct{ input, want string }{
+		// Case-insensitive canonical types
+		{"bool", "Bool"},
+		{"BOOL", "Bool"},
+		{"boolean", "Bool"},
+		{"BOOLEAN", "Bool"},
+		{"date", "Date"},
+		{"date32", "Date32"},
+		{"datetime", "DateTime"},
+		{"datetime('UTC')", "DateTime('UTC')"},
+		{"datetime32", "DateTime32"},
+		{"datetime32('UTC')", "DateTime32('UTC')"},
+		{"datetime64(3, 'UTC')", "DateTime64(3, 'UTC')"},
+		{"decimal(10, 2)", "Decimal(10, 2)"},
+		{"decimal32(2)", "Decimal32(2)"},
+		{"decimal64(4)", "Decimal64(4)"},
+		{"decimal128(8)", "Decimal128(8)"},
+		{"decimal256(16)", "Decimal256(16)"},
+		{"enum('a' = 1, 'b' = -2)", "Enum8('a' = 1, 'b' = -2)"},
+		{"ENUM('a' = 1000)", "Enum16('a' = 1000)"},
+		{"json", "JSON"},
+		{"time", "Time"},
+		{"time64(6)", "Time64(6)"},
+
+		// Integer aliases
+		{"INT", "Int32"},
+		{"int(11)", "Int32"},
+		{"INT SIGNED", "Int32"},
+		{"INT UNSIGNED", "UInt32"},
+		{"INTEGER", "Int32"},
+		{"integer(10)", "Int32"},
+		{"INTEGER SIGNED", "Int32"},
+		{"INTEGER UNSIGNED", "UInt32"},
+		{"MEDIUMINT", "Int32"},
+		{"MEDIUMINT SIGNED", "Int32"},
+		{"MEDIUMINT UNSIGNED", "UInt32"},
+		{"BIGINT", "Int64"},
+		{"bigint(20)", "Int64"},
+		{"BIGINT SIGNED", "Int64"},
+		{"BIGINT UNSIGNED", "UInt64"},
+		{"SMALLINT", "Int16"},
+		{"SMALLINT SIGNED", "Int16"},
+		{"SMALLINT UNSIGNED", "UInt16"},
+		{"TINYINT", "Int8"},
+		{"TINYINT(1)", "Int8"},
+		{"TINYINT SIGNED", "Int8"},
+		{"TINYINT UNSIGNED", "UInt8"},
+		{"INT1", "Int8"},
+		{"INT1 SIGNED", "Int8"},
+		{"INT1 UNSIGNED", "UInt8"},
+		{"BYTE", "Int8"},
+		{"SIGNED", "Int64"},
+		{"UNSIGNED", "UInt64"},
+		{"BIT", "UInt64"},
+		{"SET", "UInt64"},
+		{"YEAR", "UInt16"},
+		{"YEAR(4)", "UInt16"},
+
+		// Float aliases
+		{"FLOAT", "Float32"},
+		{"FLOAT(10)", "Float32"},
+		{"REAL", "Float32"},
+		{"SINGLE", "Float32"},
+		{"DOUBLE", "Float64"},
+		{"DOUBLE(10, 2)", "Float64"},
+		{"DOUBLE PRECISION", "Float64"},
+
+		// Decimal aliases
+		{"DEC", "Decimal(10, 0)"},
+		{"DEC(12)", "Decimal(12, 0)"},
+		{"DEC(12, 4)", "Decimal(12, 4)"},
+		{"NUMERIC", "Decimal(10, 0)"},
+		{"NUMERIC(18)", "Decimal(18, 0)"},
+		{"NUMERIC(18, 6)", "Decimal(18, 6)"},
+		{"FIXED", "Decimal(10, 0)"},
+		{"FIXED(8, 2)", "Decimal(8, 2)"},
+
+		// Temporal / Network / Geo aliases
+		{"TIMESTAMP", "DateTime"},
+		{"TIMESTAMP('UTC')", "DateTime('UTC')"},
+		{"TIMESTAMP(3)", "DateTime64(3)"},
+		{"TIMESTAMP(6, 'Asia/Tokyo')", "DateTime64(6, 'Asia/Tokyo')"},
+		{"INET4", "IPv4"},
+		{"INET6", "IPv6"},
+		{"GEOMETRY", "Geometry"},
+
+		// String / Binary aliases
+		{"BINARY(8)", "FixedString(8)"},
+		{"BINARY LARGE OBJECT", "String"},
+		{"BINARY VARYING(64)", "String"},
+		{"BLOB", "String"},
+		{"BYTEA", "String"},
+		{"CHAR", "String"},
+		{"CHAR(10)", "String"},
+		{"CHAR LARGE OBJECT", "String"},
+		{"CHAR VARYING(100)", "String"},
+		{"CHARACTER", "String"},
+		{"CHARACTER LARGE OBJECT", "String"},
+		{"CHARACTER VARYING(50)", "String"},
+		{"CLOB", "String"},
+		{"LONGBLOB", "String"},
+		{"LONGTEXT", "String"},
+		{"MEDIUMBLOB", "String"},
+		{"MEDIUMTEXT", "String"},
+		{"NATIONAL CHAR", "String"},
+		{"NATIONAL CHAR(10)", "String"},
+		{"NATIONAL CHAR VARYING(20)", "String"},
+		{"NATIONAL CHARACTER", "String"},
+		{"NATIONAL CHARACTER LARGE OBJECT", "String"},
+		{"NATIONAL CHARACTER VARYING(30)", "String"},
+		{"NCHAR", "String"},
+		{"NCHAR LARGE OBJECT", "String"},
+		{"NCHAR VARYING(16)", "String"},
+		{"NVARCHAR(32)", "String"},
+		{"TEXT", "String"},
+		{"TINYBLOB", "String"},
+		{"TINYTEXT", "String"},
+		{"VARBINARY(16)", "String"},
+		{"VARCHAR(255)", "String"},
+		{"VARCHAR2(128)", "String"},
+
+		// Composite with aliases
+		{"Tuple(a INT UNSIGNED, b VARCHAR(10), DOUBLE PRECISION)", "Tuple(a UInt32, b String, Float64)"},
+		{"Array(NUMERIC(10, 2))", "Array(Decimal(10, 2))"},
+		{"Nullable(BINARY(4))", "Nullable(FixedString(4))"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.input, func(t *testing.T) {
+			d, err := Parse(tc.input)
+			if err != nil {
+				t.Fatalf("Parse(%q) unexpected error: %v", tc.input, err)
+			}
+			if got := d.Format(); got != tc.want {
+				t.Fatalf("Parse(%q).Format() = %q, want %q", tc.input, got, tc.want)
+			}
+		})
+	}
+	// GEOMETRY is case-sensitive in ClickHouse
+	for _, bad := range []string{"geometry", "Geometry()", "BINARY", "int64", "string"} {
+		if d, err := Parse(bad); err == nil {
+			t.Fatalf("Parse(%q) unexpectedly succeeded as %s", bad, d)
+		}
+	}
+	if !MustParse("DateTime32").Equal(MustParse("DateTime")) {
+		t.Fatal("DateTime32 should equal DateTime canonically")
+	}
+}
+
+func TestParseTupleUnnamedSignedUnsignedAliases(t *testing.T) {
+	cases := []struct{ input, want string }{
+		{"Tuple(INT SIGNED)", "Tuple(Int32)"},
+		{"Tuple(INT UNSIGNED)", "Tuple(UInt32)"},
+		{"Tuple(INTEGER SIGNED)", "Tuple(Int32)"},
+		{"Tuple(INTEGER UNSIGNED)", "Tuple(UInt32)"},
+		{"Tuple(MEDIUMINT SIGNED)", "Tuple(Int32)"},
+		{"Tuple(MEDIUMINT UNSIGNED)", "Tuple(UInt32)"},
+		{"Tuple(BIGINT SIGNED)", "Tuple(Int64)"},
+		{"Tuple(BIGINT UNSIGNED)", "Tuple(UInt64)"},
+		{"Tuple(SMALLINT SIGNED)", "Tuple(Int16)"},
+		{"Tuple(SMALLINT UNSIGNED)", "Tuple(UInt16)"},
+		{"Tuple(TINYINT SIGNED)", "Tuple(Int8)"},
+		{"Tuple(TINYINT UNSIGNED)", "Tuple(UInt8)"},
+		{"Tuple(INT1 SIGNED)", "Tuple(Int8)"},
+		{"Tuple(INT1 UNSIGNED)", "Tuple(UInt8)"},
+		{"Tuple(INT UNSIGNED, INT SIGNED)", "Tuple(UInt32, Int32)"},
+		{"Tuple(INT UNSIGNED(10), INT INT)", "Tuple(UInt32, INT Int32)"},
+		{"Tuple(SIGNED Int64, UNSIGNED String)", "Tuple(SIGNED Int64, UNSIGNED String)"},
+		{"Nested(a INT UNSIGNED, b BIGINT SIGNED)", "Nested(a UInt32, b Int64)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.input, func(t *testing.T) {
+			d, err := Parse(tc.input)
+			if err != nil {
+				t.Fatalf("Parse(%q) unexpected error: %v", tc.input, err)
+			}
+			if got := d.Format(); got != tc.want {
+				t.Fatalf("Parse(%q).Format() = %q, want %q", tc.input, got, tc.want)
+			}
+		})
+	}
+	if d, err := Parse("Nested(INT)"); err == nil {
+		t.Fatalf("Parse(\"Nested(INT)\") unexpectedly succeeded as %s", d)
+	}
 }

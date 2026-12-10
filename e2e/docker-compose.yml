@@ -1,6 +1,6 @@
 services:
   clickhouse:
-    image: ${CKOM_E2E_CLICKHOUSE_IMAGE:-clickhouse/clickhouse-server:${CKOM_E2E_CLICKHOUSE_VERSION:-26.3}}
+    image: ${CKOM_E2E_CLICKHOUSE_IMAGE:-clickhouse/clickhouse-server:${CKOM_E2E_CLICKHOUSE_VERSION:-latest}}
     restart: "no"
     ports:
       - "127.0.0.1:${CKOM_E2E_HTTP_PORT:-18123}:8123"
@@ -11,6 +11,7 @@ services:
       CLICKHOUSE_PASSWORD: ${CKOM_E2E_PASSWORD:-e2e_password}
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
     volumes:
+      - ./clickhouse-config/e2e-server-features.xml:/etc/clickhouse-server/config.d/e2e-server-features.xml:ro
       - ./clickhouse-config/e2e-access-management.xml:/etc/clickhouse-server/users.d/e2e-access-management.xml:ro
       - ./clickhouse-init/01-rbac-fixtures.sql:/docker-entrypoint-initdb.d/01-rbac-fixtures.sql:ro
     # The mounted overlay augments the image-generated e2e user.
@@ -22,6 +23,14 @@ services:
           printf '%s\n' '<clickhouse><users><e2e remove="remove"/></users></clickhouse>' \
             > /etc/clickhouse-server/users.d/zz-e2e-remove-unused-user.xml
         fi
+        mkdir -p /tmp/ckom-geo /tmp/ckom-tld /tmp/ckom-certs
+        printf '1\t0\t3\t0\n225\t1\t1\t10000000\n213\t225\t5\t1000000\n' > /tmp/ckom-geo/regions_hierarchy.txt
+        printf '1\tWorld\n213\tMoscow\n225\tRussia\n' > /tmp/ckom-geo/regions_names_en.txt
+        printf 'com\norg\n' > /tmp/ckom-tld/custom_tld.dat
+        if [ ! -f /tmp/ckom-certs/server.crt ]; then
+          openssl req -x509 -newkey rsa:2048 -keyout /tmp/ckom-certs/server.key -out /tmp/ckom-certs/server.crt -days 30 -nodes -subj '/CN=localhost' 2>/dev/null || true
+        fi
+        chmod -R a+rX /tmp/ckom-geo /tmp/ckom-tld /tmp/ckom-certs
         exec /entrypoint.sh "$$@"
       - --
     healthcheck:

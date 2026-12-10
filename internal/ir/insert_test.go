@@ -278,3 +278,55 @@ func TestCompileInsertDispatch(t *testing.T) {
 	_, err := compiler.CompileInsert(nil)
 	requireError(t, err, "invalid insert plan")
 }
+
+func TestInsertValuesIntervalAndGeometry(t *testing.T) {
+	t.Parallel()
+	tbl := TableDef{
+		Name: "vals",
+		Columns: []ColumnDef{
+			{Name: "iv", Type: chtype.MustParse("IntervalDay")},
+			{Name: "g", Type: chtype.MustParse("Geometry")},
+		},
+	}
+	pt, err := cktype.NewGeometry(cktype.Point{1.5, 2.5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	line, err := cktype.NewGeometry(cktype.LineString{{0, 0}, {2, 2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := compiler.CompileInsertValues(&InsertValuesPlan{
+		Table: &tbl,
+		Rows: [][]InsertCell{
+			{cell(cktype.MustNewInterval(3, cktype.Day)), cell(pt)},
+			{cell(cktype.MustNewInterval(7, cktype.Day)), cell(line)},
+			{cell(cktype.MustNewInterval(1, cktype.Day)), cell(cktype.NullGeometry())},
+		},
+	})
+	q = requireQuery(t, q, err)
+	wantBody := "(3, (1.5,2.5)), (7, [(0,0),(2,2)]), (1, NULL)"
+	if q.Body != wantBody {
+		t.Fatalf("Body = %q, want %q", q.Body, wantBody)
+	}
+	if q.ForcedSettings["input_format_values_interpret_expressions"] != 0 {
+		t.Fatalf("expected interpret_expressions=0, got %v", q.ForcedSettings)
+	}
+
+	// Untyped VALUES still emit plain literals compatible with interpret_expressions=0.
+	qUntyped, err := compiler.CompileInsertValues(&InsertValuesPlan{
+		TableName: "vals",
+		Rows:      [][]InsertCell{{cell(cktype.MustNewInterval(9, cktype.Hour)), cell(pt)}, {cell(cktype.MustNewInterval(1, cktype.Hour)), cell(cktype.NullGeometry())}},
+	})
+	qUntyped = requireQuery(t, qUntyped, err)
+	if qUntyped.Body != "(9, (1.5,2.5)), (1, NULL)" {
+		t.Fatalf("untyped Body = %q", qUntyped.Body)
+	}
+
+	// Unit mismatch on typed Interval column must still fail.
+	_, err = compiler.CompileInsertValues(&InsertValuesPlan{
+		Table: &tbl,
+		Rows:  [][]InsertCell{{cell(cktype.MustNewInterval(3, cktype.Hour)), cell(pt)}},
+	})
+	requireError(t, err, "IntervalDay")
+}

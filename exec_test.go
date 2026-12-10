@@ -1,12 +1,14 @@
 package ckom
 
 import (
+	"bytes"
 	"context"
 	stdjson "encoding/json"
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"math"
 	"net"
 	"net/http"
@@ -836,4 +838,469 @@ func TestRuntimeTypedJSONBindings(t *testing.T) {
 	got, err = q.ScanStructs[row](id, flags).All(t.Context(), client)
 	runtimeMust(t, err)
 	runtimeWant(t, reflect.DeepEqual(got, []row{{1, []byte{255, 2}, 0}, {2, []byte{3}, 0}}), true)
+}
+
+func TestCountRowsExtendedClausesAndFormatContract(t *testing.T) {
+	tb := NewTableBuilder("items", Memory{})
+	id := AddColumn(tb, Column("id", UInt64()))
+	grp := AddColumn(tb, Column("grp", String()))
+	tbl := tb.Build()
+	base := From(tbl).Select(id, grp)
+
+	// Rejects DistinctOn, GroupByAll, GroupByRollup/Cube/GroupingSets, WithRollup, WithCube, Qualify, Except, Intersect, Format
+	for _, bad := range []Query[Memory]{
+		base.DistinctOn(grp),
+		base.GroupByAll(),
+		base.GroupByRollup(grp),
+		base.GroupByCube(grp),
+		base.GroupByGroupingSets([]AnyExpr{grp}),
+		base.GroupBy(grp).WithRollup(),
+		base.GroupBy(grp).WithCube(),
+		base.Qualify(Gt(WindowOver(FuncWindowExpr[uint64]("row_number"), WindowSpec{OrderBy: []Order{Asc(id)}}), uint64(0))),
+		base.Except(base),
+		base.Intersect(base),
+		base.Format("JSON"),
+	} {
+		_, err := bad.CountRows().ToSQL()
+		requireKind(t, err, ErrorKindClientValidation)
+	}
+
+	// Clears OrderByAll, Interpolate, Fetch, LimitWithTies
+	cleared := base.OrderByAll().Interpolate().FetchFirst(5, FetchWithTies())
+	q, err := cleared.CountRows().ToSQL()
+	runtimeMust(t, err)
+	runtimeWant(t, q.Statement, "SELECT count() AS `count` FROM `items`")
+
+	cleared2 := base.LimitWithTies(5)
+	q2, err := cleared2.CountRows().ToSQL()
+	runtimeMust(t, err)
+	runtimeWant(t, q2.Statement, "SELECT count() AS `count` FROM `items`")
+
+	// QueryRows Format Contract on ProtocolNative
+	recNative := NewRecordingTransport(nil)
+	nativeClient := runtimeClient(t, Config{
+		Protocol:  ProtocolNative,
+		Transport: recNative,
+	})
+	_, err = From(tbl).Select(id).Format("Native").Select1(id).All(t.Context(), nativeClient)
+	runtimeMust(t, err)
+	runtimeWant(t, strings.HasSuffix(recNative.Requests()[0].SQL, "FORMAT Native"), true)
+	for _, badFmt := range []string{"JSON", "JSONEachRow", "CSV"} {
+		_, err = From(tbl).Select(id).Format(badFmt).Select1(id).All(t.Context(), nativeClient)
+		requireKind(t, err, ErrorKindClientValidation)
+		_, err = From(tbl).Select(id).Format(badFmt).Select1(id).One(t.Context(), nativeClient)
+		requireKind(t, err, ErrorKindClientValidation)
+		for _, err := range From(tbl).Select(id).Format(badFmt).Select1(id).Stream(t.Context(), nativeClient) {
+			requireKind(t, err, ErrorKindClientValidation)
+		}
+	}
+
+	// QueryRows Format Contract on ProtocolHTTP:
+	// JSON, JSONEachRow, and Native route to matching readers across All, One, and Stream,
+	// regardless of DefaultHTTPFormat; CSV and conflicting WithExecFormat are rejected.
+	for _, tc := range []struct {
+		queryFmt   string
+		defaultFmt string
+	}{
+		{"JSON", "JSONEachRow"},
+		{"JSONEachRow", "JSON"},
+		{"Native", "JSON"},
+	} {
+		t.Run("HTTP_"+tc.queryFmt, func(t *testing.T) {
+			httpClient := runtimeClient(t, Config{
+				Protocol:          ProtocolHTTP,
+				DefaultHTTPFormat: tc.defaultFmt,
+				RoundTripper: runtimeRoundTrip(func(r *http.Request) (*http.Response, error) {
+					bodySQL := readRuntimeBody(t, r.Body)
+					if !strings.HasSuffix(bodySQL, "FORMAT "+tc.queryFmt) {
+						t.Errorf("expected single trailing FORMAT %s, got %q", tc.queryFmt, bodySQL)
+					}
+					if strings.Count(bodySQL, "FORMAT ") != 1 {
+						t.Errorf("expected exactly one FORMAT clause, got %q", bodySQL)
+					}
+					var b bytes.Buffer
+					switch tc.queryFmt {
+					case "JSON":
+						b.WriteString(`{"meta":[{"name":"id","type":"UInt64"}],"data":[{"id":"1"}],"rows":1}`)
+					case "JSONEachRow":
+						b.WriteString(`{"id":"1"}` + "\n")
+					case "Native":
+						col := &nativeblock.ColUInt64{}
+						col.Data = []uint64{1}
+						blk, err := nativeblock.NewBlock(nativeblock.NamedColumn{Name: "id", Column: col})
+						runtimeMust(t, err)
+						runtimeMust(t, blk.EncodeTo(&b, nativeblock.RevisionTCP))
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(&b),
+						Request:    r,
+					}, nil
+				}),
+			})
+			qRows := From(tbl).Select(id).Format(tc.queryFmt).Select1(id)
+
+			rows, err := qRows.All(t.Context(), httpClient)
+			runtimeMust(t, err)
+			runtimeWant(t, len(rows), 1)
+			runtimeWant(t, rows[0], uint64(1))
+
+			one, err := qRows.One(t.Context(), httpClient)
+			runtimeMust(t, err)
+			runtimeWant(t, one, uint64(1))
+
+			var streamed []uint64
+			for v, err := range qRows.Stream(t.Context(), httpClient) {
+				runtimeMust(t, err)
+				streamed = append(streamed, v)
+			}
+			runtimeWant(t, len(streamed), 1)
+			runtimeWant(t, streamed[0], uint64(1))
+
+			// Conflicting explicit WithExecFormat must fail.
+			conflict := "JSON"
+			if tc.queryFmt == "JSON" {
+				conflict = "JSONEachRow"
+			}
+			_, err = qRows.All(t.Context(), httpClient, WithExecFormat(conflict))
+			requireKind(t, err, ErrorKindClientValidation)
+		})
+	}
+
+	// Non-row format (CSV) rejected on QueryRows All/One/Stream for HTTP.
+	httpCSVRejectClient := runtimeClient(t, Config{
+		Protocol: ProtocolHTTP,
+		RoundTripper: runtimeRoundTrip(func(r *http.Request) (*http.Response, error) {
+			t.Fatal("unexpected HTTP call for invalid CSV QueryRows format")
+			return nil, nil
+		}),
+	})
+	_, err = From(tbl).Select(id).Format("CSV").Select1(id).All(t.Context(), httpCSVRejectClient)
+	requireKind(t, err, ErrorKindClientValidation)
+	_, err = From(tbl).Select(id).Format("CSV").Select1(id).One(t.Context(), httpCSVRejectClient)
+	requireKind(t, err, ErrorKindClientValidation)
+	for _, err := range From(tbl).Select(id).Format("CSV").Select1(id).Stream(t.Context(), httpCSVRejectClient) {
+		requireKind(t, err, ErrorKindClientValidation)
+	}
+
+	// ExecCompiled & Query.ExecRaw with parameterized Query.Format("CSV")
+	var lastSQL, lastParam string
+	csvClient := runtimeClient(t, Config{
+		Protocol: ProtocolHTTP,
+		RoundTripper: runtimeRoundTrip(func(r *http.Request) (*http.Response, error) {
+			lastSQL = r.URL.Query().Get("query")
+			if lastSQL == "" {
+				body := readRuntimeBody(t, r.Body)
+				// multipart or plain body
+				lastSQL = body
+			}
+			lastParam = r.URL.Query().Get("param_orm_param1")
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("42\n")),
+				Request:    r,
+			}, nil
+		}),
+	})
+	paramQuery := From(tbl).Select(id).Where(Eq(id, uint64(42))).Format("CSV")
+	compiledCSV, err := paramQuery.ToSQL()
+	runtimeMust(t, err)
+	res, err := csvClient.ExecCompiled(t.Context(), compiledCSV)
+	runtimeMust(t, err)
+	runtimeWant(t, string(res.Body), "42\n")
+	if !strings.Contains(lastSQL, "FORMAT CSV") || (!strings.Contains(lastSQL, "orm_param1") && lastParam == "") {
+		t.Fatalf("expected FORMAT CSV and orm_param1 in request, got %q", lastSQL)
+	}
+
+	res2, err := paramQuery.ExecRaw(t.Context(), csvClient, WithExecFormat("CSV"))
+	runtimeMust(t, err)
+	runtimeWant(t, string(res2.Body), "42\n")
+
+	// Conflicting WithExecFormat on ExecCompiled fails via statementSQL
+	_, err = csvClient.ExecCompiled(t.Context(), compiledCSV, WithExecFormat("TSV"))
+	requireKind(t, err, ErrorKindClientValidation)
+
+	// Client.ExecRaw with user-supplied orm_param* MUST remain rejected
+	_, err = csvClient.ExecRaw(t.Context(), compiledCSV.Statement, WithExecParams(compiledCSV.Params))
+	requireKind(t, err, ErrorKindClientValidation)
+
+	// Empty CompiledQuery rejected
+	_, err = csvClient.ExecCompiled(t.Context(), CompiledQuery{})
+	requireKind(t, err, ErrorKindClientValidation)
+}
+
+func TestRuntimeDecodeIntervalMultiPointGeometry(t *testing.T) {
+	// HTTP JSON decoding
+	ivType, _ := ParseTypeInfo("IntervalDay")
+	mpType, _ := ParseTypeInfo("MultiPoint")
+	geomType, _ := ParseTypeInfo("Geometry")
+
+	var iv cktype.Interval
+	var ivInt int64
+	var mp cktype.MultiPoint
+	var geomRaw, geomTagged, geomNull cktype.Geometry
+
+	runtimeMust(t, scanCells(
+		[]any{jsontext.Value(`"5"`), jsontext.Value(`"5"`), jsontext.Value(`[[1,2],[3,4]]`), jsontext.Value(`[7,8]`), jsontext.Value(`{"type":"LineString","value":[[1,1],[2,2]]}`), jsontext.Value(`null`)},
+		[]ColumnMeta{{"a", ivType}, {"b", ivType}, {"c", mpType}, {"d", geomType}, {"e", geomType}, {"f", geomType}},
+		0,
+		[]any{&iv, &ivInt, &mp, &geomRaw, &geomTagged, &geomNull},
+	))
+	runtimeWant(t, iv, cktype.MustNewInterval(5, cktype.Day))
+	runtimeWant(t, ivInt, int64(5))
+	runtimeWant(t, len(mp), 2)
+	runtimeWant(t, geomRaw.Type(), "Point")
+	runtimeWant(t, geomTagged.Type(), "LineString")
+	runtimeWant(t, geomNull.IsNull(), true)
+
+	// Native block decoding (including fast nativeAssignment path for SelectRow)
+	colIv := &nativeblock.ColInterval{Unit: cktype.Hour}
+	runtimeMust(t, colIv.AppendAny(cktype.MustNewInterval(12, cktype.Hour)))
+	colMP := &nativeblock.ColMultiPoint{}
+	runtimeMust(t, colMP.AppendAny(cktype.MultiPoint{{1, 2}, {3, 4}}))
+	colGeom := &nativeblock.ColGeometry{}
+	pGeom, _ := cktype.NewGeometry(cktype.Point{9, 10})
+	runtimeMust(t, colGeom.AppendAny(pGeom))
+	runtimeMust(t, colGeom.AppendAny(cktype.NullGeometry()))
+
+	colIv2 := &nativeblock.ColInterval{Unit: cktype.Hour}
+	runtimeMust(t, colIv2.AppendAny(cktype.MustNewInterval(12, cktype.Hour)))
+	runtimeMust(t, colIv2.AppendAny(cktype.MustNewInterval(-3, cktype.Hour)))
+	colMP2 := &nativeblock.ColMultiPoint{}
+	runtimeMust(t, colMP2.AppendAny(cktype.MultiPoint{{1, 2}, {3, 4}}))
+	runtimeMust(t, colMP2.AppendAny(cktype.MultiPoint{}))
+
+	blk := &nativeblock.Block{
+		Rows: 2,
+		Columns: []nativeblock.NamedColumn{
+			{Name: "iv", Column: colIv2},
+			{Name: "mp", Column: colMP2},
+			{Name: "g", Column: colGeom},
+		},
+	}
+	br := &blockRows{
+		next:  func() bool { return true },
+		block: func() *nativeblock.Block { return blk },
+		close: func() error { return nil },
+		err:   func() error { return nil },
+	}
+	// First row via SelectRow fast path + decodeCell
+	type nativeRow struct {
+		Iv cktype.Interval
+		MP cktype.MultiPoint
+		G  cktype.Geometry
+	}
+	tb := NewTableBuilder("geo_iv", Memory{})
+	cIv := AddColumn(tb, Column("iv", IntervalHour()))
+	cMP := AddColumn(tb, Column("mp", MultiPoint()))
+	cG := AddColumn(tb, Column("g", Geometry()))
+	q := From(tb.Build())
+	qr := q.SelectRow(func(b *RowBinder, r *nativeRow) {
+		b.Bind(cIv, &r.Iv)
+		b.Bind(cMP, &r.MP)
+		b.Bind(cG, &r.G)
+	})
+	idx := 0
+	br.next = func() bool { idx++; return idx == 1 }
+	rawRows := &RawRows{
+		ctx: t.Context(),
+		res: TransportResponse{Stream: br},
+		done: func() {},
+		rowIndex: -1,
+		typed: true,
+	}
+	proj := []ProjectionInfo{
+		{Key: "iv", Type: IntervalHour().TypeInfo()},
+		{Key: "mp", Type: MultiPoint().TypeInfo()},
+		{Key: "g", Type: Geometry().TypeInfo()},
+	}
+	rowsOut, err := qr.binding.read(rawRows, proj)
+	runtimeMust(t, err)
+	runtimeWant(t, len(rowsOut), 2)
+	runtimeWant(t, rowsOut[0].Iv, cktype.MustNewInterval(12, cktype.Hour))
+	runtimeWant(t, len(rowsOut[0].MP), 2)
+	runtimeWant(t, rowsOut[0].G.Type(), "Point")
+	runtimeWant(t, rowsOut[1].Iv, cktype.MustNewInterval(-3, cktype.Hour))
+	runtimeWant(t, len(rowsOut[1].MP), 0)
+	runtimeWant(t, rowsOut[1].G.IsNull(), true)
+
+	// Native RowAny -> *int64 and *any for Interval
+	var ivAsInt int64
+	var ivAsAny any
+	runtimeMust(t, scanCells(
+		[]any{colIv2.RowAny(0), colIv2.RowAny(1)},
+		[]ColumnMeta{{"iv1", IntervalHour().TypeInfo()}, {"iv2", IntervalHour().TypeInfo()}},
+		0,
+		[]any{&ivAsInt, &ivAsAny},
+	))
+	runtimeWant(t, ivAsInt, int64(12))
+	runtimeWant[any](t, ivAsAny, cktype.MustNewInterval(-3, cktype.Hour))
+}
+
+func TestHTTPRawDateTimeSettingNegotiation(t *testing.T) {
+	liveHeader := func() http.Header {
+		h := make(http.Header)
+		h.Set("X-ClickHouse-Summary", `{"read_rows":"1"}`)
+		return h
+	}
+	tb := NewTableBuilder("t", Memory{})
+	colA := AddColumn(tb, Column("a", UInt64()))
+	tbl := tb.Build()
+	singleRow := func(v uint64) iter.Seq2[map[string]any, error] {
+		return func(yield func(map[string]any, error) bool) {
+			yield(map[string]any{"a": v}, nil)
+		}
+	}
+
+	t.Run("mock_server_without_summary_untouched", func(t *testing.T) {
+		var requests []string
+		rt := runtimeRoundTrip(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Query().Has(rawDateTimeSetting) {
+				t.Errorf("unexpected %s query param on mock server: %v", rawDateTimeSetting, r.URL.Query())
+			}
+			body := readRuntimeBody(t, r.Body)
+			requests = append(requests, body)
+			if strings.Contains(body, "system.settings") {
+				t.Fatalf("unexpected system.settings probe on mock server: %s", body)
+			}
+			if r.URL.Path == "/ping" {
+				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("Ok.\n"))}, nil
+			}
+			if strings.HasPrefix(body, "SELECT") {
+				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"meta":[{"name":"v","type":"UInt8"}],"data":[{"v":1}]}`))}, nil
+			}
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
+		})
+		c := runtimeClient(t, Config{RoundTripper: rt})
+		runtimeMust(t, c.Ping(t.Context()))
+		_, err := Select().Select1(As(Literal(UInt8(), uint8(1)), "v")).All(t.Context(), c)
+		runtimeMust(t, err)
+		runtimeMust(t, Insert(tbl).Values(Value(colA, uint64(1))).Exec(t.Context(), c))
+		runtimeMust(t, InsertJSONEachRowStream(t.Context(), c, tbl, singleRow(2)))
+		runtimeWant(t, len(requests), 4)
+	})
+
+	t.Run("live_server_buffered_insert_and_explicit_override", func(t *testing.T) {
+		var sawInsertSetting []string
+		rt := runtimeRoundTrip(func(r *http.Request) (*http.Response, error) {
+			body := readRuntimeBody(t, r.Body)
+			if r.URL.Path == "/ping" {
+				return &http.Response{StatusCode: 200, Header: liveHeader(), Body: io.NopCloser(strings.NewReader("Ok.\n"))}, nil
+			}
+			sawInsertSetting = append(sawInsertSetting, r.URL.Query().Get(rawDateTimeSetting))
+			if !strings.Contains(r.URL.Query().Get("query"), "INSERT INTO") || body == "" {
+				t.Fatalf("unexpected insert request: query=%q body=%q", r.URL.Query().Get("query"), body)
+			}
+			return &http.Response{StatusCode: 200, Header: liveHeader(), Body: io.NopCloser(strings.NewReader(""))}, nil
+		})
+		c := runtimeClient(t, Config{RoundTripper: rt})
+		runtimeMust(t, c.Ping(t.Context()))
+
+		userSettings := Settings{"max_threads": 2}
+		runtimeMust(t, Insert(tbl).Values(Value(colA, uint64(1))).Exec(t.Context(), c, WithExecSettings(userSettings)))
+		if _, leaked := userSettings[rawDateTimeSetting]; leaked {
+			t.Fatalf("caller Settings map mutated: %v", userSettings)
+		}
+
+		// Explicit caller value is preserved verbatim.
+		runtimeMust(t, Insert(tbl).Values(Value(colA, uint64(2))).Exec(t.Context(), c, WithExecSettings(Settings{rawDateTimeSetting: "0"})))
+		runtimeWant(t, reflect.DeepEqual(sawInsertSetting, []string{"1", "0"}), true)
+	})
+
+	t.Run("code_115_unknown_setting_retries_and_caches_unsupported", func(t *testing.T) {
+		var attempts []string
+		rt := runtimeRoundTrip(func(r *http.Request) (*http.Response, error) {
+			body := readRuntimeBody(t, r.Body)
+			if strings.HasPrefix(body, "SELECT") {
+				return &http.Response{
+					StatusCode: 200,
+					Header:     liveHeader(),
+					Body:       io.NopCloser(strings.NewReader(`{"v":1}` + "\n")),
+				}, nil
+			}
+			attempts = append(attempts, r.URL.Query().Get(rawDateTimeSetting)+"|"+body)
+			if r.URL.Query().Get(rawDateTimeSetting) == "1" {
+				h := liveHeader()
+				h.Set("X-ClickHouse-Exception-Code", "115")
+				return &http.Response{
+					StatusCode: 400,
+					Header:     h,
+					Body:       io.NopCloser(strings.NewReader("Code: 115. DB::Exception: Unknown setting input_format_read_datetime_number_as_raw_value. (UNKNOWN_SETTING)")),
+				}, nil
+			}
+			return &http.Response{StatusCode: 200, Header: liveHeader(), Body: io.NopCloser(strings.NewReader(""))}, nil
+		})
+		// Multi-endpoint config + session-pinned request also tests shared atomic state across pin().
+		c := runtimeClient(t, Config{
+			Endpoints:         []string{"http://node1.example:8123", "http://node2.example:8123"},
+			RoundTripper:      rt,
+			DefaultHTTPFormat: "JSONEachRow",
+		})
+		// Observe X-ClickHouse-Summary via QueryJSONEachRow stream Meta().
+		_, err := Select().Select1(As(Literal(UInt8(), uint8(1)), "v")).All(t.Context(), c)
+		runtimeMust(t, err)
+
+		// First insert tries with =1, gets Code 115, retries once without setting and succeeds.
+		runtimeMust(t, Insert(tbl).Values(Value(colA, uint64(1))).Exec(t.Context(), c))
+		// Second insert via pinned endpoint (SessionID triggers t.pin) uses cached -1 and omits the setting.
+		runtimeMust(t, Insert(tbl).Values(Value(colA, uint64(2))).Exec(t.Context(), c, WithExecSessionID("pin_session_1")))
+
+		runtimeWant(t, len(attempts), 3)
+		for i, wantPrefix := range []string{"1|", "|", "|"} {
+			if !strings.HasPrefix(attempts[i], wantPrefix) {
+				t.Fatalf("attempt %d = %q, want prefix %q", i, attempts[i], wantPrefix)
+			}
+		}
+		if attempts[0][2:] != attempts[1][1:] {
+			t.Fatalf("retry body mismatch: %q vs %q", attempts[0], attempts[1])
+		}
+	})
+
+	t.Run("streaming_insert_probes_once_supported_and_unsupported", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			probeResp   string
+			wantSetting string
+		}{
+			{
+				name:        "supported",
+				probeResp:   `{"meta":[{"name":"value","type":"String"}],"data":[{"value":"0"}]}`,
+				wantSetting: "1",
+			},
+			{
+				name:        "unsupported",
+				probeResp:   `{"meta":[{"name":"value","type":"String"}],"data":[]}`,
+				wantSetting: "",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var probeCount int
+				var insertSettings []string
+				rt := runtimeRoundTrip(func(r *http.Request) (*http.Response, error) {
+					body := readRuntimeBody(t, r.Body)
+					if r.URL.Path == "/ping" {
+						return &http.Response{StatusCode: 200, Header: liveHeader(), Body: io.NopCloser(strings.NewReader("Ok.\n"))}, nil
+					}
+					if strings.Contains(body, "system.settings") {
+						probeCount++
+						return &http.Response{StatusCode: 200, Header: liveHeader(), Body: io.NopCloser(strings.NewReader(tc.probeResp))}, nil
+					}
+					insertSettings = append(insertSettings, r.URL.Query().Get(rawDateTimeSetting)+"|"+body)
+					return &http.Response{StatusCode: 200, Header: liveHeader(), Body: io.NopCloser(strings.NewReader(""))}, nil
+				})
+				c := runtimeClient(t, Config{RoundTripper: rt})
+				runtimeMust(t, c.Ping(t.Context()))
+
+				runtimeMust(t, InsertJSONEachRowStream(t.Context(), c, tbl, singleRow(1)))
+				runtimeMust(t, InsertJSONEachRowStream(t.Context(), c, tbl, singleRow(2)))
+
+				runtimeWant(t, probeCount, 1)
+				runtimeWant(t, len(insertSettings), 2)
+				runtimeWant(t, strings.HasPrefix(insertSettings[0], tc.wantSetting+"|") && strings.Contains(insertSettings[0], `"a":1`), true)
+				runtimeWant(t, strings.HasPrefix(insertSettings[1], tc.wantSetting+"|") && strings.Contains(insertSettings[1], `"a":2`), true)
+			})
+		}
+	})
 }

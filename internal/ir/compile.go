@@ -350,13 +350,11 @@ func (c Compiler) CompileRaw(statement any, params ...map[string]any) (CompiledQ
 	switch sqllex.ClassifyOperation(stmt) {
 	case "INSERT":
 		mode = ModeInsert
-	case "UPDATE", "DELETE", "MERGE", "CALL", "CREATE", "ALTER", "DROP", "TRUNCATE":
+	case "UPDATE", "DELETE", "MERGE", "CALL", "CREATE", "ALTER", "DROP", "TRUNCATE",
+		"SET", "OPTIMIZE", "SYSTEM", "RENAME", "ATTACH", "DETACH", "GRANT", "REVOKE",
+		"EXCHANGE", "KILL", "USE", "BACKUP", "RESTORE", "BEGIN", "COMMIT", "ROLLBACK",
+		"UNDROP", "MOVE", "FREEZE", "UNFREEZE":
 		mode = ModeCommand
-	default:
-		switch strings.ToUpper(strings.Fields(sqllex.StripLeadingComments(stmt) + " QUERY")[0]) {
-		case "SET", "OPTIMIZE", "SYSTEM", "RENAME", "ATTACH", "DETACH", "GRANT", "REVOKE":
-			mode = ModeCommand
-		}
 	}
 	return r.result(mode, stmt, "")
 }
@@ -419,6 +417,8 @@ func exprType(n ExprNode) chtype.TypeDesc {
 	case Literal:
 		return e.Type
 	case Cast:
+		return e.TargetType
+	case TryCast:
 		return e.TargetType
 	case JSONHintCast:
 		return e.TargetType

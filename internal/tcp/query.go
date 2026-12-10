@@ -119,6 +119,18 @@ type QueryRequest struct {
 	Handlers
 }
 
+func needsRawDateTimeTicks(server ServerHello, sql string, settings []Setting) bool {
+	if !(server.Major > 26 || (server.Major == 26 && server.Minor >= 8)) {
+		return false
+	}
+	if sqllex.ClassifyOperation(sql) != "INSERT" {
+		return false
+	}
+	return !slices.ContainsFunc(settings, func(s Setting) bool {
+		return strings.EqualFold(s.Name, "input_format_read_datetime_number_as_raw_value")
+	})
+}
+
 func (c *Client) writeQuery(w *wire.Writer, conn *Conn, req QueryRequest) error {
 	sql, err := sqllex.ValidateSingleStatement(req.SQL)
 	if err != nil {
@@ -179,6 +191,11 @@ func (c *Client) writeQuery(w *wire.Writer, conn *Conn, req QueryRequest) error 
 		w.WriteString(s.Name)
 		w.WriteUVarInt(s.Flags)
 		w.WriteString(s.Value)
+	}
+	if needsRawDateTimeTicks(conn.ServerInfo(), sql, req.Settings) {
+		w.WriteString("input_format_read_datetime_number_as_raw_value")
+		w.WriteUVarInt(0)
+		w.WriteString("1")
 	}
 	w.WriteString("")
 	w.WriteString(req.InterserverSecret)

@@ -58,6 +58,15 @@ func TestClassifyOperation(t *testing.T) {
 		{"insert INTO t", "INSERT"}, {"UpdATE t", "UPDATE"}, {"delete FROM t", "DELETE"},
 		{"merge INTO t", "MERGE"}, {"call f()", "CALL"}, {"create TABLE t", "CREATE"}, {"alter TABLE t", "ALTER"},
 		{"drop TABLE t", "DROP"}, {"truncate TABLE t", "TRUNCATE"},
+		{"exchange TABLES a AND b", "EXCHANGE"}, {"kill QUERY WHERE 1", "KILL"}, {"use analytics", "USE"},
+		{"backup TABLE t TO File('x')", "BACKUP"}, {"restore TABLE t FROM File('x')", "RESTORE"},
+		{"begin TRANSACTION", "BEGIN"}, {"commit", "COMMIT"}, {"rollback", "ROLLBACK"},
+		{"undrop TABLE t", "UNDROP"}, {"move PARTITIONS", "MOVE"}, {"freeze PARTITION '2025'", "FREEZE"}, {"unfreeze WITH NAME 'x'", "UNFREEZE"},
+		{"set max_threads = 4", "SET"}, {"optimize TABLE t FINAL", "OPTIMIZE"}, {"system FLUSH LOGS", "SYSTEM"},
+		{"rename TABLE a TO b", "RENAME"}, {"attach TABLE t", "ATTACH"}, {"detach TABLE t", "DETACH"},
+		{"grant SELECT ON t TO u", "GRANT"}, {"revoke SELECT ON t FROM u", "REVOKE"},
+		{"show TABLES", "SHOW"}, {"describe TABLE t", "DESCRIBE"}, {"desc t", "DESC"},
+		{"explain SYNTAX SELECT 1", "EXPLAIN"}, {"exists TABLE t", "EXISTS"}, {"check TABLE t", "CHECK"}, {"watch t", "WATCH"},
 		{"with t AS (select 1) INSERT INTO other SELECT * FROM t", "INSERT"},
 		{"WITH foo AS ( SELECT (SELECT 1) ) SELECT * FROM foo", "SELECT"},
 		{"WITH c AS (SELECT ';'; SELECT 2) UPDATE t", "UPDATE"},
@@ -144,5 +153,35 @@ func TestStructuralFingerprint(t *testing.T) {
 	got := StructuralFingerprint(long)
 	if len(got) != 4096 || !utf8.ValidString(got) || !strings.HasPrefix(long, got) {
 		t.Errorf("long fingerprint has %d bytes; want a valid 4096-byte UTF-8 prefix", len(got))
+	}
+}
+
+func TestHasTrailingFormatAndNewRedactions(t *testing.T) {
+	for _, tc := range []struct {
+		sql, wantFmt string
+		wantHas      bool
+	}{
+		{"SELECT 1 FORMAT CSV", "CSV", true},
+		{"SELECT * FROM t GROUP BY ALL FORMAT JSON", "JSON", true},
+		{"SELECT * FROM t ORDER BY ALL FORMAT TSV", "TSV", true},
+		{"SELECT 1 LIMIT 1 WITH TIES FORMAT Pretty", "Pretty", true},
+		{"SELECT ALL format FROM t", "", false},
+		{"SELECT 'x FORMAT CSV'", "", false},
+		{"SELECT format FROM t", "", false},
+	} {
+		fmtName, ok := TrailingFormat(tc.sql)
+		if ok != tc.wantHas || fmtName != tc.wantFmt || HasTrailingFormat(tc.sql) != tc.wantHas {
+			t.Errorf("TrailingFormat(%q) = (%q, %t), want (%q, %t)", tc.sql, fmtName, ok, tc.wantFmt, tc.wantHas)
+		}
+	}
+	for sql, want := range map[string]string{
+		"CREATE USER u IDENTIFIED WITH sha256_password BY 's3cr3t'": "CREATE USER u IDENTIFIED WITH sha256_password BY ?",
+		"BACKUP TABLE t TO Disk('backups', 'b1.zip')":               "BACKUP TABLE t TO Disk(?, ?)",
+		"KILL QUERY WHERE query_id = 'abc-123'":                     "KILL QUERY WHERE query_id = ?",
+		"SHOW TABLES LIKE '%secret%'":                               "SHOW TABLES LIKE ?",
+	} {
+		if got := StructuralFingerprint(sql); got != want {
+			t.Errorf("StructuralFingerprint(%q) = %q, want %q", sql, got, want)
+		}
 	}
 }

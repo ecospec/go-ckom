@@ -2,21 +2,64 @@ package ir
 
 import "github.com/MunMunMiao/go-ckom/internal/chtype"
 
+type GroupByMode uint8
+
+const (
+	GroupByOrdinary GroupByMode = iota
+	GroupByAll
+	GroupByRollup
+	GroupByCube
+	GroupByGroupingSets
+)
+
+type NamedWindow struct {
+	Name string
+	Spec WindowSpec
+}
+
+type InterpolateExpr struct {
+	Column string
+	Expr   ExprNode
+}
+
+type InterpolateClause struct {
+	Items []InterpolateExpr
+}
+
+type FetchClause struct {
+	Count    ExprNode
+	WithTies bool
+	Next     bool
+}
+
 type SelectPlan struct {
 	With                     []CTE
 	Distinct                 bool
+	DistinctOn               []ExprNode
 	Projections              []Projection
 	From                     *TableSource
 	Joins                    []JoinClause
 	ArrayJoins               []ArrayJoinClause
 	Prewhere, Where, GroupBy []ExprNode
+	GroupByMode              GroupByMode
+	GroupingSets             [][]ExprNode
+	WithRollup, WithCube     bool
 	WithTotals               bool
 	Having                   []ExprNode
+	Windows                  []NamedWindow
+	Qualify                  []ExprNode
 	OrderBy                  []OrderExpr
+	OrderByAll               bool
+	OrderByAllDir            *OrderDirection
+	OrderByAllNulls          OrderNulls
+	Interpolate              *InterpolateClause
 	LimitBy                  *LimitByClause
 	Limit, Offset            ExprNode
+	LimitWithTies            bool
+	Fetch                    *FetchClause
 	Settings                 []Setting
 	Unions                   []UnionBranch
+	Format                   string
 }
 
 type Projection struct {
@@ -32,9 +75,24 @@ const (
 	OrderDesc
 )
 
+type OrderNulls uint8
+
+const (
+	OrderNullsDefault OrderNulls = iota
+	OrderNullsFirst
+	OrderNullsLast
+)
+
+type WithFillClause struct {
+	From, To, Step, Staleness ExprNode
+}
+
 type OrderExpr struct {
 	Expr      ExprNode
 	Direction OrderDirection
+	Nulls     OrderNulls
+	Collate   string
+	WithFill  *WithFillClause
 }
 
 type LimitByClause struct {
@@ -47,6 +105,13 @@ type UnionKind uint8
 const (
 	UnionAll UnionKind = iota
 	UnionDistinct
+	UnionBare
+	UnionExceptAll
+	UnionExceptDistinct
+	UnionExceptBare
+	UnionIntersectAll
+	UnionIntersectDistinct
+	UnionIntersectBare
 )
 
 type UnionBranch struct {
@@ -59,6 +124,9 @@ type CTE struct {
 	Name      string
 	Anonymous bool
 	Query     *SelectPlan
+	Scalar    bool
+	Expr      ExprNode
+	Recursive bool
 }
 
 type TableSource struct {
@@ -89,6 +157,7 @@ const (
 	JoinCross
 	JoinAsof
 	JoinAsofLeft
+	JoinPaste
 )
 
 type JoinStrictness uint8
@@ -97,14 +166,18 @@ const (
 	StrictnessDefault JoinStrictness = iota
 	StrictnessAny
 	StrictnessAll
+	StrictnessSemi
+	StrictnessAnti
 )
 
 type JoinClause struct {
 	Kind        JoinKind
 	Global      bool
+	Natural     bool
 	Strictness  JoinStrictness
 	Source      TableSource
 	On          ExprNode
+	Using       []string
 	MatchMarker string
 }
 type ArrayJoinClause struct {

@@ -347,6 +347,12 @@ func TestSQLFormat(t *testing.T) {
 		{"SELECT * FROM format test", "JSON", "SELECT * FROM format test\nFORMAT JSON"},
 		{"SELECT t.format test FROM t", "JSON", "SELECT t.format test FROM t\nFORMAT JSON"},
 		{"SELECT 1 FORMAT CSV", "", "SELECT 1 FORMAT CSV"},
+		{"SELECT 1 FORMAT CSV", "CSV", "SELECT 1 FORMAT CSV"},
+		{"SELECT 1 FORMAT JSONEachRow", "JSONEachRow", "SELECT 1 FORMAT JSONEachRow"},
+		{"SELECT 1 FORMAT Native", "Native", "SELECT 1 FORMAT Native"},
+		{"SELECT 1", "Parquet", "SELECT 1\nFORMAT Parquet"},
+		{"SELECT * FROM t GROUP BY ALL FORMAT JSON", "JSON", "SELECT * FROM t GROUP BY ALL FORMAT JSON"},
+		{"SELECT * FROM t ORDER BY ALL FORMAT JSON", "JSON", "SELECT * FROM t ORDER BY ALL FORMAT JSON"},
 		{"SELECT 1 /* FORMAT CSV */", "JSON", "SELECT 1 /* FORMAT CSV */\nFORMAT JSON"},
 	} {
 		got, err := statementSQL(tc.sql, tc.format)
@@ -355,7 +361,7 @@ func TestSQLFormat(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct{ sql, format string }{
-		{"SELECT 1 FORMAT CSV", "JSON"}, {"SELECT * FORMAT CSV", "JSON"}, {"SELECT 1", "bad format"},
+		{"SELECT 1 FORMAT CSV", "JSON"}, {"SELECT 1 FORMAT CSV", "JSONEachRow"}, {"SELECT * FORMAT CSV", "JSON"}, {"SELECT 1", "bad format"},
 		{"SELECT '\x00'", "JSON"}, {"SELECT 1; SELECT 2", "JSON"}, {"/* only */", "JSON"},
 	} {
 		_, err := statementSQL(tc.sql, tc.format)

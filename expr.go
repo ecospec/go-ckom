@@ -245,17 +245,71 @@ func CastWindow[T any](w WindowExpr[T], target TypeInfo) WindowExpr[T] {
 type Order struct {
 	node ir.OrderExpr
 	expr AnyExpr
+	fill []AnyExpr
+	err  error
+}
+
+// FillOption configures WITH FILL on an ORDER BY item.
+type FillOption func(*Order)
+
+func FillFrom(expr AnyExpr) FillOption {
+	return func(o *Order) { o.setFill(&o.node.WithFill.From, expr) }
+}
+func FillTo(expr AnyExpr) FillOption {
+	return func(o *Order) { o.setFill(&o.node.WithFill.To, expr) }
+}
+func FillStep(expr AnyExpr) FillOption {
+	return func(o *Order) { o.setFill(&o.node.WithFill.Step, expr) }
+}
+func FillStaleness(expr AnyExpr) FillOption {
+	return func(o *Order) { o.setFill(&o.node.WithFill.Staleness, expr) }
+}
+
+func (o *Order) setFill(dst *ir.ExprNode, expr AnyExpr) {
+	d := dataOf(expr)
+	o.err = cmp.Or(o.err, d.err)
+	*dst = d.node
+	o.fill = append(o.fill, expr)
 }
 
 func Asc(expr AnyExpr) Order {
-	return Order{ir.OrderExpr{Expr: node(expr), Direction: ir.OrderAsc}, expr}
+	return Order{node: ir.OrderExpr{Expr: node(expr), Direction: ir.OrderAsc}, expr: expr}
 }
 func Desc(expr AnyExpr) Order {
-	return Order{ir.OrderExpr{Expr: node(expr), Direction: ir.OrderDesc}, expr}
+	return Order{node: ir.OrderExpr{Expr: node(expr), Direction: ir.OrderDesc}, expr: expr}
+}
+func AscNullsFirst(expr AnyExpr) Order  { return Asc(expr).NullsFirst() }
+func AscNullsLast(expr AnyExpr) Order   { return Asc(expr).NullsLast() }
+func DescNullsFirst(expr AnyExpr) Order { return Desc(expr).NullsFirst() }
+func DescNullsLast(expr AnyExpr) Order  { return Desc(expr).NullsLast() }
+
+func (o Order) NullsFirst() Order { o.node.Nulls = ir.OrderNullsFirst; return o }
+func (o Order) NullsLast() Order  { o.node.Nulls = ir.OrderNullsLast; return o }
+func (o Order) Collate(locale string) Order {
+	if !sqllex.ValidPlainText(locale) {
+		o.err = cmp.Or(o.err, fmt.Errorf("invalid COLLATE locale"))
+	}
+	o.node.Collate = locale
+	return o
+}
+func (o Order) WithFill(opts ...FillOption) Order {
+	var clause ir.WithFillClause
+	if o.node.WithFill != nil {
+		clause = *o.node.WithFill
+	}
+	o.node.WithFill = &clause
+	o.fill = slices.Clone(o.fill)
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+	return o
 }
 
 // WindowSpec describes partitioning, ordering and the optional frame for OVER.
 type WindowSpec struct {
+	WindowName  string
 	PartitionBy []AnyExpr
 	OrderBy     []Order
 	Frame       *WindowFrame
@@ -266,6 +320,7 @@ type WindowFrameMode uint8
 const (
 	WindowRows WindowFrameMode = iota + 1
 	WindowRange
+	WindowGroups
 )
 
 type WindowFrame struct {
@@ -294,29 +349,43 @@ func CurrentRow() WindowBound         { return WindowBound{Kind: WindowCurrentRo
 func Following(n uint64) WindowBound  { return WindowBound{Kind: WindowFollowing, Offset: n} }
 func UnboundedFollowing() WindowBound { return WindowBound{Kind: WindowUnboundedFollowing} }
 
-func Rows(start WindowBound) *WindowFrame  { return &WindowFrame{Mode: WindowRows, Start: start} }
-func Range(start WindowBound) *WindowFrame { return &WindowFrame{Mode: WindowRange, Start: start} }
+func Rows(start WindowBound) *WindowFrame   { return &WindowFrame{Mode: WindowRows, Start: start} }
+func Range(start WindowBound) *WindowFrame  { return &WindowFrame{Mode: WindowRange, Start: start} }
+func Groups(start WindowBound) *WindowFrame { return &WindowFrame{Mode: WindowGroups, Start: start} }
 func RowsBetween(start, end WindowBound) *WindowFrame {
 	return &WindowFrame{Mode: WindowRows, Start: start, End: new(end)}
 }
 func RangeBetween(start, end WindowBound) *WindowFrame {
 	return &WindowFrame{Mode: WindowRange, Start: start, End: new(end)}
 }
+func GroupsBetween(start, end WindowBound) *WindowFrame {
+	return &WindowFrame{Mode: WindowGroups, Start: start, End: new(end)}
+}
 
 func (b WindowBound) irBound() ir.WindowBound {
 	return ir.WindowBound{Kind: ir.WindowBoundKind(b.Kind), Offset: b.Offset}
 }
 
-// WindowOver attaches an OVER clause to a window-capable function.
-func WindowOver[T any](w WindowExpr[T], spec WindowSpec) Expr[T] {
-	if isNil(w) {
-		return invalidExpr[T](fmt.Errorf("missing window expression"))
+func wrapWindowCasts(call ir.ExprNode, casts []chtype.TypeDesc) ir.ExprNode {
+	n := call
+	for _, target := range casts {
+		n = ir.Cast{Expr: n, TargetType: target}
 	}
-	lowered := ir.WindowSpec{PartitionBy: nodes(spec.PartitionBy)}
-	children := append([]AnyExpr{w}, spec.PartitionBy...)
+	return n
+}
+
+func lowerWindowSpec(spec WindowSpec) (ir.WindowSpec, []AnyExpr, error) {
+	var err error
+	if spec.WindowName != "" {
+		err = ValidateIdentifier(spec.WindowName)
+	}
+	lowered := ir.WindowSpec{WindowName: spec.WindowName, PartitionBy: nodes(spec.PartitionBy)}
+	children := slices.Clone(spec.PartitionBy)
 	for _, order := range spec.OrderBy {
 		lowered.OrderBy = append(lowered.OrderBy, order.node)
 		children = append(children, order.expr)
+		children = append(children, order.fill...)
+		err = cmp.Or(err, order.err)
 	}
 	if f := spec.Frame; f != nil {
 		lowered.Frame = &ir.WindowFrame{Mode: ir.WindowFrameMode(f.Mode), Start: f.Start.irBound()}
@@ -324,12 +393,21 @@ func WindowOver[T any](w WindowExpr[T], spec WindowSpec) Expr[T] {
 			lowered.Frame.End = new(f.End.irBound())
 		}
 	}
-	d := w.windowData()
-	var n ir.ExprNode = ir.WindowCall{Call: d.call, Spec: lowered}
-	for _, target := range d.casts {
-		n = ir.Cast{Expr: n, TargetType: target}
+	return lowered, children, err
+}
+
+// WindowOver attaches an OVER clause to a window-capable function.
+func WindowOver[T any](w WindowExpr[T], spec WindowSpec) Expr[T] {
+	if isNil(w) {
+		return invalidExpr[T](fmt.Errorf("missing window expression"))
 	}
-	return makeExpr[T](n, TypeInfo{w.exprType()}, children...)
+	lowered, specChildren, err := lowerWindowSpec(spec)
+	children := append([]AnyExpr{w}, specChildren...)
+	d := w.windowData()
+	n := wrapWindowCasts(ir.WindowCall{Call: d.call, Spec: lowered}, d.casts)
+	out := makeExpr[T](n, TypeInfo{w.exprType()}, children...)
+	out.err = cmp.Or(out.err, err)
+	return out
 }
 
 // Fragment is a composable SQL expression with structured interpolations.
@@ -539,6 +617,10 @@ func valueExpr[T any](typ TypeInfo, value any, literal bool) expression[T] {
 	value = normalizeIRValue(typ.desc, value)
 	if !typ.Valid() {
 		d.typ, d.err = ir.InferType(value)
+	} else if unit, ok := chtype.UnwrapValueType(typ.desc).Kind().IntervalUnit(); ok {
+		if iv, ok := value.(cktype.Interval); ok && iv.Unit() != unit {
+			d.err = fmt.Errorf("interval %s requires unit %s, got %s", typ, unit, iv.Unit())
+		}
 	}
 	if literal {
 		d.node = ir.Literal{Type: d.typ, Value: value}
@@ -684,12 +766,16 @@ func compare(op ir.BinaryOp, left, right AnyExpr) BoolExpr {
 	return compareData(op, dataOf(left), dataOf(right))
 }
 
+func isNullSafeComparison(op ir.BinaryOp) bool {
+	return op == ir.BinaryNullSafeEq || op == ir.BinaryIsDistinctFrom || op == ir.BinaryIsNotDistinctFrom
+}
+
 func compareData(op ir.BinaryOp, left, right expressionData) BoolExpr {
 	d := expressionData{
 		node: ir.Binary{Op: op, Left: left.node, Right: right.node},
 		typ:  Bool().desc, err: cmp.Or(left.err, right.err), refs: concatRefs(left.refs, right.refs),
 	}
-	if op != ir.BinaryNullSafeEq && (left.null || right.null) {
+	if !isNullSafeComparison(op) && (left.null || right.null) {
 		d.err = cmp.Or(d.err, fmt.Errorf("comparison with NULL requires IsNull, IsNotNull, or NullSafeEq"))
 	}
 	return expression[bool]{d}
@@ -697,7 +783,7 @@ func compareData(op ir.BinaryOp, left, right expressionData) BoolExpr {
 
 func compareValue[T any](op ir.BinaryOp, left Expr[T], right T) BoolExpr {
 	d := dataOf(left)
-	if op == ir.BinaryNullSafeEq && isNullValue(right) {
+	if isNullSafeComparison(op) && isNullValue(right) {
 		if isUnsetOption(right) {
 			return invalidExpr[bool](fmt.Errorf("comparison requires a value or explicit NULL"))
 		}

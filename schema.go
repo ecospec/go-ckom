@@ -475,6 +475,7 @@ func (t TableRef) qualified() string {
 
 type TableOptions struct {
 	Columns                          []AnyColumn
+	Constraints                      []Constraint
 	OrderBy, PartitionBy, PrimaryKey []AnyExpr
 	SampleBy                         AnyExpr
 	TTL                              []AnyExpr
@@ -484,6 +485,12 @@ type TableOptions struct {
 	Projections                      []ProjectionDef
 	Comment                          string
 	Temporary                        bool
+	OrReplace                        bool
+	CloneAs                          *TableRef
+	EmptyAs                          *TableRef
+	AsTable                          *TableRef
+	AsTableFn                        *TableFunction
+	AsSelect                         AnyQuery
 	DependsOn                        []TableRef
 }
 
@@ -654,10 +661,12 @@ func (t Table[E]) WithOptions(opts TableOptions) Table[E] {
 	}
 	d := ir.TableDef{
 		Engine: t.def.Engine, Database: t.def.Database, Name: t.def.Name, SourceID: t.def.SourceID,
-		HasOrderBy: opts.OrderBy != nil, OnCluster: opts.OnCluster, Comment: opts.Comment, Temporary: opts.Temporary,
+		HasOrderBy: opts.OrderBy != nil, OnCluster: opts.OnCluster, Comment: opts.Comment,
+		Temporary: opts.Temporary, OrReplace: opts.OrReplace,
 	}
 	t.err = t.Ref().validate()
-	if d.Engine.IsZero() {
+	hasSourceSpec := opts.CloneAs != nil || opts.EmptyAs != nil || opts.AsTable != nil || opts.AsTableFn != nil
+	if d.Engine.IsZero() && !hasSourceSpec {
 		t.err = cmp.Or(t.err, fmt.Errorf("missing table engine"))
 	}
 	if opts.OnCluster != "" {
@@ -686,6 +695,17 @@ func (t Table[E]) WithOptions(opts TableOptions) Table[E] {
 	if engine, ok := any(t.engine).(Distributed); ok && engine.ShardingKey != nil {
 		d.Engine.DistributedShardingKey, t.err = ddlExpr(t.err, engine.ShardingKey, &refs)
 	}
+	if engine, ok := any(t.engine).(CustomEngine); ok {
+		if hasSourceSpec && engine.Name == "" && len(engine.Args) == 0 {
+			d.Engine = ir.EngineDef{}
+		} else {
+			t.err = cmp.Or(t.err, sqllex.ValidateIdentifierRole(engine.Name, "engine"))
+			if len(engine.Args) != 0 {
+				d.Engine.CustomArgs, err = ddlExprs(engine.Args, &refs)
+				t.err = cmp.Or(t.err, err)
+			}
+		}
+	}
 	d.Indices = make([]ir.IndexDef, len(opts.Indices))
 	for i, index := range opts.Indices {
 		n, err := ddlExpr(nil, index.Expr, &refs)
@@ -698,6 +718,32 @@ func (t Table[E]) WithOptions(opts TableOptions) Table[E] {
 		p, err := ddlProjectionPlan(projection.Select, d.SourceID, names)
 		t.err = cmp.Or(t.err, err)
 		d.Projections[i] = ir.ProjectionDef{Name: projection.Name, Select: p}
+	}
+	if len(opts.Constraints) != 0 {
+		d.Constraints, err = lowerConstraints(opts.Constraints, &refs)
+		t.err = cmp.Or(t.err, err)
+	}
+	if opts.CloneAs != nil {
+		t.err = cmp.Or(t.err, opts.CloneAs.validate())
+		d.CloneAs = new(opts.CloneAs.irRef())
+	}
+	if opts.EmptyAs != nil {
+		t.err = cmp.Or(t.err, opts.EmptyAs.validate())
+		d.EmptyAs = new(opts.EmptyAs.irRef())
+	}
+	if opts.AsTable != nil {
+		t.err = cmp.Or(t.err, opts.AsTable.validate())
+		d.AsTable = new(opts.AsTable.irRef())
+	}
+	if opts.AsTableFn != nil {
+		src, fnErr := opts.AsTableFn.relationSource()
+		t.err = cmp.Or(t.err, fnErr)
+		d.AsTableFunc = src.TableFunc
+	}
+	if opts.AsSelect != nil {
+		p, selErr := planOf(opts.AsSelect)
+		t.err = cmp.Or(t.err, selErr)
+		d.AsSelect = p
 	}
 	for _, dep := range opts.DependsOn {
 		t.err = cmp.Or(t.err, dep.validate())
@@ -767,6 +813,8 @@ type MaterializedViewOptions struct {
 	Engine                Engine
 	Select                AnyQuery
 	Populate, IfNotExists bool
+	OrReplace             bool
+	Refresh               *RefreshOptions
 	OnCluster             string
 	Settings              []Setting
 	Comment               string
@@ -783,18 +831,31 @@ func NewMaterializedView(name string, opts MaterializedViewOptions) Materialized
 func NewMaterializedViewIn(database, name string, opts MaterializedViewOptions) MaterializedView {
 	d := ir.MaterializedViewDef{
 		Database: database, Name: name, Populate: opts.Populate, IfNotExists: opts.IfNotExists,
-		OnCluster: opts.OnCluster, Comment: opts.Comment,
+		OrReplace: opts.OrReplace, OnCluster: opts.OnCluster, Comment: opts.Comment,
 	}
 	ref := TableRef{Database: database, Name: name}
 	err := ref.validate()
-	var selectErr, settingsErr error
+	var selectErr, settingsErr, refreshErr error
 	d.Select, selectErr = planOf(opts.Select)
 	d.Settings, settingsErr = lowerSettings(opts.Settings, nil)
-	err = cmp.Or(err, selectErr, settingsErr)
+	if opts.Refresh != nil {
+		d.Refresh, refreshErr = lowerRefreshOptions(opts.Refresh)
+	}
+	err = cmp.Or(err, selectErr, settingsErr, refreshErr)
 	if !isNil(opts.Engine) {
 		d.Engine = opts.Engine.irEngine()
 		if e, ok := opts.Engine.(Distributed); ok && e.ShardingKey != nil {
 			_, err = ddlExpr(err, e.ShardingKey, nil)
+		}
+		if e, ok := opts.Engine.(CustomEngine); ok {
+			err = cmp.Or(err, sqllex.ValidateIdentifierRole(e.Name, "engine"))
+			if len(e.Args) != 0 {
+				var args []ir.ExprNode
+				var argErr error
+				args, argErr = ddlExprs(e.Args, nil)
+				d.Engine.CustomArgs = args
+				err = cmp.Or(err, argErr)
+			}
 		}
 	}
 	if !isNil(opts.To) {

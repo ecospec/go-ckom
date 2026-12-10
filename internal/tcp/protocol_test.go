@@ -544,3 +544,115 @@ func encodeQuery(c *Client, conn *Conn, req QueryRequest) ([]byte, error) {
 	}
 	return w.Bytes(), nil
 }
+
+func (p peer) helloVersion(t *testing.T, major, minor, revision uint64) {
+	t.Helper()
+	p.w.WriteUVarInt(ServerCodeHello)
+	p.w.WriteString("TestHouse")
+	p.w.WriteUVarInt(major)
+	p.w.WriteUVarInt(minor)
+	p.w.WriteUVarInt(revision)
+	if revision >= MinRevision {
+		p.w.WriteString("UTC")
+		p.w.WriteString("mock server")
+		p.w.WriteUVarInt(1)
+	}
+	mustOK(t, p.w.Flush())
+	if revision >= MinRevision {
+		get(t, p.ReadString)
+	}
+}
+
+func TestInsertRawDateTimeTicksCompatibility(t *testing.T) {
+	const rawSetting = "input_format_read_datetime_number_as_raw_value"
+	cases := []struct {
+		name     string
+		major    uint64
+		minor    uint64
+		req      QueryRequest
+		wantName bool
+		wantVal  string
+	}{
+		{
+			name:     "below_26_8_insert",
+			major:    26,
+			minor:    3,
+			req:      QueryRequest{SQL: "INSERT INTO t VALUES", Body: "(1)"},
+			wantName: false,
+		},
+		{
+			name:     "26_8_insert_injects",
+			major:    26,
+			minor:    8,
+			req:      QueryRequest{SQL: "INSERT INTO t VALUES", Body: "(1)"},
+			wantName: true,
+			wantVal:  "1",
+		},
+		{
+			name:     "26_11_insert_injects",
+			major:    26,
+			minor:    11,
+			req:      QueryRequest{SQL: "/* note */ INSERT INTO t FORMAT Values", Body: "(1)"},
+			wantName: true,
+			wantVal:  "1",
+		},
+		{
+			name:     "27_0_insert_injects",
+			major:    27,
+			minor:    0,
+			req:      QueryRequest{SQL: "INSERT INTO t FORMAT Native"},
+			wantName: true,
+			wantVal:  "1",
+		},
+		{
+			name:  "26_11_insert_respects_caller_override",
+			major: 26,
+			minor: 11,
+			req: QueryRequest{
+				SQL:      "INSERT INTO t VALUES",
+				Body:     "(1)",
+				Settings: []Setting{{Name: rawSetting, Value: "0"}},
+			},
+			wantName: true,
+			wantVal:  "0",
+		},
+		{
+			name:     "26_11_select_untouched",
+			major:    26,
+			minor:    11,
+			req:      QueryRequest{SQL: "SELECT 1"},
+			wantName: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotSettings []Setting
+			addr := mockServer(t, func(raw net.Conn) {
+				p := newPeer(raw)
+				p.readHello(t)
+				p.helloVersion(t, tc.major, tc.minor, ClientRevision)
+				packet := p.query(t, ClientRevision)
+				gotSettings = packet.settings
+				p.delimiter(t, nil)
+				p.send(t, ServerCodeEndOfStream)
+			})
+			c := mockClient(t, Config{Addrs: []string{addr}})
+			mustOK(t, c.Exec(t.Context(), tc.req))
+
+			var matches []Setting
+			for _, s := range gotSettings {
+				if s.Name == rawSetting {
+					matches = append(matches, s)
+				}
+			}
+			if tc.wantName {
+				if len(matches) != 1 || matches[0].Value != tc.wantVal {
+					t.Fatalf("settings[%q] = %+v, want single value %q (all=%+v)", rawSetting, matches, tc.wantVal, gotSettings)
+				}
+			} else if len(matches) != 0 {
+				t.Fatalf("unexpected setting %+v in %+v", matches, gotSettings)
+			}
+		})
+	}
+}

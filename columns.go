@@ -148,9 +148,19 @@ func parseDataType[T any](decl string) DataType[T] {
 	return DataType[T]{desc: d, err: err}
 }
 
-var scalarTypes = func() [chtype.MultiPolygon + 1]chtype.TypeDesc {
-	var types [chtype.MultiPolygon + 1]chtype.TypeDesc
-	for _, kind := range []chtype.Kind{chtype.Int8, chtype.Int16, chtype.Int32, chtype.Int64, chtype.Int128, chtype.Int256, chtype.UInt8, chtype.UInt16, chtype.UInt32, chtype.UInt64, chtype.UInt128, chtype.UInt256, chtype.Float32, chtype.Float64, chtype.BFloat16, chtype.Bool, chtype.String, chtype.UUID, chtype.IPv4, chtype.IPv6, chtype.Date, chtype.Date32, chtype.Time, chtype.Point, chtype.Ring, chtype.LineString, chtype.MultiLineString, chtype.Polygon, chtype.MultiPolygon} {
+var scalarTypes = func() [chtype.IntervalYear + 1]chtype.TypeDesc {
+	var types [chtype.IntervalYear + 1]chtype.TypeDesc
+	for _, kind := range []chtype.Kind{
+		chtype.Int8, chtype.Int16, chtype.Int32, chtype.Int64, chtype.Int128, chtype.Int256,
+		chtype.UInt8, chtype.UInt16, chtype.UInt32, chtype.UInt64, chtype.UInt128, chtype.UInt256,
+		chtype.Float32, chtype.Float64, chtype.BFloat16, chtype.Bool, chtype.String,
+		chtype.UUID, chtype.IPv4, chtype.IPv6, chtype.Date, chtype.Date32, chtype.Time,
+		chtype.Point, chtype.Ring, chtype.LineString, chtype.MultiLineString, chtype.Polygon, chtype.MultiPolygon,
+		chtype.MultiPoint, chtype.Geometry,
+		chtype.IntervalNanosecond, chtype.IntervalMicrosecond, chtype.IntervalMillisecond,
+		chtype.IntervalSecond, chtype.IntervalMinute, chtype.IntervalHour, chtype.IntervalDay,
+		chtype.IntervalWeek, chtype.IntervalMonth, chtype.IntervalQuarter, chtype.IntervalYear,
+	} {
 		types[kind] = chtype.MustParse(kind.String())
 	}
 	return types
@@ -184,6 +194,10 @@ func FixedString(length int) DataType[string] {
 
 func DateTime(tz ...string) DataType[time.Time] {
 	return instantType[time.Time]("DateTime", nil, tz)
+}
+
+func DateTime32(tz ...string) DataType[time.Time] {
+	return instantType[time.Time]("DateTime32", nil, tz)
 }
 
 func DateTime64(precision uint8, tz ...string) DataType[cktype.DateTime64] {
@@ -618,6 +632,45 @@ func Polygon() DataType[cktype.Polygon] {
 }
 func MultiPolygon() DataType[cktype.MultiPolygon] {
 	return DataType[cktype.MultiPolygon]{desc: scalarTypes[chtype.MultiPolygon]}
+}
+func MultiPoint() DataType[cktype.MultiPoint] {
+	return DataType[cktype.MultiPoint]{desc: scalarTypes[chtype.MultiPoint]}
+}
+func Geometry() DataType[cktype.Geometry] {
+	return DataType[cktype.Geometry]{desc: scalarTypes[chtype.Geometry]}
+}
+func IntervalNanosecond() DataType[cktype.Interval] {
+	return DataType[cktype.Interval]{desc: scalarTypes[chtype.IntervalNanosecond]}
+}
+func IntervalMicrosecond() DataType[cktype.Interval] {
+	return DataType[cktype.Interval]{desc: scalarTypes[chtype.IntervalMicrosecond]}
+}
+func IntervalMillisecond() DataType[cktype.Interval] {
+	return DataType[cktype.Interval]{desc: scalarTypes[chtype.IntervalMillisecond]}
+}
+func IntervalSecond() DataType[cktype.Interval] {
+	return DataType[cktype.Interval]{desc: scalarTypes[chtype.IntervalSecond]}
+}
+func IntervalMinute() DataType[cktype.Interval] {
+	return DataType[cktype.Interval]{desc: scalarTypes[chtype.IntervalMinute]}
+}
+func IntervalHour() DataType[cktype.Interval] {
+	return DataType[cktype.Interval]{desc: scalarTypes[chtype.IntervalHour]}
+}
+func IntervalDay() DataType[cktype.Interval] {
+	return DataType[cktype.Interval]{desc: scalarTypes[chtype.IntervalDay]}
+}
+func IntervalWeek() DataType[cktype.Interval] {
+	return DataType[cktype.Interval]{desc: scalarTypes[chtype.IntervalWeek]}
+}
+func IntervalMonth() DataType[cktype.Interval] {
+	return DataType[cktype.Interval]{desc: scalarTypes[chtype.IntervalMonth]}
+}
+func IntervalQuarter() DataType[cktype.Interval] {
+	return DataType[cktype.Interval]{desc: scalarTypes[chtype.IntervalQuarter]}
+}
+func IntervalYear() DataType[cktype.Interval] {
+	return DataType[cktype.Interval]{desc: scalarTypes[chtype.IntervalYear]}
 }
 
 // Pair holds a 2-element ClickHouse tuple in positional order.

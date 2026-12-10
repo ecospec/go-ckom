@@ -241,6 +241,7 @@ func TestGeometry(t *testing.T) {
 	checkGeometry(t, MultiLineString{{p}}, "[[[1.25,-2.5]]]", MultiLineString{{bad}})
 	checkGeometry(t, Polygon{{p}}, "[[[1.25,-2.5]]]", Polygon{{bad}})
 	checkGeometry(t, MultiPolygon{{{p}}}, "[[[[1.25,-2.5]]]]", MultiPolygon{{{bad}}})
+	checkGeometry(t, MultiPoint{p}, "[[1.25,-2.5]]", MultiPoint{bad})
 	raw, err := p.AppendText([]byte{'x'})
 	requireOK(t, err)
 	equalTo(t, string(raw), "x[1.25,-2.5]")
@@ -330,6 +331,17 @@ func TestQBit(t *testing.T) {
 	requireError(t, b2.UnmarshalJSON([]byte("[null]")))
 	requireError(t, b2.UnmarshalJSON([]byte("[3.4e38]")))
 	equalTo(t, b2.Equal(b), true)
+
+	i8 := MustNewQBit([]int8{-3, 0, 5, 127})
+	equalTo(t, i8.ElementBits(), 8)
+	equalTo(t, i8.Equal(i8), true)
+	equalTo(t, i8.Equal(MustNewQBit([]int8{-3, 0, 5, -128})), false)
+	raw, err = i8.MarshalJSON()
+	requireOK(t, err)
+	equalTo(t, string(raw), "[-3,0,5,127]")
+	var i8b QBit[int8]
+	requireOK(t, i8b.Scan(raw))
+	equalTo(t, i8b.Equal(i8), true)
 }
 
 func TestCompositeConcurrentOwnership(t *testing.T) {
@@ -386,4 +398,112 @@ func TestOptionInsideComposite(t *testing.T) {
 	raw, err := jsonv2.Marshal(out)
 	requireOK(t, err)
 	equalTo(t, string(raw), d.String())
+}
+
+func TestGeometryUnion(t *testing.T) {
+	p := Point{1.5, -2.5}
+	mp := MultiPoint{p, {3, 4}}
+	r := Ring{p, {0, 0}, {1, 0}}
+	ls := LineString{p, {2, 3}}
+	mls := MultiLineString{ls}
+	poly := Polygon{r}
+	mpoly := MultiPolygon{poly}
+
+	null := NullGeometry()
+	equalTo(t, null.IsNull(), true)
+	equalTo(t, null.Type(), "")
+	equalTo(t, null.Value(), nil)
+	equalTo(t, null.String(), "NULL")
+	requireOK(t, null.Validate())
+	rawNull, err := null.MarshalJSON()
+	requireOK(t, err)
+	equalTo(t, string(rawNull), "null")
+
+	for _, val := range []any{p, mp, r, ls, mls, poly, mpoly} {
+		g, err := NewGeometry(val)
+		requireOK(t, err)
+		equalTo(t, g.IsNull(), false)
+		requireOK(t, g.Validate())
+		raw, err := jsonv2.Marshal(g)
+		requireOK(t, err)
+		var decoded Geometry
+		requireOK(t, jsonv2.Unmarshal(raw, &decoded))
+		equalTo(t, decoded.Type(), g.Type())
+		if !reflect.DeepEqual(decoded.Value(), g.Value()) {
+			t.Fatalf("tagged roundtrip mismatch: got %#v, want %#v", decoded.Value(), g.Value())
+		}
+	}
+
+	// Ownership: mutating source or Value() copy does not affect Geometry
+	srcMP := MultiPoint{{1, 2}}
+	gMP, err := NewGeometry(srcMP)
+	requireOK(t, err)
+	srcMP[0][0] = 99
+	gMP.Value().(MultiPoint)[0][0] = 88
+	gotMP, ok := GeometryAs[MultiPoint](gMP)
+	equalTo(t, ok, true)
+	equalTo(t, gotMP[0], Point{1, 2})
+	_, ok = GeometryAs[Ring](gMP)
+	equalTo(t, ok, false)
+
+	// Raw JSON coordinate arrays (ClickHouse HTTP JSON)
+	for _, tc := range []struct {
+		raw      string
+		wantType string
+		check    func(Geometry) bool
+	}{
+		{"[1.5,-2.5]", "Point", func(g Geometry) bool {
+			v, ok := GeometryAs[Point](g)
+			return ok && v == p
+		}},
+		{"[[1.5,-2.5],[3,4]]", "LineString", func(g Geometry) bool {
+			ls, ok1 := GeometryAs[LineString](g)
+			rg, ok2 := GeometryAs[Ring](g)
+			mp, ok3 := GeometryAs[MultiPoint](g)
+			return ok1 && ok2 && ok3 && len(ls) == 2 && len(rg) == 2 && mp[1] == (Point{3, 4})
+		}},
+		{"[[[1.5,-2.5],[0,0],[1,0]]]", "Polygon", func(g Geometry) bool {
+			poly, ok1 := GeometryAs[Polygon](g)
+			mls, ok2 := GeometryAs[MultiLineString](g)
+			return ok1 && ok2 && len(poly) == 1 && len(mls) == 1
+		}},
+		{"[[[[1.5,-2.5],[0,0],[1,0]]]]", "MultiPolygon", func(g Geometry) bool {
+			v, ok := GeometryAs[MultiPolygon](g)
+			return ok && len(v) == 1
+		}},
+		{"[[],[[[1,2]]]]", "MultiPolygon", func(g Geometry) bool {
+			v, ok := GeometryAs[MultiPolygon](g)
+			return ok && len(v) == 2
+		}},
+		{"[]", "LineString", func(g Geometry) bool {
+			_, ok := GeometryAs[MultiPoint](g)
+			return ok
+		}},
+	} {
+		var g Geometry
+		requireOK(t, g.UnmarshalJSON([]byte(tc.raw)))
+		equalTo(t, g.Type(), tc.wantType)
+		equalTo(t, tc.check(g), true)
+	}
+
+	// Null unmarshal resets
+	var g Geometry
+	requireOK(t, g.UnmarshalJSON([]byte(`{"type":"Point","value":[1,2]}`)))
+	equalTo(t, g.IsNull(), false)
+	requireOK(t, g.UnmarshalJSON([]byte("null")))
+	equalTo(t, g.IsNull(), true)
+
+	// Invalid constructions & JSON rejections preserve receiver
+	for _, bad := range []any{nil, "Point", 123, Point{math.NaN(), 0}, MultiPoint{{math.Inf(1), 0}}, (*Point)(nil)} {
+		requireError(t, errOnly(NewGeometry(bad)))
+	}
+	kept, _ := NewGeometry(p)
+	for _, badJSON := range []string{
+		`123`, `{}`, `{"type":"Unknown","value":[1,2]}`, `{"type":"Point","value":[1]}`,
+		`{"type":"Point","value":[1,2],"extra":1}`, `["x"]`, `[[[[[1,2]]]]]`, `[1,null]`,
+	} {
+		g := kept
+		requireError(t, g.UnmarshalJSON([]byte(badJSON)))
+		equalTo(t, g.Type(), "Point")
+	}
 }

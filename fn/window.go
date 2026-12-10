@@ -142,3 +142,83 @@ func OrderBy(orders ...ckom.Order) WindowOption {
 func Frame(frame *ckom.WindowFrame) WindowOption {
 	return func(spec *ckom.WindowSpec) { spec.Frame = frame }
 }
+
+// WindowName references a named window declared in the query's WINDOW clause.
+func WindowName(name string) WindowOption {
+	return func(spec *ckom.WindowSpec) { spec.WindowName = name }
+}
+
+// Lag reads an earlier row within the partition or frame, with an optional offset and default.
+func Lag[T any](x ckom.Expr[T], offsetAndDefault ...any) ckom.WindowExpr[T] {
+	return frameValue("lag", x, offsetAndDefault)
+}
+
+// Lead reads a later row within the partition or frame, with an optional offset and default.
+func Lead[T any](x ckom.Expr[T], offsetAndDefault ...any) ckom.WindowExpr[T] {
+	return frameValue("lead", x, offsetAndDefault)
+}
+
+// NthValue returns the value at the one-based offset within the window frame.
+func NthValue[T any](x ckom.Expr[T], n any) ckom.WindowExpr[T] {
+	offset := integerExpr(n, true)
+	if offset == nil {
+		return invalidWindow[T]("nth_value", "nth_value offset must be a nonnegative integer or expression")
+	}
+	return window[T]("nth_value", storageType(x), x, offset)
+}
+
+// Ntile divides ordered partition rows into n approximately equal buckets numbered 1..n.
+func Ntile(n any) ckom.WindowExpr[uint64] {
+	buckets := integerExpr(n, true)
+	if buckets == nil {
+		return invalidWindow[uint64]("ntile", "ntile bucket count must be a nonnegative integer or expression")
+	}
+	return window[uint64]("ntile", ckom.UInt64().TypeInfo(), buckets)
+}
+
+// PercentRank computes the relative rank (rank - 1) / (rows - 1) within a partition.
+func PercentRank() ckom.WindowExpr[float64] {
+	return window[float64]("percent_rank", ckom.Float64().TypeInfo())
+}
+
+// CumeDist computes the cumulative distribution of a value within a partition.
+func CumeDist() ckom.WindowExpr[float64] {
+	return window[float64]("cume_dist", ckom.Float64().TypeInfo())
+}
+
+// ExponentialMovingAverage computes an exponentially weighted moving average.
+func ExponentialMovingAverage(halfLife float64, value, timestamp ckom.AnyExpr) ckom.WindowExpr[float64] {
+	w := ckom.ParametricWindowExpr[float64]("exponentialMovingAverage", []ckom.AnyExpr{ckom.Literal(ckom.Float64(), halfLife)}, value, timestamp)
+	return ckom.WithWindowType(w, ckom.Float64().TypeInfo())
+}
+
+// NonNegativeDerivative computes the non-negative rate of change between consecutive values.
+func NonNegativeDerivative(value, timestamp ckom.AnyExpr) ckom.WindowExpr[float64] {
+	return window[float64]("nonNegativeDerivative", ckom.Float64().TypeInfo(), value, timestamp)
+}
+
+// RunningDifference computes the difference between consecutive row values in a block.
+func RunningDifference[R any](x ckom.AnyExpr) ckom.Expr[R] {
+	return ckom.FuncExpr[R]("runningDifference", x)
+}
+
+// RunningDifferenceStartingWithFirstValue computes block-wise running differences starting from the first value.
+func RunningDifferenceStartingWithFirstValue[R any](x ckom.AnyExpr) ckom.Expr[R] {
+	return ckom.FuncExpr[R]("runningDifferenceStartingWithFirstValue", x)
+}
+
+// Neighbor returns a column value from a neighboring row at offset.
+func Neighbor[T any](col ckom.Expr[T], offset any, defaultVal ...ckom.Expr[T]) ckom.Expr[T] {
+	off := integerExpr(offset, false)
+	if off == nil {
+		return invalidExpr[T]("neighbor offset must be an integer or expression")
+	}
+	if len(defaultVal) > 1 {
+		return invalidExpr[T]("neighbor accepts at most one default value")
+	}
+	args := []ckom.AnyExpr{col, off}
+	if len(defaultVal) == 1 {
+		args = append(args, defaultVal[0])
+	}
+	return ckom.TypedFuncExpr[T]("neighbor", storageType(col), args...)
+}

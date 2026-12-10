@@ -728,7 +728,11 @@ func TestRealWorld43_SystemQueryLogAndOTelTraceCorrelation(t *testing.T) {
 		rwr_ok(t, err)
 		traceCtx := ckom.WithTraceContext(ctx, trace)
 		okID, errID := uniqueTempName("ckom_rw_trace_ok"), uniqueTempName("ckom_rw_trace_error")
-		logging := ckom.WithExecSettings(ckom.Settings{"log_queries": 1, "log_queries_probability": 1})
+		loggingSettings := ckom.Settings{"log_queries": 1, "log_queries_probability": 1}
+		if _, ok := e2eCapabilities.DefaultSettings["optimize_use_implicit_projections"]; ok {
+			loggingSettings["optimize_use_implicit_projections"] = 0
+		}
+		logging := ckom.WithExecSettings(loggingSettings)
 		rows, err := client.QueryRaw(traceCtx, "SELECT sum(id), sleep(0.02) FROM trace_inputs", ckom.WithQueryID(okID), logging)
 		rwr_ok(t, err)
 		defer rows.Close()

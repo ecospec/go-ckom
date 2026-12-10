@@ -78,10 +78,13 @@ func RebindInstantUTC(d TypeDesc, hasSubSecond bool) TypeDesc {
 	switch d.Kind() {
 	case Nullable:
 		return replaceArg(d, 0, RebindInstantUTC(d.Elem(), hasSubSecond))
-	case DateTime, DateTime64:
+	case DateTime, DateTime32, DateTime64:
 		n := *d.typeNode
 		n.formatted = ""
 		n.setTimezone("UTC")
+		if n.kind == DateTime32 {
+			n.kind = DateTime
+		}
 		if hasSubSecond {
 			n.kind = DateTime64
 			n.precision = max(n.precision, 3)
@@ -147,7 +150,7 @@ func rebind(d TypeDesc, vals []any, budget *int) (TypeDesc, datetimeEvidence, er
 			continue
 		}
 		switch d.Kind() {
-		case DateTime, DateTime64:
+		case DateTime, DateTime32, DateTime64:
 			switch t := v.(type) {
 			case time.Time:
 				evidence |= instantEvidence

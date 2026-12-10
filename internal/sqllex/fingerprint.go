@@ -3,6 +3,7 @@ package sqllex
 import (
 	"fmt"
 	"hash/fnv"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 )
@@ -47,7 +48,10 @@ func ClassifyOperation(stmt string) string {
 		return "QUERY"
 	}
 	switch op := strings.ToUpper(first.text); op {
-	case "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "CALL", "CREATE", "ALTER", "DROP", "TRUNCATE":
+	case "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "CALL", "CREATE", "ALTER", "DROP", "TRUNCATE",
+		"EXCHANGE", "KILL", "USE", "BACKUP", "RESTORE", "BEGIN", "COMMIT", "ROLLBACK", "UNDROP", "MOVE", "FREEZE", "UNFREEZE",
+		"SET", "OPTIMIZE", "SYSTEM", "RENAME", "ATTACH", "DETACH", "GRANT", "REVOKE",
+		"SHOW", "DESCRIBE", "DESC", "EXPLAIN", "EXISTS", "CHECK", "WATCH":
 		return op
 	case "WITH":
 		for {
@@ -165,4 +169,61 @@ func StructuralFingerprint(stmt string) string {
 // StructuralFingerprintHash hashes the bounded, redacted SQL with FNV-1a.
 func StructuralFingerprintHash(stmt string) string {
 	return fnvHex(StructuralFingerprint(stmt))
+}
+
+var trailingFormat = regexp.MustCompile("(?i)(?:^|[^a-z0-9_$])(FORMAT)( +[a-z_][a-z0-9_]*| *\"[a-z_][a-z0-9_]*\"| *`[a-z_][a-z0-9_]*`)$")
+
+// TrailingFormat reports whether stmt ends with a trailing FORMAT clause outside
+// comments and string literals, returning the unquoted format name.
+func TrailingFormat(stmt string) (string, bool) {
+	code := RedactSQL(stmt, 0)
+	match := trailingFormat.FindStringSubmatchIndex(code)
+	if match == nil || !canPrecedeFormat(strings.TrimSpace(code[:match[2]])) {
+		return "", false
+	}
+	return strings.Trim(code[match[4]:match[5]], " \"`"), true
+}
+
+// HasTrailingFormat reports whether stmt ends with a trailing FORMAT clause.
+func HasTrailingFormat(stmt string) bool {
+	_, ok := TrailingFormat(stmt)
+	return ok
+}
+
+func canPrecedeFormat(code string) bool {
+	last := lastSQLWord(code)
+	switch last {
+	case "", "SELECT", "DISTINCT", "FROM", "JOIN", "AS", "BY", "WHERE", "PREWHERE",
+		"HAVING", "AND", "OR", "XOR", "NOT", "IN", "BETWEEN", "ON", "WHEN", "THEN", "ELSE",
+		",", ".", "=", "+", "-", "/", "%", "<", ">", "|", "&", "^":
+		return false
+	case "ALL":
+		// GROUP BY ALL / ORDER BY ALL is a complete clause, unlike SELECT ALL <col>.
+		if before, _, ok := strings.CutLast(code, " "); ok && lastSQLWord(strings.TrimSpace(before)) == "BY" {
+			return true
+		}
+		return false
+	case "*":
+		switch lastSQLWord(strings.TrimSpace(code[:len(code)-1])) {
+		case "SELECT", "DISTINCT", "ALL", ".", ",":
+			return true
+		}
+		return false
+	default:
+		return true
+	}
+}
+
+func lastSQLWord(code string) string {
+	if code == "" {
+		return ""
+	}
+	tail := code[len(code)-1]
+	if strings.ContainsRune(",.=+-*/%<>|&^", rune(tail)) {
+		return string(tail)
+	}
+	if _, last, ok := strings.CutLast(code, " "); ok {
+		code = last
+	}
+	return strings.ToUpper(code)
 }

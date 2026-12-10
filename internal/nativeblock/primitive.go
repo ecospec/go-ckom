@@ -2,6 +2,9 @@ package nativeblock
 
 import (
 	"encoding/binary"
+	"encoding/json/jsontext"
+	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/MunMunMiao/go-ckom/cktype"
@@ -99,4 +102,81 @@ func appendDates[T any](dst *values[T], times []time.Time, fromTime func(time.Ti
 		}
 		return err
 	})
+}
+
+type ColInterval struct {
+	ticks fixed[int64]
+	Unit  cktype.IntervalUnit
+}
+
+func (c *ColInterval) Type() string     { return c.Unit.ClickHouseType() }
+func (c *ColInterval) Rows() int        { return c.ticks.Rows() }
+func (c *ColInterval) capacity() int    { return c.ticks.capacity() }
+func (c *ColInterval) Reset()           { c.ticks.Reset() }
+func (c *ColInterval) truncate(n int)   { c.ticks.Data = c.ticks.Data[:n] }
+func (c *ColInterval) RowAny(row int) any { return c.At(row) }
+func (c *ColInterval) At(row int) cktype.Interval {
+	iv, _ := cktype.NewInterval(c.ticks.At(row), c.Unit)
+	return iv
+}
+func (c *ColInterval) appendDefault() error {
+	if !c.Unit.Valid() {
+		return fmt.Errorf("nativeblock: invalid Interval unit %d", c.Unit)
+	}
+	c.ticks.Data = append(c.ticks.Data, 0)
+	return nil
+}
+func (c *ColInterval) AppendAny(v any) error {
+	if !c.Unit.Valid() {
+		return fmt.Errorf("nativeblock: invalid Interval unit %d", c.Unit)
+	}
+	iv, ok := v.(cktype.Interval)
+	if !ok {
+		return badValue(c.Type(), v)
+	}
+	if iv.Unit() != c.Unit {
+		return fmt.Errorf("nativeblock: %s cannot append %s", c.Type(), iv.Unit().ClickHouseType())
+	}
+	c.ticks.Data = append(c.ticks.Data, iv.Int64())
+	return nil
+}
+func (c *ColInterval) AppendIntervals(src []cktype.Interval) error {
+	if !c.Unit.Valid() {
+		return fmt.Errorf("nativeblock: invalid Interval unit %d", c.Unit)
+	}
+	start := len(c.ticks.Data)
+	for _, iv := range src {
+		if iv.Unit() != c.Unit {
+			c.ticks.Data = c.ticks.Data[:start]
+			return fmt.Errorf("nativeblock: %s cannot append %s", c.Type(), iv.Unit().ClickHouseType())
+		}
+		c.ticks.Data = append(c.ticks.Data, iv.Int64())
+	}
+	return nil
+}
+func (c *ColInterval) encode(w output) error {
+	if !c.Unit.Valid() {
+		return fmt.Errorf("nativeblock: invalid Interval unit %d", c.Unit)
+	}
+	return c.ticks.encode(w)
+}
+func (c *ColInterval) DecodeColumn(r *wire.Reader, rows int) error {
+	if !c.Unit.Valid() {
+		return fmt.Errorf("nativeblock: invalid Interval unit %d", c.Unit)
+	}
+	return c.ticks.DecodeColumn(r, rows)
+}
+func (c *ColInterval) jsonValue(raw jsontext.Value) (any, error) {
+	if !c.Unit.Valid() {
+		return nil, fmt.Errorf("nativeblock: invalid Interval unit %d", c.Unit)
+	}
+	s, err := jsonScalarText(raw)
+	if err != nil {
+		return nil, err
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return nil, err
+	}
+	return cktype.NewInterval(n, c.Unit)
 }

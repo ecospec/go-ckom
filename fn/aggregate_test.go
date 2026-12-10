@@ -249,3 +249,118 @@ func TestAggregateStateCombinators(t *testing.T) {
 	invalid(t, QuantileMerge(math.Inf(1), quantile), "finite")
 	invalid(t, QuantileMerge(0.75, quantile), "expected quantile")
 }
+
+func TestCombinatorsAndExtendedAggregates(t *testing.T) {
+	x := raw("x", ckom.UInt8())
+	y := raw("y", ckom.Float64())
+	arr := raw("arr", ckom.Array(ckom.UInt8()))
+	s := raw("s", ckom.String())
+	p := raw("p", ckom.Bool())
+	ts := raw("ts", ckom.UInt64())
+
+	sumSt := CombineState[uint64]("sum", x)
+	checkExprs(t,
+		expressionCase{CombineIf[uint64]("sum", p, x), "sumIf(x, p)", ""},
+		expressionCase{sumSt, "sumState(x)", "AggregateFunction(sum, UInt8)"},
+		expressionCase{CombineMerge("sum", sumSt), "sumMerge(sumState(x))", ""},
+		expressionCase{CombineMergeState("sum", sumSt), "sumMergeState(sumState(x))", "AggregateFunction(sum, UInt8)"},
+		expressionCase{CombineForEach[uint64]("sum", arr), "sumForEach(arr)", ""},
+		expressionCase{CombineOrDefault[uint64]("sum", x), "sumOrDefault(x)", ""},
+		expressionCase{CombineOrNull[uint64]("sum", x), "sumOrNull(x)", ""},
+		expressionCase{CombineArgMin[uint64]("sum", x, y), "sumArgMin(x, y)", ""},
+		expressionCase{CombineArgMax[uint64]("sum", x, y), "sumArgMax(x, y)", ""},
+		expressionCase{CombineDistinct[uint64]("sum", x), "sumDistinct(x)", ""},
+		expressionCase{CombineResample[uint64]("sum", ckom.LiteralAny(0), ckom.LiteralAny(10), ckom.LiteralAny(2), x, ts), "sumResample(0, 10, 2)(x, ts)", ""},
+		expressionCase{CombineSimpleState[uint64]("sum", x), "sumSimpleState(x)", ""},
+		expressionCase{CombineArray[uint64]("sum", arr), "sumArray(arr)", ""},
+		expressionCase{AggFilter(Count(), p), "count() FILTER (WHERE p)", "UInt64"},
+		expressionCase{Over(AggFilter(Sum[uint64](x), p), Window(PartitionBy(s))), "sum(x) FILTER (WHERE p) OVER (PARTITION BY s)", "UInt64"},
+		expressionCase{Any(x), "any(x)", "UInt8"},
+		expressionCase{AnyLast(x), "anyLast(x)", "UInt8"},
+		expressionCase{AnyHeavy(x), "anyHeavy(x)", "UInt8"},
+		expressionCase{CountDistinct(x, s), "count(DISTINCT x, s)", "UInt64"},
+		expressionCase{UniqHLL12(x), "uniqHLL12(x)", "UInt64"},
+		expressionCase{UniqTheta(x), "uniqTheta(x)", "UInt64"},
+		expressionCase{SumKahan(x), "sumKahan(x)", "Float64"},
+		expressionCase{SumWithOverflow(x), "sumWithOverflow(x)", "UInt8"},
+		expressionCase{Median[float64](x), "median(x)", "Float64"},
+		expressionCase{MedianExact[float64](x), "medianExact(x)", "Float64"},
+		expressionCase{MedianExactWeighted[float64](x, y), "medianExactWeighted(x, y)", "Float64"},
+		expressionCase{MedianTDigest[float64](x), "medianTDigest(x)", "Float64"},
+		expressionCase{QuantileExact[float64](0.9, x), "quantileExact(0.9)(x)", "Float64"},
+		expressionCase{QuantileExactWeighted[float64](0.9, x, y), "quantileExactWeighted(0.9)(x, y)", "Float64"},
+		expressionCase{QuantileTDigest[float64](0.9, x), "quantileTDigest(0.9)(x)", "Float64"},
+		expressionCase{QuantileDD[float64](0.01, 0.9, x), "quantileDD(0.01, 0.9)(x)", "Float64"},
+		expressionCase{QuantileBFloat16[float64](0.9, x), "quantileBFloat16(0.9)(x)", "Float64"},
+		expressionCase{StdDevPop(x), "stddevPop(x)", "Float64"},
+		expressionCase{StdDevSamp(x), "stddevSamp(x)", "Float64"},
+		expressionCase{VarPop(x), "varPop(x)", "Float64"},
+		expressionCase{VarSamp(x), "varSamp(x)", "Float64"},
+		expressionCase{CovarPop(x, y), "covarPop(x, y)", "Float64"},
+		expressionCase{CovarSamp(x, y), "covarSamp(x, y)", "Float64"},
+		expressionCase{Corr(x, y), "corr(x, y)", "Float64"},
+		expressionCase{SkewPop(x), "skewPop(x)", "Float64"},
+		expressionCase{SkewSamp(x), "skewSamp(x)", "Float64"},
+		expressionCase{KurtPop(x), "kurtPop(x)", "Float64"},
+		expressionCase{KurtSamp(x), "kurtSamp(x)", "Float64"},
+		expressionCase{Entropy(x), "entropy(x)", "Float64"},
+		expressionCase{GroupArrayLast(5, x), "groupArrayLast(5)(x)", "Array(UInt8)"},
+		expressionCase{GroupArraySorted(5, x), "groupArraySorted(5)(x)", "Array(UInt8)"},
+		expressionCase{GroupArrayInsertAt(ckom.Literal(ckom.UInt8(), 0), 4, x, ts), "groupArrayInsertAt(0, 4)(x, ts)", "Array(UInt8)"},
+		expressionCase{GroupUniqArray(x), "groupUniqArray(x)", "Array(UInt8)"},
+		expressionCase{GroupArrayIntersect(arr), "groupArrayIntersect(arr)", "Array(UInt8)"},
+		expressionCase{GroupBitAnd(x), "groupBitAnd(x)", "UInt8"},
+		expressionCase{GroupBitOr(x), "groupBitOr(x)", "UInt8"},
+		expressionCase{GroupBitXor(x), "groupBitXor(x)", "UInt8"},
+		expressionCase{GroupBitmapAnd(x), "groupBitmapAnd(x)", "UInt64"},
+		expressionCase{GroupBitmapOr(x), "groupBitmapOr(x)", "UInt64"},
+		expressionCase{GroupBitmapXor(x), "groupBitmapXor(x)", "UInt64"},
+		expressionCase{TopK(3, s), "topK(3)(s)", "Array(String)"},
+		expressionCase{TopK(3, s, 5), "topK(3, 5)(s)", "Array(String)"},
+		expressionCase{TopKWeighted(3, s, y), "topKWeighted(3)(s, y)", "Array(String)"},
+		expressionCase{ApproxTopK(3, s), "approx_top_k(3)(s)", "Array(Tuple(String, UInt64, UInt64))"},
+		expressionCase{ApproxTopSum(3, s, y), "approx_top_sum(3)(s, y)", "Array(Tuple(String, UInt64, UInt64))"},
+		expressionCase{ApproxTopK(3, raw[string]("opaque")), "approx_top_k(3)(opaque)", ""},
+		expressionCase{SimpleLinearRegression(x, y), "simpleLinearRegression(x, y)", "Tuple(Float64, Float64)"},
+		expressionCase{Histogram(10, x), "histogram(10)(x)", "Array(Tuple(Float64, Float64, Float64))"},
+		expressionCase{SequenceMatch("(?1).*(?2)", ts, p, p), "sequenceMatch('(?1).*(?2)')(ts, p, p)", "Bool"},
+		expressionCase{SequenceCount("(?1).*(?2)", ts, p, p), "sequenceCount('(?1).*(?2)')(ts, p, p)", "UInt64"},
+		expressionCase{DeltaSum(x), "deltaSum(x)", "UInt8"},
+		expressionCase{DeltaSumTimestamp(x, ts), "deltaSumTimestamp(x, ts)", "UInt8"},
+	)
+
+	for _, e := range []ckom.AnyExpr{
+		CombineIf[uint64]("", p, x),
+		CombineState[uint64]("", x),
+		CombineMerge("", sumSt),
+		CombineMerge("avg", sumSt),
+		CombineMergeState("", sumSt),
+		CombineForEach[uint64]("sum"),
+		CombineOrDefault[uint64]("", x),
+		CombineOrNull[uint64]("", x),
+		CombineArgMin[uint64]("sum"),
+		CombineArgMax[uint64]("sum"),
+		CombineDistinct[uint64]("sum"),
+		CombineResample[uint64]("sum", x, x, x),
+		CombineSimpleState[uint64]("", x),
+		CombineArray[uint64]("sum"),
+		CountDistinct(),
+		QuantileDD[float64](0, 0.5, x),
+		QuantileDD[float64](0.1, 1.5, x),
+		Entropy(),
+		GroupArrayLast(0, x),
+		GroupArraySorted(0, x),
+		TopK(0, s),
+		TopK(3, s, 5, 6),
+		TopKWeighted(0, s, y),
+		ApproxTopK(0, s),
+		ApproxTopSum(0, s, y),
+		Histogram(0, x),
+		SequenceMatch("(?1)", ts),
+		SequenceCount("(?1)", ts),
+	} {
+		if _, err := ckom.Select(e).ToSQL(); err == nil {
+			t.Errorf("expected validation error for %+v", e)
+		}
+	}
+}

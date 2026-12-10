@@ -310,6 +310,10 @@ func nativeAssignment(typ reflect.Type, col nativeblock.Column) func(any, int) e
 		return assignNative[time.Time](col)
 	case reflect.TypeFor[*cktype.DateTime64]():
 		return assignNative[cktype.DateTime64](col)
+	case reflect.TypeFor[*cktype.Interval]():
+		return assignNative[cktype.Interval](col)
+	case reflect.TypeFor[*cktype.Geometry]():
+		return assignNative[cktype.Geometry](col)
 	case reflect.TypeFor[*cktype.Decimal]():
 		if decimals, ok := col.(interface {
 			DecimalAt(int) (cktype.Decimal, error)

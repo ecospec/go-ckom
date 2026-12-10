@@ -293,3 +293,202 @@ func TestConcurrentCompilation(t *testing.T) {
 		})
 	}
 }
+
+func TestExtendedSelectClauses(t *testing.T) {
+	t.Parallel()
+	base := tableSource("base", 1)
+	colA := ColumnRef{Name: "a", SourceID: 1, Type: intType}
+	colB := ColumnRef{Name: "b", SourceID: 1, Type: chtype.MustParse("String")}
+
+	t.Run("CTEScalarAndRecursive", func(t *testing.T) {
+		t.Parallel()
+		recSub := selectOf(one)
+		p := selectOf(ColumnRef{Name: "k"})
+		p.With = []CTE{
+			{Name: "k", Scalar: true, Expr: one},
+			{Name: "r", Recursive: true, Query: recSub},
+		}
+		p.From = &TableSource{CTE: &CTE{Name: "r"}}
+		q, err := compiler.CompileSelect(p)
+		q = requireQuery(t, q, err)
+		requireSQL(t, q.Statement, "WITH RECURSIVE 1 AS `k`, `r` AS (SELECT 1)")
+	})
+
+	t.Run("DistinctOnAndStarColumns", func(t *testing.T) {
+		t.Parallel()
+		p := &SelectPlan{
+			Projections: []Projection{
+				{Expr: StarExpr{SourceAlias: "t", Except: []string{"secret"}, Replace: []Alias{{Alias: "a", Expr: two}}}},
+				{Expr: ColumnsExpr{Pattern: "^b", Except: []string{"b2"}}},
+			},
+		}
+		p.DistinctOn = []ExprNode{colA}
+		src := base
+		src.Alias = "t"
+		p.From = &src
+		q, err := compiler.CompileSelect(p)
+		q = requireQuery(t, q, err)
+		requireSQL(t, q.Statement, "SELECT DISTINCT ON (`t`.`a`)", "`t`.* EXCEPT(`secret`) REPLACE(2 AS `a`)", "COLUMNS('^b') EXCEPT(`b2`)")
+	})
+
+	t.Run("JoinModesAndStrictness", func(t *testing.T) {
+		t.Parallel()
+		other := tableSource("other", 2)
+		cases := []struct {
+			name string
+			join JoinClause
+			want string
+		}{
+			{"Semi", JoinClause{Kind: JoinLeft, Strictness: StrictnessSemi, Source: other, Using: []string{"id"}}, "LEFT SEMI JOIN `other` USING (`id`)"},
+			{"Anti", JoinClause{Kind: JoinRight, Strictness: StrictnessAnti, Source: other, Using: []string{"id"}}, "RIGHT ANTI JOIN `other` USING (`id`)"},
+			{"Natural", JoinClause{Kind: JoinLeft, Natural: true, Source: other}, "NATURAL LEFT JOIN `other`"},
+			{"Paste", JoinClause{Kind: JoinPaste, Source: other}, "PASTE JOIN `other`"},
+		}
+		for _, tc := range cases {
+			p := selectOf(one)
+			p.From = &base
+			p.Joins = []JoinClause{tc.join}
+			q, err := compiler.CompileSelect(p)
+			q = requireQuery(t, q, err)
+			requireSQL(t, q.Statement, tc.want)
+			if strings.Contains(q.Statement, "join_use_nulls") {
+				t.Fatalf("%s unexpectedly forced join_use_nulls: %s", tc.name, q.Statement)
+			}
+		}
+	})
+
+	t.Run("GroupByModes", func(t *testing.T) {
+		t.Parallel()
+		pAll := selectOf(one)
+		pAll.From = &base
+		pAll.GroupByMode = GroupByAll
+		q, err := compiler.CompileSelect(pAll)
+		q = requireQuery(t, q, err)
+		requireSQL(t, q.Statement, "GROUP BY ALL")
+
+		pRollup := selectOf(colA)
+		pRollup.From = &base
+		pRollup.GroupBy = []ExprNode{colA}
+		pRollup.GroupByMode = GroupByRollup
+		pRollup.WithTotals = true
+		q, err = compiler.CompileSelect(pRollup)
+		q = requireQuery(t, q, err)
+		requireSQL(t, q.Statement, "GROUP BY ROLLUP(`base`.`a`) WITH TOTALS")
+
+		pCube := selectOf(colA)
+		pCube.From = &base
+		pCube.GroupBy = []ExprNode{colA}
+		pCube.GroupByMode = GroupByCube
+		q, err = compiler.CompileSelect(pCube)
+		q = requireQuery(t, q, err)
+		requireSQL(t, q.Statement, "GROUP BY CUBE(`base`.`a`)")
+
+		pSets := selectOf(colA)
+		pSets.From = &base
+		pSets.GroupByMode = GroupByGroupingSets
+		pSets.GroupingSets = [][]ExprNode{{colA}, {}}
+		q, err = compiler.CompileSelect(pSets)
+		q = requireQuery(t, q, err)
+		requireSQL(t, q.Statement, "GROUP BY GROUPING SETS ((`base`.`a`), ())")
+
+		pWithRollup := selectOf(colA)
+		pWithRollup.From = &base
+		pWithRollup.GroupBy = []ExprNode{colA}
+		pWithRollup.WithRollup = true
+		q, err = compiler.CompileSelect(pWithRollup)
+		q = requireQuery(t, q, err)
+		requireSQL(t, q.Statement, "GROUP BY `base`.`a` WITH ROLLUP")
+
+		pWithCube := selectOf(colA)
+		pWithCube.From = &base
+		pWithCube.GroupBy = []ExprNode{colA}
+		pWithCube.WithCube = true
+		q, err = compiler.CompileSelect(pWithCube)
+		q = requireQuery(t, q, err)
+		requireSQL(t, q.Statement, "GROUP BY `base`.`a` WITH CUBE")
+	})
+
+	t.Run("WindowQualifyOrderFillInterpolateLimits", func(t *testing.T) {
+		t.Parallel()
+		desc := OrderDesc
+		p := selectOf(colA)
+		p.From = &base
+		p.Windows = []NamedWindow{{Name: "w", Spec: WindowSpec{PartitionBy: []ExprNode{colB}, OrderBy: []OrderExpr{{Expr: colA}}}}}
+		p.Qualify = []ExprNode{Binary{Op: BinaryGt, Left: colA, Right: one}}
+		p.OrderBy = []OrderExpr{{
+			Expr:      colB,
+			Direction: OrderAsc,
+			Nulls:     OrderNullsFirst,
+			Collate:   "utf8",
+			WithFill:  &WithFillClause{From: one, To: two, Step: one, Staleness: one},
+		}}
+		p.Interpolate = &InterpolateClause{Items: []InterpolateExpr{{Column: "a", Expr: one}}}
+		p.Limit = Literal{Value: 10}
+		p.Offset = Literal{Value: 5}
+		p.LimitWithTies = true
+		q, err := compiler.CompileSelect(p)
+		q = requireQuery(t, q, err)
+		requireSQL(t, q.Statement,
+			"WINDOW `w` AS (PARTITION BY `base`.`b` ORDER BY `base`.`a` ASC)",
+			"QUALIFY (`base`.`a` > 1)",
+			"ORDER BY `base`.`b` ASC NULLS FIRST COLLATE 'utf8' WITH FILL FROM 1 TO 2 STEP 1 STALENESS 1",
+			"INTERPOLATE (`a` AS 1)",
+			"LIMIT 10 OFFSET 5 WITH TIES",
+		)
+
+		pOrderAll := selectOf(colA)
+		pOrderAll.From = &base
+		pOrderAll.OrderByAll = true
+		pOrderAll.OrderByAllDir = &desc
+		pOrderAll.OrderByAllNulls = OrderNullsLast
+		pOrderAll.Fetch = &FetchClause{Count: Literal{Value: 3}, WithTies: true, Next: true}
+		q, err = compiler.CompileSelect(pOrderAll)
+		q = requireQuery(t, q, err)
+		requireSQL(t, q.Statement, "ORDER BY ALL DESC NULLS LAST", "FETCH NEXT 3 ROWS WITH TIES")
+	})
+
+	t.Run("UnionsAndFormat", func(t *testing.T) {
+		t.Parallel()
+		p := selectOf(one)
+		p.Unions = []UnionBranch{
+			{Kind: UnionBare, Query: selectOf(two)},
+			{Kind: UnionExceptAll, Query: selectOf(one)},
+			{Kind: UnionExceptDistinct, Query: selectOf(two)},
+			{Kind: UnionExceptBare, Query: selectOf(one)},
+			{Kind: UnionIntersectAll, Query: selectOf(two)},
+			{Kind: UnionIntersectDistinct, Query: selectOf(one)},
+			{Kind: UnionIntersectBare, Query: selectOf(two)},
+		}
+		p.Format = "JSONEachRow"
+		q, err := compiler.CompileSelect(p)
+		q = requireQuery(t, q, err)
+		requireSQL(t, q.Statement,
+			"UNION (SELECT 2)",
+			"EXCEPT ALL (SELECT 1)",
+			"EXCEPT DISTINCT (SELECT 2)",
+			"EXCEPT (SELECT 1)",
+			"INTERSECT ALL (SELECT 2)",
+			"INTERSECT DISTINCT (SELECT 1)",
+			"INTERSECT (SELECT 2)",
+			"FORMAT JSONEachRow",
+		)
+
+		badCTE := selectOf(one)
+		badCTE.With = []CTE{{Name: "c", Query: &SelectPlan{Projections: []Projection{{Expr: one}}, Format: "CSV"}}}
+		_, err = compiler.CompileSelect(badCTE)
+		requireError(t, err, "FORMAT")
+
+		badSub := selectOf(one)
+		badSub.From = &TableSource{Subquery: &SelectPlan{Projections: []Projection{{Expr: one}}, Format: "CSV"}}
+		_, err = compiler.CompileSelect(badSub)
+		requireError(t, err, "FORMAT")
+
+		badUnion := selectOf(one)
+		badUnion.Unions = []UnionBranch{{Kind: UnionAll, Query: &SelectPlan{Projections: []Projection{{Expr: two}}, Format: "CSV"}}}
+		_, err = compiler.CompileSelect(badUnion)
+		requireError(t, err, "FORMAT")
+
+		_, err = compiler.CompileCount(p)
+		requireError(t, err, "FORMAT")
+	})
+}

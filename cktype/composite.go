@@ -502,8 +502,359 @@ func (g *MultiPolygon) Scan(src any) error {
 	return scanJSON(g, src, g.UnmarshalJSON, MultiPolygon.Validate)
 }
 
-// QBitElement is one of ClickHouse's floating-point QBit element types.
-type QBitElement interface{ BFloat16 | float32 | float64 }
+// MultiPoint is a sequence of points.
+type MultiPoint []Point
+
+// Validate checks all coordinates for finiteness.
+func (g MultiPoint) Validate() error { return validateParts(g) }
+
+// MarshalJSON encodes an array of geometry elements.
+func (g MultiPoint) MarshalJSON() ([]byte, error) { return jsonv2.Marshal([]Point(g)) }
+
+// UnmarshalJSON decodes an array of geometry elements.
+func (g *MultiPoint) UnmarshalJSON(raw []byte) error { return decodeGeometry(g, raw) }
+
+// Value supplies the JSON array to database/sql.
+func (g MultiPoint) Value() (driver.Value, error) { return jsonSQLValue(g) }
+
+// Scan accepts a MultiPoint or a JSON geometry array.
+func (g *MultiPoint) Scan(src any) error {
+	return scanJSON(g, src, g.UnmarshalJSON, MultiPoint.Validate)
+}
+
+// Geometry represents a ClickHouse Geometry union holding one of Point, Ring,
+// LineString, MultiLineString, Polygon, MultiPolygon, or MultiPoint.
+// Its zero value represents null.
+type Geometry struct {
+	typeName string
+	value    any
+	untagged bool
+}
+
+// NullGeometry returns the null Geometry value.
+func NullGeometry() Geometry { return Geometry{} }
+
+func cloneGeo(v any) any {
+	switch x := v.(type) {
+	case Point:
+		return x
+	case Ring:
+		return slices.Clone(x)
+	case LineString:
+		return slices.Clone(x)
+	case MultiPoint:
+		return slices.Clone(x)
+	case MultiLineString:
+		out := make(MultiLineString, len(x))
+		for i, ls := range x {
+			out[i] = slices.Clone(ls)
+		}
+		return out
+	case Polygon:
+		out := make(Polygon, len(x))
+		for i, r := range x {
+			out[i] = slices.Clone(r)
+		}
+		return out
+	case MultiPolygon:
+		out := make(MultiPolygon, len(x))
+		for i, p := range x {
+			out[i] = cloneGeo(p).(Polygon)
+		}
+		return out
+	default:
+		return cloneTagged(v)
+	}
+}
+
+func validateGeoValue(v any) (string, any, error) {
+	switch x := v.(type) {
+	case Point:
+		return "Point", x, x.Validate()
+	case *Point:
+		if x == nil {
+			return "", nil, fmt.Errorf("cktype: nil Point in Geometry")
+		}
+		return "Point", *x, x.Validate()
+	case Ring:
+		return "Ring", cloneGeo(x), x.Validate()
+	case *Ring:
+		if x == nil {
+			return "", nil, fmt.Errorf("cktype: nil Ring in Geometry")
+		}
+		return "Ring", cloneGeo(*x), x.Validate()
+	case LineString:
+		return "LineString", cloneGeo(x), x.Validate()
+	case *LineString:
+		if x == nil {
+			return "", nil, fmt.Errorf("cktype: nil LineString in Geometry")
+		}
+		return "LineString", cloneGeo(*x), x.Validate()
+	case MultiLineString:
+		return "MultiLineString", cloneGeo(x), x.Validate()
+	case *MultiLineString:
+		if x == nil {
+			return "", nil, fmt.Errorf("cktype: nil MultiLineString in Geometry")
+		}
+		return "MultiLineString", cloneGeo(*x), x.Validate()
+	case Polygon:
+		return "Polygon", cloneGeo(x), x.Validate()
+	case *Polygon:
+		if x == nil {
+			return "", nil, fmt.Errorf("cktype: nil Polygon in Geometry")
+		}
+		return "Polygon", cloneGeo(*x), x.Validate()
+	case MultiPolygon:
+		return "MultiPolygon", cloneGeo(x), x.Validate()
+	case *MultiPolygon:
+		if x == nil {
+			return "", nil, fmt.Errorf("cktype: nil MultiPolygon in Geometry")
+		}
+		return "MultiPolygon", cloneGeo(*x), x.Validate()
+	case MultiPoint:
+		return "MultiPoint", cloneGeo(x), x.Validate()
+	case *MultiPoint:
+		if x == nil {
+			return "", nil, fmt.Errorf("cktype: nil MultiPoint in Geometry")
+		}
+		return "MultiPoint", cloneGeo(*x), x.Validate()
+	default:
+		return "", nil, fmt.Errorf("cktype: unsupported Geometry value of type %T", v)
+	}
+}
+
+// NewGeometry constructs a validated Geometry from a concrete geo value.
+func NewGeometry(value any) (Geometry, error) {
+	name, cloned, err := validateGeoValue(value)
+	if err != nil {
+		return Geometry{}, err
+	}
+	return Geometry{typeName: name, value: cloned}, nil
+}
+
+// GeometryAs extracts the concrete geo value when g holds T (or, for raw JSON
+// arrays without a type tag, when T matches the coordinate nesting shape).
+func GeometryAs[T any](g Geometry) (T, bool) {
+	var zero T
+	if g.IsNull() {
+		return zero, false
+	}
+	if out, ok := cloneGeo(g.value).(T); ok {
+		return out, true
+	}
+	if !g.untagged {
+		return zero, false
+	}
+	switch v := g.value.(type) {
+	case LineString:
+		switch any(zero).(type) {
+		case Ring:
+			return any(Ring(slices.Clone(v))).(T), true
+		case MultiPoint:
+			return any(MultiPoint(slices.Clone(v))).(T), true
+		case Polygon:
+			if len(v) == 0 {
+				return any(Polygon{}).(T), true
+			}
+		case MultiLineString:
+			if len(v) == 0 {
+				return any(MultiLineString{}).(T), true
+			}
+		case MultiPolygon:
+			if len(v) == 0 {
+				return any(MultiPolygon{}).(T), true
+			}
+		}
+	case Polygon:
+		switch any(zero).(type) {
+		case MultiLineString:
+			out := make(MultiLineString, len(v))
+			for i, r := range v {
+				out[i] = LineString(slices.Clone(r))
+			}
+			return any(out).(T), true
+		}
+	}
+	return zero, false
+}
+
+// Type returns the geo member type name, or an empty string for null.
+func (g Geometry) Type() string { return g.typeName }
+
+// Value returns an owned copy of the underlying geo value, or nil for null.
+func (g Geometry) Value() any { return cloneGeo(g.value) }
+
+// IsNull reports whether g represents null.
+func (g Geometry) IsNull() bool { return g.typeName == "" }
+
+// String returns a diagnostic spelling of g.
+func (g Geometry) String() string {
+	return taggedValue{typeName: g.typeName, value: g.value}.string()
+}
+
+// Validate checks that g is either null or holds a finite geo value.
+func (g Geometry) Validate() error {
+	if g.IsNull() {
+		return nil
+	}
+	_, _, err := validateGeoValue(g.value)
+	return err
+}
+
+// MarshalJSON encodes null or a tagged {"type": ..., "value": ...} object.
+func (g Geometry) MarshalJSON() ([]byte, error) {
+	if g.IsNull() {
+		return []byte("null"), nil
+	}
+	return taggedValue{typeName: g.typeName, value: g.value}.marshal()
+}
+
+// UnmarshalJSON decodes null, a tagged {"type": ..., "value": ...} object,
+// or a raw JSON coordinate array returned by ClickHouse HTTP JSON.
+func (g *Geometry) UnmarshalJSON(data []byte) error {
+	if isJSONNull(data) {
+		*g = Geometry{}
+		return nil
+	}
+	switch jsontext.Value(data).Kind() {
+	case '{':
+		var in taggedJSON
+		if err := jsonv2.Unmarshal(data, &in, jsonv2.RejectUnknownMembers(true)); err != nil {
+			return err
+		}
+		if !checkedName(in.Type) || !in.Value.IsValid() || isJSONNull(in.Value) {
+			return fmt.Errorf("cktype: invalid tagged Geometry payload")
+		}
+		var val any
+		var err error
+		switch in.Type {
+		case "Point":
+			var p Point
+			err = p.UnmarshalJSON(in.Value)
+			val = p
+		case "Ring":
+			var r Ring
+			err = r.UnmarshalJSON(in.Value)
+			val = r
+		case "LineString":
+			var ls LineString
+			err = ls.UnmarshalJSON(in.Value)
+			val = ls
+		case "MultiLineString":
+			var mls MultiLineString
+			err = mls.UnmarshalJSON(in.Value)
+			val = mls
+		case "Polygon":
+			var poly Polygon
+			err = poly.UnmarshalJSON(in.Value)
+			val = poly
+		case "MultiPolygon":
+			var mp MultiPolygon
+			err = mp.UnmarshalJSON(in.Value)
+			val = mp
+		case "MultiPoint":
+			var mp MultiPoint
+			err = mp.UnmarshalJSON(in.Value)
+			val = mp
+		default:
+			return fmt.Errorf("cktype: unsupported Geometry member type %q", in.Type)
+		}
+		if err != nil {
+			return err
+		}
+		out, err := NewGeometry(val)
+		return setDecoded(g, out, err)
+	case '[':
+		out, err := parseRawGeometryJSON(data)
+		return setDecoded(g, out, err)
+	default:
+		return fmt.Errorf("cktype: expected null, JSON object, or coordinate array for Geometry")
+	}
+}
+
+func parseRawGeometryJSON(data []byte) (Geometry, error) {
+	depth, err := geoArrayDepth(jsontext.Value(data))
+	if err != nil {
+		return Geometry{}, err
+	}
+	switch depth {
+	case 1:
+		var p Point
+		if err := p.UnmarshalJSON(data); err != nil {
+			return Geometry{}, err
+		}
+		return NewGeometry(p)
+	case 2:
+		var ls LineString
+		if err := ls.UnmarshalJSON(data); err != nil {
+			return Geometry{}, err
+		}
+		g, err := NewGeometry(ls)
+		g.untagged = true
+		return g, err
+	case 3:
+		var poly Polygon
+		if err := poly.UnmarshalJSON(data); err != nil {
+			return Geometry{}, err
+		}
+		g, err := NewGeometry(poly)
+		g.untagged = true
+		return g, err
+	case 4:
+		var mpoly MultiPolygon
+		if err := mpoly.UnmarshalJSON(data); err != nil {
+			return Geometry{}, err
+		}
+		g, err := NewGeometry(mpoly)
+		g.untagged = true
+		return g, err
+	default:
+		return Geometry{}, fmt.Errorf("cktype: invalid Geometry coordinate array depth %d", depth)
+	}
+}
+
+func geoArrayDepth(raw jsontext.Value) (int, error) {
+	return geoArrayDepthBounded(raw, 0)
+}
+
+func geoArrayDepthBounded(raw jsontext.Value, level int) (int, error) {
+	if level > 4 {
+		return 0, fmt.Errorf("cktype: Geometry coordinate nesting exceeds 4")
+	}
+	var items []jsontext.Value
+	if err := unmarshalArray(raw, &items); err != nil {
+		return 0, err
+	}
+	if len(items) == 0 {
+		return 2, nil
+	}
+	maxSub := 0
+	for _, item := range items {
+		switch item.Kind() {
+		case '0':
+			if maxSub != 0 {
+				return 0, fmt.Errorf("cktype: mixed coordinate element kinds in Geometry")
+			}
+			return 1, nil
+		case '[':
+			sub, err := geoArrayDepthBounded(item, level+1)
+			if err != nil {
+				return 0, err
+			}
+			if sub > maxSub {
+				maxSub = sub
+			}
+		default:
+			return 0, fmt.Errorf("cktype: invalid Geometry coordinate element")
+		}
+	}
+	return 1 + maxSub, nil
+}
+
+// QBitElement is one of ClickHouse's supported QBit element types.
+type QBitElement interface {
+	int8 | BFloat16 | float32 | float64
+}
 
 // QBit owns a fixed-dimensional vector. The zero value is an empty,
 // uninitialized vector. Constructed vectors contain at least one element.
@@ -536,6 +887,8 @@ func (q QBit[T]) IsZero() bool { return q.Dim() == 0 }
 
 func qbitBits[T QBitElement](v T) uint64 {
 	switch v := any(v).(type) {
+	case int8:
+		return uint64(uint8(v))
 	case BFloat16:
 		return uint64(v.Bits())
 	case float32:

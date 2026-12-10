@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 export_manifest() {
     export CKOM_E2E=1 CKOM_E2E_PROJECT="$1"
-    export CKOM_E2E_CLICKHOUSE_VERSION="${CKOM_E2E_CLICKHOUSE_VERSION:-26.3}"
+    export CKOM_E2E_CLICKHOUSE_VERSION="${CKOM_E2E_CLICKHOUSE_VERSION:-latest}"
     export CKOM_E2E_HTTP_PORT="${CKOM_E2E_HTTP_PORT:-18123}"
     export CKOM_E2E_NATIVE_PORT="${CKOM_E2E_NATIVE_PORT:-19000}"
     export CKOM_E2E_DATABASE="${CKOM_E2E_DATABASE:-ck_orm_e2e}"
@@ -67,4 +67,4 @@ fi
 if [[ -n "${CKOM_E2E_RUN:-}" ]]; then
     test_args=(-run "$CKOM_E2E_RUN" "${test_args[@]}")
 fi
-go test -tags=e2e -v -count=1 -race "${test_args[@]}"
+go test -tags=e2e -v -count=1 -race -timeout "${CKOM_E2E_TIMEOUT:-20m}" "${test_args[@]}"

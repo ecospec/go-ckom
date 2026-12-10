@@ -279,7 +279,7 @@ func (r *renderer) writeValuesLiteral(w sqlWriter, d chtype.TypeDesc, value any)
 	}
 	base := chtype.UnwrapValueType(d)
 	switch base.Kind() {
-	case chtype.DateTime, chtype.DateTime64:
+	case chtype.DateTime, chtype.DateTime32, chtype.DateTime64:
 		ticks, instant, err := instantTicks(base, value)
 		r.check(err)
 		if instant {
@@ -295,6 +295,23 @@ func (r *renderer) writeValuesLiteral(w sqlWriter, d chtype.TypeDesc, value any)
 			w.WriteString(sqllex.QuoteSQLString(strconv.FormatUint(v.Uint(), 10)))
 			return
 		}
+	case chtype.Geometry:
+		if g, ok := value.(cktype.Geometry); ok && g.IsNull() {
+			w.WriteString("NULL")
+			return
+		}
+		text, err := chtype.FormatHTTPParam(d, paramValue(value))
+		r.check(err)
+		w.WriteString(text)
+		return
+	case chtype.IntervalNanosecond, chtype.IntervalMicrosecond, chtype.IntervalMillisecond,
+		chtype.IntervalSecond, chtype.IntervalMinute, chtype.IntervalHour,
+		chtype.IntervalDay, chtype.IntervalWeek, chtype.IntervalMonth,
+		chtype.IntervalQuarter, chtype.IntervalYear:
+		text, err := chtype.FormatHTTPParam(d, paramValue(value))
+		r.check(err)
+		w.WriteString(text)
+		return
 	case chtype.JSON, chtype.Object:
 		if _, ok := value.(cktype.JSONDoc); !ok {
 			data, err := jsonv2.Marshal(value, jsonv2.Deterministic(true))
@@ -355,6 +372,26 @@ func (r *renderer) writeValuesLiteral(w sqlWriter, d chtype.TypeDesc, value any)
 					}
 				}
 				r.writeValuesLiteral(w, typ, payload)
+				return
+			}
+		}
+		if base.Kind() == chtype.Invalid {
+			switch v := value.(type) {
+			case cktype.Geometry:
+				if v.IsNull() {
+					w.WriteString("NULL")
+					return
+				}
+				text, err := chtype.FormatHTTPParam(chtype.MustParse("Geometry"), v)
+				r.check(err)
+				w.WriteString(text)
+				return
+			case cktype.Interval:
+				inferred, err := InferType(v)
+				r.check(err)
+				text, err := chtype.FormatHTTPParam(inferred, v)
+				r.check(err)
+				w.WriteString(text)
 				return
 			}
 		}
@@ -530,11 +567,27 @@ func (r *renderer) jsonValue(typ chtype.TypeDesc, value any) any {
 		return nil
 	}
 	typ = chtype.UnwrapValueType(typ)
+	if unit, ok := typ.Kind().IntervalUnit(); ok {
+		if iv, ok := value.(cktype.Interval); ok {
+			if iv.Unit() != unit {
+				r.fail("%s requires unit %s, got %s", typ, unit, iv.Unit())
+				return nil
+			}
+			return iv.Int64()
+		}
+	}
 	switch typ.Kind() {
-	case chtype.DateTime, chtype.DateTime64:
+	case chtype.DateTime, chtype.DateTime32, chtype.DateTime64:
 		if ticks, ok, err := instantTicks(typ, value); ok {
 			r.check(err)
 			return ticks
+		}
+	case chtype.Geometry:
+		if g, ok := value.(cktype.Geometry); ok {
+			if g.IsNull() {
+				return nil
+			}
+			return g.Value()
 		}
 	case chtype.Array, chtype.Tuple:
 		v := reflect.ValueOf(value)

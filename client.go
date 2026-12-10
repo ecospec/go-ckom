@@ -1249,6 +1249,8 @@ type httpTransport struct {
 	dsnAuth                                 bool
 	encodeZSTD                              func([]byte, []byte) ([]byte, error)
 	defaultZSTDRequest, defaultZSTDResponse bool
+	sawLiveServer                           *atomic.Bool
+	rawDateTimeState                        *atomic.Int32
 }
 
 func httpCompression(c Compression) httpch.Compression {
@@ -1269,7 +1271,14 @@ func newHTTPTransport(c Config) (*httpTransport, error) {
 	if err != nil {
 		return nil, err
 	}
-	t := &httpTransport{dsnAuth: c.dsnAuth, encodeZSTD: c.ZSTDCompress, defaultZSTDRequest: c.RequestCompression == CompressionZSTD, defaultZSTDResponse: c.Compression == CompressionZSTD}
+	t := &httpTransport{
+		dsnAuth:             c.dsnAuth,
+		encodeZSTD:          c.ZSTDCompress,
+		defaultZSTDRequest:  c.RequestCompression == CompressionZSTD,
+		defaultZSTDResponse: c.Compression == CompressionZSTD,
+		sawLiveServer:       new(atomic.Bool),
+		rawDateTimeState:    new(atomic.Int32),
+	}
 	wrap := func(rt http.RoundTripper) http.RoundTripper {
 		if t.encodeZSTD == nil {
 			return rt
@@ -1310,7 +1319,17 @@ func (t *httpTransport) pin(index int) (*httpTransport, string, error) {
 	address := cfg.Endpoints[index]
 	cfg.Endpoints, cfg.RoundTripper = []string{address}, t.rt
 	tr, err := httpch.New(cfg)
-	return &httpTransport{tr: tr, cfg: cfg, rt: t.rt, dsnAuth: t.dsnAuth, encodeZSTD: t.encodeZSTD, defaultZSTDRequest: t.defaultZSTDRequest, defaultZSTDResponse: t.defaultZSTDResponse}, address, err
+	return &httpTransport{
+		tr:                  tr,
+		cfg:                 cfg,
+		rt:                  t.rt,
+		dsnAuth:             t.dsnAuth,
+		encodeZSTD:          t.encodeZSTD,
+		defaultZSTDRequest:  t.defaultZSTDRequest,
+		defaultZSTDResponse: t.defaultZSTDResponse,
+		sawLiveServer:       t.sawLiveServer,
+		rawDateTimeState:    t.rawDateTimeState,
+	}, address, err
 }
 
 func (t *httpTransport) request(r TransportRequest) httpch.QueryRequest {
