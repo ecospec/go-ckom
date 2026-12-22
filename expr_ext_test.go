@@ -5,7 +5,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/MunMunMiao/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/cktype"
 )
 
 func TestExtendedExpressions(t *testing.T) {

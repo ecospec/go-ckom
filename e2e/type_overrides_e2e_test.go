@@ -17,10 +17,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/cksql"
-	"github.com/MunMunMiao/go-ckom/cktype"
-	"github.com/MunMunMiao/go-ckom/fn"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cksql"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/fn"
 )
 
 type toStatus string
@@ -396,10 +396,10 @@ func TestTypeOverridesCKGen(t *testing.T) {
 		t.Helper()
 		sddlOK(t, os.WriteFile(filepath.Join(dir, name), []byte(source), 0o600))
 	}
-	write(t, "go.mod", "module overridetest\n\ngo 1.27\n\nrequire github.com/MunMunMiao/go-ckom v0.0.0\nreplace github.com/MunMunMiao/go-ckom => "+strconv.Quote(root)+"\n")
+	write(t, "go.mod", "module overridetest\n\ngo 1.27\n\nrequire github.com/ecospec/go-ckom v0.0.0\nreplace github.com/ecospec/go-ckom => "+strconv.Quote(root)+"\n")
 	write(t, "schema.go", `package overridetest
 
-import c "github.com/MunMunMiao/go-ckom"
+import c "github.com/ecospec/go-ckom"
 
 type UserID int32
 type Role string
@@ -446,8 +446,8 @@ var Records = c.NewTable("records", c.NewMemory(), c.TableOptions{Columns: []c.A
 
 import (
 	"time"
-	c "github.com/MunMunMiao/go-ckom"
-	o "github.com/MunMunMiao/go-ckom/cktype"
+	c "github.com/ecospec/go-ckom"
+	o "github.com/ecospec/go-ckom/cktype"
 )
 
 var (

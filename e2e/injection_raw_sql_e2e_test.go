@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/cksql"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cksql"
 )
 
 func TestInjectionRawSQLStatementBoundaries(t *testing.T) {

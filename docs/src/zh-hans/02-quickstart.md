@@ -2,7 +2,7 @@
 
 创建一张 ClickHouse 临时表，插入两条测量记录，再读取精确的十进制合计值。程序会先打印编译出的 SQL，再发送查询。建表、插入和查询都在同一个会话里完成。
 
-<!-- src:docs/src/en/02-quickstart.md:6ac4418f -->
+<!-- src:docs/src/en/02-quickstart.md:6b0e13fb -->
 
 ## 运行示例
 
@@ -25,9 +25,9 @@ import (
 	"os"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/cktype"
-	"github.com/MunMunMiao/go-ckom/fn"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/fn"
 )
 
 func run() (err error) {

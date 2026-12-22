@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func mockClickHouse(t *testing.T, node string, status int, hits *atomic.Int32) string {

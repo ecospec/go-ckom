@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/MunMunMiao/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/cktype"
 )
 
 func TestJSONAppendRepresentations(t *testing.T) {

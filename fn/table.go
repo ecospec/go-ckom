@@ -4,7 +4,7 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func integerTableFn(name string, minArgs, maxArgs int, args []any) ckom.TableFunction {

@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/cksql"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cksql"
 )
 
 func TestNativeTCPBatchE2E(t *testing.T) {

@@ -14,8 +14,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/MunMunMiao/go-ckom/internal/chframe"
-	"github.com/MunMunMiao/go-ckom/internal/pool"
+	"github.com/ecospec/go-ckom/internal/chframe"
+	"github.com/ecospec/go-ckom/internal/pool"
 )
 
 type response struct {

@@ -2,7 +2,7 @@
 
 复用客户端，让多个操作共享传输连接。用 `PoolConfig` 配置 Native TCP 套接字的租用规则和 HTTP 连接，并列出建连失败时可用的备用端点。如果无法确定上一次操作的结果，先由应用判断能否重试写入或重新发起流式查询。
 
-<!-- src:docs/src/en/16-pooling-and-failover.md:61ec103c -->
+<!-- src:docs/src/en/16-pooling-and-failover.md:37ad101e -->
 
 ## 连接数限制与超时
 
@@ -45,7 +45,7 @@ package example
 import (
 	"time"
 
-	ckom "github.com/MunMunMiao/go-ckom"
+	ckom "github.com/ecospec/go-ckom"
 )
 
 func OpenReplicas() (*ckom.Client, error) {

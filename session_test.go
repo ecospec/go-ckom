@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom/internal/tcp"
+	"github.com/ecospec/go-ckom/internal/tcp"
 )
 
 func TestRuntimeSessionLifecycle(t *testing.T) {

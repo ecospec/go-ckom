@@ -20,10 +20,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/cksql"
-	"github.com/MunMunMiao/go-ckom/cktype"
-	"github.com/MunMunMiao/go-ckom/sqlcompat"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cksql"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/sqlcompat"
 )
 
 func sqlcp_openDB(t *testing.T, client *ckom.Client) *sql.DB {

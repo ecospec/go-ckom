@@ -33,7 +33,7 @@ The HTTP transport sends `traceparent` and `tracestate` headers. Native TCP puts
 
 ## Dependency-free telemetry
 
-Use `github.com/MunMunMiao/go-ckom/otel` when you want to supply your own tracer or metrics recorder. `otel.Plugin(tracer, opts...)` returns a `ckom.QueryPlugin`.
+Use `github.com/ecospec/go-ckom/otel` when you want to supply your own tracer or metrics recorder. `otel.Plugin(tracer, opts...)` returns a `ckom.QueryPlugin`.
 
 | API | Role |
 | --- | --- |
@@ -67,8 +67,8 @@ import (
 	"log/slog"
 	"os"
 
-	ckom "github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/otel"
+	ckom "github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/otel"
 )
 
 type metrics struct{ logger *slog.Logger }
@@ -104,10 +104,10 @@ The tracing example starts child spans for a session report, forwards the sample
 
 ## OpenTelemetry Go SDK bridge
 
-Install `github.com/MunMunMiao/go-ckom/contrib/otel` in the application module when using SDK providers. The bridge has its own `go.mod`.
+Install `github.com/ecospec/go-ckom/contrib/otel` in the application module when using SDK providers. The bridge has its own `go.mod`.
 
 ```sh
-go get github.com/MunMunMiao/go-ckom/contrib/otel
+go get github.com/ecospec/go-ckom/contrib/otel
 ```
 
 | Constructor | Role |

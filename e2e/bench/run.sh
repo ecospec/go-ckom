@@ -48,7 +48,7 @@ trap 'exit 143' TERM
     fi
     docker info --format 'Docker server: {{.ServerVersion}} {{.OperatingSystem}} {{.Architecture}} CPUs={{.NCPU}} MemoryBytes={{.MemTotal}}'
     docker compose version
-    go list -m github.com/MunMunMiao/go-ckom github.com/ClickHouse/ch-go github.com/ClickHouse/clickhouse-go/v2 github.com/uptrace/go-clickhouse gorm.io/driver/clickhouse gorm.io/gorm
+    go list -m github.com/ecospec/go-ckom github.com/ClickHouse/ch-go github.com/ClickHouse/clickhouse-go/v2 github.com/uptrace/go-clickhouse gorm.io/driver/clickhouse gorm.io/gorm
 
     if ! "${compose[@]}" up -d --wait --wait-timeout 120 clickhouse; then
         "${compose[@]}" logs clickhouse

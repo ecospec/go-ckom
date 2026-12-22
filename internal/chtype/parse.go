@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"unicode/utf8"
 
-	"github.com/MunMunMiao/go-ckom/internal/sqllex"
+	"github.com/ecospec/go-ckom/internal/sqllex"
 )
 
 var kindsByName = func() map[string]Kind {

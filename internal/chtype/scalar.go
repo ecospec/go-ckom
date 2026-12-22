@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/cktype"
 )
 
 func integerText(val any) string {

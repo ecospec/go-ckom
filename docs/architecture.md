@@ -17,7 +17,7 @@ Four reference audits informed the implementation. `01-ck-orm-parity.md` records
 
 ## 1. Zero-external-dependency philosophy and package DAG
 
-The root `go.mod` declares `go 1.27` and has zero `require` directives. With `GOWORK=off`, the only selected module is `github.com/MunMunMiao/go-ckom`. Both transports, the DSL, `sqlcompat`, and the root-module tools build with `CGO_ENABLED=0`. `make check-zerodep` verifies these constraints.
+The root `go.mod` declares `go 1.27` and has zero `require` directives. With `GOWORK=off`, the only selected module is `github.com/ecospec/go-ckom`. Both transports, the DSL, `sqlcompat`, and the root-module tools build with `CGO_ENABLED=0`. `make check-zerodep` verifies these constraints.
 
 | Audited root | Go directive | Direct requirements | Declared indirect requirements | Selected external modules | External modules in root package import closure |
 | --- | --- | ---: | ---: | ---: | ---: |

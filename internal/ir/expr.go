@@ -6,8 +6,8 @@ package ir
 import (
 	"slices"
 
-	"github.com/MunMunMiao/go-ckom/cktype"
-	"github.com/MunMunMiao/go-ckom/internal/chtype"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/internal/chtype"
 )
 
 type ExprNode interface{ exprNode() }

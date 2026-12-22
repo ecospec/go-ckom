@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/otel"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/otel"
 )
 
 func TestCapture(t *testing.T) {

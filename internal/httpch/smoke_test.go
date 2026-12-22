@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom/cktype"
-	"github.com/MunMunMiao/go-ckom/internal/chtype"
-	"github.com/MunMunMiao/go-ckom/internal/nativeblock"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/internal/chtype"
+	"github.com/ecospec/go-ckom/internal/nativeblock"
 )
 
 func TestLiveClickHouse263HTTPSmoke(t *testing.T) {

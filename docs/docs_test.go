@@ -17,7 +17,7 @@ import (
 	"testing"
 )
 
-const module = "github.com/MunMunMiao/go-ckom"
+const module = "github.com/ecospec/go-ckom"
 
 func repoRoot(t *testing.T) string {
 	t.Helper()

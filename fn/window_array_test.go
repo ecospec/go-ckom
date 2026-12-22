@@ -5,8 +5,8 @@ import (
 	"math"
 	"testing"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/cktype"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cktype"
 )
 
 func TestQueryWithTablesCTEsAndJoins(t *testing.T) {

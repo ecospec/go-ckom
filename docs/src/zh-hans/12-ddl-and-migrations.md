@@ -2,7 +2,7 @@
 
 可以根据表或物化视图的定义编译或执行一条 DDL 语句。把相关对象注册到 `Schema`，就能为迁移工具导出内容和顺序都固定的目标状态 SQL。对现有表的改动和迁移历史由迁移工具跟踪。
 
-<!-- src:docs/src/en/12-ddl-and-migrations.md:28a6929e -->
+<!-- src:docs/src/en/12-ddl-and-migrations.md:bd949ae1 -->
 
 ## 编译或执行单条语句
 
@@ -56,7 +56,7 @@ package migrations
 import (
 	"io"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func exportSchema(out io.Writer) error {

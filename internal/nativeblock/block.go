@@ -13,10 +13,10 @@ import (
 	"io"
 	"slices"
 
-	"github.com/MunMunMiao/go-ckom/internal/chframe"
-	"github.com/MunMunMiao/go-ckom/internal/chtype"
-	"github.com/MunMunMiao/go-ckom/internal/pool"
-	"github.com/MunMunMiao/go-ckom/internal/wire"
+	"github.com/ecospec/go-ckom/internal/chframe"
+	"github.com/ecospec/go-ckom/internal/chtype"
+	"github.com/ecospec/go-ckom/internal/pool"
+	"github.com/ecospec/go-ckom/internal/wire"
 )
 
 const (

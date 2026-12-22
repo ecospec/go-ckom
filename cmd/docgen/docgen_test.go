@@ -214,7 +214,7 @@ func TestRenderAll(t *testing.T) {
 		t.Errorf("examples out of order:\n%s", index)
 	}
 	llms := string(files["docs/llms.txt"])
-	requireText(t, llms, "go get github.com/MunMunMiao/go-ckom", "## Packages", "(../cktype/)", "(../contrib/otel/)",
+	requireText(t, llms, "go get github.com/ecospec/go-ckom", "## Packages", "(../cktype/)", "(../contrib/otel/)",
 		"(reference/01-setup.md): First sentence. Covers Quick Start.",
 		"(reference/02-queries.md): A query has a predicate.",
 		"(architecture.md)", "(reference.md)", "(zh-hans/reference.md)",

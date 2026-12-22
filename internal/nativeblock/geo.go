@@ -5,8 +5,8 @@ import (
 	"encoding/json/v2"
 	"slices"
 
-	"github.com/MunMunMiao/go-ckom/cktype"
-	"github.com/MunMunMiao/go-ckom/internal/wire"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/internal/wire"
 )
 
 // ColPoint stores typed rows and writes the Native Tuple(Float64, Float64)

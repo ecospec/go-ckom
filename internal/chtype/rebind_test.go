@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/cktype"
 )
 
 func TestStorageShells(t *testing.T) {

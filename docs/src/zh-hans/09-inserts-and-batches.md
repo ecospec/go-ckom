@@ -2,7 +2,7 @@
 
 少量带类型的行用 `Insert`，在 ClickHouse 内部复制或转换行用 `InsertFromSelect`，从迭代器读取记录用 `InsertJSONEachRowStream`。如果要用同一组列写入大量行，并按块发送，就用 Native 格式的批次。
 
-<!-- src:docs/src/en/09-inserts-and-batches.md:3cb0283f -->
+<!-- src:docs/src/en/09-inserts-and-batches.md:48fb38c0 -->
 
 ## 插入带类型的行
 
@@ -25,8 +25,8 @@ package writes
 import (
 	"context"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/cktype"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cktype"
 )
 
 func insertReadings(ctx context.Context, runner ckom.Runner) error {
@@ -92,7 +92,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func insertReading(ctx context.Context, runner ckom.Runner) (err error) {

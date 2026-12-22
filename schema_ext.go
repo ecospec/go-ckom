@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/MunMunMiao/go-ckom/cktype"
-	"github.com/MunMunMiao/go-ckom/internal/ir"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/internal/ir"
 )
 
 // CustomEngine identifies any ClickHouse table or database engine by name and arguments.

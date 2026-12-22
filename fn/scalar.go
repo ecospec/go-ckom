@@ -3,8 +3,8 @@ package fn
 import (
 	"net/netip"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/cktype"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cktype"
 )
 
 // Lower converts ASCII letters in x to lowercase.

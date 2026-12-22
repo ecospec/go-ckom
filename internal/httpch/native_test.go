@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom/internal/chframe"
-	"github.com/MunMunMiao/go-ckom/internal/nativeblock"
+	"github.com/ecospec/go-ckom/internal/chframe"
+	"github.com/ecospec/go-ckom/internal/nativeblock"
 )
 
 func nativeTestBlock(t *testing.T, values ...string) *nativeblock.Block {

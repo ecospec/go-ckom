@@ -25,9 +25,9 @@ import (
 	"os"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/cktype"
-	"github.com/MunMunMiao/go-ckom/fn"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/fn"
 )
 
 func run() (err error) {

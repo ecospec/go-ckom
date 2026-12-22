@@ -11,8 +11,8 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/MunMunMiao/go-ckom/internal/ir"
-	"github.com/MunMunMiao/go-ckom/internal/sqllex"
+	"github.com/ecospec/go-ckom/internal/ir"
+	"github.com/ecospec/go-ckom/internal/sqllex"
 )
 
 func CreateSessionID() string {

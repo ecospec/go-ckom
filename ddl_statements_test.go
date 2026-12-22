@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/MunMunMiao/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/cktype"
 )
 
 func TestDDLStatementsDatabasesViewsDictsFuncs(t *testing.T) {

@@ -23,8 +23,8 @@ package writes
 import (
 	"context"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/cktype"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cktype"
 )
 
 func insertReadings(ctx context.Context, runner ckom.Runner) error {
@@ -90,7 +90,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func insertReading(ctx context.Context, runner ckom.Runner) (err error) {

@@ -23,8 +23,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/cksql"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cksql"
 )
 
 func chaosDatabase(t *testing.T) string {

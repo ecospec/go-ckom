@@ -2,7 +2,7 @@
 
 在 Go 模块里加入 go-ckom，就可以定义 ClickHouse 模式、编译类型化查询，并用 HTTP 或 Native TCP 执行。连接服务器前，可以先编译一条查询来验证安装。
 
-<!-- src:docs/src/en/01-installation.md:76a1fe49 -->
+<!-- src:docs/src/en/01-installation.md:88f92785 -->
 
 ## 环境要求
 
@@ -15,12 +15,12 @@
 在要导入 go-ckom 的 Go 模块中运行下面的命令。如果从空目录开始，先用 `go mod init example.com/telemetry` 创建模块。
 
 ```sh
-go get github.com/MunMunMiao/go-ckom
+go get github.com/ecospec/go-ckom
 ```
 
 ## 包与命令
 
-以下路径都相对于 `github.com/MunMunMiao/go-ckom`。
+以下路径都相对于 `github.com/ecospec/go-ckom`。
 
 | 包或命令 | 用途 |
 | --- | --- |
@@ -32,7 +32,7 @@ go get github.com/MunMunMiao/go-ckom
 | `sqlcompat` | `database/sql` 兼容适配器 |
 | `cmd/ckgen` | 模式与批处理代码生成命令 |
 
-使用 SDK 的适配器位于独立的 Go 模块 `github.com/MunMunMiao/go-ckom/contrib/otel` 中。这个模块负责引入 OpenTelemetry 依赖，因此应用导入根模块或其中的 `otel` 包时，依赖图中仍然只有标准库。[插件与 OpenTelemetry](15-plugins-and-otel.md)
+使用 SDK 的适配器位于独立的 Go 模块 `github.com/ecospec/go-ckom/contrib/otel` 中。这个模块负责引入 OpenTelemetry 依赖，因此应用导入根模块或其中的 `otel` 包时，依赖图中仍然只有标准库。[插件与 OpenTelemetry](15-plugins-and-otel.md)
 
 ## 无需服务器即可验证安装
 
@@ -45,7 +45,7 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func main() {

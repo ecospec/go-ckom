@@ -2,7 +2,7 @@
 
 需要根据模式声明生成 Go 结果结构体和带类型的批量写入代码时，用 `cmd/ckgen`。代码生成是可选的。生成的批量写入代码使用 `NewTypedBatch` 和 `BindBatchColumn` 等公共 API，生成的结果结构体可以配合 `RowBinder` 和 `ScanStructs` 使用。生成的绑定代码不会导入 go-ckom 的 `internal/` 包，也不会连接 ClickHouse。
 
-<!-- src:docs/src/en/14-codegen-ckgen.md:bf42c896 -->
+<!-- src:docs/src/en/14-codegen-ckgen.md:cdb3de99 -->
 
 ## 设置代码生成
 
@@ -12,11 +12,11 @@
 package orderschema
 
 import (
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/fn"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/fn"
 )
 
-//go:generate go run github.com/MunMunMiao/go-ckom/cmd/ckgen -out generated_schema_gen.go -tags ckgen
+//go:generate go run github.com/ecospec/go-ckom/cmd/ckgen -out generated_schema_gen.go -tags ckgen
 
 var (
 	ordersBuilder = ckom.NewTableBuilder("ckom_example_codegen_orders", ckom.NewMergeTree())

@@ -5,8 +5,8 @@ import (
 	"errors"
 	"io"
 
-	"github.com/MunMunMiao/go-ckom/internal/nativeblock"
-	"github.com/MunMunMiao/go-ckom/internal/pool"
+	"github.com/ecospec/go-ckom/internal/nativeblock"
+	"github.com/ecospec/go-ckom/internal/pool"
 )
 
 const nativeFormat = "Native"

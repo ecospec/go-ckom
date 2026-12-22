@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/MunMunMiao/go-ckom/internal/ir"
-	"github.com/MunMunMiao/go-ckom/internal/sqllex"
+	"github.com/ecospec/go-ckom/internal/ir"
+	"github.com/ecospec/go-ckom/internal/sqllex"
 )
 
 // NewScalarCTE constructs a scalar WITH expr AS name CTE.

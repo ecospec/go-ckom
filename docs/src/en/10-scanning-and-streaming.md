@@ -28,7 +28,7 @@ package scans
 import (
 	"context"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 type reading struct {

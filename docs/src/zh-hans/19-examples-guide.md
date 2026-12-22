@@ -2,7 +2,7 @@
 
 运行示例，看看如何用公共 API 构建、发送 ClickHouse 查询并扫描结果。18 个示例命令都支持离线捕获 SQL。带构建标签的测试会在真实服务器上运行这些流程。各示例的 README 分别说明所需输入和配置步骤。
 
-<!-- src:docs/src/en/19-examples-guide.md:f312ba71 -->
+<!-- src:docs/src/en/19-examples-guide.md:ccb3ee63 -->
 
 ## 运行示例
 
@@ -40,7 +40,7 @@ import (
 	"fmt"
 	"log"
 
-	ckom "github.com/MunMunMiao/go-ckom"
+	ckom "github.com/ecospec/go-ckom"
 )
 
 func main() {

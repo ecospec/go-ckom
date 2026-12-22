@@ -3,7 +3,7 @@ package ckom
 import (
 	"context"
 
-	"github.com/MunMunMiao/go-ckom/internal/nativeblock"
+	"github.com/ecospec/go-ckom/internal/nativeblock"
 )
 
 // TypedBatch exposes typed column buffers and row checkpoints for a batch.

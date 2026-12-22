@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	ckom "github.com/MunMunMiao/go-ckom"
+	ckom "github.com/ecospec/go-ckom"
 )
 
 type plugin struct {

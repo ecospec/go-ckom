@@ -36,7 +36,7 @@ import (
 	"fmt"
 	"log"
 
-	ckom "github.com/MunMunMiao/go-ckom"
+	ckom "github.com/ecospec/go-ckom"
 )
 
 func main() {

@@ -43,7 +43,7 @@ package example
 import (
 	"time"
 
-	ckom "github.com/MunMunMiao/go-ckom"
+	ckom "github.com/ecospec/go-ckom"
 )
 
 func OpenReplicas() (*ckom.Client, error) {

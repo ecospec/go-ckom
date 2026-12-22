@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/MunMunMiao/go-ckom/cktype"
-	"github.com/MunMunMiao/go-ckom/internal/ir"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/internal/ir"
 )
 
 func compileSQL[E Engine](t *testing.T, q Query[E], opts ...ToSQLOption) CompiledQuery {

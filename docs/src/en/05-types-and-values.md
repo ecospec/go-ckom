@@ -141,7 +141,7 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func main() {

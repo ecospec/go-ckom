@@ -17,9 +17,9 @@ cover:
 check-zerodep:
 	@awk '/^[[:blank:]]*require([[:space:](]|$$)/ { print "go.mod contains a require directive"; exit 1 }' go.mod
 	@modules=$$(GOWORK=off go list -m all && printf '.') || exit $$?; \
-	expected=$$(printf 'github.com/MunMunMiao/go-ckom\n.'); \
+	expected=$$(printf 'github.com/ecospec/go-ckom\n.'); \
 	if [ "$$modules" != "$$expected" ]; then \
-		printf '%s\n' 'Expected exactly one module line for github.com/MunMunMiao/go-ckom' >&2; \
+		printf '%s\n' 'Expected exactly one module line for github.com/ecospec/go-ckom' >&2; \
 		exit 1; \
 	fi
 	GOWORK=off CGO_ENABLED=0 go build ./...

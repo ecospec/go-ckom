@@ -13,7 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	ckom "github.com/MunMunMiao/go-ckom"
+	ckom "github.com/ecospec/go-ckom"
 )
 
 type conn struct {

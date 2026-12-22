@@ -56,7 +56,7 @@ package migrations
 import (
 	"io"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func exportSchema(out io.Writer) error {

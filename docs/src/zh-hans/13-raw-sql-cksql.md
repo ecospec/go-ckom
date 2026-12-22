@@ -2,7 +2,7 @@
 
 ClickHouse 语句或表达式用 SQL 写更清楚，或者需要带类型的构建器不支持的语法时，用 `cksql`。`ckom.Fragment` 将可信的 SQL 文本、经过验证的标识符和参数值分开存放，编译器可以把它们与带类型的表达式和 SELECT 计划组合起来。
 
-<!-- src:docs/src/en/13-raw-sql-cksql.md:71e21054 -->
+<!-- src:docs/src/en/13-raw-sql-cksql.md:3d0de05e -->
 
 ## 从常量模板开始
 
@@ -22,8 +22,8 @@ package rawsql
 import (
 	"context"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/cksql"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cksql"
 )
 
 func countReadings(ctx context.Context, runner ckom.Runner, database, site string) (count uint64, err error) {
@@ -93,7 +93,7 @@ package exports
 import (
 	"context"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func exportSite(ctx context.Context, httpClient *ckom.Client, site string, minID uint64) ([]byte, error) {

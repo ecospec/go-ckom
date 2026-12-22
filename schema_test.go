@@ -6,7 +6,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/MunMunMiao/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/cktype"
 )
 
 func requireValidation(t *testing.T, err error, contains string) {

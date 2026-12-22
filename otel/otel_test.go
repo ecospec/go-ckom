@@ -14,7 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	ckom "github.com/MunMunMiao/go-ckom"
+	ckom "github.com/ecospec/go-ckom"
 )
 
 type traceFunc func(context.Context, SpanStart) (context.Context, Span)

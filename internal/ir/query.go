@@ -1,6 +1,6 @@
 package ir
 
-import "github.com/MunMunMiao/go-ckom/internal/chtype"
+import "github.com/ecospec/go-ckom/internal/chtype"
 
 type GroupByMode uint8
 

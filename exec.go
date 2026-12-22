@@ -24,13 +24,13 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/MunMunMiao/go-ckom/cktype"
-	"github.com/MunMunMiao/go-ckom/internal/chtype"
-	"github.com/MunMunMiao/go-ckom/internal/httpch"
-	"github.com/MunMunMiao/go-ckom/internal/ir"
-	"github.com/MunMunMiao/go-ckom/internal/nativeblock"
-	"github.com/MunMunMiao/go-ckom/internal/sqllex"
-	"github.com/MunMunMiao/go-ckom/internal/tcp"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/internal/chtype"
+	"github.com/ecospec/go-ckom/internal/httpch"
+	"github.com/ecospec/go-ckom/internal/ir"
+	"github.com/ecospec/go-ckom/internal/nativeblock"
+	"github.com/ecospec/go-ckom/internal/sqllex"
+	"github.com/ecospec/go-ckom/internal/tcp"
 )
 
 type ColumnMeta struct {

@@ -9,8 +9,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	ckom "github.com/MunMunMiao/go-ckom"
-	ckotel "github.com/MunMunMiao/go-ckom/otel"
+	ckom "github.com/ecospec/go-ckom"
+	ckotel "github.com/ecospec/go-ckom/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/baggage"
 	"go.opentelemetry.io/otel/codes"

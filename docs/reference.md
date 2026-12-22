@@ -40,12 +40,12 @@ The root `go.mod` has zero external dependencies and the library builds with `CG
 Run this from the module that will import go-ckom. If you are starting in an empty directory, create a module first with `go mod init example.com/telemetry`.
 
 ```sh
-go get github.com/MunMunMiao/go-ckom
+go get github.com/ecospec/go-ckom
 ```
 
 ### Package map
 
-The following paths are relative to `github.com/MunMunMiao/go-ckom`.
+The following paths are relative to `github.com/ecospec/go-ckom`.
 
 | Package or command | Use it for |
 | --- | --- |
@@ -57,7 +57,7 @@ The following paths are relative to `github.com/MunMunMiao/go-ckom`.
 | `sqlcompat` | The `database/sql` adapter |
 | `cmd/ckgen` | The schema and batch code generation command |
 
-The SDK-backed adapter in `github.com/MunMunMiao/go-ckom/contrib/otel` is a separate Go module. It owns the OpenTelemetry dependencies so applications that import the root module or its `otel` package keep a standard-library-only dependency graph. [Plugins and OpenTelemetry](reference/15-plugins-and-otel.md)
+The SDK-backed adapter in `github.com/ecospec/go-ckom/contrib/otel` is a separate Go module. It owns the OpenTelemetry dependencies so applications that import the root module or its `otel` package keep a standard-library-only dependency graph. [Plugins and OpenTelemetry](reference/15-plugins-and-otel.md)
 
 ### Verify without a server
 
@@ -70,7 +70,7 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func main() {
@@ -113,9 +113,9 @@ import (
 	"os"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/cktype"
-	"github.com/MunMunMiao/go-ckom/fn"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/fn"
 )
 
 func run() (err error) {
@@ -373,7 +373,7 @@ import (
 	"log"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func check() (err error) {
@@ -415,8 +415,8 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/fn"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/fn"
 )
 
 func main() {
@@ -879,7 +879,7 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func main() {
@@ -1131,8 +1131,8 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/fn"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/fn"
 )
 
 func main() {
@@ -1302,8 +1302,8 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/fn"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/fn"
 )
 
 func main() {
@@ -1724,7 +1724,7 @@ On the scope returned by a join with `WithMatchMarker`, `MatchMarker()` returns 
 ```go
 package joins
 
-import "github.com/MunMunMiao/go-ckom"
+import "github.com/ecospec/go-ckom"
 
 func missionQuery() (ckom.CompiledQuery, error) {
 	probes := ckom.NewTableBuilder("probes", ckom.NewMemory())
@@ -1991,8 +1991,8 @@ package writes
 import (
 	"context"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/cktype"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cktype"
 )
 
 func insertReadings(ctx context.Context, runner ckom.Runner) error {
@@ -2217,7 +2217,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func insertReading(ctx context.Context, runner ckom.Runner) (err error) {
@@ -2336,7 +2336,7 @@ package scans
 import (
 	"context"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 type reading struct {
@@ -2412,7 +2412,7 @@ package staging
 import (
 	"context"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func stagedIDs(ctx context.Context, runner ckom.Runner, ids []uint64) ([]uint64, error) {
@@ -2649,7 +2649,7 @@ package migrations
 import (
 	"io"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func exportSchema(out io.Writer) error {
@@ -2727,8 +2727,8 @@ package rawsql
 import (
 	"context"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/cksql"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cksql"
 )
 
 func countReadings(ctx context.Context, runner ckom.Runner, database, site string) (count uint64, err error) {
@@ -2798,7 +2798,7 @@ package exports
 import (
 	"context"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func exportSite(ctx context.Context, httpClient *ckom.Client, site string, minID uint64) ([]byte, error) {
@@ -2827,11 +2827,11 @@ Keep declarations visible during generation. The following `schema.go` follows t
 package orderschema
 
 import (
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/fn"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/fn"
 )
 
-//go:generate go run github.com/MunMunMiao/go-ckom/cmd/ckgen -out generated_schema_gen.go -tags ckgen
+//go:generate go run github.com/ecospec/go-ckom/cmd/ckgen -out generated_schema_gen.go -tags ckgen
 
 var (
 	ordersBuilder = ckom.NewTableBuilder("ckom_example_codegen_orders", ckom.NewMergeTree())
@@ -3074,7 +3074,7 @@ The HTTP transport sends `traceparent` and `tracestate` headers. Native TCP puts
 
 ### Dependency-free telemetry
 
-Use `github.com/MunMunMiao/go-ckom/otel` when you want to supply your own tracer or metrics recorder. `otel.Plugin(tracer, opts...)` returns a `ckom.QueryPlugin`.
+Use `github.com/ecospec/go-ckom/otel` when you want to supply your own tracer or metrics recorder. `otel.Plugin(tracer, opts...)` returns a `ckom.QueryPlugin`.
 
 | API | Role |
 | --- | --- |
@@ -3108,8 +3108,8 @@ import (
 	"log/slog"
 	"os"
 
-	ckom "github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/otel"
+	ckom "github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/otel"
 )
 
 type metrics struct{ logger *slog.Logger }
@@ -3200,10 +3200,10 @@ DROP TEMPORARY TABLE IF EXISTS `readings`
 
 ### OpenTelemetry Go SDK bridge
 
-Install `github.com/MunMunMiao/go-ckom/contrib/otel` in the application module when using SDK providers. The bridge has its own `go.mod`.
+Install `github.com/ecospec/go-ckom/contrib/otel` in the application module when using SDK providers. The bridge has its own `go.mod`.
 
 ```sh
-go get github.com/MunMunMiao/go-ckom/contrib/otel
+go get github.com/ecospec/go-ckom/contrib/otel
 ```
 
 | Constructor | Role |
@@ -3264,7 +3264,7 @@ package example
 import (
 	"time"
 
-	ckom "github.com/MunMunMiao/go-ckom"
+	ckom "github.com/ecospec/go-ckom"
 )
 
 func OpenReplicas() (*ckom.Client, error) {
@@ -3366,7 +3366,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom/sqlcompat"
+	"github.com/ecospec/go-ckom/sqlcompat"
 )
 
 func main() {
@@ -3474,7 +3474,7 @@ import (
 	"context"
 	"log/slog"
 
-	ckom "github.com/MunMunMiao/go-ckom"
+	ckom "github.com/ecospec/go-ckom"
 )
 
 func LogQueryFailure(ctx context.Context, logger *slog.Logger, err error) {
@@ -3570,7 +3570,7 @@ import (
 	"fmt"
 	"log"
 
-	ckom "github.com/MunMunMiao/go-ckom"
+	ckom "github.com/ecospec/go-ckom"
 )
 
 func main() {

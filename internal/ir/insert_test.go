@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom/cktype"
-	"github.com/MunMunMiao/go-ckom/internal/chtype"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/internal/chtype"
 )
 
 func cell(value any) InsertCell { return InsertCell{State: CellValue, Value: value} }

@@ -3,9 +3,9 @@ package nativeblock
 import (
 	"fmt"
 
-	"github.com/MunMunMiao/go-ckom/cktype"
-	"github.com/MunMunMiao/go-ckom/internal/chtype"
-	"github.com/MunMunMiao/go-ckom/internal/wire"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/internal/chtype"
+	"github.com/ecospec/go-ckom/internal/wire"
 )
 
 func parseType(typeExpr string) (chtype.TypeDesc, error) {

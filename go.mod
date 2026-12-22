@@ -1,3 +1,3 @@
-module github.com/MunMunMiao/go-ckom
+module github.com/ecospec/go-ckom
 
 go 1.27

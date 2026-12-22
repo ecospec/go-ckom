@@ -20,7 +20,7 @@ func fixture(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	put(t, dir, "go.mod", "module example.test/schema\n\ngo 1.27\n\nrequire github.com/MunMunMiao/go-ckom v0.0.0\nreplace github.com/MunMunMiao/go-ckom => "+filepath.ToSlash(root)+"\n")
+	put(t, dir, "go.mod", "module example.test/schema\n\ngo 1.27\n\nrequire github.com/ecospec/go-ckom v0.0.0\nreplace github.com/ecospec/go-ckom => "+filepath.ToSlash(root)+"\n")
 	return dir
 }
 
@@ -48,7 +48,7 @@ func generate(t *testing.T, dir string, args ...string) error {
 func TestGenerateAndCheck(t *testing.T) {
 	dir := fixture(t)
 	put(t, dir, "schema.go", `package schema
-import . "github.com/MunMunMiao/go-ckom"
+import . "github.com/ecospec/go-ckom"
 const field = "user_id"
 var Records = NewTable("records", NewMemory(), TableOptions{Columns: []AnyColumn{Column(field, UInt64()).Key("account_uuid")}})
 `)
@@ -132,7 +132,7 @@ func TestFlagsAndTags(t *testing.T) {
 	put(t, dir, "tagged.go", `//go:build custom
 
 package schema
-import dsl "github.com/MunMunMiao/go-ckom"
+import dsl "github.com/ecospec/go-ckom"
 var Flagged = dsl.NewTable("flagged", dsl.Memory{}, dsl.TableOptions{Columns: []dsl.AnyColumn{dsl.Column[string]("label", dsl.String())}})
 `)
 	if err := generate(t, dir); err == nil || !strings.Contains(err.Error(), "no ckom.Table") {
@@ -208,7 +208,7 @@ func TestDeclarationErrors(t *testing.T) {
 			dir := fixture(t)
 			source := "package schema\n"
 			if strings.Contains(tc.code, "c.") {
-				source += "import c \"github.com/MunMunMiao/go-ckom\"\n"
+				source += "import c \"github.com/ecospec/go-ckom\"\n"
 			}
 			if strings.Contains(tc.code, "fmt.") {
 				source += "import \"fmt\"\n"
@@ -277,7 +277,7 @@ func TestAtomicOutput(t *testing.T) {
 func TestGeneratedHeaderIsIgnored(t *testing.T) {
 	dir := fixture(t)
 	put(t, dir, "schema.go", `package schema
-import c "github.com/MunMunMiao/go-ckom"
+import c "github.com/ecospec/go-ckom"
 var Other = c.NewTableBuilder("other", c.Memory{}).Build()
 `)
 	put(t, dir, "legacy.go", generatedHeader+"\npackage schema\nimport _ \"example.test/old-import\"\nvar stale =\n")

@@ -9,10 +9,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom/cktype"
-	"github.com/MunMunMiao/go-ckom/internal/chtype"
-	"github.com/MunMunMiao/go-ckom/internal/ir"
-	"github.com/MunMunMiao/go-ckom/internal/sqllex"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/internal/chtype"
+	"github.com/ecospec/go-ckom/internal/ir"
+	"github.com/ecospec/go-ckom/internal/sqllex"
 )
 
 // AnyExpr is the heterogeneous expression interface used by SQL builders.

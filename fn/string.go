@@ -1,6 +1,6 @@
 package fn
 
-import "github.com/MunMunMiao/go-ckom"
+import "github.com/ecospec/go-ckom"
 
 // Case and UTF-8 normalization.
 

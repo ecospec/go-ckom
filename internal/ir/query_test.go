@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/MunMunMiao/go-ckom/internal/chtype"
+	"github.com/ecospec/go-ckom/internal/chtype"
 )
 
 func tableSource(name string, id uint64) TableSource {

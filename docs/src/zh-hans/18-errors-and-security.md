@@ -2,7 +2,7 @@
 
 用错误种类定位故障，用执行状态判断重试是否安全。即使已经收到有效的结果行，也要检查流是否正常结束。在应用边界绑定参数值、验证标识符，并使用取值范围有限的错误标签。
 
-<!-- src:docs/src/en/18-errors-and-security.md:d5647a73 -->
+<!-- src:docs/src/en/18-errors-and-security.md:43e7daa8 -->
 
 ## 检查带类型的错误
 
@@ -43,7 +43,7 @@ import (
 	"context"
 	"log/slog"
 
-	ckom "github.com/MunMunMiao/go-ckom"
+	ckom "github.com/ecospec/go-ckom"
 )
 
 func LogQueryFailure(ctx context.Context, logger *slog.Logger, err error) {

@@ -17,8 +17,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/MunMunMiao/go-ckom/internal/pool"
-	"github.com/MunMunMiao/go-ckom/internal/wire"
+	"github.com/ecospec/go-ckom/internal/pool"
+	"github.com/ecospec/go-ckom/internal/wire"
 )
 
 const (

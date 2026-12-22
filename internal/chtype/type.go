@@ -11,9 +11,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/MunMunMiao/go-ckom/cktype"
-	"github.com/MunMunMiao/go-ckom/internal/sqllex"
-	"github.com/MunMunMiao/go-ckom/internal/wire"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/internal/sqllex"
+	"github.com/ecospec/go-ckom/internal/wire"
 )
 
 // MaxNestingDepth counts type edges below the root declaration.

@@ -341,7 +341,7 @@ func renderLLMS(chapters []chapter, examples []CapturedExample) string {
 
 > A zero-dependency Go toolkit for ClickHouse with typed queries, schema and batch builders, and HTTP and Native TCP transports.
 
-Install with Go 1.27 or later: ` + "`go get github.com/MunMunMiao/go-ckom`" + `.
+Install with Go 1.27 or later: ` + "`go get github.com/ecospec/go-ckom`" + `.
 
 ## Packages
 

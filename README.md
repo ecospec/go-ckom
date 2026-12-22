@@ -14,12 +14,12 @@ go-ckom is a typed ClickHouse query and schema library for Go. Define tables in 
 ## Installation
 
 ```sh
-go get github.com/MunMunMiao/go-ckom
+go get github.com/ecospec/go-ckom
 ```
 
 Use Go 1.27 or later. The ClickHouse compatibility contract covers 24.x–26.x with Native client revision `54460`. Live verification used ClickHouse `26.3.76.2` (server revision `54583`, Docker image `clickhouse/clickhouse-server:26.3`). Engine, type, and serialization features depend on the server release and settings.
 
-The root module has zero external dependencies. Its `go.mod` declares `go 1.27` and has zero `require` directives. `make check-zerodep` checks the module graph and builds the root module with `GOWORK=off` and `CGO_ENABLED=0`. The OpenTelemetry SDK v1.47.0 dependency lives in the separate `github.com/MunMunMiao/go-ckom/contrib/otel` module. [Architecture and module boundaries](docs/architecture.md#1-zero-external-dependency-philosophy-and-package-dag)
+The root module has zero external dependencies. Its `go.mod` declares `go 1.27` and has zero `require` directives. `make check-zerodep` checks the module graph and builds the root module with `GOWORK=off` and `CGO_ENABLED=0`. The OpenTelemetry SDK v1.47.0 dependency lives in the separate `github.com/ecospec/go-ckom/contrib/otel` module. [Architecture and module boundaries](docs/architecture.md#1-zero-external-dependency-philosophy-and-package-dag)
 
 ## Quickstart
 
@@ -37,9 +37,9 @@ import (
 	"os"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/cktype"
-	"github.com/MunMunMiao/go-ckom/fn"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/fn"
 )
 
 func run() (err error) {

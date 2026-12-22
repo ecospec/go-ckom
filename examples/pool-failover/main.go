@@ -17,7 +17,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 const nodeSQL = "SELECT toUInt8(1) AS ready, hostName() AS node, currentDatabase() AS database"

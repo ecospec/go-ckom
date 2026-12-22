@@ -2,7 +2,7 @@
 
 用带类型的列和表达式构建 ClickHouse SELECT 查询，再选择如何解码结果行。查询方法每次都返回新的构建器，所以可以从同一个基础查询派生分页查询、计数查询或聚合查询，原有的过滤条件会保留下来。
 
-<!-- src:docs/src/en/06-query-builder.md:a18762c3 -->
+<!-- src:docs/src/en/06-query-builder.md:f6acca58 -->
 
 ## 来源与投影
 
@@ -90,8 +90,8 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/fn"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/fn"
 )
 
 func main() {

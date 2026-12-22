@@ -8,8 +8,8 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/MunMunMiao/go-ckom/internal/nativeblock"
-	"github.com/MunMunMiao/go-ckom/internal/sqllex"
+	"github.com/ecospec/go-ckom/internal/nativeblock"
+	"github.com/ecospec/go-ckom/internal/sqllex"
 )
 
 var errBatchDone = errors.New("tcp: batch is finished")

@@ -15,7 +15,7 @@ import (
 	"sync"
 	"testing"
 
-	ckom "github.com/MunMunMiao/go-ckom"
+	ckom "github.com/ecospec/go-ckom"
 )
 
 func TestConnectorOwnership(t *testing.T) {
@@ -366,7 +366,7 @@ func TestDependencyBoundary(t *testing.T) {
 	}
 	for _, item := range list("-f", "{{.Imports}} {{.TestImports}} {{.XTestImports}}", "./sqlcompat") {
 		pkg := strings.Trim(item, "[]")
-		if pkg == "" || pkg == "github.com/MunMunMiao/go-ckom" || pkg == "github.com/MunMunMiao/go-ckom/cktype" {
+		if pkg == "" || pkg == "github.com/ecospec/go-ckom" || pkg == "github.com/ecospec/go-ckom/cktype" {
 			continue
 		}
 		if !stdlib[pkg] || slices.Contains(strings.Split(pkg, "/"), "internal") {

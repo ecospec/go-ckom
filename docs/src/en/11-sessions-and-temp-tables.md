@@ -14,7 +14,7 @@ package staging
 import (
 	"context"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func stagedIDs(ctx context.Context, runner ckom.Runner, ids []uint64) ([]uint64, error) {

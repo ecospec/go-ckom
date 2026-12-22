@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/MunMunMiao/go-ckom/cktype"
-	"github.com/MunMunMiao/go-ckom/internal/chtype"
-	"github.com/MunMunMiao/go-ckom/internal/ir"
-	"github.com/MunMunMiao/go-ckom/internal/sqllex"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/internal/chtype"
+	"github.com/ecospec/go-ckom/internal/ir"
+	"github.com/ecospec/go-ckom/internal/sqllex"
 )
 
 func firstOpt[T any](opts []T) T {

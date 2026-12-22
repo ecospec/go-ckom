@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom/internal/chframe"
-	"github.com/MunMunMiao/go-ckom/internal/nativeblock"
+	"github.com/ecospec/go-ckom/internal/chframe"
+	"github.com/ecospec/go-ckom/internal/nativeblock"
 )
 
 func queryPeer(t *testing.T, raw net.Conn, rev uint64, frames *chframe.FrameReader) peer {

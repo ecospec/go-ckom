@@ -21,11 +21,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom/internal/chframe"
-	"github.com/MunMunMiao/go-ckom/internal/httpch"
-	"github.com/MunMunMiao/go-ckom/internal/nativeblock"
-	"github.com/MunMunMiao/go-ckom/internal/tcp"
-	"github.com/MunMunMiao/go-ckom/internal/wire"
+	"github.com/ecospec/go-ckom/internal/chframe"
+	"github.com/ecospec/go-ckom/internal/httpch"
+	"github.com/ecospec/go-ckom/internal/nativeblock"
+	"github.com/ecospec/go-ckom/internal/tcp"
+	"github.com/ecospec/go-ckom/internal/wire"
 )
 
 type runtimeTransportFunc func(context.Context, TransportRequest) (TransportResponse, error)

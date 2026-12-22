@@ -6,8 +6,8 @@ import (
 	"slices"
 	"sync"
 
-	ckom "github.com/MunMunMiao/go-ckom"
-	ckotel "github.com/MunMunMiao/go-ckom/otel"
+	ckom "github.com/ecospec/go-ckom"
+	ckotel "github.com/ecospec/go-ckom/otel"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -66,7 +66,7 @@ func otelAttributes(attrs []ckotel.Attribute) []attribute.KeyValue {
 	return out
 }
 
-const instrumentationName = "github.com/MunMunMiao/go-ckom"
+const instrumentationName = "github.com/ecospec/go-ckom"
 
 func NewTracingPlugin(tracer trace.Tracer, opts ...Option) (ckom.QueryPlugin, error) {
 	return NewPlugin(tracer, nil, opts...)

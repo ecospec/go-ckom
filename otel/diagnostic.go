@@ -7,7 +7,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	ckom "github.com/MunMunMiao/go-ckom"
+	ckom "github.com/ecospec/go-ckom"
 )
 
 type failure ckom.SafeErrorClassification

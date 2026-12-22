@@ -2,7 +2,7 @@
 
 注册查询插件可以测量 ClickHouse 请求的延迟、记录查询结果，并向服务器传递追踪上下文。根模块提供结构化日志记录、零依赖的遥测适配器，以及供离线测试使用的记录传输。使用 OpenTelemetry Go SDK 的应用可以接入独立的桥接模块。
 
-<!-- src:docs/src/en/15-plugins-and-otel.md:4aca3b24 -->
+<!-- src:docs/src/en/15-plugins-and-otel.md:ca658c99 -->
 
 ## 查询插件的生命周期
 
@@ -35,7 +35,7 @@ HTTP 传输会发送 `traceparent` 和 `tracestate` 请求头。Native TCP 把�
 
 ## 零依赖遥测
 
-如果要接入自己的追踪器或指标记录器，用 `github.com/MunMunMiao/go-ckom/otel`。`otel.Plugin(tracer, opts...)` 返回 `ckom.QueryPlugin`。
+如果要接入自己的追踪器或指标记录器，用 `github.com/ecospec/go-ckom/otel`。`otel.Plugin(tracer, opts...)` 返回 `ckom.QueryPlugin`。
 
 | API | 作用 |
 | --- | --- |
@@ -69,8 +69,8 @@ import (
 	"log/slog"
 	"os"
 
-	ckom "github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/otel"
+	ckom "github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/otel"
 )
 
 type metrics struct{ logger *slog.Logger }
@@ -106,10 +106,10 @@ func main() {
 
 ## OpenTelemetry Go SDK 桥接
 
-如果使用 SDK 提供的追踪器或计量器，在应用模块中安装 `github.com/MunMunMiao/go-ckom/contrib/otel`。桥接模块有自己的 `go.mod`。
+如果使用 SDK 提供的追踪器或计量器，在应用模块中安装 `github.com/ecospec/go-ckom/contrib/otel`。桥接模块有自己的 `go.mod`。
 
 ```sh
-go get github.com/MunMunMiao/go-ckom/contrib/otel
+go get github.com/ecospec/go-ckom/contrib/otel
 ```
 
 | 构造函数 | 作用 |

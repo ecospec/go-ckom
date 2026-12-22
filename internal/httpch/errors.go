@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom/internal/errcodes"
+	"github.com/ecospec/go-ckom/internal/errcodes"
 )
 
 type Kind string

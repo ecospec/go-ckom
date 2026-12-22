@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom/cktype"
-	"github.com/MunMunMiao/go-ckom/internal/chtype"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/internal/chtype"
 )
 
 var optionPkg = reflect.TypeFor[cktype.Option[any]]().PkgPath()

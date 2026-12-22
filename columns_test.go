@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/MunMunMiao/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/cktype"
 )
 
 func TestDataTypeBuilders(t *testing.T) {

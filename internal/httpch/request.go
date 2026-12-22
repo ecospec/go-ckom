@@ -18,9 +18,9 @@ import (
 	"unicode/utf8"
 	"uuid"
 
-	"github.com/MunMunMiao/go-ckom/internal/chtype"
-	"github.com/MunMunMiao/go-ckom/internal/pool"
-	"github.com/MunMunMiao/go-ckom/internal/sqllex"
+	"github.com/ecospec/go-ckom/internal/chtype"
+	"github.com/ecospec/go-ckom/internal/pool"
+	"github.com/ecospec/go-ckom/internal/sqllex"
 )
 
 type Settings map[string]any

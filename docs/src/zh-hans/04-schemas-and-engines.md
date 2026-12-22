@@ -2,7 +2,7 @@
 
 每张 ClickHouse 表只定义一次，就能在 DDL、查询和插入中复用带类型的列句柄。表引擎的类型决定 Go 允许调用哪些查询方法，列的角色决定这列能用在哪里。
 
-<!-- src:docs/src/en/04-schemas-and-engines.md:e52eddbb -->
+<!-- src:docs/src/en/04-schemas-and-engines.md:c5a9c817 -->
 
 ## 定义表
 
@@ -15,8 +15,8 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/fn"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/fn"
 )
 
 func main() {

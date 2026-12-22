@@ -2,7 +2,7 @@
 
 用带类型的谓词连接表、子查询和 CTE。使用外连接时，可能没有匹配行的一侧如果要返回标量，就选能接收 NULL 的 Go 类型。要区分没有匹配行和匹配行的值为 NULL 或空值，加一个匹配标记。
 
-<!-- src:docs/src/en/08-joins-and-nullability.md:2cc33d14 -->
+<!-- src:docs/src/en/08-joins-and-nullability.md:9d813ec2 -->
 
 ## 选择连接方式
 
@@ -49,7 +49,7 @@ Go 区分 `Expr[T]` 和 `Expr[cktype.Option[T]]`。如果表达式已经允许�
 ```go id="ch08-left-join-scope" kind="package"
 package joins
 
-import "github.com/MunMunMiao/go-ckom"
+import "github.com/ecospec/go-ckom"
 
 func missionQuery() (ckom.CompiledQuery, error) {
 	probes := ckom.NewTableBuilder("probes", ckom.NewMemory())

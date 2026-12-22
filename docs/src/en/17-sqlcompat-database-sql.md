@@ -47,7 +47,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom/sqlcompat"
+	"github.com/ecospec/go-ckom/sqlcompat"
 )
 
 func main() {

@@ -2,7 +2,7 @@
 
 用 `sqlcompat` 接入需要标准 `*sql.DB` 的迁移工具或应用接口。这个适配器封装 go-ckom 客户端，支持 DDL、非事务迁移、命令、标量查询和 Native INSERT 批次。需要带类型的 ClickHouse 列、增量发送批次、会话或协议元数据时，用主客户端。
 
-<!-- src:docs/src/en/17-sqlcompat-database-sql.md:1b4be286 -->
+<!-- src:docs/src/en/17-sqlcompat-database-sql.md:e59ee988 -->
 
 ## go-ckom 为什么提供列式 API
 
@@ -49,7 +49,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom/sqlcompat"
+	"github.com/ecospec/go-ckom/sqlcompat"
 )
 
 func main() {

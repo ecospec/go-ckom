@@ -2,7 +2,7 @@
 
 用带类型的列、绑定值、谓词和函数组合 ClickHouse 表达式。Go 结果类型决定带类型的投影和扫描用什么类型。SQL 类型元数据记录 ClickHouse 专有信息，例如 Decimal 的小数位数或聚合状态的输入签名。
 
-<!-- src:docs/src/en/07-expressions-and-functions.md:5e818596 -->
+<!-- src:docs/src/en/07-expressions-and-functions.md:d1132950 -->
 
 ## 构建带类型的表达式
 
@@ -75,8 +75,8 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/fn"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/fn"
 )
 
 func main() {

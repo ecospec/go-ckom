@@ -17,9 +17,9 @@ import (
 	"io"
 	"math"
 
-	"github.com/MunMunMiao/go-ckom/internal/cityhash"
-	"github.com/MunMunMiao/go-ckom/internal/lz4block"
-	"github.com/MunMunMiao/go-ckom/internal/wire"
+	"github.com/ecospec/go-ckom/internal/cityhash"
+	"github.com/ecospec/go-ckom/internal/lz4block"
+	"github.com/ecospec/go-ckom/internal/wire"
 )
 
 type WriterOption interface{ applyWriter(*FrameWriter) }

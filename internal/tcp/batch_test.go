@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/MunMunMiao/go-ckom/internal/chframe"
-	"github.com/MunMunMiao/go-ckom/internal/nativeblock"
+	"github.com/ecospec/go-ckom/internal/chframe"
+	"github.com/ecospec/go-ckom/internal/nativeblock"
 )
 
 func sampleBlock(t *testing.T) *nativeblock.Block {

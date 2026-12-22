@@ -10,10 +10,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom/internal/nativeblock"
-	"github.com/MunMunMiao/go-ckom/internal/pool"
-	"github.com/MunMunMiao/go-ckom/internal/sqllex"
-	"github.com/MunMunMiao/go-ckom/internal/wire"
+	"github.com/ecospec/go-ckom/internal/nativeblock"
+	"github.com/ecospec/go-ckom/internal/pool"
+	"github.com/ecospec/go-ckom/internal/sqllex"
+	"github.com/ecospec/go-ckom/internal/wire"
 )
 
 const cancelWriteTimeout = time.Second

@@ -4,7 +4,7 @@ import (
 	"context"
 	"math"
 
-	ckotel "github.com/MunMunMiao/go-ckom/otel"
+	ckotel "github.com/ecospec/go-ckom/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 )

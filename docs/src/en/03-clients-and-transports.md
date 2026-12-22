@@ -113,7 +113,7 @@ import (
 	"log"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func check() (err error) {

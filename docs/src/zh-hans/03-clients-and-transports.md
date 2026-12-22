@@ -2,7 +2,7 @@
 
 创建客户端时选择连接 ClickHouse 的传输方式。在 `Config` 中配置端点、认证、TLS 和连接默认值，再用执行选项设置单次请求。
 
-<!-- src:docs/src/en/03-clients-and-transports.md:4ee531a2 -->
+<!-- src:docs/src/en/03-clients-and-transports.md:83f5f73c -->
 
 ## 创建客户端
 
@@ -115,7 +115,7 @@ import (
 	"log"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func check() (err error) {

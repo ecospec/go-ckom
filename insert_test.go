@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom/cktype"
-	"github.com/MunMunMiao/go-ckom/internal/tcp"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/internal/tcp"
 )
 
 func TestRuntimeNativeTypedBatch(t *testing.T) {

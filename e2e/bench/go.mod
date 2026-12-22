@@ -1,11 +1,11 @@
-module github.com/MunMunMiao/go-ckom/e2e/bench
+module github.com/ecospec/go-ckom/e2e/bench
 
 go 1.27
 
 require (
 	github.com/ClickHouse/ch-go v0.76.0
 	github.com/ClickHouse/clickhouse-go/v2 v2.52.0
-	github.com/MunMunMiao/go-ckom v0.0.0
+	github.com/ecospec/go-ckom v0.0.0
 	github.com/uptrace/go-clickhouse v0.3.1
 	gorm.io/driver/clickhouse v0.7.0
 	gorm.io/gorm v1.31.2
@@ -46,4 +46,4 @@ require (
 	golang.org/x/tools v0.52.0 // indirect
 )
 
-replace github.com/MunMunMiao/go-ckom => ../..
+replace github.com/ecospec/go-ckom => ../..

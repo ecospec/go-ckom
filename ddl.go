@@ -3,7 +3,7 @@ package ckom
 import (
 	"io"
 
-	"github.com/MunMunMiao/go-ckom/internal/ir"
+	"github.com/ecospec/go-ckom/internal/ir"
 )
 
 // ExportOptions controls schema export and CREATE rendering.

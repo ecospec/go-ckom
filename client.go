@@ -23,13 +23,13 @@ import (
 	"unicode/utf8"
 	"uuid"
 
-	"github.com/MunMunMiao/go-ckom/internal/chframe"
-	"github.com/MunMunMiao/go-ckom/internal/errcodes"
-	"github.com/MunMunMiao/go-ckom/internal/httpch"
-	"github.com/MunMunMiao/go-ckom/internal/ir"
-	"github.com/MunMunMiao/go-ckom/internal/pool"
-	"github.com/MunMunMiao/go-ckom/internal/sqllex"
-	"github.com/MunMunMiao/go-ckom/internal/tcp"
+	"github.com/ecospec/go-ckom/internal/chframe"
+	"github.com/ecospec/go-ckom/internal/errcodes"
+	"github.com/ecospec/go-ckom/internal/httpch"
+	"github.com/ecospec/go-ckom/internal/ir"
+	"github.com/ecospec/go-ckom/internal/pool"
+	"github.com/ecospec/go-ckom/internal/sqllex"
+	"github.com/ecospec/go-ckom/internal/tcp"
 )
 
 type Option func(*Config)

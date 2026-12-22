@@ -15,8 +15,8 @@ import (
 	"io"
 	"math"
 
-	"github.com/MunMunMiao/go-ckom/internal/cityhash"
-	"github.com/MunMunMiao/go-ckom/internal/lz4block"
+	"github.com/ecospec/go-ckom/internal/cityhash"
+	"github.com/ecospec/go-ckom/internal/lz4block"
 )
 
 type ReaderOption interface{ applyReader(*FrameReader) }

@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/cktype"
 )
 
 const uuidExample = "00112233-4455-6677-8899-aabbccddeeff"

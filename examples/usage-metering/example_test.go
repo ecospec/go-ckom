@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func TestCapture(t *testing.T) {

@@ -6,7 +6,7 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/MunMunMiao/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/cktype"
 )
 
 const maxCollectionItems = 1 << 20

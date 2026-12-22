@@ -16,7 +16,7 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/MunMunMiao/go-ckom/internal/cityhash"
+	"github.com/ecospec/go-ckom/internal/cityhash"
 )
 
 // Method is the compression identifier on the wire.

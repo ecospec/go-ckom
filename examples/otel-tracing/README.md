@@ -4,7 +4,7 @@
 signal Float64)`, inserts three readings, and queries `avg(signal)` by probe.
 The report gives alpha 2 and beta 4.
 
-The zero-dependency `github.com/MunMunMiao/go-ckom/otel` package adapts query
+The zero-dependency `github.com/ecospec/go-ckom/otel` package adapts query
 events to the example's in-memory `otel.Tracer`, `otel.Span`, and `otel.Metrics`
 exporter. The tracer parses a sample parent with `ckom.ParseTraceContext` and
 creates four child spans, one each for `clickhouse CREATE`, `clickhouse INSERT`,
@@ -15,7 +15,7 @@ child's W3C `traceparent` header. `otel.WithIncludeStatement(false)` omits SQL
 text from span attributes. The program prints the result rows followed by the
 finished spans and latency samples.
 
-An application can use the separate `github.com/MunMunMiao/go-ckom/contrib/otel`
+An application can use the separate `github.com/ecospec/go-ckom/contrib/otel`
 module to bridge to the OpenTelemetry Go SDK. Import it as `contribotel` and
 initialize SDK tracer and meter providers with your exporters.
 

@@ -10,7 +10,7 @@ import (
 	"math"
 	"time"
 
-	ckom "github.com/MunMunMiao/go-ckom"
+	ckom "github.com/ecospec/go-ckom"
 )
 
 type SpanStatus uint8

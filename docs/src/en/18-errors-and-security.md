@@ -39,7 +39,7 @@ import (
 	"context"
 	"log/slog"
 
-	ckom "github.com/MunMunMiao/go-ckom"
+	ckom "github.com/ecospec/go-ckom"
 )
 
 func LogQueryFailure(ctx context.Context, logger *slog.Logger, err error) {

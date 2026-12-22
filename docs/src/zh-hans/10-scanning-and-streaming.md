@@ -2,7 +2,7 @@
 
 已知结果结构时，用带类型的投影。需要在运行时查看结果结构时，读取原始行。结果集大小有上限时，用 `All` 或 `One`。结果集较大时，用 `Stream` 或支持流式读取的原始格式，处理完当前行再读下一行。
 
-<!-- src:docs/src/en/10-scanning-and-streaming.md:dda1f7d0 -->
+<!-- src:docs/src/en/10-scanning-and-streaming.md:688bffeb -->
 
 ## 执行带类型的投影查询
 
@@ -30,7 +30,7 @@ package scans
 import (
 	"context"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 type reading struct {

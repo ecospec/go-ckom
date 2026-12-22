@@ -3,8 +3,8 @@ package ir
 import (
 	"strings"
 
-	"github.com/MunMunMiao/go-ckom/cktype"
-	"github.com/MunMunMiao/go-ckom/internal/chtype"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/internal/chtype"
 )
 
 type ConstraintKind uint8

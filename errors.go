@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom/internal/errcodes"
+	"github.com/ecospec/go-ckom/internal/errcodes"
 )
 
 // ErrorKind identifies the stage or cause of a failed operation.

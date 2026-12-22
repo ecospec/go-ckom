@@ -2,7 +2,7 @@
 
 为每一列或每个带类型的参数选一个 `ckom.DataType[T]`。它描述 ClickHouse 的类型声明，并指定写入和带类型读取时用的 Go 值类型 `T`。需要保留精度、显式区分 NULL 或表示 ClickHouse 专有结构时，可以用 `cktype` 包提供的值类型。
 
-<!-- src:docs/src/en/05-types-and-values.md:05d0e8a9 -->
+<!-- src:docs/src/en/05-types-and-values.md:480092b7 -->
 
 ## 标量类型
 
@@ -143,7 +143,7 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func main() {

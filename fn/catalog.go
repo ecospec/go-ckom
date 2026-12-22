@@ -4,7 +4,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 // FunctionInfo describes a built-in ClickHouse function from system.functions.

@@ -10,7 +10,7 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/MunMunMiao/go-ckom/internal/sqllex"
+	"github.com/ecospec/go-ckom/internal/sqllex"
 )
 
 type Logger interface {

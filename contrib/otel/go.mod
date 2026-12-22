@@ -1,9 +1,9 @@
-module github.com/MunMunMiao/go-ckom/contrib/otel
+module github.com/ecospec/go-ckom/contrib/otel
 
 go 1.27
 
 require (
-	github.com/MunMunMiao/go-ckom v0.0.0
+	github.com/ecospec/go-ckom v0.0.0
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/metric v1.47.0
 	go.opentelemetry.io/otel/sdk v1.47.0
@@ -21,4 +21,4 @@ require (
 	golang.org/x/sys v0.48.0 // indirect
 )
 
-replace github.com/MunMunMiao/go-ckom => ../..
+replace github.com/ecospec/go-ckom => ../..

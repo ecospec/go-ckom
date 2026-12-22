@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
-	ckom "github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/cktype"
+	ckom "github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cktype"
 )
 
 func TestScalarRepresentations(t *testing.T) {

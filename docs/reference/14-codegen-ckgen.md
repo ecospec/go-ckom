@@ -12,11 +12,11 @@ Keep declarations visible during generation. The following `schema.go` follows t
 package orderschema
 
 import (
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/fn"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/fn"
 )
 
-//go:generate go run github.com/MunMunMiao/go-ckom/cmd/ckgen -out generated_schema_gen.go -tags ckgen
+//go:generate go run github.com/ecospec/go-ckom/cmd/ckgen -out generated_schema_gen.go -tags ckgen
 
 var (
 	ordersBuilder = ckom.NewTableBuilder("ckom_example_codegen_orders", ckom.NewMergeTree())

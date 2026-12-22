@@ -4,8 +4,8 @@ import (
 	"reflect"
 	"slices"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/cktype"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cktype"
 )
 
 // Over adds an OVER clause. With no specification, it emits OVER ().

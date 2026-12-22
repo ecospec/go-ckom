@@ -13,12 +13,12 @@ The root `go.mod` has zero external dependencies and the library builds with `CG
 Run this from the module that will import go-ckom. If you are starting in an empty directory, create a module first with `go mod init example.com/telemetry`.
 
 ```sh
-go get github.com/MunMunMiao/go-ckom
+go get github.com/ecospec/go-ckom
 ```
 
 ## Package map
 
-The following paths are relative to `github.com/MunMunMiao/go-ckom`.
+The following paths are relative to `github.com/ecospec/go-ckom`.
 
 | Package or command | Use it for |
 | --- | --- |
@@ -30,7 +30,7 @@ The following paths are relative to `github.com/MunMunMiao/go-ckom`.
 | `sqlcompat` | The `database/sql` adapter |
 | `cmd/ckgen` | The schema and batch code generation command |
 
-The SDK-backed adapter in `github.com/MunMunMiao/go-ckom/contrib/otel` is a separate Go module. It owns the OpenTelemetry dependencies so applications that import the root module or its `otel` package keep a standard-library-only dependency graph. [Plugins and OpenTelemetry](15-plugins-and-otel.md)
+The SDK-backed adapter in `github.com/ecospec/go-ckom/contrib/otel` is a separate Go module. It owns the OpenTelemetry dependencies so applications that import the root module or its `otel` package keep a standard-library-only dependency graph. [Plugins and OpenTelemetry](15-plugins-and-otel.md)
 
 ## Verify without a server
 
@@ -43,7 +43,7 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func main() {

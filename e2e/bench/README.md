@@ -93,7 +93,7 @@ cp e2e/bench/go.sum "$scratch/baseline.sum"
 (
   cd e2e/bench
   export GOWORK=off
-  go mod edit -modfile="$scratch/baseline.mod" -replace="github.com/MunMunMiao/go-ckom=$scratch/source"
+  go mod edit -modfile="$scratch/baseline.mod" -replace="github.com/ecospec/go-ckom=$scratch/source"
   go test -modfile="$scratch/baseline.mod" -run='^$' -bench='^BenchmarkOffline' -benchtime=100ms -count=5 -benchmem ./...
 )
 git worktree remove "$scratch/source"

@@ -15,9 +15,9 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/MunMunMiao/go-ckom/internal/errcodes"
-	"github.com/MunMunMiao/go-ckom/internal/nativeblock"
-	"github.com/MunMunMiao/go-ckom/internal/wire"
+	"github.com/ecospec/go-ckom/internal/errcodes"
+	"github.com/ecospec/go-ckom/internal/nativeblock"
+	"github.com/ecospec/go-ckom/internal/wire"
 )
 
 type Progress struct {

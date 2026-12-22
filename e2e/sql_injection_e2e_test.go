@@ -5,8 +5,8 @@ package e2e_test
 import (
 	"testing"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/cksql"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cksql"
 )
 
 func TestSQLInjectionBoundEqualityAndTemplates(t *testing.T) {

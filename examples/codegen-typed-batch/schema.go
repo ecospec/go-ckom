@@ -1,8 +1,8 @@
 package main
 
 import (
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/fn"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/fn"
 )
 
 //go:generate go run ../../cmd/ckgen -out generated_schema_gen.go -tags ckgen

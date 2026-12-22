@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	ckom "github.com/MunMunMiao/go-ckom"
+	ckom "github.com/ecospec/go-ckom"
 )
 
 type transportFunc func(context.Context, ckom.TransportRequest) (ckom.TransportResponse, error)

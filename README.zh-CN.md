@@ -11,17 +11,17 @@ go-ckom 是 Go 的 ClickHouse 查询与建模库，提供类型化接口。用 G
 - 用生命周期插件、`slog` 和零依赖的 `otel` 追踪接口为查询插桩。可选模块 `contrib/otel` 提供 OpenTelemetry 桥接。
 - 用 `sqlcompat` 接入 `database/sql` 工具，或执行非事务迁移。用 `cmd/ckgen` 从 Go 模式声明生成可选的行类型和类型化批处理辅助函数。
 
-<!-- src:README.md:33ceea42 -->
+<!-- src:README.md:0bb6b26d -->
 
 ## 安装
 
 ```sh
-go get github.com/MunMunMiao/go-ckom
+go get github.com/ecospec/go-ckom
 ```
 
 使用 Go 1.27 或更高版本。ClickHouse 兼容性契约覆盖 24.x–26.x，Native 客户端修订号为 `54460`。实测使用 ClickHouse `26.3.76.2`（服务器修订号为 `54583`，Docker 镜像为 `clickhouse/clickhouse-server:26.3`）。引擎、类型和序列化特性的支持取决于服务器版本和设置。
 
-根模块没有外部依赖。`go.mod` 声明了 `go 1.27`，没有任何 `require` 指令。`make check-zerodep` 在 `GOWORK=off` 和 `CGO_ENABLED=0` 下检查模块依赖图并构建根模块。OpenTelemetry SDK v1.47.0 由独立模块 `github.com/MunMunMiao/go-ckom/contrib/otel` 引入。[架构与模块边界](docs/architecture.md#1-zero-external-dependency-philosophy-and-package-dag)
+根模块没有外部依赖。`go.mod` 声明了 `go 1.27`，没有任何 `require` 指令。`make check-zerodep` 在 `GOWORK=off` 和 `CGO_ENABLED=0` 下检查模块依赖图并构建根模块。OpenTelemetry SDK v1.47.0 由独立模块 `github.com/ecospec/go-ckom/contrib/otel` 引入。[架构与模块边界](docs/architecture.md#1-zero-external-dependency-philosophy-and-package-dag)
 
 ## 快速上手
 
@@ -39,9 +39,9 @@ import (
 	"os"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/cktype"
-	"github.com/MunMunMiao/go-ckom/fn"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/fn"
 )
 
 func run() (err error) {

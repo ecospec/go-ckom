@@ -49,7 +49,7 @@ On the scope returned by a join with `WithMatchMarker`, `MatchMarker()` returns 
 ```go
 package joins
 
-import "github.com/MunMunMiao/go-ckom"
+import "github.com/ecospec/go-ckom"
 
 func missionQuery() (ckom.CompiledQuery, error) {
 	probes := ckom.NewTableBuilder("probes", ckom.NewMemory())

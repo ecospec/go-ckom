@@ -1,8 +1,8 @@
 package fn
 
 import (
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/cktype"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cktype"
 )
 
 // ArrayJoin expands an array into one row per element.

@@ -3,8 +3,8 @@ package ir
 import (
 	"testing"
 
-	"github.com/MunMunMiao/go-ckom/cktype"
-	"github.com/MunMunMiao/go-ckom/internal/chtype"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/internal/chtype"
 )
 
 func TestDatabasesViewsDictionariesFunctions(t *testing.T) {

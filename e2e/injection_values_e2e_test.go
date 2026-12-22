@@ -7,7 +7,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func TestInjectionValuesMembershipAndPatterns(t *testing.T) {

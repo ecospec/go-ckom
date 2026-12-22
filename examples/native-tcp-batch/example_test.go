@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func TestNativeCapture(t *testing.T) {

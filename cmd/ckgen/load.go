@@ -22,7 +22,7 @@ import (
 	"strconv"
 )
 
-const ckomPath = "github.com/MunMunMiao/go-ckom"
+const ckomPath = "github.com/ecospec/go-ckom"
 const cktypePath = ckomPath + "/cktype"
 
 type listedPackage struct {

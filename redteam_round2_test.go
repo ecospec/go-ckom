@@ -17,13 +17,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/cksql"
-	"github.com/MunMunMiao/go-ckom/internal/chframe"
-	"github.com/MunMunMiao/go-ckom/internal/chtype"
-	"github.com/MunMunMiao/go-ckom/internal/cityhash"
-	"github.com/MunMunMiao/go-ckom/internal/httpch"
-	"github.com/MunMunMiao/go-ckom/internal/tcp"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cksql"
+	"github.com/ecospec/go-ckom/internal/chframe"
+	"github.com/ecospec/go-ckom/internal/chtype"
+	"github.com/ecospec/go-ckom/internal/cityhash"
+	"github.com/ecospec/go-ckom/internal/httpch"
+	"github.com/ecospec/go-ckom/internal/tcp"
 )
 
 func round2Await[T any](t *testing.T, ch <-chan T, event string) T {

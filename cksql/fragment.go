@@ -6,8 +6,8 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/cktype"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cktype"
 )
 
 // Raw embeds trusted SQL verbatim.
@@ -164,7 +164,7 @@ func interpolate(value any) ckom.Fragment {
 		if !source.IsValid() {
 			return invalid("nil table reference")
 		}
-		if typ := source.Type(); typ.PkgPath() == "github.com/MunMunMiao/go-ckom" && strings.HasPrefix(typ.Name(), "ModifiedTable[") {
+		if typ := source.Type(); typ.PkgPath() == "github.com/ecospec/go-ckom" && strings.HasPrefix(typ.Name(), "ModifiedTable[") {
 			return interpolate(source.FieldByName("TableSource").Interface())
 		}
 		return invalid("unsupported table reference")

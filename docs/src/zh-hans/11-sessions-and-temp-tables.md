@@ -2,7 +2,7 @@
 
 多项操作需要共用一个 ClickHouse 会话时，用 `RunInSession`。例如，先把数据写入临时暂存表，再与持久表做连接。所有相互依赖的操作都用回调传入的 `*Session` 执行，这样它们会共用同一个绑定好的传输资源。退出回调时，会话会删除登记过的临时表。
 
-<!-- src:docs/src/en/11-sessions-and-temp-tables.md:a5827b45 -->
+<!-- src:docs/src/en/11-sessions-and-temp-tables.md:a4ad12a5 -->
 
 ## 在回调中执行会话操作
 
@@ -16,7 +16,7 @@ package staging
 import (
 	"context"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func stagedIDs(ctx context.Context, runner ckom.Runner, ids []uint64) ([]uint64, error) {

@@ -16,13 +16,13 @@ func TestCompileTimeGuards(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	module := "module guardtest\n\ngo 1.27\n\nrequire github.com/MunMunMiao/go-ckom v0.0.0\nreplace github.com/MunMunMiao/go-ckom => " + strconv.Quote(root) + "\n"
+	module := "module guardtest\n\ngo 1.27\n\nrequire github.com/ecospec/go-ckom v0.0.0\nreplace github.com/ecospec/go-ckom => " + strconv.Quote(root) + "\n"
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(module), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	source := `package main
-import c "github.com/MunMunMiao/go-ckom"
-import "github.com/MunMunMiao/go-ckom/cksql"
+import c "github.com/ecospec/go-ckom"
+import "github.com/ecospec/go-ckom/cksql"
 var mt = c.NewTable("mt", c.MergeTree{})
 var replacing = c.NewTable("replacing", c.ReplacingMergeTree{})
 var memory = c.NewTable("memory", c.Memory{})

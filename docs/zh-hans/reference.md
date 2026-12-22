@@ -41,12 +41,12 @@
 在要导入 go-ckom 的 Go 模块中运行下面的命令。如果从空目录开始，先用 `go mod init example.com/telemetry` 创建模块。
 
 ```sh
-go get github.com/MunMunMiao/go-ckom
+go get github.com/ecospec/go-ckom
 ```
 
 ### 包与命令
 
-以下路径都相对于 `github.com/MunMunMiao/go-ckom`。
+以下路径都相对于 `github.com/ecospec/go-ckom`。
 
 | 包或命令 | 用途 |
 | --- | --- |
@@ -58,7 +58,7 @@ go get github.com/MunMunMiao/go-ckom
 | `sqlcompat` | `database/sql` 兼容适配器 |
 | `cmd/ckgen` | 模式与批处理代码生成命令 |
 
-使用 SDK 的适配器位于独立的 Go 模块 `github.com/MunMunMiao/go-ckom/contrib/otel` 中。这个模块负责引入 OpenTelemetry 依赖，因此应用导入根模块或其中的 `otel` 包时，依赖图中仍然只有标准库。[插件与 OpenTelemetry](../src/zh-hans/15-plugins-and-otel.md)
+使用 SDK 的适配器位于独立的 Go 模块 `github.com/ecospec/go-ckom/contrib/otel` 中。这个模块负责引入 OpenTelemetry 依赖，因此应用导入根模块或其中的 `otel` 包时，依赖图中仍然只有标准库。[插件与 OpenTelemetry](../src/zh-hans/15-plugins-and-otel.md)
 
 ### 无需服务器即可验证安装
 
@@ -71,7 +71,7 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func main() {
@@ -115,9 +115,9 @@ import (
 	"os"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/cktype"
-	"github.com/MunMunMiao/go-ckom/fn"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/fn"
 )
 
 func run() (err error) {
@@ -376,7 +376,7 @@ import (
 	"log"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func check() (err error) {
@@ -419,8 +419,8 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/fn"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/fn"
 )
 
 func main() {
@@ -884,7 +884,7 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func main() {
@@ -1139,8 +1139,8 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/fn"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/fn"
 )
 
 func main() {
@@ -1313,8 +1313,8 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/fn"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/fn"
 )
 
 func main() {
@@ -1736,7 +1736,7 @@ Go 区分 `Expr[T]` 和 `Expr[cktype.Option[T]]`。如果表达式已经允许�
 ```go
 package joins
 
-import "github.com/MunMunMiao/go-ckom"
+import "github.com/ecospec/go-ckom"
 
 func missionQuery() (ckom.CompiledQuery, error) {
 	probes := ckom.NewTableBuilder("probes", ckom.NewMemory())
@@ -2004,8 +2004,8 @@ package writes
 import (
 	"context"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/cktype"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cktype"
 )
 
 func insertReadings(ctx context.Context, runner ckom.Runner) error {
@@ -2230,7 +2230,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func insertReading(ctx context.Context, runner ckom.Runner) (err error) {
@@ -2350,7 +2350,7 @@ package scans
 import (
 	"context"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 type reading struct {
@@ -2427,7 +2427,7 @@ package staging
 import (
 	"context"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func stagedIDs(ctx context.Context, runner ckom.Runner, ids []uint64) ([]uint64, error) {
@@ -2665,7 +2665,7 @@ package migrations
 import (
 	"io"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func exportSchema(out io.Writer) error {
@@ -2744,8 +2744,8 @@ package rawsql
 import (
 	"context"
 
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/cksql"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cksql"
 )
 
 func countReadings(ctx context.Context, runner ckom.Runner, database, site string) (count uint64, err error) {
@@ -2815,7 +2815,7 @@ package exports
 import (
 	"context"
 
-	"github.com/MunMunMiao/go-ckom"
+	"github.com/ecospec/go-ckom"
 )
 
 func exportSite(ctx context.Context, httpClient *ckom.Client, site string, minID uint64) ([]byte, error) {
@@ -2845,11 +2845,11 @@ func exportSite(ctx context.Context, httpClient *ckom.Client, site string, minID
 package orderschema
 
 import (
-	"github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/fn"
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/fn"
 )
 
-//go:generate go run github.com/MunMunMiao/go-ckom/cmd/ckgen -out generated_schema_gen.go -tags ckgen
+//go:generate go run github.com/ecospec/go-ckom/cmd/ckgen -out generated_schema_gen.go -tags ckgen
 
 var (
 	ordersBuilder = ckom.NewTableBuilder("ckom_example_codegen_orders", ckom.NewMergeTree())
@@ -3093,7 +3093,7 @@ HTTP 传输会发送 `traceparent` 和 `tracestate` 请求头。Native TCP 把�
 
 ### 零依赖遥测
 
-如果要接入自己的追踪器或指标记录器，用 `github.com/MunMunMiao/go-ckom/otel`。`otel.Plugin(tracer, opts...)` 返回 `ckom.QueryPlugin`。
+如果要接入自己的追踪器或指标记录器，用 `github.com/ecospec/go-ckom/otel`。`otel.Plugin(tracer, opts...)` 返回 `ckom.QueryPlugin`。
 
 | API | 作用 |
 | --- | --- |
@@ -3127,8 +3127,8 @@ import (
 	"log/slog"
 	"os"
 
-	ckom "github.com/MunMunMiao/go-ckom"
-	"github.com/MunMunMiao/go-ckom/otel"
+	ckom "github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/otel"
 )
 
 type metrics struct{ logger *slog.Logger }
@@ -3219,10 +3219,10 @@ DROP TEMPORARY TABLE IF EXISTS `readings`
 
 ### OpenTelemetry Go SDK 桥接
 
-如果使用 SDK 提供的追踪器或计量器，在应用模块中安装 `github.com/MunMunMiao/go-ckom/contrib/otel`。桥接模块有自己的 `go.mod`。
+如果使用 SDK 提供的追踪器或计量器，在应用模块中安装 `github.com/ecospec/go-ckom/contrib/otel`。桥接模块有自己的 `go.mod`。
 
 ```sh
-go get github.com/MunMunMiao/go-ckom/contrib/otel
+go get github.com/ecospec/go-ckom/contrib/otel
 ```
 
 | 构造函数 | 作用 |
@@ -3284,7 +3284,7 @@ package example
 import (
 	"time"
 
-	ckom "github.com/MunMunMiao/go-ckom"
+	ckom "github.com/ecospec/go-ckom"
 )
 
 func OpenReplicas() (*ckom.Client, error) {
@@ -3389,7 +3389,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/MunMunMiao/go-ckom/sqlcompat"
+	"github.com/ecospec/go-ckom/sqlcompat"
 )
 
 func main() {
@@ -3500,7 +3500,7 @@ import (
 	"context"
 	"log/slog"
 
-	ckom "github.com/MunMunMiao/go-ckom"
+	ckom "github.com/ecospec/go-ckom"
 )
 
 func LogQueryFailure(ctx context.Context, logger *slog.Logger, err error) {
@@ -3599,7 +3599,7 @@ import (
 	"fmt"
 	"log"
 
-	ckom "github.com/MunMunMiao/go-ckom"
+	ckom "github.com/ecospec/go-ckom"
 )
 
 func main() {
