@@ -42,8 +42,8 @@ func fetchRows(ctx context.Context, client *ckom.Client, opts ...ckom.SessionOpt
 	ordersCDC := source.Build(ckom.TableOptions{Temporary: true, OrderBy: []ckom.AnyExpr{orderID}})
 
 	current := ckom.NewTableBuilder("current_orders", ckom.NewMemory())
-	currentID := ckom.AddColumn(current, ckom.Column("order_id", ckom.UInt32()))
-	currentCustomer := ckom.AddColumn(current, ckom.Column("customer_id", ckom.String()))
+	ckom.AddColumn(current, ckom.Column("order_id", ckom.UInt32()))
+	ckom.AddColumn(current, ckom.Column("customer_id", ckom.String()))
 	currentStatus := ckom.AddColumn(current, ckom.Column("status", ckom.String()))
 	currentAmount := ckom.AddColumn(current, ckom.Column("amount", ckom.Decimal(18, 2)))
 	currentDay := ckom.AddColumn(current, ckom.Column("day", ckom.Date()))
@@ -89,13 +89,13 @@ func fetchRows(ctx context.Context, client *ckom.Client, opts ...ckom.SessionOpt
 		latest := ckom.Final(ckom.From(ordersCDC)).Where(ckom.Eq(isDeleted, 0)).
 			Select(orderID, customerID, status, amount, ckom.As(fn.ToDate(createdAt, "UTC"), "day"))
 		// A tombstone must participate in FINAL before the deletion filter runs.
-		if err := ckom.InsertFromSelect(currentOrders, latest, currentID, currentCustomer, currentStatus, currentAmount, currentDay).
+		if err := ckom.InsertFromSelect(currentOrders, latest).
 			Exec(ctx, session, ckom.WithExecSettings(ckom.Settings{"async_insert": 0, "optimize_move_to_prewhere_if_final": 0})); err != nil {
 			return nil, err
 		}
 		paid := ckom.From(currentOrders).Where(ckom.Eq(currentStatus, "paid")).GroupBy(currentDay).
 			Select(currentDay, ckom.As(fn.Count(), "orders"), ckom.As(fn.SumDecimal(currentAmount), "revenue"))
-		if err := ckom.InsertFromSelect(dailyRevenue, paid, day, orders, revenue).Exec(ctx, session, syncInsert); err != nil {
+		if err := ckom.InsertFromSelect(dailyRevenue, paid).Exec(ctx, session, syncInsert); err != nil {
 			return nil, err
 		}
 		return ckom.From(dailyRevenue).OrderBy(ckom.Asc(day)).ScanStructs[dailyTotal](day, orders, revenue).All(ctx, session)
