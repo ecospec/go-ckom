@@ -6,7 +6,7 @@
 
 go-ckom is a typed ClickHouse query, schema, and execution library. It uses a columnar core over Native TCP and HTTP(S), a shared type registry, and a parameterized SQL compiler in a Go standard library-only root module. The compatibility contract covers ClickHouse 24.x–26.x. Individual engine, type, and serialization features depend on the server release and settings. [Quickstart](../README.md) · [Compatibility and benchmarks](reference/20-compatibility-and-benchmarks.md)
 
-Four reference audits informed the implementation. `01-ck-orm-parity.md` records the TypeScript behavior of ck-orm v0.0.34 at `d705b67791d3ca988db89ae01d5ad133e1cb5242`. `02-protocol-and-zerodep.md` audits pinned Go clients, codecs, server source, published benchmarks, and licenses. `03-go-dsl-and-types.md` records the original compiler and SQL probes. `04-e2e-docker-industry.md` records the upstream Docker verification, E2E inventory, and documentation controls. The upstream measurements below retain those audit baselines.
+Four reference audits informed the implementation. The parity audit recorded the TypeScript behavior of ck-orm v0.0.34 at `d705b67791d3ca988db89ae01d5ad133e1cb5242`. The protocol audit covered pinned Go clients, codecs, server source, published benchmarks, and licenses. The DSL audit recorded the original compiler and SQL probes. The verification audit recorded the upstream Docker verification, E2E inventory, and documentation controls. The audit documents are not part of this repository. The upstream measurements below retain their baselines, and [Relationship to ck-orm](#7-relationship-to-ck-orm) records where go-ckom differs from ck-orm on purpose.
 
 1. [Zero-external-dependency philosophy and package DAG](#1-zero-external-dependency-philosophy-and-package-dag)
 2. [Dual-transport protocol architecture](#2-dual-transport-protocol-architecture)
@@ -14,6 +14,7 @@ Four reference audits informed the implementation. `01-ck-orm-parity.md` records
 4. [Go 1.27 type system and dual-path query and write architecture](#4-go-127-type-system-and-dual-path-query-and-write-architecture)
 5. [Security, sessions, errors, telemetry, and Atlas DDL export](#5-security-sessions-errors-telemetry-and-atlas-ddl-export)
 6. [Verification and zero-rot documentation](#6-verification-and-zero-rot-documentation)
+7. [Relationship to ck-orm](#7-relationship-to-ck-orm)
 
 ## 1. Zero-external-dependency philosophy and package DAG
 
@@ -303,3 +304,18 @@ Five-library benchmarks ran on Apple M1 Max with Go `1.27.4` and Docker ClickHou
 `cmd/docgen` renders the English and Simplified Chinese references, English chapter pages, and LLM files from ordered Markdown sources. It rebases relative links and checks translation source hashes, Go fence IDs, and example markers. For all 18 runnable examples it captures statements, parameter values, settings, and formats from `-capture-json`. The example tests exercise capture offline, and the tagged live tests run the examples against ClickHouse. [English reference](reference.md) · [Examples catalog](examples/index.md) · [LLM index](llms.txt)
 
 `docs/docs_test.go` compiles authored Go fences against the root module in a temporary module with `GOWORK=off`, checks relative link targets, and runs the generator's drift and i18n checks. `make docs-check` is the entry point for these checks. [Makefile](../Makefile) · [Documentation style guide](src/STYLE.md)
+
+## 7. Relationship to ck-orm
+
+go-ckom takes its query model and safety rules from ck-orm, its TypeScript counterpart. The reference point is ck-orm v0.0.34 at `d705b67791d3ca988db89ae01d5ad133e1cb5242`. The table lists the deliberate differences in behavior that both libraries have, so a reader can tell a decision from drift. It does not list features only go-ckom has, such as `database/sql` compatibility in `sqlcompat`.
+
+| Topic | ck-orm | go-ckom | Reason |
+| --- | --- | --- | --- |
+| Where a statement runs | A builder comes from a client, and awaiting it sends it. | A builder is a value with no client. `ctx` and a `*Client` or `*Session` are arguments of the call that sends it. | Go passes cancellation explicitly, and one builder can run on any client or session. |
+| Right side of a left join | The builder forces `join_use_nulls = 1` and infers the right side as nullable. | The builder forces the same setting. The caller lifts each right-side projection with `JoinedNullable`, and the compiler rejects a direct column projection that is not lifted. | A Go column has one static type. It cannot change with the join it is used in. |
+| Repeated `where` | A later call replaces the predicates of an earlier call. | Calls accumulate and are joined with `AND`. | Replacing a predicate widens the query without an error. |
+| Optional filters | `where`, `and`, and `or` skip an `undefined` predicate. A predicate whose value is `undefined` throws. | Go has no `undefined`. `EqOpt`, `InOpt`, and the other `Opt` helpers return an omitted predicate for a nil pointer or an empty slice, and `Where`, `And`, and `Or` skip it. The `ckadmin` compilers for `DELETE`, `UPDATE`, and `KILL` reject a predicate that omitted anything. | The skip exists to build SELECT filters from optional input. In a statement that changes or stops something, a skipped filter widens the effect. |
+| Required insert columns | The insert row type requires every column without `DEFAULT`, so an omission fails type checking. | `Insert(...).Values` and `InsertFromSelect` return an error when the statement is built if a column without a declared default is missing. `DefaultValue(col, cktype.None[T]())` requests the default on purpose. | Go cannot derive a required field set per table for free-form assignments, so the check runs when the statement is built. |
+| Management statements | Out of scope. `ALTER` and migrations stay in the application's migration tool. | Schema comparison and versioning are out of scope in the same way. The `ckadmin` package compiles `ALTER TABLE`, access control, backup, and similar statements without sending them. The root package does not contain them. | A Go service often issues these statements itself. A separate package holds the root package to ck-orm's scope. |
+
+Two controls keep the root package at that scope. `TestExportedAPI` compares the names it exports with `testdata/exported_api.txt`, as ck-orm pins its public exports in `public_api.test.ts`. The [package DAG](#package-dag) shows `ckadmin` layered on the root package.
