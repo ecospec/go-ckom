@@ -498,3 +498,42 @@ func TestRuntimeSettingsAndParamsAcrossInsert(t *testing.T) {
 	runtimeMust(t, c.addRequestParams(&q, executionOptions([]ExecOption{WithExecParams(map[string]any{"x": 9})})))
 	runtimeWant(t, maps.Equal(q.HTTPParams, map[string]string{"x": "9"}), true)
 }
+
+func TestInsertRequiresColumnsWithoutDefault(t *testing.T) {
+	tb := NewTableBuilder("accounts", Memory{})
+	id := AddColumn(tb, Column("id", UInt64()))
+	email := AddColumn(tb, Column("email", String()))
+	note := AddColumn(tb, Column("note", Nullable(String())))
+	plan := AddColumn(tb, Column("plan", String()).Default("free"))
+	AddColumn(tb, Column("tags", Nested(Field("name", String()))))
+	AddColumn(tb, Column("upper_email", String()).Materialized(RawExpr[string](RawFragment("upper(email)"))))
+	seed := AddColumn(tb, Column("seed", String()).Ephemeral())
+	table := tb.Build()
+
+	full := []Assignment{Value(id, 1), Value(email, "a"), Value(note, cktype.Null[string]())}
+	for _, tc := range []struct {
+		name    string
+		insert  InsertBuilder[Memory]
+		missing string
+	}{
+		{"statement", Insert(table).Values(Value(id, 1), Value(email, "a")), "note"},
+		{"explicit columns", Insert(table).Columns(id, note).Values(Value(id, 1), Value(note, cktype.Null[string]())), "email"},
+		{"later row", Insert(table).Values(full...).Values(Value(id, 2), Value(note, cktype.Null[string]())), "email"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := tc.insert.ToSQL()
+			requireValidation(t, err, `required insert column "`+tc.missing+`"`)
+		})
+	}
+
+	// Defaulted, Nested, generated, and ephemeral columns stay optional. An
+	// explicit unset option is a deliberate request for DEFAULT.
+	q, err := Insert(table).Values(full...).ToSQL()
+	runtimeMust(t, err)
+	runtimeWant(t, q.Body, "(1, 'a', NULL)")
+	q, err = Insert(table).Columns(id, email, note, plan, seed).Values(
+		append(full, DefaultValue(plan, cktype.None[string]()))...,
+	).Values(Value(id, 2), DefaultValue(email, cktype.None[string]()), Value(note, cktype.Some("n"))).ToSQL()
+	runtimeMust(t, err)
+	runtimeWant(t, q.Body, "(1, 'a', NULL, DEFAULT, DEFAULT), (2, DEFAULT, 'n', DEFAULT, DEFAULT)")
+}

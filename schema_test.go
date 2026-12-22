@@ -356,3 +356,141 @@ func TestExtendedSchemaFeatures(t *testing.T) {
 	}))
 	requireValidation(t, err, "engine")
 }
+
+func TestMaterializedViewProjectionMatchesTarget(t *testing.T) {
+	src := NewTableBuilder("raw_usage", NewMergeTree())
+	tenant := AddColumn(src, Column("tenant_id", String()).Key("tenantId"))
+	units := AddColumn(src, Column("units", UInt64()))
+	events := AddColumn(src, Column("events", Nested(Field("name", String()))))
+	source := src.Build(TableOptions{OrderBy: []AnyExpr{tenant}})
+	dst := NewTableBuilder("usage", NewMergeTree())
+	target := AddColumn(dst, Column("tenant_id", String()).Key("tenantId"))
+	AddColumn(dst, Column("units", UInt64()))
+	AddColumn(dst, Column("note", String()).Default("none"))
+	AddColumn(dst, Column("events", Nested(Field("name", String()))))
+	dest := dst.Build(TableOptions{OrderBy: []AnyExpr{target}})
+	compile := func(to MaterializedViewTarget, q AnyQuery) (string, error) {
+		c, err := CompileCreateMaterializedView(NewMaterializedView("usage_mv", MaterializedViewOptions{To: to, Select: q}))
+		return c.Statement, err
+	}
+
+	for _, tc := range []struct {
+		name string
+		q    AnyQuery
+		want string
+	}{
+		{"unknown", From(source).Select(As(tenant, "tenant_id"), As(units, "unitz")), `unknown insert column "unitz"`},
+		{"missing", From(source).Select(As(tenant, "tenant_id")), `missing required column "units"`},
+		{"unnamed", From(source).Select(tenant, FuncExpr[uint64]("count")), "alias"},
+		{"computed nested", From(source).Select(tenant, units, As(RawExpr[[]map[string]any](RawFragment("[]")), "events")), "direct Nested reference"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := compile(dest, tc.q)
+			requireValidation(t, err, tc.want)
+			// A bare reference has no columns to check against.
+			_, err = compile(dest.Ref(), tc.q)
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		q    AnyQuery
+		want string
+	}{
+		{"names already match", From(source).Select(As(tenant, "tenant_id"), units),
+			"CREATE MATERIALIZED VIEW `usage_mv` TO `usage`\nAS SELECT `raw_usage`.`tenant_id`, `raw_usage`.`units` FROM `raw_usage`"},
+		{"logical key", From(source).Select(tenant, units),
+			"CREATE MATERIALIZED VIEW `usage_mv` TO `usage`\nAS SELECT `__ck_inner`.`tenantId` AS `tenant_id`, `__ck_inner`.`units` AS `units` FROM (SELECT `raw_usage`.`tenant_id` AS `tenantId`, `raw_usage`.`units` FROM `raw_usage`) AS `__ck_inner`"},
+		{"nested fan-out", From(source).Select(As(tenant, "tenant_id"), units, events),
+			"CREATE MATERIALIZED VIEW `usage_mv` TO `usage`\nAS SELECT `__ck_inner`.`tenant_id` AS `tenant_id`, `__ck_inner`.`units` AS `units`, `__ck_inner`.`events`.`name` AS `events.name` FROM (SELECT `raw_usage`.`tenant_id`, `raw_usage`.`units`, `raw_usage`.`events` FROM `raw_usage`) AS `__ck_inner`"},
+		{"star is not resolvable", From(source).Select(Star()),
+			"CREATE MATERIALIZED VIEW `usage_mv` TO `usage`\nAS SELECT * FROM `raw_usage`"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := compile(dest, tc.q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Fatalf("got  %s\nwant %s", got, tc.want)
+			}
+		})
+	}
+
+	withSettings, err := CompileCreateMaterializedView(NewMaterializedView("usage_mv", MaterializedViewOptions{
+		To: dest, Select: From(source).Select(tenant, units), Settings: []Setting{SettingKV("max_threads", 1)},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "CREATE MATERIALIZED VIEW `usage_mv` TO `usage`\nAS SELECT `__ck_inner`.`tenantId` AS `tenant_id`, `__ck_inner`.`units` AS `units` FROM (SELECT `raw_usage`.`tenant_id` AS `tenantId`, `raw_usage`.`units` FROM `raw_usage`) AS `__ck_inner` SETTINGS max_threads = 1"
+	if withSettings.Statement != want {
+		t.Fatalf("got  %s\nwant %s", withSettings.Statement, want)
+	}
+
+	// ClickHouse returns a joined column as `dims.tenant_id` when the root table
+	// has the same name. Only that column needs an explicit alias.
+	dim := NewTableBuilder("dims", NewMergeTree())
+	dimTenant := AddColumn(dim, Column("tenant_id", String()))
+	dimNote := AddColumn(dim, Column("note", String()))
+	dims := dim.Build(TableOptions{OrderBy: []AnyExpr{dimTenant}})
+	join := From(source).InnerJoin(dims, EqExpr(tenant, dimTenant))
+	from := " FROM `raw_usage` INNER JOIN `dims` ON (`raw_usage`.`tenant_id` = `dims`.`tenant_id`)"
+	for _, tc := range []struct{ q, want string }{
+		{"ambiguous", "`dims`.`tenant_id` AS `tenant_id`, `raw_usage`.`units`, `dims`.`note`"},
+		{"root", "`raw_usage`.`tenant_id`, `raw_usage`.`units`, `dims`.`note`"},
+	} {
+		first := AnyExpr(dimTenant)
+		if tc.q == "root" {
+			first = As(tenant, "tenant_id")
+		}
+		got, err := compile(dest, join.Select(first, units, dimNote))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "CREATE MATERIALIZED VIEW `usage_mv` TO `usage`\nAS SELECT " + tc.want + from; got != want {
+			t.Fatalf("got  %s\nwant %s", got, want)
+		}
+	}
+
+	// Other shapes that worked before the check must keep working.
+	flat := NewTableBuilder("flat", NewMergeTree())
+	flatTenant := AddColumn(flat, Column("tenant_id", String()))
+	flatUnits := AddColumn(flat, Column("units", UInt64()))
+	flatNames := AddColumn(flat, Column("events.name", Array(String())))
+	arrays := flat.Build(TableOptions{OrderBy: []AnyExpr{flatTenant}})
+	third := NewTableBuilder("third", NewMergeTree())
+	thirdTenant := AddColumn(third, Column("tenant_id", String()))
+	thirds := third.Build(TableOptions{OrderBy: []AnyExpr{thirdTenant}})
+	on := EqExpr(flatTenant, dimTenant)
+	for _, tc := range []struct {
+		name string
+		to   MaterializedViewTarget
+		q    AnyQuery
+		want string
+	}{
+		{"physical Nested array", dest, From(arrays).Select(flatTenant, flatUnits, flatNames),
+			"SELECT `flat`.`tenant_id`, `flat`.`units`, `flat`.`events.name` FROM `flat`"},
+		{"raw projection with its own alias", dest, From(arrays).Select(flatTenant, RawExpr[uint64](RawFragment("1 AS units"))),
+			"SELECT `flat`.`tenant_id`, 1 AS units FROM `flat`"},
+		{"explicit alias on an ambiguous column", dest.Ref(), From(arrays).InnerJoin(dims, on).Select(As(dimTenant, "tenant_id"), flatUnits),
+			"SELECT `dims`.`tenant_id` AS `tenant_id`, `flat`.`units` FROM"},
+		{"root column in a wider join", dest, From(arrays).InnerJoin(dims, on).InnerJoin(thirds, EqExpr(flatTenant, thirdTenant)).Select(flatTenant, flatUnits),
+			"SELECT `flat`.`tenant_id` AS `tenant_id`, `flat`.`units` FROM"},
+	} {
+		got, err := compile(tc.to, tc.q)
+		if err != nil || !strings.Contains(got, "AS "+tc.want) {
+			t.Fatalf("%s: got %s, %v", tc.name, got, err)
+		}
+	}
+	_, err = compile(dest, From(source).Select(tenant, As(units, "tenant_id"), units))
+	requireValidation(t, err, `duplicate insert column "tenant_id"`)
+
+	backfill, err := InsertFromSelect(dest, From(source).InnerJoin(dims, EqExpr(tenant, dimTenant)).Select(dimTenant, units, events)).ToSQL()
+	if err != nil || !strings.Contains(backfill.Statement, "FROM (SELECT `dims`.`tenant_id` AS `tenant_id`, `raw_usage`.`units`, `raw_usage`.`events` FROM") {
+		t.Fatalf("backfill = %s, %v", backfill.Statement, err)
+	}
+}

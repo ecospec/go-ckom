@@ -459,7 +459,7 @@ func main() {
 | `ComputedCol[T]` | 在可写列声明上调用 `.Materialized(e Expr[T])` 或 `.Alias(e Expr[T])`。 | 可以查询。插入列接口在编译时就会拒绝这类列。 |
 | `EphemeralCol[T]` | 调用 `.Ephemeral()`，或用 `.Ephemeral(e Expr[T])` 传入 1 个默认值表达式。 | 插入时可以提供这类列的值。其他列的 DDL 表达式可用 `.Ref()` 引用它，但不能把它用作查询投影来读取。 |
 
-`.RequiredOnInsert()` 将可写列或临时输入列标为插入构建器的必填列。要在本地拒绝缺少这列的插入时，用这个方法。`DEFAULT` 值或表达式定义了省略这列时 ClickHouse 会填入什么值。[插入与批处理](../src/zh-hans/09-inserts-and-batches.md)
+`Insert(...).Values` 和 `InsertFromSelect` 要求提供所有未声明默认值的普通列。`DEFAULT` 值或表达式让列变为可选，并定义省略这列时 ClickHouse 会填入什么值。`.RequiredOnInsert()` 把有默认值的列、`Nested` 列或临时输入列也设为必填，拒绝显式的 `DEFAULT`，并要求批次投影必须包含这列。[插入与批处理](../src/zh-hans/09-inserts-and-batches.md)
 
 `.Key(key string)` 设置投影的逻辑键，保留 ClickHouse 的物理列名。`.TTL(expr AnyExpr)` 和 `.Comment(text string)` 为列附加 DDL 元数据。`.Codec(codecs ...CodecSpec)` 按使用顺序声明存储用的编解码器链。用 `CodecDelta`、`CodecDoubleDelta` 或 `CodecGorilla` 时，可以指定整数宽度。用 `CodecLZ4HC` 或 `CodecZSTD` 时，可以指定压缩级别。`CodecLZ4()`、`CodecNone()` 和 `CodecT64()` 不接收参数。要显式指定编解码器名称和 DDL 参数，用 `NewCodec(name string, args ...AnyExpr)`。ClickHouse 决定哪些编解码器与列的组合受支持。
 
@@ -782,7 +782,7 @@ DROP TEMPORARY TABLE IF EXISTS `bluesky`
 | `Array(elem)` | `[]T`。元素可为 NULL 时，用 `Array(Nullable(elem))`。 |
 | `Map(key, value)` | `[]cktype.MapEntry[K, V]`。每一项都有 `Key` 和 `Value` 字段。`K` 必须在 Go 中可比较，也必须是 ClickHouse 支持的映射键类型。 |
 | `Tuple2(a, b)`、`Tuple3(a, b, c)`、`Tuple4(a, b, c, d)`、`Tuple5(a, b, c, d, e)` | 分别对应 `ckom.Pair`、`ckom.Triple`、`ckom.Quad` 和 `ckom.Quint`，字段从 `V1` 排到最后一项。 |
-| `Nested(fields ...NestedField)` | `[]map[string]any`。用 `Field(name, typ)` 声明每个具名字段，并传入对应类型的值。插入构建器可以将嵌套行展开为各字段的物理数组。 |
+| `Nested(fields ...NestedField)` | `[]map[string]any`。用 `Field(name, typ)` 声明每个具名字段，并传入对应类型的值。插入构建器可以将嵌套行展开为各字段的物理数组。读取时，每个字段按其类型的构造函数返回对应的 Go 类型，例如 `uint64` 或 `[]string`。NULL 返回 `nil`，元组返回 `[]any`，Map 返回 `[]cktype.MapEntry[any, any]`。数组元素可为 NULL，或是元组、Map 时，数组返回 `[]any`。使用 HTTP JSON 时，响应不带类型标签，因此 `Dynamic` 和 `Variant` 字段返回原始值。`NaN` 和 `Inf` 会以 null 返回，除非查询设置了 `output_format_json_quote_denormals = 1`。`flatten_nested = 1` 时，服务器会将几何类型的字段报告为元组形式，因此返回 `[]any`。 |
 
 需要保留协议中的顺序或重复键时，继续用键值项切片。`cktype.EntriesToMap(entries, policy)` 将切片转为 Go 映射。`MapCollisionPolicy` 可选 `MapCollisionError`、`MapCollisionKeepFirst` 或 `MapCollisionKeepLast`。`cktype.MapToEntries(m)` 接收键类型可排序的映射，按键的顺序输出键值项。
 
@@ -1994,7 +1994,7 @@ DROP TEMPORARY TABLE IF EXISTS `trades`
 | `EphemeralValue(col, v)` | 为 `EphemeralCol[T]` 提供带类型的输入。 |
 | `EphemeralDefaultValue(col, opt)` | 为 `EphemeralCol[T]` 提供相同的几种选项状态。 |
 
-列在投影中但某行省略了它时，该行对应的单元格使用 `DEFAULT`。整个投影都省略了有默认值的列时，ClickHouse 会填入默认值。在带类型的 Values 构建器中，`RequiredOnInsert()` 要求显式赋值，即使模式声明了默认值，也不能省略或使用 `DEFAULT`。`MATERIALIZED` 和 `ALIAS` 列由 ClickHouse 生成，不能用带类型的写入接口赋值。`EPHEMERAL` 列是插入时的输入，默认值表达式和物化表达式都可以引用。ClickHouse 不会将它们存为可查询的列。
+每一行都必须给未声明默认值的普通列赋值，否则 ClickHouse 会静默存入类型的默认值，例如空字符串或零。确实需要这个值时，传入 `DefaultValue(col, cktype.None[T]())`。有默认值的列、`Nested` 列和临时输入列可以省略：列在投影中但某行省略了它时，该行对应的单元格使用 `DEFAULT`；整个投影都省略了它时，由 ClickHouse 填值。在带类型的 Values 构建器中，`RequiredOnInsert()` 要求显式赋值，即使模式声明了默认值，也不能省略或使用 `DEFAULT`。`MATERIALIZED` 和 `ALIAS` 列由 ClickHouse 生成，不能用带类型的写入接口赋值。`EPHEMERAL` 列是插入时的输入，默认值表达式和物化表达式都可以引用。ClickHouse 不会将它们存为可查询的列。
 
 `ToSQL()` 将语句头放在 `CompiledQuery.Statement`，将编码后的行文本放在 `CompiledQuery.Body`。构建器发送 `FORMAT Values`，并禁用表达式解释和模板推断。用 `Settings(ckom.SettingKV(...))` 指定标量插入设置。用 `Exec(ctx, runner, opts...)` 编译插入语句，再交给 `Client` 或 `Session` 发送。
 
@@ -2206,7 +2206,7 @@ DROP TEMPORARY TABLE IF EXISTS `orders_cdc`
 
 ### 填充并发送 Native 格式的批次
 
-`Batch(ctx, runner, table, cols...)` 返回 `*BatchWriter`。打开批次时就固定了投影。省略 `cols` 会选中所有可写列，包括 EPHEMERAL 列输入。要省略一个有默认值的列，显式指定投影，并保留所有标记了 `RequiredOnInsert()` 的列。在每个数据块中，投影内的各列都必须提供相同数量的值。Native 数据块会为每个选中的列编码一个列向量，因此不能按行省略不同的列。如果有默认值的列只在部分行中需要赋值，可以按投影拆成不同批次，也可以用 Values 构建器。
+`Batch(ctx, runner, table, cols...)` 返回 `*BatchWriter`。打开批次时就固定了投影。省略 `cols` 会选中所有可写列，包括 EPHEMERAL 列输入。要省略某一列，显式指定投影，并保留所有标记了 `RequiredOnInsert()` 的列。ClickHouse 会为省略的列填入声明的默认值，没有声明时填入类型的默认值。在每个数据块中，投影内的各列都必须提供相同数量的值。Native 数据块会为每个选中的列编码一个列向量，因此不能按行省略不同的列。如果有默认值的列只在部分行中需要赋值，可以按投影拆成不同批次，也可以用 Values 构建器。
 
 | 操作 | 效果 |
 | --- | --- |
@@ -2378,11 +2378,13 @@ func visitReadings(ctx context.Context, runner ckom.Runner, visit func(reading) 
 }
 ```
 
-如果按名称把投影映射到现有结构体更简单，用 `ScanStructs[R](cols...)`。`R` 必须是结构体。扫描器用反射获取字段布局，并按类型缓存。匹配时依次使用 `db` 标签、`ch` 标签和 Go 的导出字段名。用 `db:"-"` 跳过字段。每个投影项都必须有唯一的别名或键，且能匹配到一个字段。投影名称缺失或重复、别名无法匹配、结构体字段名称有歧义，都会导致验证失败。未选中的字段保留零值。用 `As(expr, "name")` 为计算表达式命名，或区分同名列。`ScanStructs` 可以少写绑定声明。`SelectRow` 显式写出每项映射，并在编译时检查表达式与字段的类型。
+如果按名称把投影映射到现有结构体更简单，用 `ScanStructs[R](cols...)`。`R` 必须是结构体。扫描器用反射获取字段布局，并按类型缓存。匹配时依次使用 `db` 标签、`ch` 标签和 Go 的导出字段名。用 `db:"-"` 跳过字段。每个投影项都必须有唯一的别名或键，且能匹配到一个字段。投影名称缺失或重复、别名无法匹配、结构体字段名称有歧义，都会导致验证失败。未选中的字段保留零值。带 join 的查询如果没有显式指定列，只会投影根表的列。结构体包含根表以外的字段时会导致验证失败，需要列出要从两侧读取的列。用 `As(expr, "name")` 为计算表达式命名，或区分同名列。`ScanStructs` 可以少写绑定声明。`SelectRow` 显式写出每项映射，并在编译时检查表达式与字段的类型。
+
+将整数列或 `Decimal` 列读入 `float32` 或 `float64` 时，如果值会被舍入，就返回解码错误。指针、`cktype.Option`、切片和 Map 的值也适用这条规则。`12.34` 可以读入 `float64`，而 `UInt64` 值 `9007199254740993` 不行。请读入精确的类型，可以接受舍入时在 SQL 中转换为 `Float64`。这项检查需要知道列的类型，因此不覆盖 `Dynamic` 和 `Variant` 的值、通过 `json` 标签填充的结构体，以及 `sql.NullFloat64` 等实现了 `sql.Scanner` 的目标。
 
 ### 读取原始结果行或执行命令
 
-`Client` 和 `Session` 都实现了 `Runner`。`QueryRaw(ctx, sql, opts...)` 及其别名 `RawQuery` 接收 SQL 文本。`RawQueryFragment(ctx, fragment, opts...)` 接收可组合的 `Fragment`。这 3 个方法都返回 `*RawRows`。[用 cksql 编写原始 SQL](../src/zh-hans/13-raw-sql-cksql.md)
+`Client` 和 `Session` 都实现了 `Runner`。`QueryRaw(ctx, sql, opts...)` 及其别名 `RawQuery` 接收可信的 SQL 文本。`RawQueryFragment(ctx, fragment, opts...)` 接收可组合的 `Fragment`。这 3 个方法都返回 `*RawRows`。[用 cksql 编写原始 SQL](../src/zh-hans/13-raw-sql-cksql.md)
 
 | `RawRows` 方法 | 用途 |
 | --- | --- |
@@ -2651,7 +2653,7 @@ DROP TABLE `ckom_example_session_products` SYNC
 | `Settings` | 把 `[]Setting` 中的 SELECT 设置写入视图语句。查询构建器强制启用的设置也会写入 DDL，例如 `join_use_nulls`。 |
 | `Comment` | 添加视图注释。 |
 
-ClickHouse 按列名将视图的 SELECT 输出与 `TO` 目标表匹配。给投影表达式加上与目标表实际列名一致的 SQL 别名。Go 中的键可以和实际列名不同，先检查编译后的 SELECT，再按需用 `As` 指定别名。输出类型要与目标列兼容，也要考虑目标表的默认值。视图指定了 `To` 时，用 `InsertFromSelect` 显式回填已有行。如果要写入源表后马上读回结果，在插入时传入 `WithExecSettings(ckom.Settings{"async_insert": 0})`，让插入同步执行。[插入与批处理](../src/zh-hans/09-inserts-and-batches.md)
+ClickHouse 按列名将视图的 SELECT 输出与 `TO` 目标表匹配。`To` 是模式中定义的表时，编译采用与 `InsertFromSelect` 相同的规则：每个投影都要用键或实际列名对应到一个目标列，出现未知的列，或缺少没有默认值的列，都会报错。投影名称与实际列名不同时，外层 SELECT 会将其重命名。含有 `Star()`、`ColumnsMatch` 或未命名原始 SQL 投影的 SELECT 无法检查，列不匹配时由服务器报错。`To` 是 `TableRef` 时没有模式可供检查，需要自行给每个表达式加上与目标表实际列名一致的别名。输出类型要与目标列兼容，也要考虑目标表的默认值。视图指定了 `To` 时，用 `InsertFromSelect` 显式回填已有行。如果要写入源表后马上读回结果，在插入时传入 `WithExecSettings(ckom.Settings{"async_insert": 0})`，让插入同步执行。[插入与批处理](../src/zh-hans/09-inserts-and-batches.md)
 
 ### 按依赖顺序导出模式
 
@@ -2724,13 +2726,17 @@ atlas migrate diff initial --to file://schema.sql --dev-url "$CKOM_ATLAS_DEV_URL
 ClickHouse 语句或表达式用 SQL 写更清楚，或者需要带类型的构建器不支持的语法时，用 `cksql`。`ckom.Fragment` 将可信的 SQL 文本、经过验证的标识符和参数值分开存放，编译器可以把它们与带类型的表达式和 SELECT 计划组合起来。
 
 
+### 从常量模板开始
+
+编写原始 SQL 时，默认用 `cksql.SQL(template, args...)`。模板必须是无类型的字符串常量。字符串变量、与变量拼接的结果或 `fmt.Sprintf` 的结果都无法通过编译，因此运行时的文本不会意外混入模板。每个 `?` 消耗一个实参，普通字符串实参会绑定为参数值。将得到的片段传给 `ExecFragment`、`CommandFragment` 或 `RawQueryFragment`。
+
 ### 用 `Build` 和 `Format` 组合 SQL
 
-`cksql.Build(parts...)` 直接拼接各部分，不插入空格。普通 `string` 会作为可信的 SQL 文本处理。用 `Param(ckom.String(), value)` 把字符串作为数据传给 `Build`。`cksql.Format(template, args...)` 把 SQL 代码中的 `?` 当作插值占位符，把 `??` 当作一个字面问号。传给占位符的普通字符串会绑定为 ClickHouse 的 `String` 值。要在占位符处插入可信的 SQL 语法，用 `Raw`。
+需要在运行时拼装可信的 SQL 时，用下面的函数。`cksql.Build(parts...)` 直接拼接各部分，不插入空格。普通 `string` 会作为可信的 SQL 文本处理。用 `Param(ckom.String(), value)` 把字符串作为数据传给 `Build`。`cksql.Format(template, args...)` 的模板可以是任意可信的字符串。它与 `SQL` 一样，把 SQL 代码中的 `?` 当作插值占位符，把 `??` 当作一个字面问号。传给占位符的普通字符串会绑定为 ClickHouse 的 `String` 值。要在占位符处插入可信的 SQL 语法，用 `Raw`。
 
 引号内、反引号内、heredoc 字符串和注释中的问号会原样保留。SQL 代码中的每个 `?` 消耗一个实参。实参过少、过多，或有语法单元未闭合时，编译或执行片段会返回验证错误。
 
-`Format` 可以把片段、带类型的表达式、子查询和表引用作为结构化 SQL 插入。其他受支持的 Go 值会绑定为参数，参数类型由库推断。需要指定 ClickHouse 类型时，用带类型的 `Param`，例如 NULL 的类型不明确，或需要指定复合值的元素类型时。
+`SQL` 和 `Format` 可以把片段、带类型的表达式、子查询和表引用作为结构化 SQL 插入。其他受支持的 Go 值会绑定为参数，参数类型由库推断。需要指定 ClickHouse 类型时，用带类型的 `Param`，例如 NULL 的类型不明确，或需要指定复合值的元素类型时。
 
 ```go
 package rawsql
@@ -2743,7 +2749,7 @@ import (
 )
 
 func countReadings(ctx context.Context, runner ckom.Runner, database, site string) (count uint64, err error) {
-	query := cksql.Format("SELECT count() AS n FROM ? WHERE ? = ?",
+	query := cksql.SQL("SELECT count() AS n FROM ? WHERE ? = ?",
 		cksql.QualifiedIdentifier(database, "readings"), cksql.Identifier("site"), site)
 	rows, err := runner.RawQueryFragment(ctx, query)
 	if err != nil {
@@ -2770,6 +2776,7 @@ func countReadings(ctx context.Context, runner ckom.Runner, database, site strin
 
 | `cksql` 辅助函数 | 用途 |
 | --- | --- |
+| `SQL(template, args...)` | 将实参绑定到常量模板。 |
 | `Raw(sql)` | 原样嵌入可信的 SQL。外部传入的值用参数绑定。 |
 | `Identifier(name)` | 验证单个标识符，并加上引用符。 |
 | `QualifiedIdentifier(parts...)` | 逐段验证路径并添加引用符，例如 `database`、`table`。 |
@@ -2792,7 +2799,7 @@ func countReadings(ctx context.Context, runner ckom.Runner, database, site strin
 
 ### 指定格式和参数后执行 SQL
 
-`Client` 和 `Session` 都提供 `ExecFragment` 和 `CommandFragment` 来执行命令，也提供 `RawQueryFragment` 来查询结果行。把 SQL 字符串传给 `ExecRaw` 可以拿到 `ExecResult`，使用 HTTP 时还可从中读取原始响应体。`QueryRaw` 和 `RawQuery` 接收字符串，并返回 `*RawRows`，用于结构化解码。
+`Client` 和 `Session` 都提供 `ExecFragment` 和 `CommandFragment` 来执行命令，也提供 `RawQueryFragment` 来查询结果行。接收字符串的方法有 `Exec`、`Command`、`ExecRaw`、`QueryRaw`、`RawQuery` 和 `QueryColumnMetadata`，它们会把字符串作为可信的 SQL 发送，绝不要用请求数据拼出这个字符串。把 SQL 字符串传给 `ExecRaw` 可以拿到 `ExecResult`，使用 HTTP 时还可从中读取原始响应体。`QueryRaw` 和 `RawQuery` 接收字符串，并返回 `*RawRows`，用于结构化解码。
 
 | API | 格式规则 |
 | --- | --- |
@@ -3515,9 +3522,23 @@ Native TCP 用带类型的 `Exception` 数据包报告服务器异常，包里�
 
 ### 安全地构建和验证 SQL
 
-用带类型的构建器或 `cksql.Format` 绑定参数值。单个标识符用 `cksql.Identifier`，限定标识符用 `cksql.QualifiedIdentifier`。`ValidateIdentifier` 验证单个标识符。`ValidateSingleStatement` 用词法分析器识别引号内的文本和注释，只接受一条语句，允许末尾带一个分号，拒绝额外的语句。这项检查限定了语句边界。允许执行哪些 SQL 操作仍由调用方决定。
+用带类型的构建器或 `cksql.SQL` 绑定参数值，后者的模板只接受常量。单个标识符用 `cksql.Identifier`，限定标识符用 `cksql.QualifiedIdentifier`。`ValidateIdentifier` 验证单个标识符。`ValidateSingleStatement` 用词法分析器识别引号内的文本和注释，只接受一条语句，允许末尾带一个分号，拒绝额外的语句。这项检查限定了语句边界。允许执行哪些 SQL 操作仍由调用方决定。
 
 要按字面量匹配子串，用 `ckom.Contains` 或 `ckom.ContainsIgnoreCase`。它们会先转义值中的 `%`、`_` 和反斜杠，再在两侧加上通配符并绑定参数。用 `ValidateSettings` 验证由输入拼成的设置。验证器会拒绝无效或保留的名称、忽略大小写后重复的名称，以及不支持的值。启用 `async_insert` 后，实际生效的设置也会强制要求写入确认。[用 cksql 编写原始 SQL](../src/zh-hans/13-raw-sql-cksql.md)
+
+#### 只能接收可信输入的 API
+
+这些 API 会把调用方传入的文本作为 SQL 发送。只传常量或由程序自身控制的文本，请求数据一律用绑定的实参和经过验证的标识符传入。
+
+| API | 必须可信的输入 |
+| --- | --- |
+| `Exec`、`Command`、`ExecRaw`、`QueryRaw`、`RawQuery`、`QueryColumnMetadata` | `sql` 字符串。优先用 `ExecFragment`、`CommandFragment` 和 `RawQueryFragment` 搭配 `cksql.SQL`。 |
+| `Session.CreateTemporaryTableRaw`、`ExplainOptions.RawStatement` | 完整的语句。 |
+| `ExecCompiled` | 不是由构建器生成时的 `Statement` 和 `Body`。 |
+| 通过 `sqlcompat` 执行的 `database/sql` 查询 | 查询文本。 |
+| `cksql.Raw`、`ckom.RawFragment` | 整个字符串，作为 `cksql.SQL` 的实参时也一样。 |
+| `cksql.Build` | 每个普通 `string` 部分。 |
+| `cksql.Format` | 模板。 |
 
 ### 安全与可靠性约束
 

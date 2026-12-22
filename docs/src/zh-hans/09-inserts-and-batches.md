@@ -2,7 +2,7 @@
 
 少量带类型的行用 `Insert`，在 ClickHouse 内部复制或转换行用 `InsertFromSelect`，从迭代器读取记录用 `InsertJSONEachRowStream`。如果要用同一组列写入大量行，并按块发送，就用 Native 格式的批次。
 
-<!-- src:docs/src/en/09-inserts-and-batches.md:4dca0855 -->
+<!-- src:docs/src/en/09-inserts-and-batches.md:3cb0283f -->
 
 ## 插入带类型的行
 
@@ -15,7 +15,7 @@
 | `EphemeralValue(col, v)` | 为 `EphemeralCol[T]` 提供带类型的输入。 |
 | `EphemeralDefaultValue(col, opt)` | 为 `EphemeralCol[T]` 提供相同的几种选项状态。 |
 
-列在投影中但某行省略了它时，该行对应的单元格使用 `DEFAULT`。整个投影都省略了有默认值的列时，ClickHouse 会填入默认值。在带类型的 Values 构建器中，`RequiredOnInsert()` 要求显式赋值，即使模式声明了默认值，也不能省略或使用 `DEFAULT`。`MATERIALIZED` 和 `ALIAS` 列由 ClickHouse 生成，不能用带类型的写入接口赋值。`EPHEMERAL` 列是插入时的输入，默认值表达式和物化表达式都可以引用。ClickHouse 不会将它们存为可查询的列。
+每一行都必须给未声明默认值的普通列赋值，否则 ClickHouse 会静默存入类型的默认值，例如空字符串或零。确实需要这个值时，传入 `DefaultValue(col, cktype.None[T]())`。有默认值的列、`Nested` 列和临时输入列可以省略：列在投影中但某行省略了它时，该行对应的单元格使用 `DEFAULT`；整个投影都省略了它时，由 ClickHouse 填值。在带类型的 Values 构建器中，`RequiredOnInsert()` 要求显式赋值，即使模式声明了默认值，也不能省略或使用 `DEFAULT`。`MATERIALIZED` 和 `ALIAS` 列由 ClickHouse 生成，不能用带类型的写入接口赋值。`EPHEMERAL` 列是插入时的输入，默认值表达式和物化表达式都可以引用。ClickHouse 不会将它们存为可查询的列。
 
 `ToSQL()` 将语句头放在 `CompiledQuery.Statement`，将编码后的行文本放在 `CompiledQuery.Body`。构建器发送 `FORMAT Values`，并禁用表达式解释和模板推断。用 `Settings(ckom.SettingKV(...))` 指定标量插入设置。用 `Exec(ctx, runner, opts...)` 编译插入语句，再交给 `Client` 或 `Session` 发送。
 
@@ -68,7 +68,7 @@ CDC 汇总示例用 `FINAL` 从带版本的表中选择当前行，再执行第�
 
 ## 填充并发送 Native 格式的批次
 
-`Batch(ctx, runner, table, cols...)` 返回 `*BatchWriter`。打开批次时就固定了投影。省略 `cols` 会选中所有可写列，包括 EPHEMERAL 列输入。要省略一个有默认值的列，显式指定投影，并保留所有标记了 `RequiredOnInsert()` 的列。在每个数据块中，投影内的各列都必须提供相同数量的值。Native 数据块会为每个选中的列编码一个列向量，因此不能按行省略不同的列。如果有默认值的列只在部分行中需要赋值，可以按投影拆成不同批次，也可以用 Values 构建器。
+`Batch(ctx, runner, table, cols...)` 返回 `*BatchWriter`。打开批次时就固定了投影。省略 `cols` 会选中所有可写列，包括 EPHEMERAL 列输入。要省略某一列，显式指定投影，并保留所有标记了 `RequiredOnInsert()` 的列。ClickHouse 会为省略的列填入声明的默认值，没有声明时填入类型的默认值。在每个数据块中，投影内的各列都必须提供相同数量的值。Native 数据块会为每个选中的列编码一个列向量，因此不能按行省略不同的列。如果有默认值的列只在部分行中需要赋值，可以按投影拆成不同批次，也可以用 Values 构建器。
 
 | 操作 | 效果 |
 | --- | --- |

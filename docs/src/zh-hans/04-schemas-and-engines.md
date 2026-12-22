@@ -2,7 +2,7 @@
 
 每张 ClickHouse 表只定义一次，就能在 DDL、查询和插入中复用带类型的列句柄。表引擎的类型决定 Go 允许调用哪些查询方法，列的角色决定这列能用在哪里。
 
-<!-- src:docs/src/en/04-schemas-and-engines.md:2f7e4990 -->
+<!-- src:docs/src/en/04-schemas-and-engines.md:e52eddbb -->
 
 ## 定义表
 
@@ -55,7 +55,7 @@ func main() {
 | `ComputedCol[T]` | 在可写列声明上调用 `.Materialized(e Expr[T])` 或 `.Alias(e Expr[T])`。 | 可以查询。插入列接口在编译时就会拒绝这类列。 |
 | `EphemeralCol[T]` | 调用 `.Ephemeral()`，或用 `.Ephemeral(e Expr[T])` 传入 1 个默认值表达式。 | 插入时可以提供这类列的值。其他列的 DDL 表达式可用 `.Ref()` 引用它，但不能把它用作查询投影来读取。 |
 
-`.RequiredOnInsert()` 将可写列或临时输入列标为插入构建器的必填列。要在本地拒绝缺少这列的插入时，用这个方法。`DEFAULT` 值或表达式定义了省略这列时 ClickHouse 会填入什么值。[插入与批处理](09-inserts-and-batches.md)
+`Insert(...).Values` 和 `InsertFromSelect` 要求提供所有未声明默认值的普通列。`DEFAULT` 值或表达式让列变为可选，并定义省略这列时 ClickHouse 会填入什么值。`.RequiredOnInsert()` 把有默认值的列、`Nested` 列或临时输入列也设为必填，拒绝显式的 `DEFAULT`，并要求批次投影必须包含这列。[插入与批处理](09-inserts-and-batches.md)
 
 `.Key(key string)` 设置投影的逻辑键，保留 ClickHouse 的物理列名。`.TTL(expr AnyExpr)` 和 `.Comment(text string)` 为列附加 DDL 元数据。`.Codec(codecs ...CodecSpec)` 按使用顺序声明存储用的编解码器链。用 `CodecDelta`、`CodecDoubleDelta` 或 `CodecGorilla` 时，可以指定整数宽度。用 `CodecLZ4HC` 或 `CodecZSTD` 时，可以指定压缩级别。`CodecLZ4()`、`CodecNone()` 和 `CodecT64()` 不接收参数。要显式指定编解码器名称和 DDL 参数，用 `NewCodec(name string, args ...AnyExpr)`。ClickHouse 决定哪些编解码器与列的组合受支持。
 

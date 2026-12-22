@@ -99,7 +99,7 @@ func TestIndustryIoT(t *testing.T) {
 	m := minute.table.As("m")
 	mTenant, mDevice, mBucket := ckom.ColFrom(m, minute.tenant), ckom.ColFrom(m, minute.device), ckom.ColFrom(m, minute.bucket)
 	startOfHour := fn.ToStartOfHour(mBucket)
-	hourView := func(prefix, bucketAlias string) ckom.MaterializedView {
+	hourView := func(prefix, bucketAlias string, to ckom.MaterializedViewTarget) ckom.MaterializedView {
 		query := ckom.From(m).GroupBy(mTenant, mDevice, startOfHour).Select(
 			ckom.As(mTenant, "tenant"), ckom.As(mDevice, "device"),
 			ckom.As(fn.ToDateTime(startOfHour, "UTC"), bucketAlias),
@@ -107,14 +107,14 @@ func TestIndustryIoT(t *testing.T) {
 			ckom.As(fn.AvgMergeState(ckom.ColFrom(m, minute.avg)), "avg_v"),
 			ckom.As(fn.MaxMergeState(ckom.ColFrom(m, minute.max)), "max_v"),
 		)
-		return ckom.NewMaterializedView(uniqueTempName(prefix), ckom.MaterializedViewOptions{To: hour.table, Select: query})
+		return ckom.NewMaterializedView(uniqueTempName(prefix), ckom.MaterializedViewOptions{To: to, Select: query})
 	}
 	minuteQuery := ckom.From(raw).
 		GroupBy(tenant, device, cksql.Expr(cksql.Raw("bucket"), ckom.DateTime("UTC"))).
 		Select(tenant, device, ckom.As(fn.ToDateTime(fn.ToStartOfMinute(ts), "UTC"), "bucket"),
 			ckom.As(fn.CountState(), "n"), ckom.As(fn.AvgState(value), "avg_v"), ckom.As(fn.MaxState(value), "max_v"))
 	minuteView := ckom.NewMaterializedView(uniqueTempName("telemetry_min_mv"), ckom.MaterializedViewOptions{To: minute.table, Select: minuteQuery})
-	for _, view := range []ckom.MaterializedView{hourView("telemetry_hour_mv", "bucket"), minuteView} {
+	for _, view := range []ckom.MaterializedView{hourView("telemetry_hour_mv", "bucket", hour.table), minuteView} {
 		dropOnCleanup(t, view.Ref())
 		if err := native.CreateMaterializedView(ctx, view); err != nil {
 			t.Fatalf("create %s: %v", view.Ref().Name, err)
@@ -419,7 +419,11 @@ func TestIndustryIoT(t *testing.T) {
 		stream(t, ctx, "recovered", 0, []int{1}, func(uint64) point { return point{1, previousHour, 3} }, &want, nil)
 		verify(t, ctx, "recovered", want)
 
-		badView := hourView("telemetry_bad_hour_mv", "hour")
+		if _, err := ckom.CompileCreateMaterializedView(hourView("telemetry_bad_hour_mv", "hour", hour.table)); err == nil || !strings.Contains(err.Error(), `"hour"`) {
+			t.Fatalf("mismatched hour alias passed the schema check: %v", err)
+		}
+		// Without the target schema, only the server can report the mismatch.
+		badView := hourView("telemetry_bad_hour_mv", "hour", hour.table.Ref())
 		dropOnCleanup(t, badView.Ref())
 		ddl, err := ckom.CompileCreateMaterializedView(badView)
 		if err != nil {

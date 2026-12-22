@@ -29,8 +29,20 @@ func Minus[R any](a, b ckom.AnyExpr) ckom.Expr[R] {
 func Multiply[R any](a, b ckom.AnyExpr) ckom.Expr[R] {
 	return ckom.FuncExpr[R]("multiply", a, b)
 }
+
+// Divide returns a Float64 quotient. ClickHouse divides Decimal operands into a
+// Decimal, so that result is converted on the server.
 func Divide(a, b ckom.AnyExpr) ckom.Expr[float64] {
-	return ckom.TypedFuncExpr[float64]("divide", ckom.Float64().TypeInfo(), a, b)
+	quotient := ckom.TypedFuncExpr[float64]("divide", ckom.Float64().TypeInfo(), a, b)
+	if isDecimal(a) || isDecimal(b) {
+		return ckom.TypedFuncExpr[float64]("toFloat64", ckom.Float64().TypeInfo(), quotient)
+	}
+	return quotient
+}
+
+func isDecimal(x ckom.AnyExpr) bool {
+	typ, ok := ckom.ExprTypeInfo(x)
+	return ok && typ.UnwrapValue().Kind() == "Decimal"
 }
 func DivideOrNull(a, b ckom.AnyExpr) ckom.NullableExpr[float64] {
 	return ckom.TypedFuncExpr[cktype.Option[float64]]("divideOrNull", ckom.Nullable(ckom.Float64()).TypeInfo(), a, b)

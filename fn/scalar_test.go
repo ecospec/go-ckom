@@ -158,6 +158,8 @@ func TestMathStringHashGeoAndScalarWrappers(t *testing.T) {
 		// math
 		expressionCase{Plus[float64](x, y), "plus(x, y)", ""},
 		expressionCase{Divide(x, y), "divide(x, y)", "Float64"},
+		expressionCase{Divide(raw("d", ckom.Decimal(18, 4)), y), "toFloat64(divide(d, y))", "Float64"},
+		expressionCase{Divide(x, raw("d", ckom.Nullable(ckom.Decimal(18, 4)))), "toFloat64(divide(x, d))", "Float64"},
 		expressionCase{DivideOrNull(x, y), "divideOrNull(x, y)", "Nullable(Float64)"},
 		expressionCase{Round[float64](x, 2), "round(x, 2)", ""},
 		expressionCase{Floor[float64](x), "floor(x)", ""},

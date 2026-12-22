@@ -983,6 +983,7 @@ func (q Query[E]) ScanStructs[R any](cols ...AnyExpr) QueryRows[R] {
 	if len(cols) != 0 {
 		q = q.Select(cols...)
 	}
+	rootOnly := len(q.plan.Projections) == 0 && len(q.plan.Joins) != 0
 	paths := func(projections []ProjectionInfo) ([][]int, error) {
 		if len(projections) == 0 {
 			return nil, invalidConfig("ScanStructs requires named projections")
@@ -1000,6 +1001,13 @@ func (q Query[E]) ScanStructs[R any](cols ...AnyExpr) QueryRows[R] {
 				return nil, invalidConfig("unknown projection alias " + name)
 			}
 			out[i] = f.path
+		}
+		if rootOnly {
+			for _, name := range slices.Sorted(maps.Keys(layout.fields)) {
+				if !seen[name] {
+					return nil, validationError("scan", fmt.Errorf("field %q is not in the root table: a joined query needs explicit ScanStructs columns", name))
+				}
+			}
 		}
 		return out, nil
 	}
@@ -1434,7 +1442,7 @@ func decodeCell(dst reflect.Value, source any, typ TypeInfo) error {
 		}
 	case reflect.Float32, reflect.Float64:
 		if text, ok := numberText(source); ok {
-			v, err := parseFloatText(text, dst.Type().Bits())
+			v, err := decodeFloat(text, dst.Type().Bits(), typ)
 			if err == nil {
 				dst.SetFloat(v)
 			}
@@ -1457,8 +1465,11 @@ func decodeCell(dst reflect.Value, source any, typ TypeInfo) error {
 }
 
 func numberText(source any) (string, bool) {
-	if iv, ok := source.(cktype.Interval); ok {
-		return strconv.FormatInt(iv.Int64(), 10), true
+	switch v := source.(type) {
+	case cktype.Interval:
+		return strconv.FormatInt(v.Int64(), 10), true
+	case cktype.Decimal, cktype.Int128, cktype.Int256, cktype.UInt128, cktype.UInt256:
+		return v.(fmt.Stringer).String(), true
 	}
 	v := reflect.ValueOf(source)
 	switch v.Kind() {
@@ -1612,6 +1623,30 @@ func parseFloatText(text string, bits int) (float64, error) {
 	return strconv.ParseFloat(text, bits)
 }
 
+// decodeFloat rejects an integer or Decimal that the float would silently round.
+// A value passes when it can be recovered at the scale it was sent with.
+func decodeFloat(text string, bits int, typ TypeInfo) (float64, error) {
+	v, err := parseFloatText(text, bits)
+	if err != nil {
+		return 0, err
+	}
+	desc := chtype.UnwrapValueType(typ.desc)
+	kind := desc.Kind()
+	if _, interval := kind.IntervalUnit(); !interval && kind != chtype.Decimal && (kind < chtype.Int8 || kind > chtype.UInt256) {
+		return v, nil
+	}
+	scale := 0
+	if point := strings.IndexByte(text, '.'); point >= 0 {
+		text = strings.TrimSuffix(strings.TrimRight(text, "0"), ".")
+		scale = max(0, len(text)-point-1)
+	}
+	var buf [64]byte
+	if string(strconv.AppendFloat(buf[:0], v, 'f', scale, 64)) != text {
+		return 0, fmt.Errorf("%s value does not fit float%d without rounding; decode the exact type or cast in SQL", desc, bits)
+	}
+	return v, nil
+}
+
 func assignDecimal(dst *cktype.Decimal, value cktype.Decimal, typ TypeInfo) error {
 	if desc := typ.UnwrapValue().desc; desc.Kind() == chtype.Decimal {
 		spec := desc.DecimalSpec()
@@ -1686,47 +1721,27 @@ func decodeComposite(dst reflect.Value, source any, raw jsontext.Value, typ Type
 			return nil
 		}
 	}
+	if typ.desc.Kind() == chtype.Tuple && dst.Kind() == reflect.Map {
+		return decodeRecord(dst, source, raw, typ)
+	}
 	if typ.desc.Kind() == chtype.Map || dst.Kind() == reflect.Map ||
 		dst.Kind() == reflect.Slice && strings.HasPrefix(dst.Type().Elem().Name(), "MapEntry[") {
 		return decodeMap(dst, source, raw, typ)
 	}
-	if raw.Kind() == '{' && dst.Kind() == reflect.Struct {
+	_, tuple := dst.Interface().(interface{ tupleElements() []any })
+	if raw.Kind() == '{' && dst.Kind() == reflect.Struct && !tuple {
 		switch typ.desc.Kind() {
 		case chtype.JSON, chtype.Object, chtype.Invalid:
 			return json.Unmarshal(raw, dst.Addr().Interface(), jsonColumnNumbers)
 		}
 	}
-	var list reflect.Value
-	if raw != nil && raw.Kind() == '[' {
-		var values []jsontext.Value
-		if err := json.Unmarshal(raw, &values); err != nil {
-			return err
-		}
-		list = reflect.ValueOf(values)
-	} else if raw != nil && raw.Kind() == '{' && typ.desc.Kind() == chtype.Tuple {
-		var values map[string]jsontext.Value
-		if err := json.Unmarshal(raw, &values); err != nil {
-			return err
-		}
-		fields := typ.TupleFields()
-		ordered := make([]any, len(fields))
-		for i, f := range fields {
-			if val, ok := values[f.Name]; ok {
-				ordered[i] = val
-			} else {
-				ordered[i] = missingColumn{}
-			}
-		}
-		list = reflect.ValueOf(ordered)
-	} else {
-		list = reflect.ValueOf(source)
-	}
-	if list.Kind() != reflect.Array && list.Kind() != reflect.Slice {
-		return fmt.Errorf("expected array or tuple, got %T", source)
+	list, err := compositeItems(source, raw, typ)
+	if err != nil {
+		return err
 	}
 	fields := typ.TupleFields()
 	if dst.Kind() == reflect.Struct {
-		if _, tuple := dst.Interface().(interface{ tupleElements() []any }); !tuple || dst.NumField() != list.Len() {
+		if !tuple || dst.NumField() != list.Len() {
 			return errors.New("invalid tuple destination or length")
 		}
 	} else if dst.Kind() == reflect.Array && dst.Len() != list.Len() {
@@ -1735,8 +1750,12 @@ func decodeComposite(dst reflect.Value, source any, raw jsontext.Value, typ Type
 	if dst.Kind() == reflect.Slice {
 		dst.Set(reflect.MakeSlice(dst.Type(), list.Len(), list.Len()))
 	}
+	elem := typ.Elem()
+	if typ.desc.Kind() == chtype.Nested && dst.Kind() != reflect.Struct && !jsonStruct(dst.Type().Elem()) {
+		elem = TypeInfo{typ.desc.NestedRecord()}
+	}
 	for i := range list.Len() {
-		child := typ.Elem()
+		child := elem
 		if i < len(fields) {
 			child = fields[i].Type
 		}
@@ -1749,6 +1768,184 @@ func decodeComposite(dst reflect.Value, source any, raw jsontext.Value, typ Type
 		}
 	}
 	return nil
+}
+
+// jsonStruct reports whether an element is a caller's struct, which reads Nested
+// records from JSON through its own json tags.
+func jsonStruct(t reflect.Type) bool {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return t.Kind() == reflect.Struct && !t.Implements(reflect.TypeFor[interface{ tupleElements() []any }]())
+}
+
+// compositeItems lists the elements of an array or the fields of a tuple in
+// declaration order. HTTP may send a named tuple as an object.
+func compositeItems(source any, raw jsontext.Value, typ TypeInfo) (reflect.Value, error) {
+	list := reflect.ValueOf(source)
+	switch {
+	case raw != nil && raw.Kind() == '[':
+		var values []jsontext.Value
+		if err := json.Unmarshal(raw, &values); err != nil {
+			return list, err
+		}
+		list = reflect.ValueOf(values)
+	case raw != nil && raw.Kind() == '{' && typ.desc.Kind() == chtype.Tuple:
+		var values map[string]jsontext.Value
+		if err := json.Unmarshal(raw, &values); err != nil {
+			return list, err
+		}
+		fields := typ.TupleFields()
+		ordered := make([]any, len(fields))
+		for i, f := range fields {
+			if val, ok := values[f.Name]; ok {
+				ordered[i] = val
+			} else {
+				ordered[i] = missingColumn{}
+			}
+		}
+		list = reflect.ValueOf(ordered)
+	}
+	if list.Kind() != reflect.Array && list.Kind() != reflect.Slice {
+		return list, fmt.Errorf("expected array or tuple, got %T", source)
+	}
+	return list, nil
+}
+
+// decodeRecord decodes a named tuple, the element of a Nested column, into a
+// string-keyed map.
+func decodeRecord(dst reflect.Value, source any, raw jsontext.Value, typ TypeInfo) error {
+	list, err := compositeItems(source, raw, typ)
+	if err != nil {
+		return err
+	}
+	fields := typ.TupleFields()
+	if len(fields) != list.Len() {
+		return errors.New("invalid record length")
+	}
+	record := reflect.MakeMapWithSize(dst.Type(), len(fields))
+	for i, f := range fields {
+		if f.Name == "" {
+			return errors.New("record destination requires named tuple fields")
+		}
+		key, value := reflect.New(dst.Type().Key()).Elem(), reflect.New(dst.Type().Elem()).Elem()
+		if err := decodeCell(key, f.Name, TypeInfo{}); err != nil {
+			return err
+		}
+		if item := list.Index(i).Interface(); value.Kind() != reflect.Interface || value.NumMethod() != 0 {
+			err = decodeCell(value, item, f.Type)
+		} else {
+			var v any
+			if v, err = decodeCanonical(item, f.Type); v != nil {
+				value.Set(reflect.ValueOf(v))
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("field %q: %w", f.Name, err)
+		}
+		record.SetMapIndex(key, value)
+	}
+	dst.Set(record)
+	return nil
+}
+
+// decodeCanonical decodes a value whose destination has no Go type of its own,
+// so JSON and Native responses yield the same result. NULL is nil. Containers
+// that reflection cannot instantiate keep the shape Native columns use. Dynamic
+// and Variant differ by transport because JSON does not carry their type tag.
+func decodeCanonical(source any, typ TypeInfo) (any, error) {
+	raw, _ := source.(jsontext.Value)
+	if source == nil || raw.Kind() == 'n' {
+		return nil, nil
+	}
+	typ = typ.UnwrapValue()
+	if goType := canonicalGoType(typ.desc); goType != nil {
+		value := reflect.New(goType).Elem()
+		if err := decodeCell(value, source, typ); err != nil {
+			return nil, err
+		}
+		return value.Interface(), nil
+	}
+	switch typ.desc.Kind() {
+	case chtype.Array, chtype.Tuple:
+		list, err := compositeItems(source, raw, typ)
+		if err != nil {
+			return nil, err
+		}
+		fields := typ.TupleFields()
+		if typ.desc.Kind() == chtype.Tuple && len(fields) != list.Len() {
+			return nil, errors.New("invalid tuple length")
+		}
+		out := make([]any, list.Len())
+		for i := range out {
+			child := typ.Elem()
+			if i < len(fields) {
+				child = fields[i].Type
+			}
+			if out[i], err = decodeCanonical(list.Index(i).Interface(), child); err != nil {
+				return nil, err
+			}
+		}
+		return out, nil
+	case chtype.Map:
+		out := []cktype.MapEntry[any, any]{}
+		err := eachMapEntry(source, raw, func(key, value any) error {
+			k, err := decodeCanonical(key, typ.Key())
+			if err != nil {
+				return err
+			}
+			v, err := decodeCanonical(value, typ.Value())
+			out = append(out, cktype.MapEntry[any, any]{Key: k, Value: v})
+			return err
+		})
+		return out, err
+	}
+	var out any
+	err := decodeCell(reflect.ValueOf(&out).Elem(), source, typ)
+	return out, err
+}
+
+var canonicalGoTypes = map[chtype.Kind]reflect.Type{
+	chtype.Bool: reflect.TypeFor[bool](), chtype.String: reflect.TypeFor[string](), chtype.FixedString: reflect.TypeFor[string](),
+	chtype.Int8: reflect.TypeFor[int8](), chtype.Int16: reflect.TypeFor[int16](), chtype.Int32: reflect.TypeFor[int32](), chtype.Int64: reflect.TypeFor[int64](),
+	chtype.Int128: reflect.TypeFor[cktype.Int128](), chtype.Int256: reflect.TypeFor[cktype.Int256](),
+	chtype.UInt8: reflect.TypeFor[uint8](), chtype.UInt16: reflect.TypeFor[uint16](), chtype.UInt32: reflect.TypeFor[uint32](), chtype.UInt64: reflect.TypeFor[uint64](),
+	chtype.UInt128: reflect.TypeFor[cktype.UInt128](), chtype.UInt256: reflect.TypeFor[cktype.UInt256](),
+	chtype.Float32: reflect.TypeFor[float32](), chtype.Float64: reflect.TypeFor[float64](), chtype.BFloat16: reflect.TypeFor[cktype.BFloat16](),
+	chtype.Decimal: reflect.TypeFor[cktype.Decimal](), chtype.UUID: reflect.TypeFor[cktype.UUID](),
+	chtype.IPv4: reflect.TypeFor[netip.Addr](), chtype.IPv6: reflect.TypeFor[netip.Addr](),
+	chtype.Date: reflect.TypeFor[cktype.Date](), chtype.Date32: reflect.TypeFor[cktype.Date32](),
+	chtype.DateTime: reflect.TypeFor[time.Time](), chtype.DateTime32: reflect.TypeFor[time.Time](), chtype.DateTime64: reflect.TypeFor[cktype.DateTime64](),
+	chtype.Time: reflect.TypeFor[cktype.Time](), chtype.Time64: reflect.TypeFor[cktype.Time64](),
+	chtype.Enum8: reflect.TypeFor[string](), chtype.Enum16: reflect.TypeFor[string](),
+	chtype.JSON:  reflect.TypeFor[cktype.JSONDoc](),
+	chtype.Point: reflect.TypeFor[cktype.Point](), chtype.Ring: reflect.TypeFor[cktype.Ring](), chtype.LineString: reflect.TypeFor[cktype.LineString](),
+	chtype.MultiPoint: reflect.TypeFor[cktype.MultiPoint](), chtype.MultiLineString: reflect.TypeFor[cktype.MultiLineString](),
+	chtype.Polygon: reflect.TypeFor[cktype.Polygon](), chtype.MultiPolygon: reflect.TypeFor[cktype.MultiPolygon](), chtype.Geometry: reflect.TypeFor[cktype.Geometry](),
+	chtype.Nested: reflect.TypeFor[[]map[string]any](),
+}
+
+// canonicalGoType returns the Go type of the column constructor for typ, or nil
+// when that type is a generic instance reflection cannot build.
+func canonicalGoType(typ chtype.TypeDesc) reflect.Type {
+	typ = chtype.UnwrapStorage(typ)
+	if _, ok := typ.Kind().IntervalUnit(); ok {
+		return reflect.TypeFor[cktype.Interval]()
+	}
+	switch typ.Kind() {
+	case chtype.Array:
+		if elem := canonicalGoType(typ.Elem()); elem != nil {
+			return reflect.SliceOf(elem)
+		}
+		return nil
+	case chtype.Tuple:
+		// A server reports an inner Nested column as an array of named tuples.
+		if fields := typ.TupleFields(); len(fields) != 0 && fields[0].Name != "" {
+			return reflect.TypeFor[map[string]any]()
+		}
+		return nil
+	}
+	return canonicalGoTypes[typ.Kind()]
 }
 
 func decodeMap(dst reflect.Value, source any, raw jsontext.Value, typ TypeInfo) error {
@@ -1788,6 +1985,10 @@ func decodeMap(dst reflect.Value, source any, raw jsontext.Value, typ TypeInfo) 
 		dst.Set(reflect.Append(dst, entry))
 		return nil
 	}
+	return eachMapEntry(source, raw, appendEntry)
+}
+
+func eachMapEntry(source any, raw jsontext.Value, appendEntry func(key, value any) error) error {
 	if raw != nil && raw.Kind() == '{' {
 		dec := jsontext.NewDecoder(bytes.NewReader(raw), jsontext.AllowDuplicateNames(true))
 		if _, err := dec.ReadToken(); err != nil {
@@ -1827,7 +2028,7 @@ func decodeMap(dst reflect.Value, source any, raw jsontext.Value, typ TypeInfo) 
 				return errors.New("invalid map entry")
 			}
 			k, item := entry.FieldByName("Key"), entry.FieldByName("Value")
-			if !k.CanInterface() || !item.CanInterface() {
+			if !k.IsValid() || !item.IsValid() || !k.CanInterface() || !item.CanInterface() {
 				return errors.New("invalid map entry")
 			}
 			if err := appendEntry(k.Interface(), item.Interface()); err != nil {

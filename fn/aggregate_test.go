@@ -282,6 +282,7 @@ func TestCombinatorsAndExtendedAggregates(t *testing.T) {
 		expressionCase{UniqHLL12(x), "uniqHLL12(x)", "UInt64"},
 		expressionCase{UniqTheta(x), "uniqTheta(x)", "UInt64"},
 		expressionCase{SumKahan(x), "sumKahan(x)", "Float64"},
+		expressionCase{SumKahan(raw("d", ckom.Decimal(18, 4))), "CAST(sumKahan(d) AS Float64)", "Float64"},
 		expressionCase{SumWithOverflow(x), "sumWithOverflow(x)", "UInt8"},
 		expressionCase{Median[float64](x), "median(x)", "Float64"},
 		expressionCase{MedianExact[float64](x), "medianExact(x)", "Float64"},

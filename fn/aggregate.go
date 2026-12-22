@@ -305,7 +305,11 @@ func UniqTheta(args ...ckom.AnyExpr) ckom.WindowExpr[uint64] { return uniq("uniq
 
 // SumKahan computes the sum using Kahan compensated summation.
 func SumKahan[T ckom.Numeric](x ckom.Expr[T]) ckom.WindowExpr[float64] {
-	return window[float64]("sumKahan", ckom.Float64().TypeInfo(), x)
+	sum := window[float64]("sumKahan", ckom.Float64().TypeInfo(), x)
+	if isDecimal(x) {
+		return ckom.CastWindow(sum, ckom.Float64().TypeInfo())
+	}
+	return sum
 }
 
 // SumWithOverflow sums values using the input type without widening.

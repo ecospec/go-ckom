@@ -176,6 +176,12 @@ func (b InsertBuilder[E]) ToSQL(opts ...ToSQLOption) (CompiledQuery, error) {
 	for i, name := range names {
 		indices[name] = i
 	}
+	required := make([]bool, len(names))
+	for _, col := range table.Columns {
+		if pos, ok := indices[col.Name]; ok {
+			required[pos] = col.RequiredForInsert()
+		}
+	}
 	rows := make([][]ir.InsertCell, len(ordered))
 	for i, row := range ordered {
 		cells := make([]ir.InsertCell, len(cols))
@@ -189,6 +195,11 @@ func (b InsertBuilder[E]) ToSQL(opts ...ToSQLOption) (CompiledQuery, error) {
 				return CompiledQuery{}, invalidConfig("unexpected or duplicate insert assignment")
 			}
 			seen[pos], cells[pos] = true, a.cell
+		}
+		for pos, ok := range seen {
+			if required[pos] && !ok {
+				return CompiledQuery{}, validationError("insert", fmt.Errorf("row %d is missing required insert column %q", i, names[pos]))
+			}
 		}
 		rows[i] = cells
 	}

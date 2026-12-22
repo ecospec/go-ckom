@@ -2,7 +2,7 @@
 
 用错误种类定位故障，用执行状态判断重试是否安全。即使已经收到有效的结果行，也要检查流是否正常结束。在应用边界绑定参数值、验证标识符，并使用取值范围有限的错误标签。
 
-<!-- src:docs/src/en/18-errors-and-security.md:f1650be6 -->
+<!-- src:docs/src/en/18-errors-and-security.md:d5647a73 -->
 
 ## 检查带类型的错误
 
@@ -65,9 +65,23 @@ Native TCP 用带类型的 `Exception` 数据包报告服务器异常，包里�
 
 ## 安全地构建和验证 SQL
 
-用带类型的构建器或 `cksql.Format` 绑定参数值。单个标识符用 `cksql.Identifier`，限定标识符用 `cksql.QualifiedIdentifier`。`ValidateIdentifier` 验证单个标识符。`ValidateSingleStatement` 用词法分析器识别引号内的文本和注释，只接受一条语句，允许末尾带一个分号，拒绝额外的语句。这项检查限定了语句边界。允许执行哪些 SQL 操作仍由调用方决定。
+用带类型的构建器或 `cksql.SQL` 绑定参数值，后者的模板只接受常量。单个标识符用 `cksql.Identifier`，限定标识符用 `cksql.QualifiedIdentifier`。`ValidateIdentifier` 验证单个标识符。`ValidateSingleStatement` 用词法分析器识别引号内的文本和注释，只接受一条语句，允许末尾带一个分号，拒绝额外的语句。这项检查限定了语句边界。允许执行哪些 SQL 操作仍由调用方决定。
 
 要按字面量匹配子串，用 `ckom.Contains` 或 `ckom.ContainsIgnoreCase`。它们会先转义值中的 `%`、`_` 和反斜杠，再在两侧加上通配符并绑定参数。用 `ValidateSettings` 验证由输入拼成的设置。验证器会拒绝无效或保留的名称、忽略大小写后重复的名称，以及不支持的值。启用 `async_insert` 后，实际生效的设置也会强制要求写入确认。[用 cksql 编写原始 SQL](13-raw-sql-cksql.md)
+
+### 只能接收可信输入的 API
+
+这些 API 会把调用方传入的文本作为 SQL 发送。只传常量或由程序自身控制的文本，请求数据一律用绑定的实参和经过验证的标识符传入。
+
+| API | 必须可信的输入 |
+| --- | --- |
+| `Exec`、`Command`、`ExecRaw`、`QueryRaw`、`RawQuery`、`QueryColumnMetadata` | `sql` 字符串。优先用 `ExecFragment`、`CommandFragment` 和 `RawQueryFragment` 搭配 `cksql.SQL`。 |
+| `Session.CreateTemporaryTableRaw`、`ExplainOptions.RawStatement` | 完整的语句。 |
+| `ExecCompiled` | 不是由构建器生成时的 `Statement` 和 `Body`。 |
+| 通过 `sqlcompat` 执行的 `database/sql` 查询 | 查询文本。 |
+| `cksql.Raw`、`ckom.RawFragment` | 整个字符串，作为 `cksql.SQL` 的实参时也一样。 |
+| `cksql.Build` | 每个普通 `string` 部分。 |
+| `cksql.Format` | 模板。 |
 
 ## 安全与可靠性约束
 

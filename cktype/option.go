@@ -227,6 +227,10 @@ func scanPrimitive(dst, src reflect.Value) error {
 			dst.SetBool(src.Bool())
 			return nil
 		}
+		if src.Type() == dst.Type() {
+			dst.Set(src)
+			return nil
+		}
 		return fail()
 	}
 

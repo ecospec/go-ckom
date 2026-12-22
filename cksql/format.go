@@ -7,9 +7,20 @@ import (
 	"github.com/MunMunMiao/go-ckom"
 )
 
+// constantSQL is unexported so an ordinary string value cannot convert to it.
+type constantSQL string
+
+// SQL is [Format] for a constant template. The template must be an untyped
+// string constant: a string variable, a constant declared with type string, or a
+// fmt.Sprintf result does not compile. Plain Go values in args are bound, while
+// [Raw] fragments are embedded verbatim. Prefer SQL to Format and to the string
+// methods of [ckom.Runner].
+func SQL(tmpl constantSQL, args ...any) ckom.Fragment { return Format(string(tmpl), args...) }
+
 // Format replaces SQL-code question marks with interpolated arguments.
 // Use ?? for a literal question mark and Raw for trusted SQL in a slot.
-// String arguments are bound as values.
+// String arguments are bound as values. The template is trusted SQL: use [SQL]
+// unless it is assembled at run time from trusted parts.
 func Format(tmpl string, args ...any) ckom.Fragment {
 	var fragments []ckom.Fragment
 	start, arg := 0, 0

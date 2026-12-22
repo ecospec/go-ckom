@@ -497,7 +497,7 @@ func (s *jsonEnvelopeRows) assign(dst any, raw jsontext.Value, typ TypeInfo) err
 			*p = v
 			return err
 		case *float64:
-			v, err := parseFloatText(text, 64)
+			v, err := decodeFloat(text, 64, typ)
 			*p = v
 			return err
 		case *time.Time:

@@ -63,9 +63,23 @@ Native TCP reports server exceptions in typed `Exception` packets with code, nam
 
 ## Build and validate SQL safely
 
-Bind values through the typed builder or `cksql.Format`. Use `cksql.Identifier` or `cksql.QualifiedIdentifier` for the corresponding identifier roles. `ValidateIdentifier` checks a single identifier. `ValidateSingleStatement` uses a lexer that respects quoted text and comments, accepts one statement with an optional terminal semicolon, and rejects additional statements. This check controls statement boundaries. Callers still choose which SQL operations to authorize.
+Bind values through the typed builder or `cksql.SQL`, whose template only accepts a constant. Use `cksql.Identifier` or `cksql.QualifiedIdentifier` for the corresponding identifier roles. `ValidateIdentifier` checks a single identifier. `ValidateSingleStatement` uses a lexer that respects quoted text and comments, accepts one statement with an optional terminal semicolon, and rejects additional statements. This check controls statement boundaries. Callers still choose which SQL operations to authorize.
 
 For literal substring matching, use `ckom.Contains` or `ckom.ContainsIgnoreCase`. They escape `%`, `_`, and backslash in the value before adding wildcard delimiters and binding it. Use `ValidateSettings` for settings assembled from input. The validator rejects invalid or reserved names, case-insensitive duplicates, and unsupported values. Effective settings also enforce acknowledgement when `async_insert` is enabled. [Raw SQL and cksql](13-raw-sql-cksql.md)
+
+### Trusted-only APIs
+
+These APIs send caller text as SQL. Pass constants or text your program controls, and keep request data in bound arguments and checked identifiers.
+
+| API | Trusted input |
+| --- | --- |
+| `Exec`, `Command`, `ExecRaw`, `QueryRaw`, `RawQuery`, `QueryColumnMetadata` | The `sql` string. Prefer `ExecFragment`, `CommandFragment`, and `RawQueryFragment` with `cksql.SQL`. |
+| `Session.CreateTemporaryTableRaw`, `ExplainOptions.RawStatement` | The complete statement. |
+| `ExecCompiled` | `Statement` and `Body`, when a builder did not produce them. |
+| `database/sql` queries through `sqlcompat` | The query text. |
+| `cksql.Raw`, `ckom.RawFragment` | The whole string, including when it is an argument of `cksql.SQL`. |
+| `cksql.Build` | Every plain `string` part. |
+| `cksql.Format` | The template. |
 
 ## Security and reliability invariants
 

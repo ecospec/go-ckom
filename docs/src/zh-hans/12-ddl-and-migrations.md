@@ -2,7 +2,7 @@
 
 可以根据表或物化视图的定义编译或执行一条 DDL 语句。把相关对象注册到 `Schema`，就能为迁移工具导出内容和顺序都固定的目标状态 SQL。对现有表的改动和迁移历史由迁移工具跟踪。
 
-<!-- src:docs/src/en/12-ddl-and-migrations.md:4b96aeae -->
+<!-- src:docs/src/en/12-ddl-and-migrations.md:28a6929e -->
 
 ## 编译或执行单条语句
 
@@ -44,7 +44,7 @@
 | `Settings` | 把 `[]Setting` 中的 SELECT 设置写入视图语句。查询构建器强制启用的设置也会写入 DDL，例如 `join_use_nulls`。 |
 | `Comment` | 添加视图注释。 |
 
-ClickHouse 按列名将视图的 SELECT 输出与 `TO` 目标表匹配。给投影表达式加上与目标表实际列名一致的 SQL 别名。Go 中的键可以和实际列名不同，先检查编译后的 SELECT，再按需用 `As` 指定别名。输出类型要与目标列兼容，也要考虑目标表的默认值。视图指定了 `To` 时，用 `InsertFromSelect` 显式回填已有行。如果要写入源表后马上读回结果，在插入时传入 `WithExecSettings(ckom.Settings{"async_insert": 0})`，让插入同步执行。[插入与批处理](09-inserts-and-batches.md)
+ClickHouse 按列名将视图的 SELECT 输出与 `TO` 目标表匹配。`To` 是模式中定义的表时，编译采用与 `InsertFromSelect` 相同的规则：每个投影都要用键或实际列名对应到一个目标列，出现未知的列，或缺少没有默认值的列，都会报错。投影名称与实际列名不同时，外层 SELECT 会将其重命名。含有 `Star()`、`ColumnsMatch` 或未命名原始 SQL 投影的 SELECT 无法检查，列不匹配时由服务器报错。`To` 是 `TableRef` 时没有模式可供检查，需要自行给每个表达式加上与目标表实际列名一致的别名。输出类型要与目标列兼容，也要考虑目标表的默认值。视图指定了 `To` 时，用 `InsertFromSelect` 显式回填已有行。如果要写入源表后马上读回结果，在插入时传入 `WithExecSettings(ckom.Settings{"async_insert": 0})`，让插入同步执行。[插入与批处理](09-inserts-and-batches.md)
 
 ## 按依赖顺序导出模式
 

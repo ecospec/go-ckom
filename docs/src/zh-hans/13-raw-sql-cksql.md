@@ -2,15 +2,19 @@
 
 ClickHouse 语句或表达式用 SQL 写更清楚，或者需要带类型的构建器不支持的语法时，用 `cksql`。`ckom.Fragment` 将可信的 SQL 文本、经过验证的标识符和参数值分开存放，编译器可以把它们与带类型的表达式和 SELECT 计划组合起来。
 
-<!-- src:docs/src/en/13-raw-sql-cksql.md:056d5d3a -->
+<!-- src:docs/src/en/13-raw-sql-cksql.md:71e21054 -->
+
+## 从常量模板开始
+
+编写原始 SQL 时，默认用 `cksql.SQL(template, args...)`。模板必须是无类型的字符串常量。字符串变量、与变量拼接的结果或 `fmt.Sprintf` 的结果都无法通过编译，因此运行时的文本不会意外混入模板。每个 `?` 消耗一个实参，普通字符串实参会绑定为参数值。将得到的片段传给 `ExecFragment`、`CommandFragment` 或 `RawQueryFragment`。
 
 ## 用 `Build` 和 `Format` 组合 SQL
 
-`cksql.Build(parts...)` 直接拼接各部分，不插入空格。普通 `string` 会作为可信的 SQL 文本处理。用 `Param(ckom.String(), value)` 把字符串作为数据传给 `Build`。`cksql.Format(template, args...)` 把 SQL 代码中的 `?` 当作插值占位符，把 `??` 当作一个字面问号。传给占位符的普通字符串会绑定为 ClickHouse 的 `String` 值。要在占位符处插入可信的 SQL 语法，用 `Raw`。
+需要在运行时拼装可信的 SQL 时，用下面的函数。`cksql.Build(parts...)` 直接拼接各部分，不插入空格。普通 `string` 会作为可信的 SQL 文本处理。用 `Param(ckom.String(), value)` 把字符串作为数据传给 `Build`。`cksql.Format(template, args...)` 的模板可以是任意可信的字符串。它与 `SQL` 一样，把 SQL 代码中的 `?` 当作插值占位符，把 `??` 当作一个字面问号。传给占位符的普通字符串会绑定为 ClickHouse 的 `String` 值。要在占位符处插入可信的 SQL 语法，用 `Raw`。
 
 引号内、反引号内、heredoc 字符串和注释中的问号会原样保留。SQL 代码中的每个 `?` 消耗一个实参。实参过少、过多，或有语法单元未闭合时，编译或执行片段会返回验证错误。
 
-`Format` 可以把片段、带类型的表达式、子查询和表引用作为结构化 SQL 插入。其他受支持的 Go 值会绑定为参数，参数类型由库推断。需要指定 ClickHouse 类型时，用带类型的 `Param`，例如 NULL 的类型不明确，或需要指定复合值的元素类型时。
+`SQL` 和 `Format` 可以把片段、带类型的表达式、子查询和表引用作为结构化 SQL 插入。其他受支持的 Go 值会绑定为参数，参数类型由库推断。需要指定 ClickHouse 类型时，用带类型的 `Param`，例如 NULL 的类型不明确，或需要指定复合值的元素类型时。
 
 ```go id="ch13-bound-fragment" kind="package"
 package rawsql
@@ -23,7 +27,7 @@ import (
 )
 
 func countReadings(ctx context.Context, runner ckom.Runner, database, site string) (count uint64, err error) {
-	query := cksql.Format("SELECT count() AS n FROM ? WHERE ? = ?",
+	query := cksql.SQL("SELECT count() AS n FROM ? WHERE ? = ?",
 		cksql.QualifiedIdentifier(database, "readings"), cksql.Identifier("site"), site)
 	rows, err := runner.RawQueryFragment(ctx, query)
 	if err != nil {
@@ -50,6 +54,7 @@ func countReadings(ctx context.Context, runner ckom.Runner, database, site strin
 
 | `cksql` 辅助函数 | 用途 |
 | --- | --- |
+| `SQL(template, args...)` | 将实参绑定到常量模板。 |
 | `Raw(sql)` | 原样嵌入可信的 SQL。外部传入的值用参数绑定。 |
 | `Identifier(name)` | 验证单个标识符，并加上引用符。 |
 | `QualifiedIdentifier(parts...)` | 逐段验证路径并添加引用符，例如 `database`、`table`。 |
@@ -72,7 +77,7 @@ func countReadings(ctx context.Context, runner ckom.Runner, database, site strin
 
 ## 指定格式和参数后执行 SQL
 
-`Client` 和 `Session` 都提供 `ExecFragment` 和 `CommandFragment` 来执行命令，也提供 `RawQueryFragment` 来查询结果行。把 SQL 字符串传给 `ExecRaw` 可以拿到 `ExecResult`，使用 HTTP 时还可从中读取原始响应体。`QueryRaw` 和 `RawQuery` 接收字符串，并返回 `*RawRows`，用于结构化解码。
+`Client` 和 `Session` 都提供 `ExecFragment` 和 `CommandFragment` 来执行命令，也提供 `RawQueryFragment` 来查询结果行。接收字符串的方法有 `Exec`、`Command`、`ExecRaw`、`QueryRaw`、`RawQuery` 和 `QueryColumnMetadata`，它们会把字符串作为可信的 SQL 发送，绝不要用请求数据拼出这个字符串。把 SQL 字符串传给 `ExecRaw` 可以拿到 `ExecResult`，使用 HTTP 时还可从中读取原始响应体。`QueryRaw` 和 `RawQuery` 接收字符串，并返回 `*RawRows`，用于结构化解码。
 
 | API | 格式规则 |
 | --- | --- |

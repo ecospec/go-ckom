@@ -183,7 +183,7 @@ func (c Compiler) CompileInsertValues(plan *InsertValuesPlan) (CompiledQuery, er
 		}
 	}
 	for _, col := range target.columns {
-		if col.RequiredOnInsert && !col.generated() && !seen[col.Name] {
+		if col.RequiredForInsert() && !seen[col.Name] {
 			r.fail("missing required insert column %q", col.Name)
 		}
 	}
@@ -618,22 +618,23 @@ func (r *renderer) jsonValue(typ chtype.TypeDesc, value any) any {
 	return value
 }
 
-func (c Compiler) CompileInsertFromSelect(plan *InsertFromSelectPlan) (CompiledQuery, error) {
-	r := c.renderer()
-	if plan == nil || plan.Select == nil {
-		r.fail("INSERT SELECT requires a SELECT plan")
-		return r.result(ModeInsert, "", "")
-	}
-	target := r.insertTarget(plan.Table, plan.Database, plan.TableName)
+// mappedColumn sends one projection, or one field of a Nested projection, to a
+// physical target column.
+type mappedColumn struct{ target, source, field string }
+
+const innerSelect = "`__ck_inner`"
+
+// mapProjections resolves SELECT outputs against the target columns. INSERT
+// SELECT and materialized views share it because both write by projection.
+func (r *renderer) mapProjections(label string, target insertTarget, plan *InsertFromSelectPlan) []mappedColumn {
 	projections := effectiveProjections(plan.Select)
 	if len(projections) == 0 && (target.byName != nil || len(plan.TargetColumns) != 0 || len(plan.TargetMap) != 0) {
-		r.fail("mapped INSERT SELECT requires known projections")
+		r.fail("mapped %s requires known projections", label)
 	}
 	if len(plan.TargetColumns) != 0 && len(plan.TargetColumns) != len(projections) {
-		r.fail("INSERT SELECT projection count does not match target columns")
+		r.fail("%s projection count does not match target columns", label)
 	}
-	var names, inner []string
-	fanOut := false
+	var out []mappedColumn
 	seen := make(map[string]bool)
 	usedMap := make(map[string]bool)
 	for i, p := range projections {
@@ -644,22 +645,33 @@ func (c Compiler) CompileInsertFromSelect(plan *InsertFromSelectPlan) (CompiledQ
 		}
 		if len(plan.TargetColumns) == len(projections) {
 			if usedMap[key] && name != plan.TargetColumns[i] {
-				r.fail("conflicting INSERT SELECT mapping for %q", key)
+				r.fail("conflicting %s mapping for %q", label, key)
 			}
 			name = plan.TargetColumns[i]
 		}
 		if target.byName == nil && len(plan.TargetColumns) == 0 && len(plan.TargetMap) == 0 {
 			continue
 		}
+		if name == "" {
+			r.fail("%s projection %d requires an alias", label, i)
+			continue
+		}
+		if parent, ok := target.nestedParent(name); ok {
+			// The projection already names one physical array of a Nested column.
+			seen[parent] = true
+			out = append(out, mappedColumn{target: name, source: alias})
+			continue
+		}
 		col := r.targetColumn(target, name)
+		if seen[col.Name] {
+			r.fail("duplicate insert column %q", col.Name)
+		}
 		seen[col.Name] = true
 		fields := nestedFields(col)
 		if len(fields) == 0 {
-			names = append(names, col.Name)
-			inner = append(inner, alias)
+			out = append(out, mappedColumn{target: col.Name, source: alias})
 			continue
 		}
-		fanOut = true
 		source, ok := directColumn(p.Expr)
 		if !ok || source.Computed || source.Type.Kind() != chtype.Nested {
 			r.fail("Nested insert column %q requires a direct Nested reference", name)
@@ -676,38 +688,69 @@ func (c Compiler) CompileInsertFromSelect(plan *InsertFromSelectPlan) (CompiledQ
 			if match < 0 {
 				r.fail("Nested source column %q is missing field %q", source.Name, f.Name)
 			}
-			names = append(names, col.Name+"."+f.Name)
-			inner = append(inner, alias+"\x00"+field)
+			out = append(out, mappedColumn{target: col.Name + "." + f.Name, source: alias, field: field})
 		}
 	}
 	if len(usedMap) != len(plan.TargetMap) {
-		r.fail("INSERT SELECT target map contains an unknown projection")
+		r.fail("%s target map contains an unknown projection", label)
 	}
 	for _, col := range target.columns {
-		required := col.RequiredOnInsert || col.DefaultMode == DefaultNone && col.Role != ColumnEphemeral && len(nestedFields(col)) == 0
-		if required && !col.generated() && !seen[col.Name] {
-			r.fail("INSERT SELECT is missing required column %q", col.Name)
+		if col.RequiredForInsert() && !seen[col.Name] {
+			r.fail("%s is missing required column %q", label, col.Name)
 		}
+	}
+	return out
+}
+
+// nestedParent finds the Nested column that stores the physical array name.
+func (t insertTarget) nestedParent(name string) (string, bool) {
+	if _, exact := t.byName[name]; exact {
+		return "", false
+	}
+	for _, col := range t.columns {
+		for _, f := range nestedFields(col) {
+			if name == col.Name+"."+f.Name {
+				return col.Name, true
+			}
+		}
+	}
+	return "", false
+}
+
+// writeInnerColumn reads a mapped projection back from the wrapped SELECT.
+func (r *renderer) writeInnerColumn(w sqlWriter, c mappedColumn) {
+	w.write(innerSelect, ".", r.physical(c.source))
+	if c.field != "" {
+		w.WriteByte('.')
+		r.writeIdent(w, c.field)
+	}
+}
+
+func (c Compiler) CompileInsertFromSelect(plan *InsertFromSelectPlan) (CompiledQuery, error) {
+	r := c.renderer()
+	if plan == nil || plan.Select == nil {
+		r.fail("INSERT SELECT requires a SELECT plan")
+		return r.result(ModeInsert, "", "")
+	}
+	target := r.insertTarget(plan.Table, plan.Database, plan.TableName)
+	mapped := r.mapProjections("INSERT SELECT", target, plan)
+	names := make([]string, len(mapped))
+	for i, col := range mapped {
+		names[i] = col.target
 	}
 	stmt := borrowSQL()
 	defer stmt.release()
 	r.writeInsertHeader(stmt, target, names)
 	stmt.WriteByte(' ')
-	if fanOut {
-		const alias = "`__ck_inner`"
+	if slices.ContainsFunc(mapped, func(c mappedColumn) bool { return c.field != "" }) {
 		stmt.WriteString("SELECT ")
-		for i, part := range inner {
+		for i, col := range mapped {
 			stmt.separator(i)
-			name, field, nested := strings.Cut(part, "\x00")
-			stmt.write(alias, ".", r.physical(name))
-			if nested {
-				stmt.WriteByte('.')
-				r.writeIdent(stmt, field)
-			}
+			r.writeInnerColumn(stmt, col)
 		}
 		stmt.WriteString(" FROM ")
-		r.writeSubquery(stmt, plan.Select)
-		stmt.write(" AS ", alias)
+		r.writeSubquery(stmt, aliasJoinedColumns(plan.Select))
+		stmt.write(" AS ", innerSelect)
 	} else {
 		r.writeSelect(stmt, plan.Select, false)
 	}

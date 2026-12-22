@@ -2,7 +2,7 @@
 
 已知结果结构时，用带类型的投影。需要在运行时查看结果结构时，读取原始行。结果集大小有上限时，用 `All` 或 `One`。结果集较大时，用 `Stream` 或支持流式读取的原始格式，处理完当前行再读下一行。
 
-<!-- src:docs/src/en/10-scanning-and-streaming.md:61cfbc82 -->
+<!-- src:docs/src/en/10-scanning-and-streaming.md:dda1f7d0 -->
 
 ## 执行带类型的投影查询
 
@@ -58,11 +58,13 @@ func visitReadings(ctx context.Context, runner ckom.Runner, visit func(reading) 
 }
 ```
 
-如果按名称把投影映射到现有结构体更简单，用 `ScanStructs[R](cols...)`。`R` 必须是结构体。扫描器用反射获取字段布局，并按类型缓存。匹配时依次使用 `db` 标签、`ch` 标签和 Go 的导出字段名。用 `db:"-"` 跳过字段。每个投影项都必须有唯一的别名或键，且能匹配到一个字段。投影名称缺失或重复、别名无法匹配、结构体字段名称有歧义，都会导致验证失败。未选中的字段保留零值。用 `As(expr, "name")` 为计算表达式命名，或区分同名列。`ScanStructs` 可以少写绑定声明。`SelectRow` 显式写出每项映射，并在编译时检查表达式与字段的类型。
+如果按名称把投影映射到现有结构体更简单，用 `ScanStructs[R](cols...)`。`R` 必须是结构体。扫描器用反射获取字段布局，并按类型缓存。匹配时依次使用 `db` 标签、`ch` 标签和 Go 的导出字段名。用 `db:"-"` 跳过字段。每个投影项都必须有唯一的别名或键，且能匹配到一个字段。投影名称缺失或重复、别名无法匹配、结构体字段名称有歧义，都会导致验证失败。未选中的字段保留零值。带 join 的查询如果没有显式指定列，只会投影根表的列。结构体包含根表以外的字段时会导致验证失败，需要列出要从两侧读取的列。用 `As(expr, "name")` 为计算表达式命名，或区分同名列。`ScanStructs` 可以少写绑定声明。`SelectRow` 显式写出每项映射，并在编译时检查表达式与字段的类型。
+
+将整数列或 `Decimal` 列读入 `float32` 或 `float64` 时，如果值会被舍入，就返回解码错误。指针、`cktype.Option`、切片和 Map 的值也适用这条规则。`12.34` 可以读入 `float64`，而 `UInt64` 值 `9007199254740993` 不行。请读入精确的类型，可以接受舍入时在 SQL 中转换为 `Float64`。这项检查需要知道列的类型，因此不覆盖 `Dynamic` 和 `Variant` 的值、通过 `json` 标签填充的结构体，以及 `sql.NullFloat64` 等实现了 `sql.Scanner` 的目标。
 
 ## 读取原始结果行或执行命令
 
-`Client` 和 `Session` 都实现了 `Runner`。`QueryRaw(ctx, sql, opts...)` 及其别名 `RawQuery` 接收 SQL 文本。`RawQueryFragment(ctx, fragment, opts...)` 接收可组合的 `Fragment`。这 3 个方法都返回 `*RawRows`。[用 cksql 编写原始 SQL](13-raw-sql-cksql.md)
+`Client` 和 `Session` 都实现了 `Runner`。`QueryRaw(ctx, sql, opts...)` 及其别名 `RawQuery` 接收可信的 SQL 文本。`RawQueryFragment(ctx, fragment, opts...)` 接收可组合的 `Fragment`。这 3 个方法都返回 `*RawRows`。[用 cksql 编写原始 SQL](13-raw-sql-cksql.md)
 
 | `RawRows` 方法 | 用途 |
 | --- | --- |

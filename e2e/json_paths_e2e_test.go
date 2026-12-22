@@ -101,7 +101,7 @@ func TestJSONPathsInsert(t *testing.T) {
 		sddlOK(t, err)
 		untyped := ckom.Column("payload", untypedJSON)
 		for _, invalid := range []any{[]string{"wrong"}, "raw"} {
-			err := ckom.Insert(table).Values(ckom.Value(id, 1), ckom.Value(untyped, invalid)).Exec(ctx, client)
+			err := ckom.Insert(table).Values(ckom.Value(id, 1), ckom.Value(untyped, invalid), ckom.Value(note, cktype.JSONDoc{})).Exec(ctx, client)
 			got, ok := errors.AsType[*ckom.Error](err)
 			if !ok || got.Kind != ckom.ErrorKindClientValidation || got.ExecutionState != ckom.ExecutionStateNotSent ||
 				!strings.Contains(err.Error(), "requires an object") {

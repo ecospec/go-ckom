@@ -2,13 +2,17 @@
 
 Use `cksql` for a ClickHouse statement or expression that is clearer in SQL or needs syntax outside the typed builder. A `ckom.Fragment` keeps trusted SQL text, checked identifiers, and parameter values in separate parts so the compiler can compose them with typed expressions and SELECT plans.
 
+## Start with a constant template
+
+`cksql.SQL(template, args...)` is the default way to write raw SQL. The template must be an untyped string constant. A string variable, a concatenation with one, or a `fmt.Sprintf` result does not compile, so run-time text cannot reach the template by accident. Each `?` consumes one argument, and a plain string argument is bound as a value. Pass the fragment to `ExecFragment`, `CommandFragment`, or `RawQueryFragment`.
+
 ## Compose SQL with `Build` and `Format`
 
-`cksql.Build(parts...)` concatenates its parts without inserting spaces. A plain `string` part is trusted SQL text. Use `Param(ckom.String(), value)` when a string in `Build` is data. `cksql.Format(template, args...)` treats `?` in SQL code as an interpolation slot and `??` as one literal question mark. A plain string passed to a slot is bound as a ClickHouse `String` value. Use `Raw` for trusted syntax in a slot.
+Use these helpers when trusted SQL is assembled at run time. `cksql.Build(parts...)` concatenates its parts without inserting spaces. A plain `string` part is trusted SQL text. Use `Param(ckom.String(), value)` when a string in `Build` is data. `cksql.Format(template, args...)` takes any trusted string as its template. Like `SQL`, it treats `?` in SQL code as an interpolation slot and `??` as one literal question mark. A plain string passed to a slot is bound as a ClickHouse `String` value. Use `Raw` for trusted syntax in a slot.
 
 Question marks inside quoted text, backticks, heredocs, and comments are copied as written. Each `?` in SQL code consumes one argument. Missing or extra arguments and unterminated tokens produce a fragment validation error when you compile or execute it.
 
-`Format` can interpolate fragments, typed expressions, subqueries, and table references as structured SQL. Other supported Go values become bound parameters with inferred types. Use a typed `Param` where you need control of the ClickHouse type, such as for an ambiguous NULL or the element type of a composite value.
+`SQL` and `Format` can interpolate fragments, typed expressions, subqueries, and table references as structured SQL. Other supported Go values become bound parameters with inferred types. Use a typed `Param` where you need control of the ClickHouse type, such as for an ambiguous NULL or the element type of a composite value.
 
 ```go id="ch13-bound-fragment" kind="package"
 package rawsql
@@ -21,7 +25,7 @@ import (
 )
 
 func countReadings(ctx context.Context, runner ckom.Runner, database, site string) (count uint64, err error) {
-	query := cksql.Format("SELECT count() AS n FROM ? WHERE ? = ?",
+	query := cksql.SQL("SELECT count() AS n FROM ? WHERE ? = ?",
 		cksql.QualifiedIdentifier(database, "readings"), cksql.Identifier("site"), site)
 	rows, err := runner.RawQueryFragment(ctx, query)
 	if err != nil {
@@ -48,6 +52,7 @@ func countReadings(ctx context.Context, runner ckom.Runner, database, site strin
 
 | `cksql` helper | Use |
 | --- | --- |
+| `SQL(template, args...)` | Bind arguments into a constant template. |
 | `Raw(sql)` | Embed trusted SQL verbatim. Keep external values in parameters. |
 | `Identifier(name)` | Validate and quote a single identifier. |
 | `QualifiedIdentifier(parts...)` | Validate and quote each segment of a path, such as `database`, `table`. |
@@ -70,7 +75,7 @@ Trailing semicolons are removed and outer whitespace is trimmed. After the first
 
 ## Execute with the format and parameters you need
 
-`Client` and `Session` expose `ExecFragment` and `CommandFragment` for commands, and `RawQueryFragment` for rows. Use `ExecRaw` with a string when you need the `ExecResult`, including the raw response body on HTTP. `QueryRaw` and `RawQuery` take a string and return `*RawRows` for structured decoding.
+`Client` and `Session` expose `ExecFragment` and `CommandFragment` for commands, and `RawQueryFragment` for rows. The methods that take a string, `Exec`, `Command`, `ExecRaw`, `QueryRaw`, `RawQuery`, and `QueryColumnMetadata`, send it as trusted SQL. Never build that string from request data. Use `ExecRaw` with a string when you need the `ExecResult`, including the raw response body on HTTP. `QueryRaw` and `RawQuery` take a string and return `*RawRows` for structured decoding.
 
 | API | Format behavior |
 | --- | --- |

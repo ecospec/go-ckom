@@ -862,6 +862,13 @@ func NewMaterializedViewIn(database, name string, opts MaterializedViewOptions) 
 		target, targetErr := opts.To.tableTarget()
 		d.ToDatabase, d.ToTable = target.Database, target.Name
 		err = cmp.Or(err, targetErr)
+		if table, ok := opts.To.(AnyTable); ok && targetErr == nil {
+			def, defErr := table.irTable()
+			err = cmp.Or(err, defErr)
+			if len(def.Columns) != 0 {
+				d.To = &def
+			}
+		}
 	}
 	return MaterializedView{def: d, err: err}
 }

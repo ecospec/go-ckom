@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1105,11 +1106,11 @@ func TestRuntimeDecodeIntervalMultiPointGeometry(t *testing.T) {
 	idx := 0
 	br.next = func() bool { idx++; return idx == 1 }
 	rawRows := &RawRows{
-		ctx: t.Context(),
-		res: TransportResponse{Stream: br},
-		done: func() {},
+		ctx:      t.Context(),
+		res:      TransportResponse{Stream: br},
+		done:     func() {},
 		rowIndex: -1,
-		typed: true,
+		typed:    true,
 	}
 	proj := []ProjectionInfo{
 		{Key: "iv", Type: IntervalHour().TypeInfo()},
@@ -1303,4 +1304,288 @@ func TestHTTPRawDateTimeSettingNegotiation(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestScanStructsRejectsImplicitJoinProjection(t *testing.T) {
+	ob := NewTableBuilder("orders", Memory{})
+	orderID := AddColumn(ob, Column("id", UInt64()))
+	orders := ob.Build()
+	ub := NewTableBuilder("users", Memory{})
+	userID := AddColumn(ub, Column("id", UInt64()))
+	userName := AddColumn(ub, Column("name", String()))
+	users := ub.Build()
+	type row struct {
+		ID   uint64 `db:"id"`
+		Name string `db:"name"`
+	}
+	on := EqExpr(orderID, userID)
+	for _, q := range []Query[Memory]{
+		From(orders).InnerJoin(users, on), From(orders).LeftJoin(users, on), From(orders).CrossJoin(users),
+		From(orders).InnerJoin(users, on, Any()), From(orders).LeftSemiJoin(users, on), From(orders).LeftAntiJoin(users, on),
+	} {
+		_, err := q.ScanStructs[row]().ToSQL()
+		requireValidation(t, err, `field "name" is not in the root table`)
+		// A struct that only describes the root table stays unambiguous.
+		_, err = q.ScanStructs[struct {
+			ID uint64 `db:"id"`
+		}]().ToSQL()
+		runtimeMust(t, err)
+	}
+	for _, rows := range []QueryRows[row]{
+		From(orders).ScanStructs[row](),
+		From(orders).InnerJoin(users, on).ScanStructs[row](orderID, userName),
+		From(orders).InnerJoin(users, on).Select(orderID, userName).ScanStructs[row](),
+	} {
+		_, err := rows.ToSQL()
+		runtimeMust(t, err)
+	}
+	// Counting and existence checks do not read the projection.
+	_, err := From(orders).InnerJoin(users, on).CountQuery().ToSQL()
+	runtimeMust(t, err)
+}
+
+func TestDecodeRejectsInexactFloats(t *testing.T) {
+	info := func(decl string) TypeInfo {
+		typ, err := ParseTypeInfo(decl)
+		runtimeMust(t, err)
+		return typ
+	}
+	for _, tc := range []struct {
+		decl, text string
+		bits       int
+		ok         bool
+	}{
+		{"UInt64", "9007199254740992", 64, true}, {"UInt64", "9007199254740993", 64, false},
+		{"Int64", "-9007199254740993", 64, false}, {"UInt64", "1152921504606846976", 64, true},
+		{"Nullable(UInt64)", "9007199254740993", 64, false}, {"LowCardinality(UInt64)", "9007199254740993", 64, false},
+		{"UInt256", "115792089237316195423570985008687907853269984665640564039457584007913129639935", 64, false},
+		{"Int32", "16777217", 32, false}, {"Int32", "16777216", 32, true}, {"Int32", "16777217", 64, true},
+		{"Decimal(18, 2)", "12.34", 64, true}, {"Decimal(18, 2)", "12.30", 64, true}, {"Decimal(38, 30)", "0.100000000000000000000000000000", 64, true},
+		{"Decimal(20, 5)", "123456789012345.12345", 64, false}, {"Decimal(18, 2)", "-0.01", 32, true},
+		{"Decimal(18, 0)", "120", 64, true}, {"Decimal(18, 0)", "900719925474099300", 64, false}, {"Decimal(20, 0)", "9007199254740993", 64, false},
+		{"IntervalSecond", "9007199254740993", 64, false}, {"IntervalSecond", "5", 64, true},
+		{"Float64", "0.1", 64, true}, {"Float64", "9007199254740993", 64, true}, {"Float64", "nan", 64, true},
+	} {
+		t.Run(fmt.Sprintf("%s/%s/float%d", tc.decl, tc.text, tc.bits), func(t *testing.T) {
+			typ := info(tc.decl)
+			raw := jsontext.Value(strconv.Quote(tc.text))
+			decode := map[string]func(any) error{
+				"json cell": func(dst any) error { return (&jsonEnvelopeRows{}).assign(dst, raw, typ) },
+				"generic":   func(dst any) error { return decodeCell(reflect.ValueOf(dst).Elem(), any(raw), typ) },
+			}
+			if col, err := nativeblock.InferColumnDesc(typ.desc); err == nil {
+				var value any = new(any)
+				runtimeMust(t, decodeCell(reflect.ValueOf(value).Elem(), nativeCell(t, col, typ, tc.text), typ))
+				decode["native"] = func(dst any) error { return decodeCell(reflect.ValueOf(dst).Elem(), *value.(*any), typ) }
+			}
+			for name, run := range decode {
+				var dst any = new(float64)
+				if tc.bits == 32 {
+					dst = new(float32)
+				}
+				if err := run(dst); (err == nil) != tc.ok {
+					t.Fatalf("%s: err=%v value=%v", name, err, reflect.ValueOf(dst).Elem())
+				}
+			}
+		})
+	}
+	// The decoded value stays zero so a caller cannot use a rounded result.
+	var got float64
+	if err := (&jsonEnvelopeRows{}).assign(&got, jsontext.Value(`"9007199254740993"`), info("UInt64")); err == nil || got != 0 {
+		t.Fatalf("got %v, %v", got, err)
+	}
+}
+
+func TestDecodeNestedRecords(t *testing.T) {
+	const decl = "Nested(sku String, qty UInt64, price Decimal(18, 2), at DateTime64(3, 'UTC'), tags Array(String), " +
+		"note Nullable(String), scores Array(Nullable(Int32)), pair Tuple(x UInt8, y Int64), attrs Map(String, UInt64), kind Enum8('a' = 1), addr IPv4)"
+	typ, err := ParseTypeInfo(decl)
+	runtimeMust(t, err)
+	want := []map[string]any{{
+		"sku": "s", "qty": uint64(math.MaxUint64), "price": cktype.MustParseDecimal("12.34"),
+		"at": cktype.MustParseDateTime64("2026-01-02T03:04:05.123Z", 3), "tags": []string{"x", "y"}, "note": nil,
+		"scores": []any{int32(1), nil}, "pair": map[string]any{"x": uint8(1), "y": int64(math.MinInt64)},
+		"attrs": []cktype.MapEntry[any, any]{{Key: "k", Value: uint64(math.MaxUint64)}}, "kind": "a", "addr": netip.MustParseAddr("127.0.0.1"),
+	}}
+	native := []any{[]any{
+		"s", uint64(math.MaxUint64), cktype.MustParseDecimal("12.34"), cktype.MustParseDateTime64("2026-01-02T03:04:05.123Z", 3),
+		[]any{"x", "y"}, nil, []any{int32(1), nil}, []any{uint8(1), int64(math.MinInt64)},
+		[]cktype.MapEntry[any, any]{{Key: "k", Value: uint64(math.MaxUint64)}}, "a", netip.MustParseAddr("127.0.0.1"),
+	}}
+	object := jsontext.Value(`[{"sku":"s","qty":"18446744073709551615","price":12.34,"at":"2026-01-02 03:04:05.123","tags":["x","y"],"note":null,` +
+		`"scores":[1,null],"pair":{"x":1,"y":"-9223372036854775808"},"attrs":{"k":"18446744073709551615"},"kind":"a","addr":"127.0.0.1"}]`)
+	array := jsontext.Value(`[["s","18446744073709551615","12.34","2026-01-02 03:04:05.123",["x","y"],null,[1,null],[1,"-9223372036854775808"],{"k":"18446744073709551615"},"a","127.0.0.1"]]`)
+	stored, err := ParseTypeInfo("Array(Tuple" + strings.TrimPrefix(decl, "Nested") + ")")
+	runtimeMust(t, err)
+	for name, source := range map[string]any{"json object": object, "json array": array, "native": native} {
+		for _, typ := range []TypeInfo{typ, stored} {
+			t.Run(name+"/"+typ.Kind(), func(t *testing.T) {
+				var got []map[string]any
+				runtimeMust(t, decodeCell(reflect.ValueOf(&got).Elem(), source, typ))
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("got  %#v\nwant %#v", got, want)
+				}
+			})
+		}
+	}
+
+	var empty []map[string]any
+	runtimeMust(t, decodeCell(reflect.ValueOf(&empty).Elem(), jsontext.Value(`[]`), typ))
+	runtimeWant(t, len(empty), 0)
+	small, err := ParseTypeInfo("Nested(sku String, qty UInt8)")
+	runtimeMust(t, err)
+	for _, source := range []any{
+		jsontext.Value(`[{"sku":"s"}]`), jsontext.Value(`[{"sku":"s","qty":256}]`), jsontext.Value(`[["s"]]`), jsontext.Value(`{"sku":"s","qty":1}`), []any{[]any{"s"}},
+	} {
+		if err := decodeCell(reflect.ValueOf(new([]map[string]any)).Elem(), source, small); err == nil {
+			t.Fatalf("decoded %v", source)
+		}
+	}
+	type item struct {
+		SKU string `json:"sku"`
+		Qty uint8  `json:"qty"`
+	}
+	var structs []item
+	runtimeMust(t, decodeCell(reflect.ValueOf(&structs).Elem(), jsontext.Value(`[{"sku":"s","qty":7}]`), small))
+	runtimeWant(t, structs[0], item{"s", 7})
+	for name, source := range map[string]any{"json": jsontext.Value(`[{"sku":"s","qty":7}]`), "native": []any{[]any{"s", uint8(7)}}} {
+		var pairs []Pair[string, uint8]
+		runtimeMust(t, decodeCell(reflect.ValueOf(&pairs).Elem(), source, small))
+		if pairs[0] != (Pair[string, uint8]{V1: "s", V2: 7}) {
+			t.Fatalf("%s: %+v", name, pairs)
+		}
+	}
+}
+
+func TestNestedValuesRoundTrip(t *testing.T) {
+	tb := NewTableBuilder("orders", Memory{})
+	items := AddColumn(tb, Column("items", Nested(
+		Field("sku", String()), Field("qty", UInt64()), Field("price", Decimal(18, 2)), Field("at", DateTime64(3, "UTC")),
+		Field("note", Nullable(String())), Field("tags", Array(String())), Field("pair", Tuple2(UInt8(), Int64())),
+	)))
+	table := tb.Build()
+	insert := func(value []map[string]any) string {
+		q, err := Insert(table).Values(Value(items, value)).ToSQL()
+		runtimeMust(t, err)
+		return q.Body
+	}
+	written := []map[string]any{{
+		"sku": "s", "qty": uint64(math.MaxUint64), "price": cktype.MustParseDecimal("12.34"),
+		"at": cktype.MustParseDateTime64("2026-01-02T03:04:05.123Z", 3), "note": cktype.Null[string](), "tags": []string{"x"}, "pair": []any{uint8(1), int64(-2)},
+	}}
+	var read []map[string]any
+	runtimeMust(t, decodeCell(reflect.ValueOf(&read).Elem(), jsontext.Value(
+		`[{"sku":"s","qty":"18446744073709551615","price":12.34,"at":"2026-01-02 03:04:05.123","note":null,"tags":["x"],"pair":[1,"-2"]}]`), items.TypeInfo()))
+	runtimeWant(t, insert(read), insert(written))
+}
+
+func TestCanonicalGoTypes(t *testing.T) {
+	// The mapping must agree with the constructors that declare the fields.
+	for _, tc := range []struct {
+		typ  AnyDataType
+		want reflect.Type
+	}{
+		{Bool(), typeOf(Bool())}, {Int8(), typeOf(Int8())}, {Int16(), typeOf(Int16())}, {Int32(), typeOf(Int32())}, {Int64(), typeOf(Int64())},
+		{Int128(), typeOf(Int128())}, {Int256(), typeOf(Int256())}, {UInt8(), typeOf(UInt8())}, {UInt16(), typeOf(UInt16())},
+		{UInt32(), typeOf(UInt32())}, {UInt64(), typeOf(UInt64())}, {UInt128(), typeOf(UInt128())}, {UInt256(), typeOf(UInt256())},
+		{Float32(), typeOf(Float32())}, {Float64(), typeOf(Float64())}, {BFloat16(), typeOf(BFloat16())}, {String(), typeOf(String())},
+		{FixedString(4), typeOf(FixedString(4))}, {UUID(), typeOf(UUID())}, {IPv4(), typeOf(IPv4())}, {IPv6(), typeOf(IPv6())},
+		{Date(), typeOf(Date())}, {Date32(), typeOf(Date32())}, {DateTime(), typeOf(DateTime())}, {DateTime32(), typeOf(DateTime32())},
+		{DateTime64(3), typeOf(DateTime64(3))}, {Time(), typeOf(Time())}, {Time64(3), typeOf(Time64(3))}, {Decimal(18, 2), typeOf(Decimal(18, 2))},
+		{Enum8(EnumMember{"a", 1}), typeOf(String())}, {Enum16(EnumMember{"a", 1}), typeOf(String())},
+		{IntervalNanosecond(), typeOf(IntervalNanosecond())}, {IntervalYear(), typeOf(IntervalYear())},
+		{JSON(), typeOf(JSON())},
+		{Point(), typeOf(Point())}, {Ring(), typeOf(Ring())}, {LineString(), typeOf(LineString())}, {MultiPoint(), typeOf(MultiPoint())},
+		{MultiLineString(), typeOf(MultiLineString())}, {Polygon(), typeOf(Polygon())}, {MultiPolygon(), typeOf(MultiPolygon())}, {Geometry(), typeOf(Geometry())},
+		{Array(String()), typeOf(Array(String()))}, {Array(Array(UInt64())), typeOf(Array(Array(UInt64())))},
+		{LowCardinality(String()), typeOf(LowCardinality(String()))}, {Nested(Field("a", String())), typeOf(Nested(Field("a", String())))},
+		// Reflection cannot build Option, MapEntry, or tuple types, and JSON has no
+		// type tag for Dynamic and Variant.
+		{Dynamic(), nil}, {Variant(String(), UInt64()), nil},
+		{Array(Nullable(String())), nil}, {Map(String(), String()), nil}, {Tuple2(String(), String()), nil}, {Array(Map(String(), String())), nil},
+	} {
+		runtimeMust(t, tc.typ.typeError())
+		if got := canonicalGoType(tc.typ.irType()); got != tc.want {
+			t.Fatalf("%s: got %v, want %v", tc.typ.TypeInfo(), got, tc.want)
+		}
+	}
+}
+
+func typeOf[T any](DataType[T]) reflect.Type { return reflect.TypeFor[T]() }
+
+func nativeCell(t *testing.T, col nativeblock.Column, typ TypeInfo, text string) any {
+	t.Helper()
+	goType := canonicalGoType(typ.UnwrapValue().desc)
+	value := reflect.New(goType).Elem()
+	runtimeMust(t, decodeCell(value, jsontext.Value(strconv.Quote(text)), typ.UnwrapValue()))
+	runtimeMust(t, col.AppendAny(value.Interface()))
+	return col.RowAny(0)
+}
+
+func TestDecodeNestedEdgeCases(t *testing.T) {
+	info := func(decl string) TypeInfo {
+		typ, err := ParseTypeInfo(decl)
+		runtimeMust(t, err)
+		return typ
+	}
+	decode := func(dst, source any, typ TypeInfo) error {
+		return decodeCell(reflect.ValueOf(dst).Elem(), source, typ)
+	}
+
+	// A server with flatten_nested = 1 reports the inner Nested as named tuples.
+	want := []map[string]any{{"id": uint64(1), "inner": []map[string]any{{"z": uint64(2), "s": "x"}}}}
+	for _, decl := range []string{"Nested(id UInt64, inner Nested(z UInt64, s String))", "Array(Tuple(id UInt64, inner Array(Tuple(z UInt64, s String))))"} {
+		for name, source := range map[string]any{
+			"json":   jsontext.Value(`[{"id":"1","inner":[{"z":"2","s":"x"}]}]`),
+			"native": []any{[]any{uint64(1), []any{[]any{uint64(2), "x"}}}},
+		} {
+			var got []map[string]any
+			runtimeMust(t, decode(&got, source, info(decl)))
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s %s: got %#v", decl, name, got)
+			}
+		}
+	}
+
+	// JSON carries no tag for Dynamic and Variant, so their plain value is kept.
+	for _, decl := range []string{"Nested(d Dynamic, l Array(Dynamic))", "Nested(d Variant(String, UInt64), l Array(Variant(String, UInt64)))"} {
+		var got []map[string]any
+		runtimeMust(t, decode(&got, jsontext.Value(`[{"d":"x","l":["y",null]},{"d":null,"l":[]}]`), info(decl)))
+		if !reflect.DeepEqual(got, []map[string]any{{"d": "x", "l": []any{"y", nil}}, {"d": nil, "l": []any{}}}) {
+			t.Fatalf("%s: got %#v", decl, got)
+		}
+	}
+	tagged, err := cktype.NewDynamic("String", "x")
+	runtimeMust(t, err)
+	var dynamic []map[string]any
+	runtimeMust(t, decode(&dynamic, []any{[]any{tagged}}, info("Nested(d Dynamic)")))
+	runtimeWant[any](t, dynamic[0]["d"], tagged)
+
+	// Re-encoding an optional record must not round its integers.
+	var option cktype.Option[[]map[string]any]
+	runtimeMust(t, decode(&option, jsontext.Value(`[{"a":"18446744073709551615"}]`), info("Nested(a UInt64)")))
+	rows, _ := option.Get()
+	runtimeWant[any](t, rows[0]["a"], uint64(math.MaxUint64))
+
+	record := info("Tuple(a UInt32, b String)")
+	object := jsontext.Value(`{"a":1,"b":"x"}`)
+	var anyKeys map[any]any
+	runtimeMust(t, decode(&anyKeys, object, record))
+	if !reflect.DeepEqual(anyKeys, map[any]any{"a": uint32(1), "b": "x"}) {
+		t.Fatalf("got %#v", anyKeys)
+	}
+	type line struct{ A, B string }
+	for name, dst := range map[string]any{
+		"interface with methods": new(map[string]fmt.Stringer), "wrong value type": new(map[string]uint8),
+		"non-string key": new(map[int]any), "struct": new(line),
+	} {
+		for _, source := range []any{object, []any{uint32(1), "x"}} {
+			if err := decode(dst, source, record); err == nil {
+				t.Fatalf("%s: decoded %T into %v", name, source, reflect.ValueOf(dst).Elem())
+			}
+		}
+	}
+	if err := decode(new(map[string]any), []any{tagged}, info("Array(Dynamic)")); err == nil {
+		t.Fatal("decoded an array into a map")
+	}
 }

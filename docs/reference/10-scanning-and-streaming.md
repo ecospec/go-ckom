@@ -58,11 +58,13 @@ func visitReadings(ctx context.Context, runner ckom.Runner, visit func(reading) 
 }
 ```
 
-Use `ScanStructs[R](cols...)` when matching named projections to an existing struct is simpler. `R` must be a struct. The scanner caches the reflected field layout by type. It uses `db` tags, then `ch` tags, then exported Go field names. Use `db:"-"` to skip a field. A projection must have a unique alias or key that maps to a field. Missing or duplicate projection names, unknown aliases, and ambiguous struct field names are validation errors. Unselected fields keep their zero values. Use `As(expr, "name")` to name a computed expression or distinguish columns with the same name. `ScanStructs` reduces binding declarations. `SelectRow` makes each mapping explicit and checks the expression and field types at compile time.
+Use `ScanStructs[R](cols...)` when matching named projections to an existing struct is simpler. `R` must be a struct. The scanner caches the reflected field layout by type. It uses `db` tags, then `ch` tags, then exported Go field names. Use `db:"-"` to skip a field. A projection must have a unique alias or key that maps to a field. Missing or duplicate projection names, unknown aliases, and ambiguous struct field names are validation errors. Unselected fields keep their zero values. Without explicit columns, a joined query projects only its root table. A struct with a field outside that table fails validation, so list the columns to read from both sides. Use `As(expr, "name")` to name a computed expression or distinguish columns with the same name. `ScanStructs` reduces binding declarations. `SelectRow` makes each mapping explicit and checks the expression and field types at compile time.
+
+Reading an integer or `Decimal` column into a `float32` or `float64` returns a decode error when the value would be rounded. This also covers pointers, `cktype.Option`, slices, and map values. `12.34` fits a `float64`, and the `UInt64` value `9007199254740993` does not. Decode the exact type, or cast to `Float64` in SQL when rounding is acceptable. The check needs the column's type, so it does not cover `Dynamic` and `Variant` values, structs filled through `json` tags, or `sql.Scanner` destinations such as `sql.NullFloat64`.
 
 ## Read raw rows or execute a command
 
-`Client` and `Session` implement `Runner`. `QueryRaw(ctx, sql, opts...)` and its alias `RawQuery` accept SQL text. `RawQueryFragment(ctx, fragment, opts...)` accepts a composable `Fragment`. All three return `*RawRows`. [Raw SQL with cksql](13-raw-sql-cksql.md)
+`Client` and `Session` implement `Runner`. `QueryRaw(ctx, sql, opts...)` and its alias `RawQuery` accept trusted SQL text. `RawQueryFragment(ctx, fragment, opts...)` accepts a composable `Fragment`. All three return `*RawRows`. [Raw SQL with cksql](13-raw-sql-cksql.md)
 
 | `RawRows` method | Use |
 | --- | --- |

@@ -291,6 +291,9 @@ func (t *RecordingTransport) Close() error {
 	return nil
 }
 
+// Runner executes statements. The methods that take a string send it verbatim as
+// trusted SQL: never build it from request data. Prefer the Fragment methods
+// with cksql.SQL, which takes a constant template and binds plain values.
 type Runner interface {
 	Exec(context.Context, string, ...ExecOption) error
 	Command(context.Context, string, ...ExecOption) error
@@ -534,26 +537,32 @@ func (c *Client) api() runtimeAPI {
 	return c.runtimeAPI
 }
 
+// Exec sends trusted SQL text. Use ExecFragment to bind values.
 func (c *Client) Exec(ctx context.Context, sql string, opts ...ExecOption) error {
 	return c.api().Exec(ctx, sql, opts...)
 }
 
+// Command sends trusted SQL text. Use CommandFragment to bind values.
 func (c *Client) Command(ctx context.Context, sql string, opts ...ExecOption) error {
 	return c.api().Command(ctx, sql, opts...)
 }
 
+// ExecRaw sends trusted SQL text. Bind values with WithExecParams.
 func (c *Client) ExecRaw(ctx context.Context, sql string, opts ...ExecOption) (ExecResult, error) {
 	return c.api().ExecRaw(ctx, sql, opts...)
 }
 
+// QueryRaw sends trusted SQL text. Use RawQueryFragment to bind values.
 func (c *Client) QueryRaw(ctx context.Context, sql string, opts ...ExecOption) (*RawRows, error) {
 	return c.api().QueryRaw(ctx, sql, opts...)
 }
 
+// RawQuery sends trusted SQL text. Use RawQueryFragment to bind values.
 func (c *Client) RawQuery(ctx context.Context, sql string, opts ...ExecOption) (*RawRows, error) {
 	return c.api().RawQuery(ctx, sql, opts...)
 }
 
+// QueryColumnMetadata sends trusted SQL text. Bind values with WithExecParams.
 func (c *Client) QueryColumnMetadata(ctx context.Context, sql string, opts ...ExecOption) ([]ColumnMeta, error) {
 	return c.api().QueryColumnMetadata(ctx, sql, opts...)
 }

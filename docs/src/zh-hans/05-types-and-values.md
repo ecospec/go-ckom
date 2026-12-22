@@ -2,7 +2,7 @@
 
 为每一列或每个带类型的参数选一个 `ckom.DataType[T]`。它描述 ClickHouse 的类型声明，并指定写入和带类型读取时用的 Go 值类型 `T`。需要保留精度、显式区分 NULL 或表示 ClickHouse 专有结构时，可以用 `cktype` 包提供的值类型。
 
-<!-- src:docs/src/en/05-types-and-values.md:cb7d017b -->
+<!-- src:docs/src/en/05-types-and-values.md:05d0e8a9 -->
 
 ## 标量类型
 
@@ -104,7 +104,7 @@ Bluesky 示例用类型提示声明事件元数据，从帖子记录中选择 Dy
 | `Array(elem)` | `[]T`。元素可为 NULL 时，用 `Array(Nullable(elem))`。 |
 | `Map(key, value)` | `[]cktype.MapEntry[K, V]`。每一项都有 `Key` 和 `Value` 字段。`K` 必须在 Go 中可比较，也必须是 ClickHouse 支持的映射键类型。 |
 | `Tuple2(a, b)`、`Tuple3(a, b, c)`、`Tuple4(a, b, c, d)`、`Tuple5(a, b, c, d, e)` | 分别对应 `ckom.Pair`、`ckom.Triple`、`ckom.Quad` 和 `ckom.Quint`，字段从 `V1` 排到最后一项。 |
-| `Nested(fields ...NestedField)` | `[]map[string]any`。用 `Field(name, typ)` 声明每个具名字段，并传入对应类型的值。插入构建器可以将嵌套行展开为各字段的物理数组。 |
+| `Nested(fields ...NestedField)` | `[]map[string]any`。用 `Field(name, typ)` 声明每个具名字段，并传入对应类型的值。插入构建器可以将嵌套行展开为各字段的物理数组。读取时，每个字段按其类型的构造函数返回对应的 Go 类型，例如 `uint64` 或 `[]string`。NULL 返回 `nil`，元组返回 `[]any`，Map 返回 `[]cktype.MapEntry[any, any]`。数组元素可为 NULL，或是元组、Map 时，数组返回 `[]any`。使用 HTTP JSON 时，响应不带类型标签，因此 `Dynamic` 和 `Variant` 字段返回原始值。`NaN` 和 `Inf` 会以 null 返回，除非查询设置了 `output_format_json_quote_denormals = 1`。`flatten_nested = 1` 时，服务器会将几何类型的字段报告为元组形式，因此返回 `[]any`。 |
 
 需要保留协议中的顺序或重复键时，继续用键值项切片。`cktype.EntriesToMap(entries, policy)` 将切片转为 Go 映射。`MapCollisionPolicy` 可选 `MapCollisionError`、`MapCollisionKeepFirst` 或 `MapCollisionKeepLast`。`cktype.MapToEntries(m)` 接收键类型可排序的映射，按键的顺序输出键值项。
 

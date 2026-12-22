@@ -61,6 +61,15 @@ type ColumnDef struct {
 	RequiredOnInsert bool
 }
 
+// RequiredForInsert reports whether an insert must supply the column. Without a
+// declared default, ClickHouse silently stores the type's default value.
+func (c ColumnDef) RequiredForInsert() bool {
+	if c.generated() {
+		return false
+	}
+	return c.RequiredOnInsert || c.DefaultMode == DefaultNone && c.Role != ColumnEphemeral && len(nestedFields(c)) == 0
+}
+
 type ColumnRole uint8
 
 const (
@@ -184,6 +193,7 @@ type RefreshClause struct {
 
 type MaterializedViewDef struct {
 	Database, Name, ToDatabase, ToTable string
+	To                                  *TableDef // Nil when the target schema is unknown.
 	Engine                              EngineDef
 	Select                              *SelectPlan
 	Populate, IfNotExists, OrReplace    bool

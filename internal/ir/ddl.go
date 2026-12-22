@@ -492,6 +492,9 @@ func (r *renderer) createView(view MaterializedViewDef, opts ExportOptions) stri
 	if view.Populate {
 		w.WriteString("\nPOPULATE")
 	}
+	if view.ToTable != "" {
+		view.Select = aliasJoinedColumns(view.Select)
+	}
 	selectSQL := r.selectSQL(view.Select, false)
 	settings := slices.Clone(view.Settings)
 	r.settings = append(r.settings, view.Settings...)
@@ -502,10 +505,22 @@ func (r *renderer) createView(view MaterializedViewDef, opts ExportOptions) stri
 			}
 		}
 	}
-	if len(settings) != 0 {
+	renamed := r.viewColumns(view)
+	if len(settings)+len(renamed) != 0 {
 		// An outer SELECT gives view-level settings their own scope.
-		w.write("\nAS SELECT * FROM (", selectSQL, ") AS `__ck_inner`")
-		r.writeSettings(w, " SETTINGS ", settings)
+		w.write("\nAS SELECT ")
+		if len(renamed) == 0 {
+			w.WriteByte('*')
+		}
+		for i, col := range renamed {
+			w.separator(i)
+			r.writeInnerColumn(w, col)
+			w.write(" AS ", r.physical(col.target))
+		}
+		w.write(" FROM (", selectSQL, ") AS ", innerSelect)
+		if len(settings) != 0 {
+			r.writeSettings(w, " SETTINGS ", settings)
+		}
 	} else {
 		w.write("\nAS ", selectSQL)
 	}
@@ -513,6 +528,93 @@ func (r *renderer) createView(view MaterializedViewDef, opts ExportOptions) stri
 		w.write("\nCOMMENT ", sqllex.QuoteSQLString(view.Comment))
 	}
 	return w.String()
+}
+
+// viewColumns checks the view's output against a known TO table, which
+// ClickHouse fills by column name. It returns a mapping only when an output name
+// differs from its physical target, so matching views keep their DDL.
+func (r *renderer) viewColumns(view MaterializedViewDef) []mappedColumn {
+	if view.To == nil || view.Select == nil || !resolvableProjections(view.Select) {
+		return nil
+	}
+	target := r.insertTarget(view.To, "", "")
+	r.metadata.TableName = view.Name
+	mapped := r.mapProjections("materialized view", target, &InsertFromSelectPlan{Select: view.Select})
+	if slices.ContainsFunc(mapped, func(c mappedColumn) bool { return c.field != "" || c.source != c.target }) {
+		return mapped
+	}
+	return nil
+}
+
+// aliasJoinedColumns names the columns ClickHouse would otherwise return as
+// `source.column` because another source has the same name. With a single join,
+// the root table keeps its short names. An explicit alias equal to the column
+// name is normally not rendered, so it is kept when a source has unknown columns.
+func aliasJoinedColumns(q *SelectPlan) *SelectPlan {
+	if q == nil || q.From == nil || len(q.Joins) == 0 {
+		return q
+	}
+	sources, opaque := make(map[string]int), false
+	for _, src := range q.sources() {
+		names := sourceColumns(src)
+		opaque = opaque || len(names) == 0
+		for _, name := range names {
+			sources[name]++
+		}
+	}
+	root := q.From.SourceID
+	if root == 0 && q.From.Table != nil {
+		root = q.From.Table.SourceID
+	}
+	named := *q
+	named.Projections = slices.Clone(effectiveProjections(q))
+	for i, p := range named.Projections {
+		c, ok := directColumn(p.Expr)
+		_, alias := projectionName(p)
+		if !ok || alias != c.Name || c.SourceID == root && len(q.Joins) == 1 {
+			continue
+		}
+		_, bare := nodeValue(p.Expr).(ColumnRef)
+		if sources[c.Name] > 1 || opaque && !bare {
+			named.Projections[i].Alias = alias
+		}
+	}
+	return &named
+}
+
+func sourceColumns(src *TableSource) []string {
+	query := src.Subquery
+	if src.CTE != nil {
+		query = src.CTE.Query
+	}
+	var names []string
+	if src.Table != nil {
+		for _, c := range src.Table.Columns {
+			names = append(names, c.Name)
+		}
+	} else if query != nil {
+		for _, p := range effectiveProjections(query) {
+			_, alias := projectionName(p)
+			names = append(names, alias)
+		}
+	}
+	return names
+}
+
+// resolvableProjections reports whether every output name is known without a
+// server. A star, a COLUMNS matcher, or unnamed raw SQL can produce any name.
+func resolvableProjections(q *SelectPlan) bool {
+	projections := effectiveProjections(q)
+	return len(projections) != 0 && !slices.ContainsFunc(projections, func(p Projection) bool {
+		switch nodeValue(p.Expr).(type) {
+		case StarExpr, ColumnsExpr:
+			return true
+		case RawFragment:
+			_, alias := projectionName(p)
+			return alias == ""
+		}
+		return false
+	})
 }
 
 func (r *renderer) writeRefreshInterval(w sqlWriter, prefix string, iv cktype.Interval) {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -185,9 +186,15 @@ func TestWritePathsDefaultsNestedAndExactNumbers(t *testing.T) {
 				must(ckom.InsertJSONEachRow(ctx, session, table, []map[string]any{jsonRow(3, math.MinInt64, math.MaxUint64)}))
 				must(ckom.InsertJSONEachRowSeq(ctx, session, table, slices.Values([]map[string]any{jsonRow(4, math.MaxInt64, math.MaxUint64-1)})))
 
-				err := ckom.Insert(table).Values(ckom.Value(id, 5),
-					ckom.Value(items, []map[string]any{{"name": "missing quantity"}})).Exec(ctx, session)
+				err := ckom.Insert(table).Values(ckom.Value(id, 5)).Exec(ctx, session)
 				e, ok := errors.AsType[*ckom.Error](err)
+				if !ok || e.Kind != ckom.ErrorKindClientValidation || !strings.Contains(e.Message, "nullable_note") {
+					t.Fatalf("insert without required columns = %v", err)
+				}
+				malformed := append(row(5, 0, 0), ckom.Value(nullable, cktype.Null[string]()))
+				malformed[6] = ckom.Value(items, []map[string]any{{"name": "missing quantity"}})
+				err = ckom.Insert(table).Values(malformed...).Exec(ctx, session)
+				e, ok = errors.AsType[*ckom.Error](err)
 				if !ok || e.Kind != ckom.ErrorKindClientValidation || e.ExecutionState != ckom.ExecutionStateNotSent ||
 					!strings.Contains(e.Message, "quantity") {
 					t.Fatalf("malformed Nested input = %v", err)
@@ -237,6 +244,72 @@ func TestWritePathsDefaultsNestedAndExactNumbers(t *testing.T) {
 			ckom.WithSessionCleanupTimeout(10*time.Second))
 		if err != nil {
 			t.Fatal(err)
+		}
+	})
+}
+
+func TestNestedReadsAndViewTargets(t *testing.T) {
+	forEachTransport(t, func(t *testing.T, _ ckom.Protocol, client *ckom.Client) {
+		ctx := t.Context()
+		write := ckom.WithExecSettings(ckom.Settings{"async_insert": 0})
+		sb := ckom.NewTableBuilder(sddlOwnedRef(t, client, "nested_src").Name, ckom.NewMergeTree())
+		tenant := ckom.AddColumn(sb, ckom.Column("tenant_id", ckom.String()).Key("tenantId"))
+		units := addColumn(sb, "units", ckom.UInt64())
+		items := addColumn(sb, "items", ckom.Nested(
+			ckom.Field("sku", ckom.String()), ckom.Field("qty", ckom.UInt64()), ckom.Field("price", ckom.Decimal(18, 2)),
+			ckom.Field("note", ckom.Nullable(ckom.String())), ckom.Field("tags", ckom.Array(ckom.String())),
+		))
+		source := sb.Build(ckom.TableOptions{OrderBy: []ckom.AnyExpr{tenant}})
+		db := ckom.NewTableBuilder(sddlOwnedRef(t, client, "nested_dims").Name, ckom.NewMergeTree())
+		dimTenant := addColumn(db, "tenant_id", ckom.String())
+		label := addColumn(db, "label", ckom.String())
+		dims := db.Build(ckom.TableOptions{OrderBy: []ckom.AnyExpr{dimTenant}})
+		tb := ckom.NewTableBuilder(sddlOwnedRef(t, client, "nested_dst").Name, ckom.NewMergeTree())
+		target := ckom.AddColumn(tb, ckom.Column("tenant_id", ckom.String()).Key("tenantId"))
+		targetUnits := addColumn(tb, "units", ckom.UInt64())
+		targetLabel := ckom.AddColumn(tb, ckom.Column("label", ckom.String()).Default("none"))
+		targetItems := addColumn(tb, "items", ckom.Nested(ckom.Field("sku", ckom.String()), ckom.Field("qty", ckom.UInt64())))
+		dest := tb.Build(ckom.TableOptions{OrderBy: []ckom.AnyExpr{target}})
+		for _, table := range []ckom.AnyTable{source, dims, dest} {
+			sddlOK(t, client.CreateTable(ctx, table))
+		}
+		sddlOK(t, ckom.Insert(dims).Values(ckom.Value(dimTenant, "acme"), ckom.Value(label, "Acme")).Exec(ctx, client, write))
+		// The keyed column and Nested fan-out need renaming. The joined view selects a
+		// column that ClickHouse would name `dims.tenant_id`.
+		for _, query := range []ckom.AnyQuery{
+			ckom.From(source).Select(tenant, units, items),
+			ckom.From(source).InnerJoin(dims, ckom.EqExpr(tenant, dimTenant)).Select(dimTenant, units, label),
+		} {
+			view := ckom.NewMaterializedView(sddlOwnedRef(t, client, "nested_mv").Name, ckom.MaterializedViewOptions{To: dest, Select: query})
+			sddlOK(t, client.CreateMaterializedView(ctx, view))
+		}
+
+		want := []map[string]any{
+			{"sku": "a", "qty": uint64(math.MaxUint64), "price": cktype.MustParseDecimal("12.34"), "note": nil, "tags": []string{"x", "y"}},
+			{"sku": "b", "qty": uint64(0), "price": cktype.MustParseDecimal("-0.50"), "note": "n", "tags": []string{}},
+		}
+		insert := func(rows []map[string]any) {
+			t.Helper()
+			sddlOK(t, ckom.Insert(source).Values(ckom.Value(tenant, "acme"), ckom.Value(units, 7), ckom.Value(items, rows)).Exec(ctx, client, write))
+		}
+		insert(want)
+		read, err := ckom.From(source).Select1(items).One(ctx, client)
+		sddlOK(t, err)
+		if !reflect.DeepEqual(read, want) {
+			t.Fatalf("Nested rows = %#v, want %#v", read, want)
+		}
+		insert(read)
+
+		type row struct {
+			Units uint64           `db:"units"`
+			Label string           `db:"label"`
+			Items []map[string]any `db:"items"`
+		}
+		rows, err := ckom.From(dest).Where(ckom.Eq(target, "acme")).OrderBy(ckom.Asc(targetLabel)).ScanStructs[row](targetUnits, targetLabel, targetItems).All(ctx, client)
+		sddlOK(t, err)
+		if len(rows) != 4 || rows[0].Label != "Acme" || rows[1].Label != "Acme" || len(rows[0].Items) != 0 ||
+			rows[2].Label != "none" || rows[2].Units != 7 || rows[3].Items[0]["qty"] != uint64(math.MaxUint64) {
+			t.Fatalf("view rows = %+v", rows)
 		}
 	})
 }

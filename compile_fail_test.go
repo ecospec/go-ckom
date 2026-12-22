@@ -22,6 +22,7 @@ func TestCompileTimeGuards(t *testing.T) {
 	}
 	source := `package main
 import c "github.com/MunMunMiao/go-ckom"
+import "github.com/MunMunMiao/go-ckom/cksql"
 var mt = c.NewTable("mt", c.MergeTree{})
 var replacing = c.NewTable("replacing", c.ReplacingMergeTree{})
 var memory = c.NewTable("memory", c.Memory{})
@@ -30,6 +31,9 @@ var computed = col.Alias(c.Literal(c.Int32(), int32(1)))
 var ephemeral = col.Ephemeral()
 func write(c.WriteColumn) {}
 func read(c.Expr[int32]) {}
+func sql(c.Fragment) {}
+var text = "SELECT 1"
+const constant = "SELECT ?"
 func main() {
 BODY
 }
@@ -55,6 +59,8 @@ BODY
 		write(ephemeral)
 		read(computed)
 		read(ephemeral.Ref())
+		sql(cksql.SQL("SELECT 1"))
+		sql(cksql.SQL(constant + " + 1", text))
 	`
 	if out, err := build(t, "baseline", baseline); err != nil {
 		t.Fatalf("baseline failed to compile: %v\n%s", err, out)
@@ -69,6 +75,9 @@ BODY
 		{"comparison_type", `_ = c.Eq(col, "wrong")`, "int32"},
 		{"row_binder_type", `_ = c.From(mt).SelectRow(func(b *c.RowBinder, row *struct{ Field string }) { b.Bind(col, &row.Field) })`, "int32"},
 		{"append_computed_column", `var b *c.BatchWriter; _ = c.AppendColumn(b, computed, []int32{1})`, "WritableCol"},
+		{"sql_variable", `sql(cksql.SQL(text))`, "text"},
+		{"sql_concatenation", `sql(cksql.SQL("SELECT " + text))`, "constant"},
+		{"sql_conversion", `sql(cksql.SQL(string([]byte{49})))`, "constant"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

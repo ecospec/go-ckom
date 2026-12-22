@@ -268,3 +268,13 @@ func TestClauseAndFragmentHelpers(t *testing.T) {
 		wantValidation(t, tc.frag, tc.want)
 	}
 }
+
+func TestSQLBindsArgumentsOfConstantTemplate(t *testing.T) {
+	t.Parallel()
+	hostile := "x' OR 1=1 --"
+	q := compile(t, Expr(SQL("? = ?", Identifier("site"), hostile), ckom.Bool()), "`site` = {orm_param1:String}")
+	if q.Params["orm_param1"] != hostile {
+		t.Fatalf("unexpected parameters %v", q.Params)
+	}
+	wantValidation(t, Expr(SQL("? = ?", hostile), ckom.Bool()), "without an argument")
+}

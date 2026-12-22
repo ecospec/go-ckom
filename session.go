@@ -96,26 +96,32 @@ func (s *Session) api() runtimeAPI {
 	return s.runtimeAPI
 }
 
+// Exec sends trusted SQL text. Use ExecFragment to bind values.
 func (s *Session) Exec(ctx context.Context, sql string, opts ...ExecOption) error {
 	return s.api().Exec(ctx, sql, opts...)
 }
 
+// Command sends trusted SQL text. Use CommandFragment to bind values.
 func (s *Session) Command(ctx context.Context, sql string, opts ...ExecOption) error {
 	return s.api().Command(ctx, sql, opts...)
 }
 
+// ExecRaw sends trusted SQL text. Bind values with WithExecParams.
 func (s *Session) ExecRaw(ctx context.Context, sql string, opts ...ExecOption) (ExecResult, error) {
 	return s.api().ExecRaw(ctx, sql, opts...)
 }
 
+// QueryRaw sends trusted SQL text. Use RawQueryFragment to bind values.
 func (s *Session) QueryRaw(ctx context.Context, sql string, opts ...ExecOption) (*RawRows, error) {
 	return s.api().QueryRaw(ctx, sql, opts...)
 }
 
+// RawQuery sends trusted SQL text. Use RawQueryFragment to bind values.
 func (s *Session) RawQuery(ctx context.Context, sql string, opts ...ExecOption) (*RawRows, error) {
 	return s.api().RawQuery(ctx, sql, opts...)
 }
 
+// QueryColumnMetadata sends trusted SQL text. Bind values with WithExecParams.
 func (s *Session) QueryColumnMetadata(ctx context.Context, sql string, opts ...ExecOption) ([]ColumnMeta, error) {
 	return s.api().QueryColumnMetadata(ctx, sql, opts...)
 }

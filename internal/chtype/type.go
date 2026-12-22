@@ -376,6 +376,15 @@ func (d TypeDesc) NestedFields() []Field {
 	return slices.Clone(d.fields)
 }
 
+// NestedRecord returns the named tuple that ClickHouse stores per Nested
+// element: Nested(a A, b B) reads as Array(Tuple(a A, b B)).
+func (d TypeDesc) NestedRecord() TypeDesc {
+	if d.Kind() != Nested {
+		return TypeDesc{}
+	}
+	return TypeDesc{&typeNode{kind: Tuple, fields: d.fields}}
+}
+
 func (d TypeDesc) Variants() []TypeDesc {
 	if d.Kind() != Variant {
 		return nil
