@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckadmin"
 	"github.com/ecospec/go-ckom/cksql"
 	"github.com/ecospec/go-ckom/cktype"
 	"github.com/ecospec/go-ckom/fn"
@@ -559,16 +560,16 @@ func TestAllDDLAndAdminStatementsLive(t *testing.T) {
 				c, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
 				for _, name := range []string{dbName, dbName2, repDB} {
-					if ddl, err := ckom.CompileDropDatabase(name, ckom.DropOptions{IfExists: true, Sync: true}); err == nil {
+					if ddl, err := ckadmin.CompileDropDatabase(name, ckom.DropOptions{IfExists: true, Sync: true}); err == nil {
 						_ = client.Exec(c, ddl.Statement)
 					}
 				}
 			})
-			ddl, err := ckom.CompileCreateDatabase(dbName, ckom.DatabaseOptions{IfNotExists: true, Comment: "e2e db"})
+			ddl, err := ckadmin.CompileCreateDatabase(dbName, ckadmin.DatabaseOptions{IfNotExists: true, Comment: "e2e db"})
 			execDDL(t, ctx, client, ddl, err)
 
 			// Replicated DB + CompileAlterDatabase
-			ddl, err = ckom.CompileCreateDatabase(repDB, ckom.DatabaseOptions{
+			ddl, err = ckadmin.CompileCreateDatabase(repDB, ckadmin.DatabaseOptions{
 				IfNotExists: true,
 				Engine: ckom.NewCustomEngine(
 					"Replicated",
@@ -578,7 +579,7 @@ func TestAllDDLAndAdminStatementsLive(t *testing.T) {
 				),
 			})
 			execDDL(t, ctx, client, ddl, err)
-			ddl, err = ckom.CompileAlterDatabase(repDB, ckom.AlterDatabaseOptions{
+			ddl, err = ckadmin.CompileAlterDatabase(repDB, ckadmin.AlterDatabaseOptions{
 				Settings: []ckom.Setting{ckom.SettingKV("max_broken_tables_ratio", 0.5)},
 			})
 			if err != nil {
@@ -594,7 +595,7 @@ func TestAllDDLAndAdminStatementsLive(t *testing.T) {
 
 			// View
 			viewRef := ckom.TableRef{Database: dbName, Name: "v_one"}
-			ddl, err = ckom.CompileCreateViewIn(dbName, "v_one", ckom.ViewOptions{
+			ddl, err = ckadmin.CompileCreateViewIn(dbName, "v_one", ckadmin.ViewOptions{
 				OrReplace: true,
 				Select:    ckom.Select(ckom.As(ckom.Literal(ckom.Int64(), 42), "v")),
 			})
@@ -616,7 +617,7 @@ func TestAllDDLAndAdminStatementsLive(t *testing.T) {
 			if err := client.CreateMaterializedView(ctx, rmv); err != nil {
 				t.Fatal(err)
 			}
-			ddl, err = ckom.CompileRefreshView(rmv.Ref())
+			ddl, err = ckadmin.CompileRefreshView(rmv.Ref())
 			execDDL(t, ctx, client, ddl, err)
 
 			// User-defined SQL function
@@ -624,11 +625,11 @@ func TestAllDDLAndAdminStatementsLive(t *testing.T) {
 			t.Cleanup(func() {
 				c, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
-				if d, e := ckom.CompileDropFunction(fnName, ckom.DropOptions{IfExists: true}); e == nil {
+				if d, e := ckadmin.CompileDropFunction(fnName, ckom.DropOptions{IfExists: true}); e == nil {
 					_ = client.Exec(c, d.Statement)
 				}
 			})
-			ddl, err = ckom.CompileCreateFunction(fnName, []string{"x"}, fn.Plus[int64](ckom.RawExpr[int64](cksql.Identifier("x"), ckom.Int64()), ckom.Literal(ckom.Int64(), 10)), ckom.FunctionOptions{OrReplace: true})
+			ddl, err = ckadmin.CompileCreateFunction(fnName, []string{"x"}, fn.Plus[int64](ckom.RawExpr[int64](cksql.Identifier("x"), ckom.Int64()), ckom.Literal(ckom.Int64(), 10)), ckadmin.FunctionOptions{OrReplace: true})
 			execDDL(t, ctx, client, ddl, err)
 			var udfOut int64
 			if err := scanOne(ctx, client, cksql.Format("SELECT ?(5)", cksql.Identifier(fnName)), &udfOut); err != nil || udfOut != 15 {
@@ -645,15 +646,15 @@ func TestAllDDLAndAdminStatementsLive(t *testing.T) {
 				c, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
 				for _, name := range []string{d1, d2, d3} {
-					if d, e := ckom.CompileDropDictionary(ckom.TableRef{Name: name}, ckom.DropOptions{IfExists: true}); e == nil {
+					if d, e := ckadmin.CompileDropDictionary(ckom.TableRef{Name: name}, ckom.DropOptions{IfExists: true}); e == nil {
 						_ = client.Exec(c, d.Statement)
 					}
 				}
 			})
 			makeDict := func(name string) {
-				d, e := ckom.CompileCreateDictionary(name, ckom.DictionaryOptions{
+				d, e := ckadmin.CompileCreateDictionary(name, ckadmin.DictionaryOptions{
 					OrReplace: true,
-					Attributes: []ckom.DictionaryAttribute{
+					Attributes: []ckadmin.DictionaryAttribute{
 						{Name: "id", Type: ckom.UInt64()},
 						{Name: "val", Type: ckom.String(), HasDefault: true, Default: "x"},
 					},
@@ -675,21 +676,21 @@ func TestAllDDLAndAdminStatementsLive(t *testing.T) {
 			}
 			makeDict(d1)
 			makeDict(d2)
-			ddl, err = ckom.CompileExchangeDictionaries(ckom.TableRef{Name: d1}, ckom.TableRef{Name: d2})
+			ddl, err = ckadmin.CompileExchangeDictionaries(ckom.TableRef{Name: d1}, ckom.TableRef{Name: d2})
 			execDDL(t, ctx, client, ddl, err)
-			ddl, err = ckom.CompileRenameDictionary([]ckom.RenamePair{{
+			ddl, err = ckadmin.CompileRenameDictionary([]ckadmin.RenamePair{{
 				From: ckom.TableRef{Name: d1},
 				To:   ckom.TableRef{Name: d3},
 			}})
 			execDDL(t, ctx, client, ddl, err)
 
-			ddl, err = ckom.CompileCheckDatabase(dbName)
+			ddl, err = ckadmin.CompileCheckDatabase(dbName)
 			execDDL(t, ctx, client, ddl, err)
-			ddl, err = ckom.CompileDropView(viewRef, ckom.DropOptions{IfExists: true})
+			ddl, err = ckadmin.CompileDropView(viewRef, ckom.DropOptions{IfExists: true})
 			execDDL(t, ctx, client, ddl, err)
-			ddl, err = ckom.CompileTruncateDatabase(dbName, ckom.DropOptions{IfExists: true, Sync: true})
+			ddl, err = ckadmin.CompileTruncateDatabase(dbName, ckom.DropOptions{IfExists: true, Sync: true})
 			execDDL(t, ctx, client, ddl, err)
-			ddl, err = ckom.CompileRenameDatabase(dbName, dbName2)
+			ddl, err = ckadmin.CompileRenameDatabase(dbName, dbName2)
 			execDDL(t, ctx, client, ddl, err)
 		})
 
@@ -747,8 +748,8 @@ func TestAllDDLAndAdminStatementsLive(t *testing.T) {
 			if _, ok := e2eCapabilities.DefaultSettings["allow_experimental_statistics"]; ok {
 				alterSettings["allow_experimental_statistics"] = 1
 			}
-			runAlters := func(acts ...ckom.AlterTableAction) {
-				ddl, err := ckom.CompileAlterTable(ref, acts)
+			runAlters := func(acts ...ckadmin.AlterTableAction) {
+				ddl, err := ckadmin.CompileAlterTable(ref, acts)
 				if err != nil {
 					t.Fatalf("compile ALTER TABLE: %v", err)
 				}
@@ -757,52 +758,52 @@ func TestAllDDLAndAdminStatementsLive(t *testing.T) {
 				}
 			}
 
-			for _, acts := range [][]ckom.AlterTableAction{
-				{ckom.AlterAddColumn{Column: extraCol, IfNotExists: true}},
-				{ckom.AlterModifyColumn{Column: ckom.Column("extra", ckom.Int64()), IfExists: true}},
-				{ckom.AlterCommentColumn{Name: "extra", Comment: "c", IfExists: true}},
-				{ckom.AlterModifyColumn{ColumnName: "extra", IfExists: true, Remove: "COMMENT"}},
-				{ckom.AlterRenameColumn{From: "extra", To: "extra2", IfExists: true}},
-				{ckom.AlterClearColumn{Name: "extra2", InPartition: "100", IfExists: true}},
-				{ckom.AlterDropColumn{Name: "extra2", IfExists: true}},
-				{ckom.AlterAddColumn{Column: ordCol, IfNotExists: true}, ckom.AlterModifyOrderBy{Exprs: []ckom.AnyExpr{cID, ordCol}}},
-				{ckom.AlterModifySampleBy{Expr: cID}},
-				{ckom.AlterRemoveSampleBy{}},
-				{ckom.AlterAddIndex{Index: idx, IfNotExists: true}},
-				{ckom.AlterMaterializeIndex{Name: "idx_val", InPartition: "100"}},
-				{ckom.AlterClearIndex{Name: "idx_val", InPartition: "100", IfExists: true}},
-				{ckom.AlterDropIndex{Name: "idx_val", IfExists: true}},
-				{ckom.AlterAddStatistics{Columns: []string{"id"}, Types: []string{"tdigest"}, IfNotExists: true}},
-				{ckom.AlterModifyStatistics{Columns: []string{"id"}, Types: []string{"uniq"}}},
-				{ckom.AlterMaterializeStatistics{Columns: []string{"id"}, InPartition: "100", IfExists: true}},
-				{ckom.AlterClearStatistics{Columns: []string{"id"}, InPartition: "100", IfExists: true}},
-				{ckom.AlterDropStatistics{Columns: []string{"id"}, IfExists: true}},
-				{ckom.AlterAddProjection{Projection: proj, IfNotExists: true}},
-				{ckom.AlterMaterializeProjection{Name: "p_cnt", InPartition: "100"}},
-				{ckom.AlterClearProjection{Name: "p_cnt", InPartition: "100"}},
-				{ckom.AlterDropProjection{Name: "p_cnt", IfExists: true}},
-				{ckom.AlterAddConstraint{Constraint: ckom.CheckConstraint("chk_id", ckom.GtExpr(cID, ckom.Literal(ckom.UInt64(), 0))), IfNotExists: true}},
-				{ckom.AlterDropConstraint{Name: "chk_id", IfExists: true}},
-				{ckom.AlterModifyTTL{TTL: []ckom.AnyExpr{ckom.RawExpr[any](cksql.Raw("ts + INTERVAL 30 DAY"))}}},
-				{ckom.AlterMaterializeTTL{InPartition: "100"}},
-				{ckom.AlterRemoveTTL{}},
-				{ckom.AlterModifySetting{Settings: []ckom.Setting{ckom.SettingKV("max_parts_in_total", 100)}}},
-				{ckom.AlterResetSetting{Keys: []string{"max_parts_in_total"}}},
-				{ckom.AlterModifyComment{Comment: "altered"}},
-				{ckom.AlterFreeze{Partition: "100", WithName: "fz1"}},
-				{ckom.AlterUnfreeze{Partition: "100", WithName: "fz1"}},
-				{ckom.AlterDetachPartition{Partition: "100"}},
-				{ckom.AlterAttachPartition{Partition: "100"}},
-				{ckom.AlterUpdateWhere{
-					Assignments: []ckom.ColumnAssignment{ckom.AssignColumn("val", ckom.Literal(ckom.String(), "alt_upd"))},
+			for _, acts := range [][]ckadmin.AlterTableAction{
+				{ckadmin.AlterAddColumn{Column: extraCol, IfNotExists: true}},
+				{ckadmin.AlterModifyColumn{Column: ckom.Column("extra", ckom.Int64()), IfExists: true}},
+				{ckadmin.AlterCommentColumn{Name: "extra", Comment: "c", IfExists: true}},
+				{ckadmin.AlterModifyColumn{ColumnName: "extra", IfExists: true, Remove: "COMMENT"}},
+				{ckadmin.AlterRenameColumn{From: "extra", To: "extra2", IfExists: true}},
+				{ckadmin.AlterClearColumn{Name: "extra2", InPartition: "100", IfExists: true}},
+				{ckadmin.AlterDropColumn{Name: "extra2", IfExists: true}},
+				{ckadmin.AlterAddColumn{Column: ordCol, IfNotExists: true}, ckadmin.AlterModifyOrderBy{Exprs: []ckom.AnyExpr{cID, ordCol}}},
+				{ckadmin.AlterModifySampleBy{Expr: cID}},
+				{ckadmin.AlterRemoveSampleBy{}},
+				{ckadmin.AlterAddIndex{Index: idx, IfNotExists: true}},
+				{ckadmin.AlterMaterializeIndex{Name: "idx_val", InPartition: "100"}},
+				{ckadmin.AlterClearIndex{Name: "idx_val", InPartition: "100", IfExists: true}},
+				{ckadmin.AlterDropIndex{Name: "idx_val", IfExists: true}},
+				{ckadmin.AlterAddStatistics{Columns: []string{"id"}, Types: []string{"tdigest"}, IfNotExists: true}},
+				{ckadmin.AlterModifyStatistics{Columns: []string{"id"}, Types: []string{"uniq"}}},
+				{ckadmin.AlterMaterializeStatistics{Columns: []string{"id"}, InPartition: "100", IfExists: true}},
+				{ckadmin.AlterClearStatistics{Columns: []string{"id"}, InPartition: "100", IfExists: true}},
+				{ckadmin.AlterDropStatistics{Columns: []string{"id"}, IfExists: true}},
+				{ckadmin.AlterAddProjection{Projection: proj, IfNotExists: true}},
+				{ckadmin.AlterMaterializeProjection{Name: "p_cnt", InPartition: "100"}},
+				{ckadmin.AlterClearProjection{Name: "p_cnt", InPartition: "100"}},
+				{ckadmin.AlterDropProjection{Name: "p_cnt", IfExists: true}},
+				{ckadmin.AlterAddConstraint{Constraint: ckom.CheckConstraint("chk_id", ckom.GtExpr(cID, ckom.Literal(ckom.UInt64(), 0))), IfNotExists: true}},
+				{ckadmin.AlterDropConstraint{Name: "chk_id", IfExists: true}},
+				{ckadmin.AlterModifyTTL{TTL: []ckom.AnyExpr{ckom.RawExpr[any](cksql.Raw("ts + INTERVAL 30 DAY"))}}},
+				{ckadmin.AlterMaterializeTTL{InPartition: "100"}},
+				{ckadmin.AlterRemoveTTL{}},
+				{ckadmin.AlterModifySetting{Settings: []ckom.Setting{ckom.SettingKV("max_parts_in_total", 100)}}},
+				{ckadmin.AlterResetSetting{Keys: []string{"max_parts_in_total"}}},
+				{ckadmin.AlterModifyComment{Comment: "altered"}},
+				{ckadmin.AlterFreeze{Partition: "100", WithName: "fz1"}},
+				{ckadmin.AlterUnfreeze{Partition: "100", WithName: "fz1"}},
+				{ckadmin.AlterDetachPartition{Partition: "100"}},
+				{ckadmin.AlterAttachPartition{Partition: "100"}},
+				{ckadmin.AlterUpdateWhere{
+					Assignments: []ckadmin.ColumnAssignment{ckadmin.AssignColumn("val", ckom.Literal(ckom.String(), "alt_upd"))},
 					Where:       ckom.EqExpr(cID, ckom.Literal(ckom.UInt64(), uint64(1))),
 					InPartition: "100",
 				}},
-				{ckom.AlterDeleteWhere{Where: ckom.EqExpr(cID, ckom.Literal(ckom.UInt64(), uint64(999))), InPartition: "100"}},
-				{ckom.AlterApplyPatches{InPartition: "100"}},
-				{ckom.AlterReplacePartition{Partition: "200", From: srcPartRef}},
-				{ckom.AlterMovePartition{Partition: "200", ToTable: &dstMoveRef}},
-				{ckom.AlterDropPartition{Partition: "200"}},
+				{ckadmin.AlterDeleteWhere{Where: ckom.EqExpr(cID, ckom.Literal(ckom.UInt64(), uint64(999))), InPartition: "100"}},
+				{ckadmin.AlterApplyPatches{InPartition: "100"}},
+				{ckadmin.AlterReplacePartition{Partition: "200", From: srcPartRef}},
+				{ckadmin.AlterMovePartition{Partition: "200", ToTable: &dstMoveRef}},
+				{ckadmin.AlterDropPartition{Partition: "200"}},
 			} {
 				runAlters(acts...)
 			}
@@ -817,49 +818,49 @@ func TestAllDDLAndAdminStatementsLive(t *testing.T) {
 			if err := scanOne(ctx, client, cksql.Format("SELECT zookeeper_path FROM system.replicas WHERE database = ? AND table = ?", e2eDB, repSrc), &zkPath); err != nil {
 				t.Fatal(err)
 			}
-			ddl, err := ckom.CompileAlterTable(ckom.TableRef{Name: repDst}, []ckom.AlterTableAction{
-				ckom.AlterFetchPartition{Partition: "100", FromPath: zkPath},
+			ddl, err := ckadmin.CompileAlterTable(ckom.TableRef{Name: repDst}, []ckadmin.AlterTableAction{
+				ckadmin.AlterFetchPartition{Partition: "100", FromPath: zkPath},
 			})
 			execDDL(t, ctx, client, ddl, err)
 
 			// DML UPDATE & DELETE FROM (with mutations_sync=1).
-			updQ, err := ckom.CompileUpdate(ref, []ckom.ColumnAssignment{ckom.AssignColumn("val", ckom.Param(ckom.String(), "updated"))},
-				ckom.Eq(cID, uint64(1)), ckom.UpdateOptions{Settings: []ckom.Setting{ckom.SettingKV("mutations_sync", 1)}})
+			updQ, err := ckadmin.CompileUpdate(ref, []ckadmin.ColumnAssignment{ckadmin.AssignColumn("val", ckom.Param(ckom.String(), "updated"))},
+				ckom.Eq(cID, uint64(1)), ckadmin.UpdateOptions{Settings: []ckom.Setting{ckom.SettingKV("mutations_sync", 1)}})
 			if err != nil {
 				t.Fatal(err)
 			}
 			if _, err := client.ExecCompiled(ctx, updQ); err != nil {
 				t.Fatal(err)
 			}
-			delQ, err := ckom.CompileDeleteFrom(ref, ckom.Eq(cID, uint64(2)),
-				ckom.DeleteOptions{Settings: []ckom.Setting{ckom.SettingKV("mutations_sync", 1)}})
+			delQ, err := ckadmin.CompileDeleteFrom(ref, ckom.Eq(cID, uint64(2)),
+				ckadmin.DeleteOptions{Settings: []ckom.Setting{ckom.SettingKV("mutations_sync", 1)}})
 			if err != nil {
 				t.Fatal(err)
 			}
 			if _, err := client.ExecCompiled(ctx, delQ); err != nil {
 				t.Fatal(err)
 			}
-			ddl, err = ckom.CompileAlterTable(ref, []ckom.AlterTableAction{ckom.AlterApplyDeletedMask{InPartition: "100"}})
+			ddl, err = ckadmin.CompileAlterTable(ref, []ckadmin.AlterTableAction{ckadmin.AlterApplyDeletedMask{InPartition: "100"}})
 			execDDL(t, ctx, client, ddl, err)
 
 			// OPTIMIZE, CHECK, BACKUP & RESTORE
-			ddl, err = ckom.CompileOptimizeTable(ref, ckom.OptimizeOptions{Final: true})
+			ddl, err = ckadmin.CompileOptimizeTable(ref, ckadmin.OptimizeOptions{Final: true})
 			execDDL(t, ctx, client, ddl, err)
-			ddl, err = ckom.CompileCheckTable(ref, ckom.CheckTableOptions{Partition: "100"})
+			ddl, err = ckadmin.CompileCheckTable(ref, ckadmin.CheckTableOptions{Partition: "100"})
 			execDDL(t, ctx, client, ddl, err)
 
 			bkPath := "/var/lib/clickhouse/backups/" + uniqueTempName("bk")
 			destExpr := fn.ByName[any]("File", ckom.Literal(ckom.String(), bkPath))
-			ddl, err = ckom.CompileBackup(ckom.BackupRestoreOptions{
-				Entities:    []ckom.BackupEntity{{Kind: ckom.BackupTable, Table: ref}},
+			ddl, err = ckadmin.CompileBackup(ckadmin.BackupRestoreOptions{
+				Entities:    []ckadmin.BackupEntity{{Kind: ckadmin.BackupTable, Table: ref}},
 				Destination: destExpr,
 			})
 			execDDL(t, ctx, client, ddl, err)
 
-			ddl, err = ckom.CompileTruncateTable(ref, ckom.DropOptions{IfExists: true})
+			ddl, err = ckadmin.CompileTruncateTable(ref, ckom.DropOptions{IfExists: true})
 			execDDL(t, ctx, client, ddl, err)
-			ddl, err = ckom.CompileRestore(ckom.BackupRestoreOptions{
-				Entities:    []ckom.BackupEntity{{Kind: ckom.BackupTable, Table: ref}},
+			ddl, err = ckadmin.CompileRestore(ckadmin.BackupRestoreOptions{
+				Entities:    []ckadmin.BackupEntity{{Kind: ckadmin.BackupTable, Table: ref}},
 				Destination: destExpr,
 				Settings:    []ckom.Setting{ckom.SettingKV("allow_non_empty_tables", true)},
 			})
@@ -867,56 +868,56 @@ func TestAllDDLAndAdminStatementsLive(t *testing.T) {
 
 			// EXCHANGE, DETACH/ATTACH, RENAME, DROP/UNDROP
 			otherName := createTempTableWithCleanup(t, client, "exch_tbl", "(id UInt64, p UInt32, val String, ts DateTime('UTC'), extra_ord Int32) ENGINE = MergeTree PARTITION BY p PRIMARY KEY id ORDER BY (id, extra_ord) SETTINGS enable_block_number_column = 1, enable_block_offset_column = 1")
-			ddl, err = ckom.CompileExchangeTables(ref, ckom.TableRef{Name: otherName})
+			ddl, err = ckadmin.CompileExchangeTables(ref, ckom.TableRef{Name: otherName})
 			execDDL(t, ctx, client, ddl, err)
-			ddl, err = ckom.CompileExchangeTables(ref, ckom.TableRef{Name: otherName})
-			execDDL(t, ctx, client, ddl, err)
-
-			ddl, err = ckom.CompileDetachTable(ref, ckom.DetachOptions{IfExists: true, Sync: true})
-			execDDL(t, ctx, client, ddl, err)
-			ddl, err = ckom.CompileAttachTable(ref, ckom.AttachOptions{IfNotExists: true})
+			ddl, err = ckadmin.CompileExchangeTables(ref, ckom.TableRef{Name: otherName})
 			execDDL(t, ctx, client, ddl, err)
 
-			ddl, err = ckom.CompileRenameTable([]ckom.RenamePair{{From: ref, To: renamedRef}})
+			ddl, err = ckadmin.CompileDetachTable(ref, ckadmin.DetachOptions{IfExists: true, Sync: true})
+			execDDL(t, ctx, client, ddl, err)
+			ddl, err = ckadmin.CompileAttachTable(ref, ckadmin.AttachOptions{IfNotExists: true})
+			execDDL(t, ctx, client, ddl, err)
+
+			ddl, err = ckadmin.CompileRenameTable([]ckadmin.RenamePair{{From: ref, To: renamedRef}})
 			execDDL(t, ctx, client, ddl, err)
 			ddl, err = ckom.CompileDropTableName("", renamedRef.Name, ckom.DropOptions{IfExists: true})
 			execDDL(t, ctx, client, ddl, err)
-			ddl, err = ckom.CompileUndropTable(renamedRef)
+			ddl, err = ckadmin.CompileUndropTable(renamedRef)
 			execDDL(t, ctx, client, ddl, err)
 		})
 
 		t.Run("introspection_session_rbac_and_transactions", func(t *testing.T) {
 			// EXISTS, SHOW, DESCRIBE, EXPLAIN, CHECK ALL TABLES
 			for _, d := range []func() (ckom.CompiledDDL, error){
-				func() (ckom.CompiledDDL, error) { return ckom.CompileExists(ckom.ObjectTable, usersTable.Table.Ref()) },
-				func() (ckom.CompiledDDL, error) { return ckom.CompileShow(ckom.ShowTables) },
-				func() (ckom.CompiledDDL, error) { return ckom.CompileShow(ckom.ShowDatabases) },
-				func() (ckom.CompiledDDL, error) { return ckom.CompileShow(ckom.ShowDictionaries) },
-				func() (ckom.CompiledDDL, error) { return ckom.CompileShow(ckom.ShowEngines) },
+				func() (ckom.CompiledDDL, error) { return ckadmin.CompileExists(ckadmin.ObjectTable, usersTable.Table.Ref()) },
+				func() (ckom.CompiledDDL, error) { return ckadmin.CompileShow(ckadmin.ShowTables) },
+				func() (ckom.CompiledDDL, error) { return ckadmin.CompileShow(ckadmin.ShowDatabases) },
+				func() (ckom.CompiledDDL, error) { return ckadmin.CompileShow(ckadmin.ShowDictionaries) },
+				func() (ckom.CompiledDDL, error) { return ckadmin.CompileShow(ckadmin.ShowEngines) },
 				func() (ckom.CompiledDDL, error) {
-					return ckom.CompileShow(ckom.ShowCreateTable, ckom.ShowOptions{Target: usersTable.Table.Ref()})
+					return ckadmin.CompileShow(ckadmin.ShowCreateTable, ckadmin.ShowOptions{Target: usersTable.Table.Ref()})
 				},
 				func() (ckom.CompiledDDL, error) {
-					return ckom.CompileDescribe(ckom.DescribeOptions{Target: new(usersTable.Table.Ref())})
+					return ckadmin.CompileDescribe(ckadmin.DescribeOptions{Target: new(usersTable.Table.Ref())})
 				},
 				func() (ckom.CompiledDDL, error) {
-					return ckom.CompileExplain(ckom.ExplainOptions{Kind: ckom.ExplainPlanKind, Select: ckom.From(usersTable.Table).Select(usersTable.ID)})
+					return ckadmin.CompileExplain(ckadmin.ExplainOptions{Kind: ckadmin.ExplainPlanKind, Select: ckom.From(usersTable.Table).Select(usersTable.ID)})
 				},
 				func() (ckom.CompiledDDL, error) {
-					return ckom.CompileExplain(ckom.ExplainOptions{Kind: ckom.ExplainAST, Select: ckom.From(usersTable.Table).Select(usersTable.ID)})
+					return ckadmin.CompileExplain(ckadmin.ExplainOptions{Kind: ckadmin.ExplainAST, Select: ckom.From(usersTable.Table).Select(usersTable.ID)})
 				},
 				func() (ckom.CompiledDDL, error) {
-					return ckom.CompileExplain(ckom.ExplainOptions{Kind: ckom.ExplainSyntax, Select: ckom.From(usersTable.Table).Select(usersTable.ID)})
+					return ckadmin.CompileExplain(ckadmin.ExplainOptions{Kind: ckadmin.ExplainSyntax, Select: ckom.From(usersTable.Table).Select(usersTable.ID)})
 				},
 				func() (ckom.CompiledDDL, error) {
-					return ckom.CompileExplain(ckom.ExplainOptions{Kind: ckom.ExplainPipeline, Select: ckom.From(usersTable.Table).Select(usersTable.ID)})
+					return ckadmin.CompileExplain(ckadmin.ExplainOptions{Kind: ckadmin.ExplainPipeline, Select: ckom.From(usersTable.Table).Select(usersTable.ID)})
 				},
-				func() (ckom.CompiledDDL, error) { return ckom.CompileCheckAllTables() },
-				func() (ckom.CompiledDDL, error) { return ckom.CompileSystem("FLUSH LOGS") },
+				func() (ckom.CompiledDDL, error) { return ckadmin.CompileCheckAllTables() },
+				func() (ckom.CompiledDDL, error) { return ckadmin.CompileSystem("FLUSH LOGS") },
 				func() (ckom.CompiledDDL, error) {
-					return ckom.CompileKill(ckom.KillQuery, ckom.EqExpr(ckom.RawExpr[string](cksql.Identifier("query_id"), ckom.String()), ckom.Literal(ckom.String(), "nonexistent")), ckom.KillOptions{Mode: ckom.KillTest})
+					return ckadmin.CompileKill(ckadmin.KillQuery, ckom.EqExpr(ckom.RawExpr[string](cksql.Identifier("query_id"), ckom.String()), ckom.Literal(ckom.String(), "nonexistent")), ckadmin.KillOptions{Mode: ckadmin.KillTest})
 				},
-				func() (ckom.CompiledDDL, error) { return ckom.CompileSet(ckom.SettingKV("max_threads", 2)) },
+				func() (ckom.CompiledDDL, error) { return ckadmin.CompileSet(ckom.SettingKV("max_threads", 2)) },
 			} {
 				ddl, err := d()
 				execDDL(t, ctx, client, ddl, err)
@@ -931,72 +932,72 @@ func TestAllDDLAndAdminStatementsLive(t *testing.T) {
 			t.Cleanup(func() {
 				c, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
-				if d, e := ckom.CompileDropRowPolicy(policyName, usersTable.Table.Ref(), ckom.DropRBACOptions{IfExists: true}); e == nil {
+				if d, e := ckadmin.CompileDropRowPolicy(policyName, usersTable.Table.Ref(), ckadmin.DropRBACOptions{IfExists: true}); e == nil {
 					_ = client.Exec(c, d.Statement)
 				}
-				if d, e := ckom.CompileDropQuota([]string{quotaName}, ckom.DropRBACOptions{IfExists: true}); e == nil {
+				if d, e := ckadmin.CompileDropQuota([]string{quotaName}, ckadmin.DropRBACOptions{IfExists: true}); e == nil {
 					_ = client.Exec(c, d.Statement)
 				}
-				if d, e := ckom.CompileDropSettingsProfile([]string{profName}, ckom.DropRBACOptions{IfExists: true}); e == nil {
+				if d, e := ckadmin.CompileDropSettingsProfile([]string{profName}, ckadmin.DropRBACOptions{IfExists: true}); e == nil {
 					_ = client.Exec(c, d.Statement)
 				}
-				if d, e := ckom.CompileDropUser([]string{userName}, ckom.DropRBACOptions{IfExists: true}); e == nil {
+				if d, e := ckadmin.CompileDropUser([]string{userName}, ckadmin.DropRBACOptions{IfExists: true}); e == nil {
 					_ = client.Exec(c, d.Statement)
 				}
-				if d, e := ckom.CompileDropRole([]string{roleName}, ckom.DropRBACOptions{IfExists: true}); e == nil {
+				if d, e := ckadmin.CompileDropRole([]string{roleName}, ckadmin.DropRBACOptions{IfExists: true}); e == nil {
 					_ = client.Exec(c, d.Statement)
 				}
 			})
 
 			execDDLfn(t, ctx, client, func() (ckom.CompiledDDL, error) {
-				return ckom.CompileCreateRole([]string{roleName}, ckom.CreateRoleOptions{IfNotExists: true})
+				return ckadmin.CompileCreateRole([]string{roleName}, ckadmin.CreateRoleOptions{IfNotExists: true})
 			})
 			execDDLfn(t, ctx, client, func() (ckom.CompiledDDL, error) {
-				return ckom.CompileCreateUser(userName, ckom.CreateUserOptions{IfNotExists: true, IdentifiedBy: "pw_123"})
+				return ckadmin.CompileCreateUser(userName, ckadmin.CreateUserOptions{IfNotExists: true, IdentifiedBy: "pw_123"})
 			})
 			execDDLfn(t, ctx, client, func() (ckom.CompiledDDL, error) {
-				return ckom.CompileGrant(ckom.GrantRevokeOptions{Roles: []string{roleName}, Grantees: []string{userName}})
+				return ckadmin.CompileGrant(ckadmin.GrantRevokeOptions{Roles: []string{roleName}, Grantees: []string{userName}})
 			})
 			execDDLfn(t, ctx, client, func() (ckom.CompiledDDL, error) {
-				return ckom.CompileAlterUser(userName, ckom.AlterUserOptions{DefaultRoles: []string{roleName}})
+				return ckadmin.CompileAlterUser(userName, ckadmin.AlterUserOptions{DefaultRoles: []string{roleName}})
 			})
 			execDDLfn(t, ctx, client, func() (ckom.CompiledDDL, error) {
-				return ckom.CompileSetDefaultRole(ckom.SetDefaultRoleOptions{Mode: ckom.SetRoleList, Roles: []string{roleName}, Users: []string{userName}})
+				return ckadmin.CompileSetDefaultRole(ckadmin.SetDefaultRoleOptions{Mode: ckadmin.SetRoleList, Roles: []string{roleName}, Users: []string{userName}})
 			})
 			execDDLfn(t, ctx, client, func() (ckom.CompiledDDL, error) {
-				return ckom.CompileGrant(ckom.GrantRevokeOptions{Privileges: []string{"SELECT"}, On: new(usersTable.Table.Ref()), Grantees: []string{roleName}})
+				return ckadmin.CompileGrant(ckadmin.GrantRevokeOptions{Privileges: []string{"SELECT"}, On: new(usersTable.Table.Ref()), Grantees: []string{roleName}})
 			})
 			execDDLfn(t, ctx, client, func() (ckom.CompiledDDL, error) {
-				return ckom.CompileRevoke(ckom.GrantRevokeOptions{Privileges: []string{"SELECT"}, On: new(usersTable.Table.Ref()), Grantees: []string{roleName}})
+				return ckadmin.CompileRevoke(ckadmin.GrantRevokeOptions{Privileges: []string{"SELECT"}, On: new(usersTable.Table.Ref()), Grantees: []string{roleName}})
 			})
 			execDDLfn(t, ctx, client, func() (ckom.CompiledDDL, error) {
-				return ckom.CompileCreateQuota(quotaName, ckom.CreateQuotaOptions{
+				return ckadmin.CompileCreateQuota(quotaName, ckadmin.CreateQuotaOptions{
 					IfNotExists: true, NotKeyed: true,
-					Intervals: []ckom.QuotaInterval{{Interval: cktype.MustNewInterval(1, cktype.Hour), MaxQueries: 1000}},
+					Intervals: []ckadmin.QuotaInterval{{Interval: cktype.MustNewInterval(1, cktype.Hour), MaxQueries: 1000}},
 					ToRoles:   []string{roleName},
 				})
 			})
 			execDDLfn(t, ctx, client, func() (ckom.CompiledDDL, error) {
-				return ckom.CompileCreateRowPolicy(policyName, usersTable.Table.Ref(), ckom.CreateRowPolicyOptions{
+				return ckadmin.CompileCreateRowPolicy(policyName, usersTable.Table.Ref(), ckadmin.CreateRowPolicyOptions{
 					IfNotExists: true, Using: ckom.GtExpr(usersTable.ID, ckom.Literal(ckom.Int32(), 0)), ToRoles: []string{roleName},
 				})
 			})
 			execDDLfn(t, ctx, client, func() (ckom.CompiledDDL, error) {
-				return ckom.CompileCreateSettingsProfile(profName, ckom.CreateSettingsProfileOptions{
+				return ckadmin.CompileCreateSettingsProfile(profName, ckadmin.CreateSettingsProfileOptions{
 					IfNotExists: true, Settings: []ckom.Setting{ckom.SettingKV("max_threads", 2)}, ToRoles: []string{roleName},
 				})
 			})
 
 			// Session USE, SET ROLE, and Transactions (BEGIN -> SET TRANSACTION SNAPSHOT -> COMMIT, and BEGIN -> ROLLBACK).
 			if _, err := ckom.RunInSession[struct{}](ctx, client, func(sessCtx context.Context, sess *ckom.Session) (struct{}, error) {
-				useDDL, err := ckom.CompileUse(e2eDB)
+				useDDL, err := ckadmin.CompileUse(e2eDB)
 				if err != nil {
 					return struct{}{}, err
 				}
 				if err := sess.Exec(sessCtx, useDDL.Statement); err != nil {
 					return struct{}{}, err
 				}
-				srDDL, err := ckom.CompileSetRole(ckom.SetRoleOptions{Mode: ckom.SetRoleAll})
+				srDDL, err := ckadmin.CompileSetRole(ckadmin.SetRoleOptions{Mode: ckadmin.SetRoleAll})
 				if err != nil {
 					return struct{}{}, err
 				}
@@ -1004,7 +1005,7 @@ func TestAllDDLAndAdminStatementsLive(t *testing.T) {
 					return struct{}{}, err
 				}
 
-				beginDDL, err := ckom.CompileBeginTransaction()
+				beginDDL, err := ckadmin.CompileBeginTransaction()
 				if err != nil {
 					return struct{}{}, err
 				}
@@ -1015,14 +1016,14 @@ func TestAllDDLAndAdminStatementsLive(t *testing.T) {
 					}
 					return struct{}{}, err
 				}
-				snapDDL, err := ckom.CompileSetTransactionSnapshot(1)
+				snapDDL, err := ckadmin.CompileSetTransactionSnapshot(1)
 				if err != nil {
 					return struct{}{}, err
 				}
 				if err := sess.Exec(sessCtx, snapDDL.Statement); err != nil {
 					return struct{}{}, err
 				}
-				commitDDL, err := ckom.CompileCommit()
+				commitDDL, err := ckadmin.CompileCommit()
 				if err != nil {
 					return struct{}{}, err
 				}
@@ -1033,7 +1034,7 @@ func TestAllDDLAndAdminStatementsLive(t *testing.T) {
 				if err := sess.Exec(sessCtx, beginDDL.Statement); err != nil {
 					return struct{}{}, err
 				}
-				rbDDL, err := ckom.CompileRollback()
+				rbDDL, err := ckadmin.CompileRollback()
 				if err != nil {
 					return struct{}{}, err
 				}

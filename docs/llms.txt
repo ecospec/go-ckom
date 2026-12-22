@@ -12,6 +12,7 @@ Install with Go 1.27 or later: `go get github.com/ecospec/go-ckom`.
 - [cksql](../cksql/): SQL formatting, identifiers, and raw SQL fragments.
 - [otel](../otel/): Core observability and trace context.
 - [sqlcompat](../sqlcompat/): Compatibility for database/sql callers.
+- [ckadmin](../ckadmin/): Compilers for management statements.
 - [cmd/ckgen](../cmd/ckgen/): Typed batch and row code generation.
 - [contrib/otel](../contrib/otel/): Optional OpenTelemetry integration.
 
@@ -28,7 +29,7 @@ Install with Go 1.27 or later: `go get github.com/ecospec/go-ckom`.
 - [Inserts and batches](reference/09-inserts-and-batches.md): Use `Insert` for a small set of typed rows, `InsertFromSelect` to copy or transform rows inside ClickHouse, and `InsertJSONEachRowStream` for records from an iterator. Covers Insert typed rows, Insert from a SELECT, Send JSONEachRow records, Fill and flush Native-format batches, Wait for async inserts to finish.
 - [Scanning and streaming](reference/10-scanning-and-streaming.md): Choose a typed projection when you know the result shape and raw rows when you need to inspect it at runtime. Covers Execute a typed projection, Bind without generated code, Read raw rows or execute a command, Bound memory and handle terminal errors.
 - [Sessions and temporary tables](reference/11-sessions-and-temp-tables.md): Use `RunInSession` when several operations need the same ClickHouse session, such as loading a temporary staging table and joining it to a permanent table. Covers Run a scoped workflow, Configure a session, Transport pinning and concurrency, Cleanup and errors.
-- [DDL and migrations](reference/12-ddl-and-migrations.md): Compile or execute a single DDL statement from a table or materialized view definition. Covers Compile or run one statement, Create an insert-triggered materialized view, Export a schema in dependency order, Generate and apply migrations.
+- [DDL and migrations](reference/12-ddl-and-migrations.md): Compile or execute a single DDL statement from a table or materialized view definition. Covers Compile or run one statement, Create an insert-triggered materialized view, Export a schema in dependency order, Generate and apply migrations, Compile other statements with `ckadmin`.
 - [Raw SQL with cksql](reference/13-raw-sql-cksql.md): Use `cksql` for a ClickHouse statement or expression that is clearer in SQL or needs syntax outside the typed builder. Covers Start with a constant template, Compose SQL with `Build` and `Format`, Choose an interpolation helper, Check the statement boundary, Execute with the format and parameters you need.
 - [Code generation with ckgen](reference/14-codegen-ckgen.md): Use `cmd/ckgen` when you want Go result structs and typed batch writers generated from your schema declarations. Covers Set up generation, Use the generated bindings, Check generated code in CI.
 - [Plugins and OpenTelemetry](reference/15-plugins-and-otel.md): Register query plugins to measure ClickHouse latency, log query outcomes, and pass trace context to the server. Covers Query plugin lifecycle, Structured logging with slog, W3C trace context, Dependency-free telemetry, OpenTelemetry Go SDK bridge, Record requests offline.

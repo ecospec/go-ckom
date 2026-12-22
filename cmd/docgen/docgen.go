@@ -351,6 +351,7 @@ Install with Go 1.27 or later: ` + "`go get github.com/ecospec/go-ckom`" + `.
 - [cksql](../cksql/): SQL formatting, identifiers, and raw SQL fragments.
 - [otel](../otel/): Core observability and trace context.
 - [sqlcompat](../sqlcompat/): Compatibility for database/sql callers.
+- [ckadmin](../ckadmin/): Compilers for management statements.
 - [cmd/ckgen](../cmd/ckgen/): Typed batch and row code generation.
 - [contrib/otel](../contrib/otel/): Optional OpenTelemetry integration.
 

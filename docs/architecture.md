@@ -46,11 +46,13 @@ The table lists direct project imports in topological order for the core and too
 | `internal/nativeblock/` | `cktype`, `internal/chframe`, `internal/chtype`, `internal/wire` | Native block envelope, column metadata, state prefixes, and column buffers |
 | `internal/tcp/` | `internal/wire`, `internal/chtype`, `internal/chframe`, `internal/nativeblock`, `internal/pool`, `internal/sqllex`, `internal/errcodes` | Native handshake, packets, and exchange lifecycle |
 | `internal/httpch/` | `internal/wire`, `internal/chtype`, `internal/chframe`, `internal/nativeblock`, `internal/sqllex`, `internal/errcodes` | HTTP(S) request envelopes, format readers, body ownership, and terminal errors |
-| Root `ckom` | `cktype`, `internal/chframe`, `internal/chtype`, `internal/errcodes`, `internal/httpch`, `internal/ir`, `internal/nativeblock`, `internal/pool`, `internal/sqllex`, `internal/tcp` | Public client, schema, queries, binding, batches, sessions, and plugin contracts |
+| `internal/irbridge/` | `internal/chtype`, `internal/ir` | The interface through which `ckadmin` reads the internal form of root values. The root package registers its implementation at initialization. |
+| Root `ckom` | `cktype`, `internal/chframe`, `internal/chtype`, `internal/errcodes`, `internal/httpch`, `internal/ir`, `internal/irbridge`, `internal/nativeblock`, `internal/pool`, `internal/sqllex`, `internal/tcp` | Public client, schema, queries, binding, batches, sessions, and plugin contracts |
 | `cksql/` | Root `ckom`, `cktype` | Composable SQL fragments with typed holes and identifiers |
 | `fn/` | Root `ckom`, `cktype` | Typed ClickHouse functions, aggregate descriptors, and result inference |
 | `otel/` | Root `ckom` | Dependency-free tracer interface and W3C trace propagation through the public plugin contract |
 | `sqlcompat/` | Root `ckom`, `cktype` | Stdlib `database/sql` compatibility over the primary client |
+| `ckadmin/` | Root `ckom`, `cktype`, `internal/chtype`, `internal/ir`, `internal/irbridge`, `internal/sqllex` | Compile-only management statements: object DDL, `ALTER TABLE`, `DELETE` and `UPDATE`, introspection, access control, transactions, and backups |
 | `cmd/ckgen` | — | Optional Go schema generator using standard tooling and the Go command. Generated files use public APIs. |
 | `cmd/docgen` | — | Standard library reference generation, example capture, and translation checks |
 | `e2e/proxy` | — | Local forward CONNECT and reverse proxy for transport tests |

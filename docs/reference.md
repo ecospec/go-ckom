@@ -55,6 +55,7 @@ The following paths are relative to `github.com/ecospec/go-ckom`.
 | `cksql` | SQL fragments, identifiers, and parameter binding |
 | `otel` | The dependency-free query tracing plugin and its tracer interfaces |
 | `sqlcompat` | The `database/sql` adapter |
+| `ckadmin` | Compilers for management statements such as `ALTER TABLE`, `DELETE`, grants, and backups |
 | `cmd/ckgen` | The schema and batch code generation command |
 
 The SDK-backed adapter in `github.com/ecospec/go-ckom/contrib/otel` is a separate Go module. It owns the OpenTelemetry dependencies so applications that import the root module or its `otel` package keep a standard-library-only dependency graph. [Plugins and OpenTelemetry](reference/15-plugins-and-otel.md)
@@ -2704,6 +2705,58 @@ Review the migration, apply it to a clean dev database, and check that a subsequ
 #### Goose over `database/sql`
 
 Use `sqlcompat.OpenDB(client)` to pass a `*sql.DB` to goose with its ClickHouse dialect. Mark SQL migration files with `-- +goose NO TRANSACTION` so goose executes the statements outside a transaction. Use `-- +goose Up` and, when applicable, `-- +goose Down` to delimit the migration directions. The adapter executes one statement per call and reports `sqlcompat.ErrTransactionsUnsupported` for DDL inside a Native insert batch. A later failure can leave earlier migration statements applied. [SQL compatibility](reference/17-sqlcompat-database-sql.md) · [Goose SQL annotations](https://pressly.github.io/goose/documentation/annotations/)
+
+### Compile other statements with `ckadmin`
+
+The root package compiles the statements that create and drop the tables and views a schema declares. The `ckadmin` package compiles the other statements a migration or an operations tool sends. It only compiles. Nothing in it sends a statement.
+
+| Area | Compilers |
+| --- | --- |
+| Databases, views, dictionaries, functions | `CompileCreateDatabase`, `CompileAlterDatabase`, `CompileDropDatabase`, `CompileCreateView`, `CompileDropView`, `CompileRefreshView`, `CompileCreateDictionary`, `CompileDropDictionary`, `CompileCreateFunction`, `CompileDropFunction` |
+| Table changes | `CompileAlterTable` with `AlterTableAction` values such as `AlterAddColumn` and `AlterModifyColumn`, `CompileRenameTable`, `CompileExchangeTables`, `CompileTruncateTable`, `CompileOptimizeTable`, `CompileAttachTable`, `CompileDetachTable`, `CompileUndropTable` |
+| Row changes | `CompileDeleteFrom`, `CompileUpdate`, and the `AlterDeleteWhere` and `AlterUpdateWhere` actions |
+| Introspection | `CompileExists`, `CompileShow`, `CompileDescribe`, `CompileExplain`, `CompileCheckTable` |
+| Server and session | `CompileSystem`, `CompileKill`, `CompileSet`, `CompileUse` |
+| Access control | `CompileCreateUser`, `CompileCreateRole`, `CompileGrant`, `CompileRevoke`, `CompileCreateQuota`, `CompileCreateRowPolicy`, `CompileCreateSettingsProfile`, and their `Drop` forms |
+| Transactions and backups | `CompileBeginTransaction`, `CompileCommit`, `CompileRollback`, `CompileBackup`, `CompileRestore` |
+
+Most compilers return `ckom.CompiledDDL`. Send it with `Exec(ctx, ddl.Statement)`. A `CompiledDDL` carries no parameters, so build its expressions from `Literal` and the `Expr` comparison forms such as `EqExpr`. `CompileDeleteFrom` and `CompileUpdate` return `ckom.CompiledQuery` and can bind values. Send it with `ExecCompiled(ctx, query)`.
+
+```go
+package migrations
+
+import (
+	"context"
+
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckadmin"
+)
+
+func retireTenant(ctx context.Context, client *ckom.Client, tenantID uint32) error {
+	events := ckom.NewTableBuilder("events", ckom.NewMergeTree())
+	tenant := ckom.AddColumn(events, ckom.Column("tenant_id", ckom.UInt32()))
+	table := events.Build(ckom.TableOptions{OrderBy: []ckom.AnyExpr{tenant}})
+
+	alter, err := ckadmin.CompileAlterTable(table.Ref(), []ckadmin.AlterTableAction{
+		ckadmin.AlterAddColumn{Column: ckom.Column("note", ckom.String()), IfNotExists: true},
+	})
+	if err != nil {
+		return err
+	}
+	if err := client.Exec(ctx, alter.Statement); err != nil {
+		return err
+	}
+
+	del, err := ckadmin.CompileDeleteFrom(table.Ref(), ckom.Eq(tenant, tenantID))
+	if err != nil {
+		return err
+	}
+	_, err = client.ExecCompiled(ctx, del)
+	return err
+}
+```
+
+`CompileDeleteFrom`, `CompileUpdate`, `AlterDeleteWhere`, `AlterUpdateWhere`, and `CompileKill` require a complete `WHERE` predicate. In a SELECT, `And` and `Or` skip a predicate that an `Opt` helper omitted. In these statements that would widen the effect: `And(Eq(tenant, 7), InOpt(id, ids))` with an empty `ids` would delete every row of the tenant. They return an error instead, so decide what an empty input means before you build the statement. [Expressions and functions](reference/07-expressions-and-functions.md)
 
 ## Raw SQL with cksql
 

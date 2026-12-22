@@ -56,6 +56,7 @@ go get github.com/ecospec/go-ckom
 | `cksql` | SQL 片段、标识符和参数绑定 |
 | `otel` | 零依赖的查询追踪插件及其追踪接口 |
 | `sqlcompat` | `database/sql` 兼容适配器 |
+| `ckadmin` | 管理类语句编译器，覆盖 `ALTER TABLE`、`DELETE`、授权和备份等语句 |
 | `cmd/ckgen` | 模式与批处理代码生成命令 |
 
 使用 SDK 的适配器位于独立的 Go 模块 `github.com/ecospec/go-ckom/contrib/otel` 中。这个模块负责引入 OpenTelemetry 依赖，因此应用导入根模块或其中的 `otel` 包时，依赖图中仍然只有标准库。[插件与 OpenTelemetry](../src/zh-hans/15-plugins-and-otel.md)
@@ -2720,6 +2721,58 @@ atlas migrate diff initial --to file://schema.sql --dev-url "$CKOM_ATLAS_DEV_URL
 #### 用 `database/sql` 运行 Goose
 
 用 `sqlcompat.OpenDB(client)` 获取 `*sql.DB`，传给使用 ClickHouse 方言的 Goose。在 SQL 迁移文件中加上 `-- +goose NO TRANSACTION`，让 Goose 在事务外执行语句。用 `-- +goose Up` 和按需添加的 `-- +goose Down` 标出正向和回滚迁移的边界。适配器每次调用只执行一条语句，在 Native INSERT 批次内执行 DDL 时会返回 `sqlcompat.ErrTransactionsUnsupported`。后续语句执行失败时，之前的迁移语句可能已经生效。[SQL 兼容性](../src/zh-hans/17-sqlcompat-database-sql.md) · [Goose 的 SQL 注解](https://pressly.github.io/goose/documentation/annotations/)
+
+### 用 `ckadmin` 编译其他语句
+
+根包负责编译模式里声明的表和视图的创建与删除语句。迁移工具或运维工具要发送的其他语句由 `ckadmin` 包编译。它只做编译，不发送任何语句。
+
+| 范围 | 编译函数 |
+| --- | --- |
+| 数据库、视图、字典、函数 | `CompileCreateDatabase`、`CompileAlterDatabase`、`CompileDropDatabase`、`CompileCreateView`、`CompileDropView`、`CompileRefreshView`、`CompileCreateDictionary`、`CompileDropDictionary`、`CompileCreateFunction`、`CompileDropFunction` |
+| 表变更 | `CompileAlterTable` 配合 `AlterAddColumn`、`AlterModifyColumn` 等 `AlterTableAction` 值，以及 `CompileRenameTable`、`CompileExchangeTables`、`CompileTruncateTable`、`CompileOptimizeTable`、`CompileAttachTable`、`CompileDetachTable`、`CompileUndropTable` |
+| 行变更 | `CompileDeleteFrom`、`CompileUpdate`，以及 `AlterDeleteWhere` 和 `AlterUpdateWhere` 动作 |
+| 查看元信息 | `CompileExists`、`CompileShow`、`CompileDescribe`、`CompileExplain`、`CompileCheckTable` |
+| 服务器与会话 | `CompileSystem`、`CompileKill`、`CompileSet`、`CompileUse` |
+| 访问控制 | `CompileCreateUser`、`CompileCreateRole`、`CompileGrant`、`CompileRevoke`、`CompileCreateQuota`、`CompileCreateRowPolicy`、`CompileCreateSettingsProfile`，以及对应的 `Drop` 形式 |
+| 事务与备份 | `CompileBeginTransaction`、`CompileCommit`、`CompileRollback`、`CompileBackup`、`CompileRestore` |
+
+大多数编译函数返回 `ckom.CompiledDDL`，用 `Exec(ctx, ddl.Statement)` 发送。`CompiledDDL` 不带参数，所以其中的表达式要用 `Literal` 和 `EqExpr` 这类 `Expr` 形式的比较来写。`CompileDeleteFrom` 和 `CompileUpdate` 返回 `ckom.CompiledQuery`，可以绑定值，用 `ExecCompiled(ctx, query)` 发送。
+
+```go
+package migrations
+
+import (
+	"context"
+
+	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckadmin"
+)
+
+func retireTenant(ctx context.Context, client *ckom.Client, tenantID uint32) error {
+	events := ckom.NewTableBuilder("events", ckom.NewMergeTree())
+	tenant := ckom.AddColumn(events, ckom.Column("tenant_id", ckom.UInt32()))
+	table := events.Build(ckom.TableOptions{OrderBy: []ckom.AnyExpr{tenant}})
+
+	alter, err := ckadmin.CompileAlterTable(table.Ref(), []ckadmin.AlterTableAction{
+		ckadmin.AlterAddColumn{Column: ckom.Column("note", ckom.String()), IfNotExists: true},
+	})
+	if err != nil {
+		return err
+	}
+	if err := client.Exec(ctx, alter.Statement); err != nil {
+		return err
+	}
+
+	del, err := ckadmin.CompileDeleteFrom(table.Ref(), ckom.Eq(tenant, tenantID))
+	if err != nil {
+		return err
+	}
+	_, err = client.ExecCompiled(ctx, del)
+	return err
+}
+```
+
+`CompileDeleteFrom`、`CompileUpdate`、`AlterDeleteWhere`、`AlterUpdateWhere` 和 `CompileKill` 要求 `WHERE` 谓词完整。在 SELECT 里，`And` 和 `Or` 会跳过被 `Opt` 辅助函数省略的谓词。在这些语句里，这样做会扩大影响范围：`ids` 为空时，`And(Eq(tenant, 7), InOpt(id, ids))` 会删掉该租户的所有行。所以它们会返回错误。构造语句之前，先决定输入为空时该怎么处理。[表达式与函数](../src/zh-hans/07-expressions-and-functions.md)
 
 ## 用 cksql 编写原始 SQL
 

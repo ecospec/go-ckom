@@ -2,7 +2,7 @@
 
 在 Go 模块里加入 go-ckom，就可以定义 ClickHouse 模式、编译类型化查询，并用 HTTP 或 Native TCP 执行。连接服务器前，可以先编译一条查询来验证安装。
 
-<!-- src:docs/src/en/01-installation.md:88f92785 -->
+<!-- src:docs/src/en/01-installation.md:85bef375 -->
 
 ## 环境要求
 
@@ -30,6 +30,7 @@ go get github.com/ecospec/go-ckom
 | `cksql` | SQL 片段、标识符和参数绑定 |
 | `otel` | 零依赖的查询追踪插件及其追踪接口 |
 | `sqlcompat` | `database/sql` 兼容适配器 |
+| `ckadmin` | 管理类语句编译器，覆盖 `ALTER TABLE`、`DELETE`、授权和备份等语句 |
 | `cmd/ckgen` | 模式与批处理代码生成命令 |
 
 使用 SDK 的适配器位于独立的 Go 模块 `github.com/ecospec/go-ckom/contrib/otel` 中。这个模块负责引入 OpenTelemetry 依赖，因此应用导入根模块或其中的 `otel` 包时，依赖图中仍然只有标准库。[插件与 OpenTelemetry](15-plugins-and-otel.md)

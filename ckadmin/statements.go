@@ -1,10 +1,11 @@
-package ckom
+package ckadmin
 
 import (
 	"cmp"
 	"fmt"
 	"slices"
 
+	ckom "github.com/ecospec/go-ckom"
 	"github.com/ecospec/go-ckom/cktype"
 	"github.com/ecospec/go-ckom/internal/chtype"
 	"github.com/ecospec/go-ckom/internal/ir"
@@ -19,21 +20,21 @@ func firstOpt[T any](opts []T) T {
 	return zero
 }
 
-func validateExprEngine(eng Engine) (ir.EngineDef, error) {
+func validateExprEngine(eng ckom.Engine) (ir.EngineDef, error) {
 	if isNil(eng) {
 		return ir.EngineDef{}, nil
 	}
-	def := eng.irEngine()
+	def := irEngine(eng)
 	var err error
-	if e, ok := eng.(Distributed); ok && e.ShardingKey != nil {
-		_, err = ddlExpr(err, e.ShardingKey, nil)
+	if e, ok := eng.(ckom.Distributed); ok && e.ShardingKey != nil {
+		_, err = ddlExpr(err, e.ShardingKey)
 	}
-	if e, ok := eng.(CustomEngine); ok {
+	if e, ok := eng.(ckom.CustomEngine); ok {
 		err = cmp.Or(err, sqllex.ValidateIdentifierRole(e.Name, "engine"))
 		if len(e.Args) != 0 {
 			var args []ir.ExprNode
 			var argErr error
-			args, argErr = ddlExprs(e.Args, nil)
+			args, argErr = ddlExprs(e.Args)
 			def.CustomArgs = args
 			err = cmp.Or(err, argErr)
 		}
@@ -46,15 +47,15 @@ func validateExprEngine(eng Engine) (ir.EngineDef, error) {
 type DatabaseOptions struct {
 	IfNotExists bool
 	OnCluster   string
-	Engine      Engine
+	Engine      ckom.Engine
 	Comment     string
 }
 
-func CompileCreateDatabase(name string, opts ...DatabaseOptions) (CompiledDDL, error) {
+func CompileCreateDatabase(name string, opts ...DatabaseOptions) (ckom.CompiledDDL, error) {
 	o := firstOpt(opts)
 	eng, err := validateExprEngine(o.Engine)
 	if err != nil {
-		return CompiledDDL{}, validationError("create database", err)
+		return ckom.CompiledDDL{}, validationError("create database", err)
 	}
 	q, err := ddlCompiler.CompileCreateDatabase(ir.DatabaseDef{
 		Name: name, IfNotExists: o.IfNotExists, OnCluster: o.OnCluster, Engine: eng, Comment: o.Comment,
@@ -62,7 +63,7 @@ func CompileCreateDatabase(name string, opts ...DatabaseOptions) (CompiledDDL, e
 	return createDDL(q, err, "create database")
 }
 
-func CompileDropDatabase(name string, opts ...DropOptions) (CompiledDDL, error) {
+func CompileDropDatabase(name string, opts ...ckom.DropOptions) (ckom.CompiledDDL, error) {
 	o := firstOpt(opts)
 	q, err := ddlCompiler.CompileDropDatabase(name, ir.DropOptions(o))
 	return createDDL(q, err, "drop database")
@@ -70,13 +71,13 @@ func CompileDropDatabase(name string, opts ...DropOptions) (CompiledDDL, error) 
 
 type AlterDatabaseOptions struct {
 	OnCluster string
-	Settings  []Setting
+	Settings  []ckom.Setting
 }
 
-func CompileAlterDatabase(name string, opts AlterDatabaseOptions) (CompiledDDL, error) {
-	settings, err := lowerSettings(opts.Settings, nil)
+func CompileAlterDatabase(name string, opts AlterDatabaseOptions) (ckom.CompiledDDL, error) {
+	settings, err := lowerSettings(opts.Settings)
 	if err != nil {
-		return CompiledDDL{}, validationError("alter database", err)
+		return ckom.CompiledDDL{}, validationError("alter database", err)
 	}
 	q, err := ddlCompiler.CompileAlterDatabase(ir.AlterDatabasePlan{
 		Name: name, OnCluster: opts.OnCluster, Settings: settings,
@@ -88,18 +89,18 @@ type ViewOptions struct {
 	OrReplace   bool
 	IfNotExists bool
 	OnCluster   string
-	Select      AnyQuery
+	Select      ckom.AnyQuery
 	Comment     string
 }
 
-func CompileCreateView(name string, opts ViewOptions) (CompiledDDL, error) {
+func CompileCreateView(name string, opts ViewOptions) (ckom.CompiledDDL, error) {
 	return CompileCreateViewIn("", name, opts)
 }
 
-func CompileCreateViewIn(database, name string, opts ViewOptions) (CompiledDDL, error) {
+func CompileCreateViewIn(database, name string, opts ViewOptions) (ckom.CompiledDDL, error) {
 	sel, err := planOf(opts.Select)
 	if err != nil {
-		return CompiledDDL{}, validationError("create view", err)
+		return ckom.CompiledDDL{}, validationError("create view", err)
 	}
 	q, err := ddlCompiler.CompileCreateView(ir.ViewDef{
 		Database: database, Name: name, OrReplace: opts.OrReplace, IfNotExists: opts.IfNotExists,
@@ -108,14 +109,14 @@ func CompileCreateViewIn(database, name string, opts ViewOptions) (CompiledDDL, 
 	return createDDL(q, err, "create view")
 }
 
-func CompileDropView(view TableRef, opts ...DropOptions) (CompiledDDL, error) {
+func CompileDropView(view ckom.TableRef, opts ...ckom.DropOptions) (ckom.CompiledDDL, error) {
 	o := firstOpt(opts)
-	q, err := ddlCompiler.CompileDropView(view.irRef(), ir.DropOptions(o))
+	q, err := ddlCompiler.CompileDropView(irRef(view), ir.DropOptions(o))
 	return createDDL(q, err, "drop view")
 }
 
-func CompileRefreshView(view TableRef) (CompiledDDL, error) {
-	q, err := ddlCompiler.CompileRefreshView(view.irRef())
+func CompileRefreshView(view ckom.TableRef) (ckom.CompiledDDL, error) {
+	q, err := ddlCompiler.CompileRefreshView(irRef(view))
 	return createDDL(q, err, "refresh view")
 }
 
@@ -123,10 +124,10 @@ func CompileRefreshView(view TableRef) (CompiledDDL, error) {
 
 type DictionaryAttribute struct {
 	Name         string
-	Type         AnyDataType
+	Type         ckom.AnyDataType
 	Default      any
 	HasDefault   bool
-	Expression   AnyExpr
+	Expression   ckom.AnyExpr
 	Hierarchical bool
 	Injective    bool
 	IsObjectID   bool
@@ -139,22 +140,22 @@ type DictionaryOptions struct {
 	Attributes  []DictionaryAttribute
 	PrimaryKey  []string
 	SourceName  string
-	SourceArgs  []Setting
+	SourceArgs  []ckom.Setting
 	LifetimeMin uint64
 	LifetimeMax uint64
 	LayoutName  string
-	LayoutArgs  []Setting
+	LayoutArgs  []ckom.Setting
 	RangeMin    string
 	RangeMax    string
-	Settings    []Setting
+	Settings    []ckom.Setting
 	Comment     string
 }
 
-func CompileCreateDictionary(name string, opts DictionaryOptions) (CompiledDDL, error) {
+func CompileCreateDictionary(name string, opts DictionaryOptions) (ckom.CompiledDDL, error) {
 	return CompileCreateDictionaryIn("", name, opts)
 }
 
-func CompileCreateDictionaryIn(database, name string, opts DictionaryOptions) (CompiledDDL, error) {
+func CompileCreateDictionaryIn(database, name string, opts DictionaryOptions) (ckom.CompiledDDL, error) {
 	attrs := make([]ir.DictionaryAttribute, len(opts.Attributes))
 	var err error
 	for i, attr := range opts.Attributes {
@@ -162,12 +163,13 @@ func CompileCreateDictionaryIn(database, name string, opts DictionaryOptions) (C
 		if isNil(attr.Type) {
 			err = cmp.Or(err, fmt.Errorf("missing dictionary attribute type for %q", attr.Name))
 		} else {
-			err = cmp.Or(err, attr.Type.typeError())
-			typ = attr.Type.irType()
+			var typeErr error
+			typ, typeErr = irType(attr.Type)
+			err = cmp.Or(err, typeErr)
 		}
 		var expr ir.ExprNode
 		if attr.Expression != nil {
-			expr, err = ddlExpr(err, attr.Expression, nil)
+			expr, err = ddlExpr(err, attr.Expression)
 		}
 		attrs[i] = ir.DictionaryAttribute{
 			Name: attr.Name, Type: typ, Default: normalizeIRValue(typ, attr.Default),
@@ -175,11 +177,11 @@ func CompileCreateDictionaryIn(database, name string, opts DictionaryOptions) (C
 			Hierarchical: attr.Hierarchical, Injective: attr.Injective, IsObjectID: attr.IsObjectID,
 		}
 	}
-	srcArgs, srcErr := lowerSettings(opts.SourceArgs, nil)
-	layArgs, layErr := lowerSettings(opts.LayoutArgs, nil)
-	settings, setErr := lowerSettings(opts.Settings, nil)
+	srcArgs, srcErr := lowerSettings(opts.SourceArgs)
+	layArgs, layErr := lowerSettings(opts.LayoutArgs)
+	settings, setErr := lowerSettings(opts.Settings)
 	if err = cmp.Or(err, srcErr, layErr, setErr); err != nil {
-		return CompiledDDL{}, validationError("create dictionary", err)
+		return ckom.CompiledDDL{}, validationError("create dictionary", err)
 	}
 	q, err := ddlCompiler.CompileCreateDictionary(ir.DictionaryDef{
 		Database: database, Name: name, OrReplace: opts.OrReplace, IfNotExists: opts.IfNotExists,
@@ -193,9 +195,9 @@ func CompileCreateDictionaryIn(database, name string, opts DictionaryOptions) (C
 	return createDDL(q, err, "create dictionary")
 }
 
-func CompileDropDictionary(dict TableRef, opts ...DropOptions) (CompiledDDL, error) {
+func CompileDropDictionary(dict ckom.TableRef, opts ...ckom.DropOptions) (ckom.CompiledDDL, error) {
 	o := firstOpt(opts)
-	q, err := ddlCompiler.CompileDropDictionary(dict.irRef(), ir.DropOptions(o))
+	q, err := ddlCompiler.CompileDropDictionary(irRef(dict), ir.DropOptions(o))
 	return createDDL(q, err, "drop dictionary")
 }
 
@@ -205,11 +207,11 @@ type FunctionOptions struct {
 	OnCluster   string
 }
 
-func CompileCreateFunction(name string, params []string, body AnyExpr, opts ...FunctionOptions) (CompiledDDL, error) {
+func CompileCreateFunction(name string, params []string, body ckom.AnyExpr, opts ...FunctionOptions) (ckom.CompiledDDL, error) {
 	o := firstOpt(opts)
-	bodyNode, err := ddlExpr(nil, body, nil)
+	bodyNode, err := ddlExpr(nil, body)
 	if err != nil {
-		return CompiledDDL{}, validationError("create function", err)
+		return ckom.CompiledDDL{}, validationError("create function", err)
 	}
 	q, err := ddlCompiler.CompileCreateFunction(ir.FunctionDef{
 		Name: name, OrReplace: o.OrReplace, IfNotExists: o.IfNotExists, OnCluster: o.OnCluster,
@@ -218,7 +220,7 @@ func CompileCreateFunction(name string, params []string, body AnyExpr, opts ...F
 	return createDDL(q, err, "create function")
 }
 
-func CompileDropFunction(name string, opts ...DropOptions) (CompiledDDL, error) {
+func CompileDropFunction(name string, opts ...ckom.DropOptions) (ckom.CompiledDDL, error) {
 	o := firstOpt(opts)
 	q, err := ddlCompiler.CompileDropFunction(name, ir.DropOptions(o))
 	return createDDL(q, err, "drop function")
@@ -232,19 +234,11 @@ type AlterTableAction interface {
 
 type ColumnAssignment struct {
 	Column string
-	Expr   AnyExpr
+	Expr   ckom.AnyExpr
 }
 
-func AssignColumn(col string, expr AnyExpr) ColumnAssignment {
+func AssignColumn(col string, expr ckom.AnyExpr) ColumnAssignment {
 	return ColumnAssignment{Column: col, Expr: expr}
-}
-
-func lowerColumnDef(col AnyColumn) (ir.ColumnDef, error) {
-	if isNil(col) {
-		return ir.ColumnDef{}, fmt.Errorf("missing column definition")
-	}
-	d := col.columnStateValue()
-	return d.def, cmp.Or(d.err, d.keyErr, d.defaultExpr.err, d.codec.err, d.ttl.err)
 }
 
 func lowerAssignments(asgns []ColumnAssignment) ([]ir.ColumnAssignment, error) {
@@ -252,14 +246,14 @@ func lowerAssignments(asgns []ColumnAssignment) ([]ir.ColumnAssignment, error) {
 	var err error
 	for i, a := range asgns {
 		var n ir.ExprNode
-		n, err = ddlExpr(err, a.Expr, nil)
+		n, err = ddlExpr(err, a.Expr)
 		out[i] = ir.ColumnAssignment{Column: a.Column, Expr: n}
 	}
 	return out, err
 }
 
 type AlterAddColumn struct {
-	Column      AnyColumn
+	Column      ckom.AnyColumn
 	IfNotExists bool
 	After       string
 	First       bool
@@ -280,7 +274,7 @@ func (a AlterDropColumn) lowerAlterAction() (ir.AlterTableAction, error) {
 }
 
 type AlterModifyColumn struct {
-	Column     AnyColumn
+	Column     ckom.AnyColumn
 	ColumnName string
 	IfExists   bool
 	Remove     string
@@ -322,15 +316,15 @@ func (a AlterCommentColumn) lowerAlterAction() (ir.AlterTableAction, error) {
 }
 
 type AlterAddIndex struct {
-	Index       IndexDef
+	Index       ckom.IndexDef
 	IfNotExists bool
 	After       string
 	First       bool
 }
 
 func (a AlterAddIndex) lowerAlterAction() (ir.AlterTableAction, error) {
-	n, err := ddlExpr(nil, a.Index.Expr, nil)
-	args, argErr := ddlExprs(a.Index.Args, nil)
+	n, err := ddlExpr(nil, a.Index.Expr)
+	args, argErr := ddlExprs(a.Index.Args)
 	idx := ir.IndexDef{Name: a.Index.Name, Expr: n, Type: a.Index.Type, Args: args, Granularity: a.Index.Granularity}
 	return ir.AlterAddIndex{Index: idx, IfNotExists: a.IfNotExists, After: a.After, First: a.First}, cmp.Or(err, argErr)
 }
@@ -363,7 +357,7 @@ func (a AlterClearIndex) lowerAlterAction() (ir.AlterTableAction, error) {
 }
 
 type AlterAddProjection struct {
-	Projection  ProjectionDef
+	Projection  ckom.ProjectionDef
 	IfNotExists bool
 	After       string
 	First       bool
@@ -405,12 +399,12 @@ func (a AlterClearProjection) lowerAlterAction() (ir.AlterTableAction, error) {
 }
 
 type AlterAddConstraint struct {
-	Constraint  Constraint
+	Constraint  ckom.Constraint
 	IfNotExists bool
 }
 
 func (a AlterAddConstraint) lowerAlterAction() (ir.AlterTableAction, error) {
-	c, err := lowerConstraint(a.Constraint, nil)
+	c, err := lowerConstraint(a.Constraint)
 	return ir.AlterAddConstraint{Constraint: c, IfNotExists: a.IfNotExists}, err
 }
 
@@ -471,10 +465,10 @@ func (a AlterClearStatistics) lowerAlterAction() (ir.AlterTableAction, error) {
 	return ir.AlterClearStatistics{Columns: slices.Clone(a.Columns), InPartition: a.InPartition, IfExists: a.IfExists}, nil
 }
 
-type AlterModifyTTL struct{ TTL []AnyExpr }
+type AlterModifyTTL struct{ TTL []ckom.AnyExpr }
 
 func (a AlterModifyTTL) lowerAlterAction() (ir.AlterTableAction, error) {
-	nodes, err := ddlExprs(a.TTL, nil)
+	nodes, err := ddlExprs(a.TTL)
 	return ir.AlterModifyTTL{TTL: nodes}, err
 }
 
@@ -488,17 +482,17 @@ func (a AlterMaterializeTTL) lowerAlterAction() (ir.AlterTableAction, error) {
 	return ir.AlterMaterializeTTL(a), nil
 }
 
-type AlterModifyOrderBy struct{ Exprs []AnyExpr }
+type AlterModifyOrderBy struct{ Exprs []ckom.AnyExpr }
 
 func (a AlterModifyOrderBy) lowerAlterAction() (ir.AlterTableAction, error) {
-	nodes, err := ddlExprs(a.Exprs, nil)
+	nodes, err := ddlExprs(a.Exprs)
 	return ir.AlterModifyOrderBy{Exprs: nodes}, err
 }
 
-type AlterModifySampleBy struct{ Expr AnyExpr }
+type AlterModifySampleBy struct{ Expr ckom.AnyExpr }
 
 func (a AlterModifySampleBy) lowerAlterAction() (ir.AlterTableAction, error) {
-	n, err := ddlExpr(nil, a.Expr, nil)
+	n, err := ddlExpr(nil, a.Expr)
 	return ir.AlterModifySampleBy{Expr: n}, err
 }
 
@@ -508,10 +502,10 @@ func (AlterRemoveSampleBy) lowerAlterAction() (ir.AlterTableAction, error) {
 	return ir.AlterRemoveSampleBy{}, nil
 }
 
-type AlterModifySetting struct{ Settings []Setting }
+type AlterModifySetting struct{ Settings []ckom.Setting }
 
 func (a AlterModifySetting) lowerAlterAction() (ir.AlterTableAction, error) {
-	s, err := lowerSettings(a.Settings, nil)
+	s, err := lowerSettings(a.Settings)
 	return ir.AlterModifySetting{Settings: s}, err
 }
 
@@ -528,7 +522,7 @@ func (a AlterModifyComment) lowerAlterAction() (ir.AlterTableAction, error) {
 }
 
 type AlterDeleteWhere struct {
-	Where       BoolExpr
+	Where       ckom.BoolExpr
 	InPartition string
 }
 
@@ -536,13 +530,13 @@ func (a AlterDeleteWhere) lowerAlterAction() (ir.AlterTableAction, error) {
 	if omitsPredicate(a.Where) {
 		return nil, fmt.Errorf("DELETE WHERE must not contain an omitted predicate")
 	}
-	w, err := ddlExpr(nil, a.Where, nil)
+	w, err := ddlExpr(nil, a.Where)
 	return ir.AlterDeleteWhere{Where: w, InPartition: a.InPartition}, err
 }
 
 type AlterUpdateWhere struct {
 	Assignments []ColumnAssignment
-	Where       BoolExpr
+	Where       ckom.BoolExpr
 	InPartition string
 }
 
@@ -551,7 +545,7 @@ func (a AlterUpdateWhere) lowerAlterAction() (ir.AlterTableAction, error) {
 		return nil, fmt.Errorf("UPDATE WHERE must not contain an omitted predicate")
 	}
 	asgns, err := lowerAssignments(a.Assignments)
-	w, wErr := ddlExpr(err, a.Where, nil)
+	w, wErr := ddlExpr(err, a.Where)
 	return ir.AlterUpdateWhere{Assignments: asgns, Where: w, InPartition: a.InPartition}, wErr
 }
 
@@ -584,11 +578,11 @@ func (a AlterAttachPartition) lowerAlterAction() (ir.AlterTableAction, error) {
 
 type AlterReplacePartition struct {
 	Partition string
-	From      TableRef
+	From      ckom.TableRef
 }
 
 func (a AlterReplacePartition) lowerAlterAction() (ir.AlterTableAction, error) {
-	return ir.AlterReplacePartition{Partition: a.Partition, From: a.From.irRef()}, nil
+	return ir.AlterReplacePartition{Partition: a.Partition, From: irRef(a.From)}, nil
 }
 
 type AlterMovePartition struct {
@@ -596,13 +590,13 @@ type AlterMovePartition struct {
 	Part      bool
 	ToDisk    string
 	ToVolume  string
-	ToTable   *TableRef
+	ToTable   *ckom.TableRef
 }
 
 func (a AlterMovePartition) lowerAlterAction() (ir.AlterTableAction, error) {
 	var toTable *ir.TableRef
 	if a.ToTable != nil {
-		toTable = new(a.ToTable.irRef())
+		toTable = new(irRef(*a.ToTable))
 	}
 	return ir.AlterMovePartition{Partition: a.Partition, Part: a.Part, ToDisk: a.ToDisk, ToVolume: a.ToVolume, ToTable: toTable}, nil
 }
@@ -645,7 +639,7 @@ type AlterTableOptions struct {
 	OnCluster string
 }
 
-func CompileAlterTable(table TableRef, actions []AlterTableAction, opts ...AlterTableOptions) (CompiledDDL, error) {
+func CompileAlterTable(table ckom.TableRef, actions []AlterTableAction, opts ...AlterTableOptions) (ckom.CompiledDDL, error) {
 	o := firstOpt(opts)
 	lowered := make([]ir.AlterTableAction, len(actions))
 	var err error
@@ -659,10 +653,10 @@ func CompileAlterTable(table TableRef, actions []AlterTableAction, opts ...Alter
 		err = cmp.Or(err, actErr)
 	}
 	if err != nil {
-		return CompiledDDL{}, validationError("alter table", err)
+		return ckom.CompiledDDL{}, validationError("alter table", err)
 	}
 	q, err := ddlCompiler.CompileAlterTable(ir.AlterTablePlan{
-		Table: table.irRef(), OnCluster: o.OnCluster, Actions: lowered,
+		Table: irRef(table), OnCluster: o.OnCluster, Actions: lowered,
 	})
 	return createDDL(q, err, "alter table")
 }
@@ -671,69 +665,69 @@ func CompileAlterTable(table TableRef, actions []AlterTableAction, opts ...Alter
 
 type DeleteOptions struct {
 	OnCluster string
-	Settings  []Setting
+	Settings  []ckom.Setting
 }
 
-func CompileDeleteFrom(table TableRef, where BoolExpr, opts ...DeleteOptions) (CompiledQuery, error) {
+func CompileDeleteFrom(table ckom.TableRef, where ckom.BoolExpr, opts ...DeleteOptions) (ckom.CompiledQuery, error) {
 	o := firstOpt(opts)
 	if omitsPredicate(where) {
-		return CompiledQuery{}, validationError("delete", fmt.Errorf("DELETE FROM WHERE must not contain an omitted predicate"))
+		return ckom.CompiledQuery{}, validationError("delete", fmt.Errorf("DELETE FROM WHERE must not contain an omitted predicate"))
 	}
-	w, err := ddlExpr(nil, where, nil)
-	settings, sErr := lowerSettings(o.Settings, nil)
+	w, err := ddlExpr(nil, where)
+	settings, sErr := lowerSettings(o.Settings)
 	if err = cmp.Or(err, sErr); err != nil {
-		return CompiledQuery{}, validationError("delete", err)
+		return ckom.CompiledQuery{}, validationError("delete", err)
 	}
 	q, err := ir.NewCompiler(ir.CompilerConfig{}).CompileDeleteFrom(ir.DeletePlan{
-		Table: table.irRef(), OnCluster: o.OnCluster, Where: w, Settings: settings,
+		Table: irRef(table), OnCluster: o.OnCluster, Where: w, Settings: settings,
 	})
 	if err != nil {
-		return CompiledQuery{}, validationError("delete", err)
+		return ckom.CompiledQuery{}, validationError("delete", err)
 	}
 	return wrapCompiledQuery(q), nil
 }
 
 type UpdateOptions struct {
 	OnCluster string
-	Settings  []Setting
+	Settings  []ckom.Setting
 }
 
-func CompileUpdate(table TableRef, assignments []ColumnAssignment, where BoolExpr, opts ...UpdateOptions) (CompiledQuery, error) {
+func CompileUpdate(table ckom.TableRef, assignments []ColumnAssignment, where ckom.BoolExpr, opts ...UpdateOptions) (ckom.CompiledQuery, error) {
 	o := firstOpt(opts)
 	if omitsPredicate(where) {
-		return CompiledQuery{}, validationError("update", fmt.Errorf("UPDATE WHERE must not contain an omitted predicate"))
+		return ckom.CompiledQuery{}, validationError("update", fmt.Errorf("UPDATE WHERE must not contain an omitted predicate"))
 	}
 	asgns, err := lowerAssignments(assignments)
-	w, wErr := ddlExpr(err, where, nil)
-	settings, sErr := lowerSettings(o.Settings, nil)
+	w, wErr := ddlExpr(err, where)
+	settings, sErr := lowerSettings(o.Settings)
 	if err = cmp.Or(wErr, sErr); err != nil {
-		return CompiledQuery{}, validationError("update", err)
+		return ckom.CompiledQuery{}, validationError("update", err)
 	}
 	q, err := ir.NewCompiler(ir.CompilerConfig{}).CompileUpdate(ir.UpdatePlan{
-		Table: table.irRef(), OnCluster: o.OnCluster, Assignments: asgns, Where: w, Settings: settings,
+		Table: irRef(table), OnCluster: o.OnCluster, Assignments: asgns, Where: w, Settings: settings,
 	})
 	if err != nil {
-		return CompiledQuery{}, validationError("update", err)
+		return ckom.CompiledQuery{}, validationError("update", err)
 	}
 	return wrapCompiledQuery(q), nil
 }
 
 // --- Table / DB Admin ---
 
-func CompileTruncateTable(table TableRef, opts ...DropOptions) (CompiledDDL, error) {
+func CompileTruncateTable(table ckom.TableRef, opts ...ckom.DropOptions) (ckom.CompiledDDL, error) {
 	o := firstOpt(opts)
-	q, err := ddlCompiler.CompileTruncateTable(table.irRef(), ir.DropOptions(o))
+	q, err := ddlCompiler.CompileTruncateTable(irRef(table), ir.DropOptions(o))
 	return createDDL(q, err, "truncate table")
 }
 
-func CompileTruncateDatabase(name string, opts ...DropOptions) (CompiledDDL, error) {
+func CompileTruncateDatabase(name string, opts ...ckom.DropOptions) (ckom.CompiledDDL, error) {
 	o := firstOpt(opts)
 	q, err := ddlCompiler.CompileTruncateDatabase(name, ir.DropOptions(o))
 	return createDDL(q, err, "truncate database")
 }
 
 type RenamePair struct {
-	From, To TableRef
+	From, To ckom.TableRef
 }
 
 type RenameOptions struct {
@@ -744,36 +738,36 @@ func lowerRenamePlan(pairs []RenamePair, opts []RenameOptions) ir.RenamePlan {
 	o := firstOpt(opts)
 	out := make([]ir.RenamePair, len(pairs))
 	for i, p := range pairs {
-		out[i] = ir.RenamePair{From: p.From.irRef(), To: p.To.irRef()}
+		out[i] = ir.RenamePair{From: irRef(p.From), To: irRef(p.To)}
 	}
 	return ir.RenamePlan{Pairs: out, OnCluster: o.OnCluster}
 }
 
-func CompileRenameTable(pairs []RenamePair, opts ...RenameOptions) (CompiledDDL, error) {
+func CompileRenameTable(pairs []RenamePair, opts ...RenameOptions) (ckom.CompiledDDL, error) {
 	q, err := ddlCompiler.CompileRenameTable(lowerRenamePlan(pairs, opts))
 	return createDDL(q, err, "rename table")
 }
 
-func CompileRenameDictionary(pairs []RenamePair, opts ...RenameOptions) (CompiledDDL, error) {
+func CompileRenameDictionary(pairs []RenamePair, opts ...RenameOptions) (ckom.CompiledDDL, error) {
 	q, err := ddlCompiler.CompileRenameDictionary(lowerRenamePlan(pairs, opts))
 	return createDDL(q, err, "rename dictionary")
 }
 
-func CompileRenameDatabase(from, to string, opts ...RenameOptions) (CompiledDDL, error) {
+func CompileRenameDatabase(from, to string, opts ...RenameOptions) (ckom.CompiledDDL, error) {
 	o := firstOpt(opts)
 	q, err := ddlCompiler.CompileRenameDatabase(from, to, o.OnCluster)
 	return createDDL(q, err, "rename database")
 }
 
-func CompileExchangeTables(a, b TableRef, opts ...RenameOptions) (CompiledDDL, error) {
+func CompileExchangeTables(a, b ckom.TableRef, opts ...RenameOptions) (ckom.CompiledDDL, error) {
 	o := firstOpt(opts)
-	q, err := ddlCompiler.CompileExchangeTables(a.irRef(), b.irRef(), o.OnCluster)
+	q, err := ddlCompiler.CompileExchangeTables(irRef(a), irRef(b), o.OnCluster)
 	return createDDL(q, err, "exchange tables")
 }
 
-func CompileExchangeDictionaries(a, b TableRef, opts ...RenameOptions) (CompiledDDL, error) {
+func CompileExchangeDictionaries(a, b ckom.TableRef, opts ...RenameOptions) (ckom.CompiledDDL, error) {
 	o := firstOpt(opts)
-	q, err := ddlCompiler.CompileExchangeDictionaries(a.irRef(), b.irRef(), o.OnCluster)
+	q, err := ddlCompiler.CompileExchangeDictionaries(irRef(a), irRef(b), o.OnCluster)
 	return createDDL(q, err, "exchange dictionaries")
 }
 
@@ -786,10 +780,10 @@ type OptimizeOptions struct {
 	DeduplicateExcept []string
 }
 
-func CompileOptimizeTable(table TableRef, opts ...OptimizeOptions) (CompiledDDL, error) {
+func CompileOptimizeTable(table ckom.TableRef, opts ...OptimizeOptions) (ckom.CompiledDDL, error) {
 	o := firstOpt(opts)
 	q, err := ddlCompiler.CompileOptimizeTable(ir.OptimizePlan{
-		Table: table.irRef(), OnCluster: o.OnCluster, Partition: o.Partition,
+		Table: irRef(table), OnCluster: o.OnCluster, Partition: o.Partition,
 		Final: o.Final, Deduplicate: o.Deduplicate,
 		DeduplicateBy: slices.Clone(o.DeduplicateBy), DeduplicateExcept: slices.Clone(o.DeduplicateExcept),
 	})
@@ -800,18 +794,18 @@ type CheckTableOptions struct {
 	Partition string
 }
 
-func CompileCheckTable(table TableRef, opts ...CheckTableOptions) (CompiledDDL, error) {
+func CompileCheckTable(table ckom.TableRef, opts ...CheckTableOptions) (ckom.CompiledDDL, error) {
 	o := firstOpt(opts)
-	q, err := ddlCompiler.CompileCheckTable(ir.CheckTablePlan{Table: table.irRef(), Partition: o.Partition})
+	q, err := ddlCompiler.CompileCheckTable(ir.CheckTablePlan{Table: irRef(table), Partition: o.Partition})
 	return createDDL(q, err, "check table")
 }
 
-func CompileCheckAllTables() (CompiledDDL, error) {
+func CompileCheckAllTables() (ckom.CompiledDDL, error) {
 	q, err := ddlCompiler.CompileCheckAllTables()
 	return createDDL(q, err, "check all tables")
 }
 
-func CompileCheckDatabase(name string) (CompiledDDL, error) {
+func CompileCheckDatabase(name string) (ckom.CompiledDDL, error) {
 	q, err := ddlCompiler.CompileCheckDatabase(name)
 	return createDDL(q, err, "check database")
 }
@@ -821,10 +815,10 @@ type AttachOptions struct {
 	OnCluster   string
 }
 
-func CompileAttachTable(table TableRef, opts ...AttachOptions) (CompiledDDL, error) {
+func CompileAttachTable(table ckom.TableRef, opts ...AttachOptions) (ckom.CompiledDDL, error) {
 	o := firstOpt(opts)
 	q, err := ddlCompiler.CompileAttachTable(ir.AttachPlan{
-		Table: table.irRef(), IfNotExists: o.IfNotExists, OnCluster: o.OnCluster,
+		Table: irRef(table), IfNotExists: o.IfNotExists, OnCluster: o.OnCluster,
 	})
 	return createDDL(q, err, "attach table")
 }
@@ -836,10 +830,10 @@ type DetachOptions struct {
 	Sync        bool
 }
 
-func CompileDetachTable(table TableRef, opts ...DetachOptions) (CompiledDDL, error) {
+func CompileDetachTable(table ckom.TableRef, opts ...DetachOptions) (ckom.CompiledDDL, error) {
 	o := firstOpt(opts)
 	q, err := ddlCompiler.CompileDetachTable(ir.DetachPlan{
-		Table: table.irRef(), IfExists: o.IfExists, OnCluster: o.OnCluster, Permanently: o.Permanently, Sync: o.Sync,
+		Table: irRef(table), IfExists: o.IfExists, OnCluster: o.OnCluster, Permanently: o.Permanently, Sync: o.Sync,
 	})
 	return createDDL(q, err, "detach table")
 }
@@ -849,10 +843,10 @@ type UndropOptions struct {
 	UUID      string
 }
 
-func CompileUndropTable(table TableRef, opts ...UndropOptions) (CompiledDDL, error) {
+func CompileUndropTable(table ckom.TableRef, opts ...UndropOptions) (ckom.CompiledDDL, error) {
 	o := firstOpt(opts)
 	q, err := ddlCompiler.CompileUndropTable(ir.UndropPlan{
-		Table: table.irRef(), OnCluster: o.OnCluster, UUID: o.UUID,
+		Table: irRef(table), OnCluster: o.OnCluster, UUID: o.UUID,
 	})
 	return createDDL(q, err, "undrop table")
 }
@@ -869,8 +863,8 @@ const (
 	ObjectTemporaryTable
 )
 
-func CompileExists(kind ObjectKind, target TableRef) (CompiledDDL, error) {
-	q, err := ddlCompiler.CompileExists(ir.ExistsPlan{Kind: ir.ObjectKind(kind), Target: target.irRef()})
+func CompileExists(kind ObjectKind, target ckom.TableRef) (ckom.CompiledDDL, error) {
+	q, err := ddlCompiler.CompileExists(ir.ExistsPlan{Kind: ir.ObjectKind(kind), Target: irRef(target)})
 	return createDDL(q, err, "exists")
 }
 
@@ -896,48 +890,48 @@ const (
 )
 
 type ShowOptions struct {
-	Target TableRef
+	Target ckom.TableRef
 	From   string
 	Like   string
 	ILike  string
-	Where  BoolExpr
-	Limit  AnyExpr
+	Where  ckom.BoolExpr
+	Limit  ckom.AnyExpr
 }
 
-func CompileShow(kind ShowKind, opts ...ShowOptions) (CompiledDDL, error) {
+func CompileShow(kind ShowKind, opts ...ShowOptions) (ckom.CompiledDDL, error) {
 	o := firstOpt(opts)
 	var whereNode, limitNode ir.ExprNode
 	var err error
 	if o.Where != nil && !isOmitted(o.Where) {
-		whereNode, err = ddlExpr(err, o.Where, nil)
+		whereNode, err = ddlExpr(err, o.Where)
 	}
 	if o.Limit != nil {
-		limitNode, err = ddlExpr(err, o.Limit, nil)
+		limitNode, err = ddlExpr(err, o.Limit)
 	}
 	if err != nil {
-		return CompiledDDL{}, validationError("show", err)
+		return ckom.CompiledDDL{}, validationError("show", err)
 	}
 	q, err := ddlCompiler.CompileShow(ir.ShowPlan{
-		Kind: ir.ShowKind(kind), Target: o.Target.irRef(), From: o.From,
+		Kind: ir.ShowKind(kind), Target: irRef(o.Target), From: o.From,
 		Like: o.Like, ILike: o.ILike, Where: whereNode, Limit: limitNode,
 	})
 	return createDDL(q, err, "show")
 }
 
 type DescribeOptions struct {
-	Target  *TableRef
-	TableFn *TableFunction
-	Select  AnyQuery
+	Target  *ckom.TableRef
+	TableFn *ckom.TableFunction
+	Select  ckom.AnyQuery
 }
 
-func CompileDescribe(opts DescribeOptions) (CompiledDDL, error) {
+func CompileDescribe(opts DescribeOptions) (ckom.CompiledDDL, error) {
 	var plan ir.DescribePlan
 	var err error
 	if opts.Target != nil {
-		plan.Target = new(opts.Target.irRef())
+		plan.Target = new(irRef(*opts.Target))
 	}
 	if opts.TableFn != nil {
-		src, fnErr := opts.TableFn.relationSource()
+		src, fnErr := relationSource(opts.TableFn)
 		err = cmp.Or(err, fnErr)
 		plan.TableFunc = src.TableFunc
 	}
@@ -947,7 +941,7 @@ func CompileDescribe(opts DescribeOptions) (CompiledDDL, error) {
 		err = cmp.Or(err, selErr)
 	}
 	if err != nil {
-		return CompiledDDL{}, validationError("describe", err)
+		return ckom.CompiledDDL{}, validationError("describe", err)
 	}
 	q, err := ddlCompiler.CompileDescribe(plan)
 	return createDDL(q, err, "describe")
@@ -967,13 +961,13 @@ const (
 
 type ExplainOptions struct {
 	Kind         ExplainKind
-	Settings     []Setting
-	Select       AnyQuery
+	Settings     []ckom.Setting
+	Select       ckom.AnyQuery
 	RawStatement string
 }
 
-func CompileExplain(opts ExplainOptions) (CompiledDDL, error) {
-	settings, err := lowerSettings(opts.Settings, nil)
+func CompileExplain(opts ExplainOptions) (ckom.CompiledDDL, error) {
+	settings, err := lowerSettings(opts.Settings)
 	var sel *ir.SelectPlan
 	if opts.Select != nil {
 		var selErr error
@@ -981,7 +975,7 @@ func CompileExplain(opts ExplainOptions) (CompiledDDL, error) {
 		err = cmp.Or(err, selErr)
 	}
 	if err != nil {
-		return CompiledDDL{}, validationError("explain", err)
+		return ckom.CompiledDDL{}, validationError("explain", err)
 	}
 	q, err := ddlCompiler.CompileExplain(ir.ExplainPlan{
 		Kind: ir.ExplainKind(opts.Kind), Settings: settings, Select: sel, RawStatement: opts.RawStatement,
@@ -991,13 +985,13 @@ func CompileExplain(opts ExplainOptions) (CompiledDDL, error) {
 
 // --- Operational & Session Commands ---
 
-func CompileSystem(action string, target ...TableRef) (CompiledDDL, error) {
+func CompileSystem(action string, target ...ckom.TableRef) (ckom.CompiledDDL, error) {
 	var tgt *ir.TableRef
 	if len(target) > 1 {
-		return CompiledDDL{}, validationError("system", fmt.Errorf("SYSTEM accepts at most one target"))
+		return ckom.CompiledDDL{}, validationError("system", fmt.Errorf("SYSTEM accepts at most one target"))
 	}
 	if len(target) == 1 {
-		tgt = new(target[0].irRef())
+		tgt = new(irRef(target[0]))
 	}
 	q, err := ddlCompiler.CompileSystem(ir.SystemPlan{Action: action, Target: tgt})
 	return createDDL(q, err, "system")
@@ -1024,14 +1018,14 @@ type KillOptions struct {
 	Mode      KillMode
 }
 
-func CompileKill(target KillTarget, where BoolExpr, opts ...KillOptions) (CompiledDDL, error) {
+func CompileKill(target KillTarget, where ckom.BoolExpr, opts ...KillOptions) (ckom.CompiledDDL, error) {
 	o := firstOpt(opts)
 	if omitsPredicate(where) {
-		return CompiledDDL{}, validationError("kill", fmt.Errorf("KILL WHERE must not contain an omitted predicate"))
+		return ckom.CompiledDDL{}, validationError("kill", fmt.Errorf("KILL WHERE must not contain an omitted predicate"))
 	}
-	w, err := ddlExpr(nil, where, nil)
+	w, err := ddlExpr(nil, where)
 	if err != nil {
-		return CompiledDDL{}, validationError("kill", err)
+		return ckom.CompiledDDL{}, validationError("kill", err)
 	}
 	q, err := ddlCompiler.CompileKill(ir.KillPlan{
 		Target: ir.KillTarget(target), OnCluster: o.OnCluster, Where: w, Mode: ir.KillMode(o.Mode),
@@ -1039,10 +1033,10 @@ func CompileKill(target KillTarget, where BoolExpr, opts ...KillOptions) (Compil
 	return createDDL(q, err, "kill")
 }
 
-func CompileSet(settings ...Setting) (CompiledDDL, error) {
-	s, err := lowerSettings(settings, nil)
+func CompileSet(settings ...ckom.Setting) (ckom.CompiledDDL, error) {
+	s, err := lowerSettings(settings)
 	if err != nil {
-		return CompiledDDL{}, validationError("set", err)
+		return ckom.CompiledDDL{}, validationError("set", err)
 	}
 	q, err := ddlCompiler.CompileSet(s)
 	return createDDL(q, err, "set")
@@ -1063,7 +1057,7 @@ type SetRoleOptions struct {
 	Roles []string
 }
 
-func CompileSetRole(opts SetRoleOptions) (CompiledDDL, error) {
+func CompileSetRole(opts SetRoleOptions) (ckom.CompiledDDL, error) {
 	q, err := ddlCompiler.CompileSetRole(ir.SetRolePlan{
 		Mode: ir.SetRoleMode(opts.Mode), Roles: slices.Clone(opts.Roles),
 	})
@@ -1077,7 +1071,7 @@ type SetDefaultRoleOptions struct {
 	CurrentUser bool
 }
 
-func CompileSetDefaultRole(opts SetDefaultRoleOptions) (CompiledDDL, error) {
+func CompileSetDefaultRole(opts SetDefaultRoleOptions) (ckom.CompiledDDL, error) {
 	q, err := ddlCompiler.CompileSetDefaultRole(ir.SetDefaultRolePlan{
 		Mode: ir.SetRoleMode(opts.Mode), Roles: slices.Clone(opts.Roles),
 		Users: slices.Clone(opts.Users), CurrentUser: opts.CurrentUser,
@@ -1085,7 +1079,7 @@ func CompileSetDefaultRole(opts SetDefaultRoleOptions) (CompiledDDL, error) {
 	return createDDL(q, err, "set default role")
 }
 
-func CompileUse(database string) (CompiledDDL, error) {
+func CompileUse(database string) (ckom.CompiledDDL, error) {
 	q, err := ddlCompiler.CompileUse(database)
 	return createDDL(q, err, "use")
 }
@@ -1096,14 +1090,14 @@ type CreateRoleOptions struct {
 	OrReplace   bool
 	IfNotExists bool
 	OnCluster   string
-	Settings    []Setting
+	Settings    []ckom.Setting
 }
 
-func CompileCreateRole(names []string, opts ...CreateRoleOptions) (CompiledDDL, error) {
+func CompileCreateRole(names []string, opts ...CreateRoleOptions) (ckom.CompiledDDL, error) {
 	o := firstOpt(opts)
-	settings, err := lowerSettings(o.Settings, nil)
+	settings, err := lowerSettings(o.Settings)
 	if err != nil {
-		return CompiledDDL{}, validationError("create role", err)
+		return ckom.CompiledDDL{}, validationError("create role", err)
 	}
 	q, err := ddlCompiler.CompileCreateRole(ir.CreateRolePlan{
 		Names: slices.Clone(names), OrReplace: o.OrReplace, IfNotExists: o.IfNotExists,
@@ -1117,7 +1111,7 @@ type DropRBACOptions struct {
 	OnCluster string
 }
 
-func CompileDropRole(names []string, opts ...DropRBACOptions) (CompiledDDL, error) {
+func CompileDropRole(names []string, opts ...DropRBACOptions) (ckom.CompiledDDL, error) {
 	o := firstOpt(opts)
 	q, err := ddlCompiler.CompileDropRole(ir.DropRBACPlan{Names: slices.Clone(names), IfExists: o.IfExists, OnCluster: o.OnCluster})
 	return createDDL(q, err, "drop role")
@@ -1132,14 +1126,14 @@ type CreateUserOptions struct {
 	Host           string
 	DefaultRoles   []string
 	DefaultRoleAll bool
-	Settings       []Setting
+	Settings       []ckom.Setting
 }
 
-func CompileCreateUser(name string, opts ...CreateUserOptions) (CompiledDDL, error) {
+func CompileCreateUser(name string, opts ...CreateUserOptions) (ckom.CompiledDDL, error) {
 	o := firstOpt(opts)
-	settings, err := lowerSettings(o.Settings, nil)
+	settings, err := lowerSettings(o.Settings)
 	if err != nil {
-		return CompiledDDL{}, validationError("create user", err)
+		return ckom.CompiledDDL{}, validationError("create user", err)
 	}
 	q, err := ddlCompiler.CompileCreateUser(ir.CreateUserPlan{
 		Name: name, OrReplace: o.OrReplace, IfNotExists: o.IfNotExists, OnCluster: o.OnCluster,
@@ -1158,13 +1152,13 @@ type AlterUserOptions struct {
 	DefaultRoles    []string
 	DefaultRoleAll  bool
 	DefaultRoleNone bool
-	Settings        []Setting
+	Settings        []ckom.Setting
 }
 
-func CompileAlterUser(name string, opts AlterUserOptions) (CompiledDDL, error) {
-	settings, err := lowerSettings(opts.Settings, nil)
+func CompileAlterUser(name string, opts AlterUserOptions) (ckom.CompiledDDL, error) {
+	settings, err := lowerSettings(opts.Settings)
 	if err != nil {
-		return CompiledDDL{}, validationError("alter user", err)
+		return ckom.CompiledDDL{}, validationError("alter user", err)
 	}
 	q, err := ddlCompiler.CompileAlterUser(ir.AlterUserPlan{
 		Name: name, IfExists: opts.IfExists, OnCluster: opts.OnCluster, RenameTo: opts.RenameTo,
@@ -1175,7 +1169,7 @@ func CompileAlterUser(name string, opts AlterUserOptions) (CompiledDDL, error) {
 	return createDDL(q, err, "alter user")
 }
 
-func CompileDropUser(names []string, opts ...DropRBACOptions) (CompiledDDL, error) {
+func CompileDropUser(names []string, opts ...DropRBACOptions) (ckom.CompiledDDL, error) {
 	o := firstOpt(opts)
 	q, err := ddlCompiler.CompileDropUser(ir.DropRBACPlan{Names: slices.Clone(names), IfExists: o.IfExists, OnCluster: o.OnCluster})
 	return createDDL(q, err, "drop user")
@@ -1205,7 +1199,7 @@ type CreateQuotaOptions struct {
 	ToAllExcept []string
 }
 
-func CompileCreateQuota(name string, opts CreateQuotaOptions) (CompiledDDL, error) {
+func CompileCreateQuota(name string, opts CreateQuotaOptions) (ckom.CompiledDDL, error) {
 	intervals := make([]ir.QuotaInterval, len(opts.Intervals))
 	for i, iv := range opts.Intervals {
 		intervals[i] = ir.QuotaInterval(iv)
@@ -1218,7 +1212,7 @@ func CompileCreateQuota(name string, opts CreateQuotaOptions) (CompiledDDL, erro
 	return createDDL(q, err, "create quota")
 }
 
-func CompileDropQuota(names []string, opts ...DropRBACOptions) (CompiledDDL, error) {
+func CompileDropQuota(names []string, opts ...DropRBACOptions) (ckom.CompiledDDL, error) {
 	o := firstOpt(opts)
 	q, err := ddlCompiler.CompileDropQuota(ir.DropRBACPlan{Names: slices.Clone(names), IfExists: o.IfExists, OnCluster: o.OnCluster})
 	return createDDL(q, err, "drop quota")
@@ -1229,33 +1223,33 @@ type CreateRowPolicyOptions struct {
 	IfNotExists bool
 	OnCluster   string
 	Restrictive bool
-	Using       BoolExpr
+	Using       ckom.BoolExpr
 	ToRoles     []string
 	ToAll       bool
 	ToAllExcept []string
 }
 
-func CompileCreateRowPolicy(name string, table TableRef, opts CreateRowPolicyOptions) (CompiledDDL, error) {
+func CompileCreateRowPolicy(name string, table ckom.TableRef, opts CreateRowPolicyOptions) (ckom.CompiledDDL, error) {
 	var usingNode ir.ExprNode
 	var err error
 	if opts.Using != nil && !isOmitted(opts.Using) {
-		usingNode, err = ddlExpr(nil, opts.Using, nil)
+		usingNode, err = ddlExpr(nil, opts.Using)
 	}
 	if err != nil {
-		return CompiledDDL{}, validationError("create row policy", err)
+		return ckom.CompiledDDL{}, validationError("create row policy", err)
 	}
 	q, err := ddlCompiler.CompileCreateRowPolicy(ir.CreateRowPolicyPlan{
-		Name: name, Table: table.irRef(), OrReplace: opts.OrReplace, IfNotExists: opts.IfNotExists,
+		Name: name, Table: irRef(table), OrReplace: opts.OrReplace, IfNotExists: opts.IfNotExists,
 		OnCluster: opts.OnCluster, Restrictive: opts.Restrictive, Using: usingNode,
 		ToRoles: slices.Clone(opts.ToRoles), ToAll: opts.ToAll || len(opts.ToAllExcept) != 0, ToAllExcept: slices.Clone(opts.ToAllExcept),
 	})
 	return createDDL(q, err, "create row policy")
 }
 
-func CompileDropRowPolicy(name string, table TableRef, opts ...DropRBACOptions) (CompiledDDL, error) {
+func CompileDropRowPolicy(name string, table ckom.TableRef, opts ...DropRBACOptions) (ckom.CompiledDDL, error) {
 	o := firstOpt(opts)
 	q, err := ddlCompiler.CompileDropRowPolicy(ir.DropRowPolicyPlan{
-		Name: name, Table: table.irRef(), IfExists: o.IfExists, OnCluster: o.OnCluster,
+		Name: name, Table: irRef(table), IfExists: o.IfExists, OnCluster: o.OnCluster,
 	})
 	return createDDL(q, err, "drop row policy")
 }
@@ -1264,16 +1258,16 @@ type CreateSettingsProfileOptions struct {
 	OrReplace   bool
 	IfNotExists bool
 	OnCluster   string
-	Settings    []Setting
+	Settings    []ckom.Setting
 	ToRoles     []string
 	ToAll       bool
 	ToAllExcept []string
 }
 
-func CompileCreateSettingsProfile(name string, opts CreateSettingsProfileOptions) (CompiledDDL, error) {
-	settings, err := lowerSettings(opts.Settings, nil)
+func CompileCreateSettingsProfile(name string, opts CreateSettingsProfileOptions) (ckom.CompiledDDL, error) {
+	settings, err := lowerSettings(opts.Settings)
 	if err != nil {
-		return CompiledDDL{}, validationError("create settings profile", err)
+		return ckom.CompiledDDL{}, validationError("create settings profile", err)
 	}
 	q, err := ddlCompiler.CompileCreateSettingsProfile(ir.CreateSettingsProfilePlan{
 		Name: name, OrReplace: opts.OrReplace, IfNotExists: opts.IfNotExists, OnCluster: opts.OnCluster,
@@ -1282,7 +1276,7 @@ func CompileCreateSettingsProfile(name string, opts CreateSettingsProfileOptions
 	return createDDL(q, err, "create settings profile")
 }
 
-func CompileDropSettingsProfile(names []string, opts ...DropRBACOptions) (CompiledDDL, error) {
+func CompileDropSettingsProfile(names []string, opts ...DropRBACOptions) (ckom.CompiledDDL, error) {
 	o := firstOpt(opts)
 	q, err := ddlCompiler.CompileDropSettingsProfile(ir.DropRBACPlan{Names: slices.Clone(names), IfExists: o.IfExists, OnCluster: o.OnCluster})
 	return createDDL(q, err, "drop settings profile")
@@ -1292,7 +1286,7 @@ type GrantRevokeOptions struct {
 	OnCluster         string
 	Privileges        []string
 	Roles             []string
-	On                *TableRef
+	On                *ckom.TableRef
 	OnDatabase        string
 	OnGlobal          bool
 	Grantees          []string
@@ -1303,7 +1297,7 @@ type GrantRevokeOptions struct {
 func lowerGrantRevoke(opts GrantRevokeOptions) ir.GrantRevokePlan {
 	var on *ir.TableRef
 	if opts.On != nil {
-		on = new(opts.On.irRef())
+		on = new(irRef(*opts.On))
 	}
 	return ir.GrantRevokePlan{
 		OnCluster: opts.OnCluster, Privileges: slices.Clone(opts.Privileges), Roles: slices.Clone(opts.Roles),
@@ -1312,34 +1306,34 @@ func lowerGrantRevoke(opts GrantRevokeOptions) ir.GrantRevokePlan {
 	}
 }
 
-func CompileGrant(opts GrantRevokeOptions) (CompiledDDL, error) {
+func CompileGrant(opts GrantRevokeOptions) (ckom.CompiledDDL, error) {
 	q, err := ddlCompiler.CompileGrant(lowerGrantRevoke(opts))
 	return createDDL(q, err, "grant")
 }
 
-func CompileRevoke(opts GrantRevokeOptions) (CompiledDDL, error) {
+func CompileRevoke(opts GrantRevokeOptions) (ckom.CompiledDDL, error) {
 	q, err := ddlCompiler.CompileRevoke(lowerGrantRevoke(opts))
 	return createDDL(q, err, "revoke")
 }
 
 // --- Transactions & Backup ---
 
-func CompileBeginTransaction() (CompiledDDL, error) {
+func CompileBeginTransaction() (ckom.CompiledDDL, error) {
 	q, err := ddlCompiler.CompileBeginTransaction()
 	return createDDL(q, err, "begin transaction")
 }
 
-func CompileCommit() (CompiledDDL, error) {
+func CompileCommit() (ckom.CompiledDDL, error) {
 	q, err := ddlCompiler.CompileCommit()
 	return createDDL(q, err, "commit")
 }
 
-func CompileRollback() (CompiledDDL, error) {
+func CompileRollback() (ckom.CompiledDDL, error) {
 	q, err := ddlCompiler.CompileRollback()
 	return createDDL(q, err, "rollback")
 }
 
-func CompileSetTransactionSnapshot(csn uint64) (CompiledDDL, error) {
+func CompileSetTransactionSnapshot(csn uint64) (ckom.CompiledDDL, error) {
 	q, err := ddlCompiler.CompileSetTransactionSnapshot(csn)
 	return createDDL(q, err, "set transaction snapshot")
 }
@@ -1354,15 +1348,15 @@ const (
 
 type BackupEntity struct {
 	Kind       BackupTargetKind
-	Table      TableRef
+	Table      ckom.TableRef
 	Database   string
 	Partitions []string
 }
 
 type BackupRestoreOptions struct {
 	Entities    []BackupEntity
-	Destination AnyExpr
-	Settings    []Setting
+	Destination ckom.AnyExpr
+	Settings    []ckom.Setting
 	Async       bool
 }
 
@@ -1370,27 +1364,27 @@ func lowerBackupRestore(opts BackupRestoreOptions) (ir.BackupRestorePlan, error)
 	entities := make([]ir.BackupEntity, len(opts.Entities))
 	for i, e := range opts.Entities {
 		entities[i] = ir.BackupEntity{
-			Kind: ir.BackupTargetKind(e.Kind), Table: e.Table.irRef(), Database: e.Database, Partitions: slices.Clone(e.Partitions),
+			Kind: ir.BackupTargetKind(e.Kind), Table: irRef(e.Table), Database: e.Database, Partitions: slices.Clone(e.Partitions),
 		}
 	}
-	dest, err := ddlExpr(nil, opts.Destination, nil)
-	settings, sErr := lowerSettings(opts.Settings, nil)
+	dest, err := ddlExpr(nil, opts.Destination)
+	settings, sErr := lowerSettings(opts.Settings)
 	return ir.BackupRestorePlan{Entities: entities, Destination: dest, Settings: settings, Async: opts.Async}, cmp.Or(err, sErr)
 }
 
-func CompileBackup(opts BackupRestoreOptions) (CompiledDDL, error) {
+func CompileBackup(opts BackupRestoreOptions) (ckom.CompiledDDL, error) {
 	plan, err := lowerBackupRestore(opts)
 	if err != nil {
-		return CompiledDDL{}, validationError("backup", err)
+		return ckom.CompiledDDL{}, validationError("backup", err)
 	}
 	q, err := ddlCompiler.CompileBackup(plan)
 	return createDDL(q, err, "backup")
 }
 
-func CompileRestore(opts BackupRestoreOptions) (CompiledDDL, error) {
+func CompileRestore(opts BackupRestoreOptions) (ckom.CompiledDDL, error) {
 	plan, err := lowerBackupRestore(opts)
 	if err != nil {
-		return CompiledDDL{}, validationError("restore", err)
+		return ckom.CompiledDDL{}, validationError("restore", err)
 	}
 	q, err := ddlCompiler.CompileRestore(plan)
 	return createDDL(q, err, "restore")

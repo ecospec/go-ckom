@@ -30,6 +30,7 @@ The following paths are relative to `github.com/ecospec/go-ckom`.
 | `cksql` | SQL fragments, identifiers, and parameter binding |
 | `otel` | The dependency-free query tracing plugin and its tracer interfaces |
 | `sqlcompat` | The `database/sql` adapter |
+| `ckadmin` | Compilers for management statements such as `ALTER TABLE`, `DELETE`, grants, and backups |
 | `cmd/ckgen` | The schema and batch code generation command |
 
 The SDK-backed adapter in `github.com/ecospec/go-ckom/contrib/otel` is a separate Go module. It owns the OpenTelemetry dependencies so applications that import the root module or its `otel` package keep a standard-library-only dependency graph. [Plugins and OpenTelemetry](15-plugins-and-otel.md)

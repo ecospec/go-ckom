@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckadmin"
 	"github.com/ecospec/go-ckom/cksql"
 	"github.com/ecospec/go-ckom/cktype"
 	"github.com/ecospec/go-ckom/fn"
@@ -573,7 +574,7 @@ func TestCustomEnginesAndTableOptionsLive(t *testing.T) {
 		t.Cleanup(func() {
 			c, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			if d, e := ckom.CompileDropView(mv.Ref(), ckom.DropOptions{IfExists: true}); e == nil {
+			if d, e := ckadmin.CompileDropView(mv.Ref(), ckom.DropOptions{IfExists: true}); e == nil {
 				_ = client.Exec(c, d.Statement)
 			}
 		})

@@ -73,6 +73,7 @@ Place one `<!-- src:<en-relpath>:<sha8> -->` marker before the first H2 in each 
 | `fn` | 类型化 ClickHouse 函数 |
 | `cksql` | SQL 片段与参数绑定 |
 | `sqlcompat` | `database/sql` 兼容适配器 |
+| `ckadmin` | 管理类语句编译器 |
 | `ckgen` | Go 模式代码生成器 |
 | `docgen` | 文档生成工具 |
 
