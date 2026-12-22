@@ -361,7 +361,7 @@ Native TCP applies the requested roles on the leased socket before a query or ba
 
 ### Check and close the client
 
-`Client.Ping(ctx)` calls the HTTP ping endpoint or exchanges Native ping and pong packets. `Client.HealthCheck(ctx)` delegates to `Ping`. A successful check establishes transport reachability. Use a query to verify access to a database or table.
+`Client.Ping(ctx)` calls the HTTP ping endpoint or exchanges Native ping and pong packets. `Client.HealthCheck(ctx)` is a deprecated alias for `Ping`. A successful check establishes transport reachability. Use a query to verify access to a database or table.
 
 `Client.Close() error` cancels outstanding work, closes the transport when it implements `io.Closer`, and waits for tracked work. It is idempotent. Close the shared client when its owners are done. Closing a derived client also closes its parent and other derived clients.
 
@@ -391,7 +391,7 @@ func check() (err error) {
 	defer func() { err = errors.Join(err, client.Close()) }()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return client.HealthCheck(ctx)
+	return client.Ping(ctx)
 }
 
 func main() {
@@ -2371,7 +2371,7 @@ Reading an integer or `Decimal` column into a `float32` or `float64` returns a d
 
 ### Read raw rows or execute a command
 
-`Client` and `Session` implement `Runner`. `QueryRaw(ctx, sql, opts...)` and its alias `RawQuery` accept trusted SQL text. `RawQueryFragment(ctx, fragment, opts...)` accepts a composable `Fragment`. All three return `*RawRows`. [Raw SQL with cksql](reference/13-raw-sql-cksql.md)
+`Client` and `Session` implement `Runner`. `QueryRaw(ctx, sql, opts...)` accepts trusted SQL text. `RawQueryFragment(ctx, fragment, opts...)` accepts a composable `Fragment`. Both return `*RawRows`. `RawQuery` is a deprecated alias for `QueryRaw`. [Raw SQL with cksql](reference/13-raw-sql-cksql.md)
 
 | `RawRows` method | Use |
 | --- | --- |
@@ -2387,7 +2387,7 @@ Reading an integer or `Decimal` column into a `float32` or `float64` returns a d
 
 `QueryColumnMetadata(ctx, sql, opts...)` returns `[]ColumnMeta`. It runs and drains the supplied query, so use a metadata-only query such as a SELECT with `LIMIT 0` and a format that sends column metadata if you only need the shape.
 
-`Exec` and `Command` run a statement and return an error. `ExecRaw` returns `ExecResult` with `QueryID`, `Body`, `HTTPStatus`, `Headers`, and `Statistics` as available. For a result set you need to scan, use a query method. For typed DDL and commands, see [DDL and migrations](reference/12-ddl-and-migrations.md).
+`Exec` runs a statement and returns an error. `Command` is a deprecated alias for `Exec`. `ExecRaw` returns `ExecResult` with `QueryID`, `Body`, `HTTPStatus`, `Headers`, and `Statistics` as available. For a result set you need to scan, use a query method. For typed DDL and commands, see [DDL and migrations](reference/12-ddl-and-migrations.md).
 
 ### Bound memory and handle terminal errors
 
@@ -2405,7 +2405,7 @@ Use `RunInSession` when several operations need the same ClickHouse session, suc
 
 `RunInSession[T](ctx, runner, fn, opts...)` takes a `Runner` and a callback of type `func(context.Context, *Session) (T, error)`. It returns the callback's result and any relevant error. By default it generates an ID with `CreateSessionID()`, which returns `ckom_` followed by a UUID with underscores in place of hyphens. Read the active ID through `ID()` or `SessionID()`.
 
-`Session` implements the same `Runner` methods as `Client`, including SQL execution and row queries, persistent DDL, `Ping`, and `HealthCheck`. Pass the session to typed query and insert builders as their runner. `session.WithSettings(settings)` creates a view of the same session with additional defaults. Both handles share the lifetime, transport pin, and temporary-table registry. A session handle is closed when its callback exits.
+`Session` implements the same `Runner` methods as `Client`, including SQL execution and row queries, persistent DDL, and `Ping`. Pass the session to typed query and insert builders as their runner. `session.WithSettings(settings)` creates a view of the same session with additional defaults. Both handles share the lifetime, transport pin, and temporary-table registry. A session handle is closed when its callback exits.
 
 ```go
 package staging
@@ -2764,7 +2764,7 @@ Use `cksql` for a ClickHouse statement or expression that is clearer in SQL or n
 
 ### Start with a constant template
 
-`cksql.SQL(template, args...)` is the default way to write raw SQL. The template must be an untyped string constant. A string variable, a concatenation with one, or a `fmt.Sprintf` result does not compile, so run-time text cannot reach the template by accident. Each `?` consumes one argument, and a plain string argument is bound as a value. Pass the fragment to `ExecFragment`, `CommandFragment`, or `RawQueryFragment`.
+`cksql.SQL(template, args...)` is the default way to write raw SQL. The template must be an untyped string constant. A string variable, a concatenation with one, or a `fmt.Sprintf` result does not compile, so run-time text cannot reach the template by accident. Each `?` consumes one argument, and a plain string argument is bound as a value. Pass the fragment to `ExecFragment` or `RawQueryFragment`.
 
 ### Compose SQL with `Build` and `Format`
 
@@ -2835,7 +2835,7 @@ Trailing semicolons are removed and outer whitespace is trimmed. After the first
 
 ### Execute with the format and parameters you need
 
-`Client` and `Session` expose `ExecFragment` and `CommandFragment` for commands, and `RawQueryFragment` for rows. The methods that take a string, `Exec`, `Command`, `ExecRaw`, `QueryRaw`, `RawQuery`, and `QueryColumnMetadata`, send it as trusted SQL. Never build that string from request data. Use `ExecRaw` with a string when you need the `ExecResult`, including the raw response body on HTTP. `QueryRaw` and `RawQuery` take a string and return `*RawRows` for structured decoding.
+`Client` and `Session` expose `ExecFragment` for commands and `RawQueryFragment` for rows. The methods that take a string, `Exec`, `ExecRaw`, `QueryRaw`, and `QueryColumnMetadata`, send it as trusted SQL. Never build that string from request data. Use `ExecRaw` with a string when you need the `ExecResult`, including the raw response body on HTTP. `QueryRaw` takes a string and returns `*RawRows` for structured decoding. `Command`, `CommandFragment`, and `RawQuery` are deprecated aliases for `Exec`, `ExecFragment`, and `QueryRaw`.
 
 | API | Format behavior |
 | --- | --- |
@@ -3345,7 +3345,7 @@ Once the request may have been sent, the transport returns the failure without r
 
 ### Health probes and custom networking
 
-`HealthCheck(ctx)` is an alias for `Ping(ctx)`. HTTP probes `/ping`. Native sends a Ping and waits for Pong on a lease. A probe checks the endpoint at that moment. An application that wants to route around explicit 503 responses can probe individual endpoints with single-endpoint clients before selecting one.
+`HealthCheck(ctx)` is a deprecated alias for `Ping(ctx)`. HTTP probes `/ping`. Native sends a Ping and waits for Pong on a lease. A probe checks the endpoint at that moment. An application that wants to route around explicit 503 responses can probe individual endpoints with single-endpoint clients before selecting one.
 
 - `DialContext` supplies a custom dialer for Native TCP and the built-in HTTP transport. Honor context cancellation in the dialer.
 - `RoundTripper` replaces the built-in HTTP round tripper, including its pool, dialer, and proxy configuration. HTTP failover requires an error that identifies a pre-send establishment failure. Preserve the request context and its tracing hooks in wrappers.
@@ -3559,7 +3559,7 @@ These APIs send caller text as SQL. Pass constants or text your program controls
 
 | API | Trusted input |
 | --- | --- |
-| `Exec`, `Command`, `ExecRaw`, `QueryRaw`, `RawQuery`, `QueryColumnMetadata` | The `sql` string. Prefer `ExecFragment`, `CommandFragment`, and `RawQueryFragment` with `cksql.SQL`. |
+| `Exec`, `Command`, `ExecRaw`, `QueryRaw`, `RawQuery`, `QueryColumnMetadata` | The `sql` string. Prefer `ExecFragment` and `RawQueryFragment` with `cksql.SQL`. |
 | `Session.CreateTemporaryTableRaw`, `ExplainOptions.RawStatement` | The complete statement. |
 | `ExecCompiled` | `Statement` and `Body`, when a builder did not produce them. |
 | `database/sql` queries through `sqlcompat` | The query text. |

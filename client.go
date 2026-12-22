@@ -296,12 +296,15 @@ func (t *RecordingTransport) Close() error {
 // with cksql.SQL, which takes a constant template and binds plain values.
 type Runner interface {
 	Exec(context.Context, string, ...ExecOption) error
+	// Deprecated: Use Exec.
 	Command(context.Context, string, ...ExecOption) error
 	ExecRaw(context.Context, string, ...ExecOption) (ExecResult, error)
 	QueryRaw(context.Context, string, ...ExecOption) (*RawRows, error)
+	// Deprecated: Use QueryRaw.
 	RawQuery(context.Context, string, ...ExecOption) (*RawRows, error)
 	QueryColumnMetadata(context.Context, string, ...ExecOption) ([]ColumnMeta, error)
 	ExecFragment(context.Context, Fragment, ...ExecOption) error
+	// Deprecated: Use ExecFragment.
 	CommandFragment(context.Context, Fragment, ...ExecOption) error
 	RawQueryFragment(context.Context, Fragment, ...ExecOption) (*RawRows, error)
 	CreateTable(context.Context, AnyTable, ...ExportOptions) error
@@ -309,6 +312,7 @@ type Runner interface {
 	DropTable(context.Context, AnyTable, ...DropOptions) error
 	DropTableRef(context.Context, TableRef, ...DropOptions) error
 	Ping(context.Context) error
+	// Deprecated: Use Ping.
 	HealthCheck(context.Context) error
 	runtimeState() runtimeAPI
 }
@@ -542,7 +546,9 @@ func (c *Client) Exec(ctx context.Context, sql string, opts ...ExecOption) error
 	return c.api().Exec(ctx, sql, opts...)
 }
 
-// Command sends trusted SQL text. Use CommandFragment to bind values.
+// Command sends trusted SQL text. Use ExecFragment to bind values.
+//
+// Deprecated: Command is an alias for Exec. Use Exec.
 func (c *Client) Command(ctx context.Context, sql string, opts ...ExecOption) error {
 	return c.api().Command(ctx, sql, opts...)
 }
@@ -558,6 +564,8 @@ func (c *Client) QueryRaw(ctx context.Context, sql string, opts ...ExecOption) (
 }
 
 // RawQuery sends trusted SQL text. Use RawQueryFragment to bind values.
+//
+// Deprecated: RawQuery is an alias for QueryRaw. Use QueryRaw.
 func (c *Client) RawQuery(ctx context.Context, sql string, opts ...ExecOption) (*RawRows, error) {
 	return c.api().RawQuery(ctx, sql, opts...)
 }
@@ -571,6 +579,7 @@ func (c *Client) ExecFragment(ctx context.Context, sql Fragment, opts ...ExecOpt
 	return c.api().ExecFragment(ctx, sql, opts...)
 }
 
+// Deprecated: CommandFragment is an alias for ExecFragment. Use ExecFragment.
 func (c *Client) CommandFragment(ctx context.Context, sql Fragment, opts ...ExecOption) error {
 	return c.api().CommandFragment(ctx, sql, opts...)
 }
@@ -599,6 +608,7 @@ func (c *Client) Ping(ctx context.Context) error {
 	return c.api().Ping(ctx)
 }
 
+// Deprecated: HealthCheck is an alias for Ping. Use Ping.
 func (c *Client) HealthCheck(ctx context.Context) error {
 	return c.api().HealthCheck(ctx)
 }

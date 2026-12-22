@@ -2,7 +2,7 @@
 
 已知结果结构时，用带类型的投影。需要在运行时查看结果结构时，读取原始行。结果集大小有上限时，用 `All` 或 `One`。结果集较大时，用 `Stream` 或支持流式读取的原始格式，处理完当前行再读下一行。
 
-<!-- src:docs/src/en/10-scanning-and-streaming.md:688bffeb -->
+<!-- src:docs/src/en/10-scanning-and-streaming.md:ad5441c6 -->
 
 ## 执行带类型的投影查询
 
@@ -64,7 +64,7 @@ func visitReadings(ctx context.Context, runner ckom.Runner, visit func(reading) 
 
 ## 读取原始结果行或执行命令
 
-`Client` 和 `Session` 都实现了 `Runner`。`QueryRaw(ctx, sql, opts...)` 及其别名 `RawQuery` 接收可信的 SQL 文本。`RawQueryFragment(ctx, fragment, opts...)` 接收可组合的 `Fragment`。这 3 个方法都返回 `*RawRows`。[用 cksql 编写原始 SQL](13-raw-sql-cksql.md)
+`Client` 和 `Session` 都实现了 `Runner`。`QueryRaw(ctx, sql, opts...)` 接收可信的 SQL 文本。`RawQueryFragment(ctx, fragment, opts...)` 接收可组合的 `Fragment`。两个方法都返回 `*RawRows`。`RawQuery` 是 `QueryRaw` 的别名，已弃用。[用 cksql 编写原始 SQL](13-raw-sql-cksql.md)
 
 | `RawRows` 方法 | 用途 |
 | --- | --- |
@@ -80,7 +80,7 @@ func visitReadings(ctx context.Context, runner ckom.Runner, visit func(reading) 
 
 `QueryColumnMetadata(ctx, sql, opts...)` 返回 `[]ColumnMeta`。它会执行查询并读完结果。如果只需要结果结构，用只取元数据的查询，例如带 `LIMIT 0` 的 SELECT，再选一种会发送列元数据的格式。
 
-`Exec` 和 `Command` 执行语句并返回错误。`ExecRaw` 返回 `ExecResult`，其中可包含 `QueryID`、`Body`、`HTTPStatus`、`Headers` 和 `Statistics`。需要扫描结果集时，用查询方法。带类型的 DDL 和命令见 [DDL 与迁移](12-ddl-and-migrations.md)。
+`Exec` 执行语句并返回错误。`Command` 是 `Exec` 的别名，已弃用。`ExecRaw` 返回 `ExecResult`，其中可包含 `QueryID`、`Body`、`HTTPStatus`、`Headers` 和 `Statistics`。需要扫描结果集时，用查询方法。带类型的 DDL 和命令见 [DDL 与迁移](12-ddl-and-migrations.md)。
 
 ## 控制内存用量并处理流结束时的错误
 

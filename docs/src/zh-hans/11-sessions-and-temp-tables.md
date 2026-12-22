@@ -2,13 +2,13 @@
 
 多项操作需要共用一个 ClickHouse 会话时，用 `RunInSession`。例如，先把数据写入临时暂存表，再与持久表做连接。所有相互依赖的操作都用回调传入的 `*Session` 执行，这样它们会共用同一个绑定好的传输资源。退出回调时，会话会删除登记过的临时表。
 
-<!-- src:docs/src/en/11-sessions-and-temp-tables.md:a4ad12a5 -->
+<!-- src:docs/src/en/11-sessions-and-temp-tables.md:aea84b63 -->
 
 ## 在回调中执行会话操作
 
 `RunInSession[T](ctx, runner, fn, opts...)` 接收一个 `Runner` 和一个类型为 `func(context.Context, *Session) (T, error)` 的回调。它返回回调结果以及本次调用中的相关错误。默认用 `CreateSessionID()` 生成 ID。它返回带 `ckom_` 前缀的 UUID，UUID 中的连字符会换成下划线。用 `ID()` 或 `SessionID()` 读取当前会话 ID。
 
-`Session` 实现的 `Runner` 方法与 `Client` 相同，包括执行 SQL、查询结果行、对持久对象执行 DDL，以及调用 `Ping` 和 `HealthCheck`。使用带类型的查询和插入构建器时，把会话作为执行器传入。`session.WithSettings(settings)` 返回同一会话的另一个句柄，并附加默认设置。两个句柄共享生命周期、绑定的传输资源和临时表登记记录。回调一退出，会话句柄就会关闭。
+`Session` 实现的 `Runner` 方法与 `Client` 相同，包括执行 SQL、查询结果行、对持久对象执行 DDL，以及调用 `Ping`。使用带类型的查询和插入构建器时，把会话作为执行器传入。`session.WithSettings(settings)` 返回同一会话的另一个句柄，并附加默认设置。两个句柄共享生命周期、绑定的传输资源和临时表登记记录。回调一退出，会话句柄就会关闭。
 
 ```go id="ch11-session-stage" kind="package"
 package staging

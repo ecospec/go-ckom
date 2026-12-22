@@ -6,7 +6,7 @@ Use `cksql` for a ClickHouse statement or expression that is clearer in SQL or n
 
 ## Start with a constant template
 
-`cksql.SQL(template, args...)` is the default way to write raw SQL. The template must be an untyped string constant. A string variable, a concatenation with one, or a `fmt.Sprintf` result does not compile, so run-time text cannot reach the template by accident. Each `?` consumes one argument, and a plain string argument is bound as a value. Pass the fragment to `ExecFragment`, `CommandFragment`, or `RawQueryFragment`.
+`cksql.SQL(template, args...)` is the default way to write raw SQL. The template must be an untyped string constant. A string variable, a concatenation with one, or a `fmt.Sprintf` result does not compile, so run-time text cannot reach the template by accident. Each `?` consumes one argument, and a plain string argument is bound as a value. Pass the fragment to `ExecFragment` or `RawQueryFragment`.
 
 ## Compose SQL with `Build` and `Format`
 
@@ -77,7 +77,7 @@ Trailing semicolons are removed and outer whitespace is trimmed. After the first
 
 ## Execute with the format and parameters you need
 
-`Client` and `Session` expose `ExecFragment` and `CommandFragment` for commands, and `RawQueryFragment` for rows. The methods that take a string, `Exec`, `Command`, `ExecRaw`, `QueryRaw`, `RawQuery`, and `QueryColumnMetadata`, send it as trusted SQL. Never build that string from request data. Use `ExecRaw` with a string when you need the `ExecResult`, including the raw response body on HTTP. `QueryRaw` and `RawQuery` take a string and return `*RawRows` for structured decoding.
+`Client` and `Session` expose `ExecFragment` for commands and `RawQueryFragment` for rows. The methods that take a string, `Exec`, `ExecRaw`, `QueryRaw`, and `QueryColumnMetadata`, send it as trusted SQL. Never build that string from request data. Use `ExecRaw` with a string when you need the `ExecResult`, including the raw response body on HTTP. `QueryRaw` takes a string and returns `*RawRows` for structured decoding. `Command`, `CommandFragment`, and `RawQuery` are deprecated aliases for `Exec`, `ExecFragment`, and `QueryRaw`.
 
 | API | Format behavior |
 | --- | --- |

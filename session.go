@@ -101,7 +101,9 @@ func (s *Session) Exec(ctx context.Context, sql string, opts ...ExecOption) erro
 	return s.api().Exec(ctx, sql, opts...)
 }
 
-// Command sends trusted SQL text. Use CommandFragment to bind values.
+// Command sends trusted SQL text. Use ExecFragment to bind values.
+//
+// Deprecated: Command is an alias for Exec. Use Exec.
 func (s *Session) Command(ctx context.Context, sql string, opts ...ExecOption) error {
 	return s.api().Command(ctx, sql, opts...)
 }
@@ -117,6 +119,8 @@ func (s *Session) QueryRaw(ctx context.Context, sql string, opts ...ExecOption) 
 }
 
 // RawQuery sends trusted SQL text. Use RawQueryFragment to bind values.
+//
+// Deprecated: RawQuery is an alias for QueryRaw. Use QueryRaw.
 func (s *Session) RawQuery(ctx context.Context, sql string, opts ...ExecOption) (*RawRows, error) {
 	return s.api().RawQuery(ctx, sql, opts...)
 }
@@ -130,6 +134,7 @@ func (s *Session) ExecFragment(ctx context.Context, sql Fragment, opts ...ExecOp
 	return s.api().ExecFragment(ctx, sql, opts...)
 }
 
+// Deprecated: CommandFragment is an alias for ExecFragment. Use ExecFragment.
 func (s *Session) CommandFragment(ctx context.Context, sql Fragment, opts ...ExecOption) error {
 	return s.api().CommandFragment(ctx, sql, opts...)
 }
@@ -158,6 +163,7 @@ func (s *Session) Ping(ctx context.Context) error {
 	return s.api().Ping(ctx)
 }
 
+// Deprecated: HealthCheck is an alias for Ping. Use Ping.
 func (s *Session) HealthCheck(ctx context.Context) error {
 	return s.api().HealthCheck(ctx)
 }

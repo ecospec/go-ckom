@@ -364,7 +364,7 @@ Native TCP 会在查询或批处理开始前，在租用的套接字上应用请
 
 ### 检查并关闭客户端
 
-`Client.Ping(ctx)` 调用 HTTP 的 ping 端点，或用 Native 协议收发 ping 和 pong 数据包。`Client.HealthCheck(ctx)` 会调用 `Ping`。检查成功说明传输可达。要验证能否访问数据库或表，执行一条查询。
+`Client.Ping(ctx)` 调用 HTTP 的 ping 端点，或用 Native 协议收发 ping 和 pong 数据包。`Client.HealthCheck(ctx)` 是 `Ping` 的别名，已弃用。检查成功说明传输可达。要验证能否访问数据库或表，执行一条查询。
 
 `Client.Close() error` 会取消尚未完成的操作，关闭实现了 `io.Closer` 的传输对象，并等待已跟踪的操作结束。这个方法是幂等的。等所有调用方都用完共享客户端，再关闭它。关闭派生客户端也会关闭父客户端和其他派生客户端。
 
@@ -394,7 +394,7 @@ func check() (err error) {
 	defer func() { err = errors.Join(err, client.Close()) }()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return client.HealthCheck(ctx)
+	return client.Ping(ctx)
 }
 
 func main() {
@@ -2385,7 +2385,7 @@ func visitReadings(ctx context.Context, runner ckom.Runner, visit func(reading) 
 
 ### 读取原始结果行或执行命令
 
-`Client` 和 `Session` 都实现了 `Runner`。`QueryRaw(ctx, sql, opts...)` 及其别名 `RawQuery` 接收可信的 SQL 文本。`RawQueryFragment(ctx, fragment, opts...)` 接收可组合的 `Fragment`。这 3 个方法都返回 `*RawRows`。[用 cksql 编写原始 SQL](../src/zh-hans/13-raw-sql-cksql.md)
+`Client` 和 `Session` 都实现了 `Runner`。`QueryRaw(ctx, sql, opts...)` 接收可信的 SQL 文本。`RawQueryFragment(ctx, fragment, opts...)` 接收可组合的 `Fragment`。两个方法都返回 `*RawRows`。`RawQuery` 是 `QueryRaw` 的别名，已弃用。[用 cksql 编写原始 SQL](../src/zh-hans/13-raw-sql-cksql.md)
 
 | `RawRows` 方法 | 用途 |
 | --- | --- |
@@ -2401,7 +2401,7 @@ func visitReadings(ctx context.Context, runner ckom.Runner, visit func(reading) 
 
 `QueryColumnMetadata(ctx, sql, opts...)` 返回 `[]ColumnMeta`。它会执行查询并读完结果。如果只需要结果结构，用只取元数据的查询，例如带 `LIMIT 0` 的 SELECT，再选一种会发送列元数据的格式。
 
-`Exec` 和 `Command` 执行语句并返回错误。`ExecRaw` 返回 `ExecResult`，其中可包含 `QueryID`、`Body`、`HTTPStatus`、`Headers` 和 `Statistics`。需要扫描结果集时，用查询方法。带类型的 DDL 和命令见 [DDL 与迁移](../src/zh-hans/12-ddl-and-migrations.md)。
+`Exec` 执行语句并返回错误。`Command` 是 `Exec` 的别名，已弃用。`ExecRaw` 返回 `ExecResult`，其中可包含 `QueryID`、`Body`、`HTTPStatus`、`Headers` 和 `Statistics`。需要扫描结果集时，用查询方法。带类型的 DDL 和命令见 [DDL 与迁移](../src/zh-hans/12-ddl-and-migrations.md)。
 
 ### 控制内存用量并处理流结束时的错误
 
@@ -2420,7 +2420,7 @@ func visitReadings(ctx context.Context, runner ckom.Runner, visit func(reading) 
 
 `RunInSession[T](ctx, runner, fn, opts...)` 接收一个 `Runner` 和一个类型为 `func(context.Context, *Session) (T, error)` 的回调。它返回回调结果以及本次调用中的相关错误。默认用 `CreateSessionID()` 生成 ID。它返回带 `ckom_` 前缀的 UUID，UUID 中的连字符会换成下划线。用 `ID()` 或 `SessionID()` 读取当前会话 ID。
 
-`Session` 实现的 `Runner` 方法与 `Client` 相同，包括执行 SQL、查询结果行、对持久对象执行 DDL，以及调用 `Ping` 和 `HealthCheck`。使用带类型的查询和插入构建器时，把会话作为执行器传入。`session.WithSettings(settings)` 返回同一会话的另一个句柄，并附加默认设置。两个句柄共享生命周期、绑定的传输资源和临时表登记记录。回调一退出，会话句柄就会关闭。
+`Session` 实现的 `Runner` 方法与 `Client` 相同，包括执行 SQL、查询结果行、对持久对象执行 DDL，以及调用 `Ping`。使用带类型的查询和插入构建器时，把会话作为执行器传入。`session.WithSettings(settings)` 返回同一会话的另一个句柄，并附加默认设置。两个句柄共享生命周期、绑定的传输资源和临时表登记记录。回调一退出，会话句柄就会关闭。
 
 ```go
 package staging
@@ -2781,7 +2781,7 @@ ClickHouse 语句或表达式用 SQL 写更清楚，或者需要带类型的构�
 
 ### 从常量模板开始
 
-编写原始 SQL 时，默认用 `cksql.SQL(template, args...)`。模板必须是无类型的字符串常量。字符串变量、与变量拼接的结果或 `fmt.Sprintf` 的结果都无法通过编译，因此运行时的文本不会意外混入模板。每个 `?` 消耗一个实参，普通字符串实参会绑定为参数值。将得到的片段传给 `ExecFragment`、`CommandFragment` 或 `RawQueryFragment`。
+编写原始 SQL 时，默认用 `cksql.SQL(template, args...)`。模板必须是无类型的字符串常量。字符串变量、与变量拼接的结果或 `fmt.Sprintf` 的结果都无法通过编译，因此运行时的文本不会意外混入模板。每个 `?` 消耗一个实参，普通字符串实参会绑定为参数值。将得到的片段传给 `ExecFragment` 或 `RawQueryFragment`。
 
 ### 用 `Build` 和 `Format` 组合 SQL
 
@@ -2852,7 +2852,7 @@ func countReadings(ctx context.Context, runner ckom.Runner, database, site strin
 
 ### 指定格式和参数后执行 SQL
 
-`Client` 和 `Session` 都提供 `ExecFragment` 和 `CommandFragment` 来执行命令，也提供 `RawQueryFragment` 来查询结果行。接收字符串的方法有 `Exec`、`Command`、`ExecRaw`、`QueryRaw`、`RawQuery` 和 `QueryColumnMetadata`，它们会把字符串作为可信的 SQL 发送，绝不要用请求数据拼出这个字符串。把 SQL 字符串传给 `ExecRaw` 可以拿到 `ExecResult`，使用 HTTP 时还可从中读取原始响应体。`QueryRaw` 和 `RawQuery` 接收字符串，并返回 `*RawRows`，用于结构化解码。
+`Client` 和 `Session` 都提供 `ExecFragment` 来执行命令，也提供 `RawQueryFragment` 来查询结果行。接收字符串的方法有 `Exec`、`ExecRaw`、`QueryRaw` 和 `QueryColumnMetadata`，它们会把字符串作为可信的 SQL 发送，绝不要用请求数据拼出这个字符串。把 SQL 字符串传给 `ExecRaw` 可以拿到 `ExecResult`，使用 HTTP 时还可从中读取原始响应体。`QueryRaw` 接收字符串，并返回 `*RawRows`，用于结构化解码。`Command`、`CommandFragment` 和 `RawQuery` 分别是 `Exec`、`ExecFragment` 和 `QueryRaw` 的别名，已弃用。
 
 | API | 格式规则 |
 | --- | --- |
@@ -3367,7 +3367,7 @@ Native 在发送查询之前，如果套接字连接建立失败或 Hello 交互
 
 ### 健康探测与自定义网络配置
 
-`HealthCheck(ctx)` 是 `Ping(ctx)` 的别名。HTTP 探测 `/ping`。Native 租用一个连接，发送 Ping 并等待 Pong。一次探测只检查端点当时的状态。如果应用想绕开明确返回 503 的端点，可以先用单端点客户端逐一探测，再选择端点。
+`HealthCheck(ctx)` 是 `Ping(ctx)` 的别名，已弃用。HTTP 探测 `/ping`。Native 租用一个连接，发送 Ping 并等待 Pong。一次探测只检查端点当时的状态。如果应用想绕开明确返回 503 的端点，可以先用单端点客户端逐一探测，再选择端点。
 
 - `DialContext` 为 Native TCP 和内置 HTTP 传输提供自定义拨号器。拨号器需要响应上下文取消。
 - `RoundTripper` 替换内置 HTTP 往返传输，包括连接池、拨号器和代理配置。要触发 HTTP 故障转移，错误必须能表明建连失败发生在请求发送前。包装传输时，保留请求上下文和其中的追踪钩子。
@@ -3585,7 +3585,7 @@ Native TCP 用带类型的 `Exception` 数据包报告服务器异常，包里�
 
 | API | 必须可信的输入 |
 | --- | --- |
-| `Exec`、`Command`、`ExecRaw`、`QueryRaw`、`RawQuery`、`QueryColumnMetadata` | `sql` 字符串。优先用 `ExecFragment`、`CommandFragment` 和 `RawQueryFragment` 搭配 `cksql.SQL`。 |
+| `Exec`、`Command`、`ExecRaw`、`QueryRaw`、`RawQuery`、`QueryColumnMetadata` | `sql` 字符串。优先用 `ExecFragment` 和 `RawQueryFragment` 搭配 `cksql.SQL`。 |
 | `Session.CreateTemporaryTableRaw`、`ExplainOptions.RawStatement` | 完整的语句。 |
 | `ExecCompiled` | 不是由构建器生成时的 `Statement` 和 `Body`。 |
 | 通过 `sqlcompat` 执行的 `database/sql` 查询 | 查询文本。 |

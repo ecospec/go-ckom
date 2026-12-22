@@ -71,7 +71,7 @@ Once the request may have been sent, the transport returns the failure without r
 
 ## Health probes and custom networking
 
-`HealthCheck(ctx)` is an alias for `Ping(ctx)`. HTTP probes `/ping`. Native sends a Ping and waits for Pong on a lease. A probe checks the endpoint at that moment. An application that wants to route around explicit 503 responses can probe individual endpoints with single-endpoint clients before selecting one.
+`HealthCheck(ctx)` is a deprecated alias for `Ping(ctx)`. HTTP probes `/ping`. Native sends a Ping and waits for Pong on a lease. A probe checks the endpoint at that moment. An application that wants to route around explicit 503 responses can probe individual endpoints with single-endpoint clients before selecting one.
 
 - `DialContext` supplies a custom dialer for Native TCP and the built-in HTTP transport. Honor context cancellation in the dialer.
 - `RoundTripper` replaces the built-in HTTP round tripper, including its pool, dialer, and proxy configuration. HTTP failover requires an error that identifies a pre-send establishment failure. Preserve the request context and its tracing hooks in wrappers.

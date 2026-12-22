@@ -64,7 +64,7 @@ Reading an integer or `Decimal` column into a `float32` or `float64` returns a d
 
 ## Read raw rows or execute a command
 
-`Client` and `Session` implement `Runner`. `QueryRaw(ctx, sql, opts...)` and its alias `RawQuery` accept trusted SQL text. `RawQueryFragment(ctx, fragment, opts...)` accepts a composable `Fragment`. All three return `*RawRows`. [Raw SQL with cksql](13-raw-sql-cksql.md)
+`Client` and `Session` implement `Runner`. `QueryRaw(ctx, sql, opts...)` accepts trusted SQL text. `RawQueryFragment(ctx, fragment, opts...)` accepts a composable `Fragment`. Both return `*RawRows`. `RawQuery` is a deprecated alias for `QueryRaw`. [Raw SQL with cksql](13-raw-sql-cksql.md)
 
 | `RawRows` method | Use |
 | --- | --- |
@@ -80,7 +80,7 @@ Reading an integer or `Decimal` column into a `float32` or `float64` returns a d
 
 `QueryColumnMetadata(ctx, sql, opts...)` returns `[]ColumnMeta`. It runs and drains the supplied query, so use a metadata-only query such as a SELECT with `LIMIT 0` and a format that sends column metadata if you only need the shape.
 
-`Exec` and `Command` run a statement and return an error. `ExecRaw` returns `ExecResult` with `QueryID`, `Body`, `HTTPStatus`, `Headers`, and `Statistics` as available. For a result set you need to scan, use a query method. For typed DDL and commands, see [DDL and migrations](12-ddl-and-migrations.md).
+`Exec` runs a statement and returns an error. `Command` is a deprecated alias for `Exec`. `ExecRaw` returns `ExecResult` with `QueryID`, `Body`, `HTTPStatus`, `Headers`, and `Statistics` as available. For a result set you need to scan, use a query method. For typed DDL and commands, see [DDL and migrations](12-ddl-and-migrations.md).
 
 ## Bound memory and handle terminal errors
 

@@ -71,7 +71,7 @@ These APIs send caller text as SQL. Pass constants or text your program controls
 
 | API | Trusted input |
 | --- | --- |
-| `Exec`, `Command`, `ExecRaw`, `QueryRaw`, `RawQuery`, `QueryColumnMetadata` | The `sql` string. Prefer `ExecFragment`, `CommandFragment`, and `RawQueryFragment` with `cksql.SQL`. |
+| `Exec`, `Command`, `ExecRaw`, `QueryRaw`, `RawQuery`, `QueryColumnMetadata` | The `sql` string. Prefer `ExecFragment` and `RawQueryFragment` with `cksql.SQL`. |
 | `Session.CreateTemporaryTableRaw`, `ExplainOptions.RawStatement` | The complete statement. |
 | `ExecCompiled` | `Statement` and `Body`, when a builder did not produce them. |
 | `database/sql` queries through `sqlcompat` | The query text. |

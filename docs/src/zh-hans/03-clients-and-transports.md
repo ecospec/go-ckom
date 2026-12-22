@@ -2,7 +2,7 @@
 
 创建客户端时选择连接 ClickHouse 的传输方式。在 `Config` 中配置端点、认证、TLS 和连接默认值，再用执行选项设置单次请求。
 
-<!-- src:docs/src/en/03-clients-and-transports.md:83f5f73c -->
+<!-- src:docs/src/en/03-clients-and-transports.md:49659a28 -->
 
 ## 创建客户端
 
@@ -102,7 +102,7 @@ Native TCP 会在查询或批处理开始前，在租用的套接字上应用请
 
 ## 检查并关闭客户端
 
-`Client.Ping(ctx)` 调用 HTTP 的 ping 端点，或用 Native 协议收发 ping 和 pong 数据包。`Client.HealthCheck(ctx)` 会调用 `Ping`。检查成功说明传输可达。要验证能否访问数据库或表，执行一条查询。
+`Client.Ping(ctx)` 调用 HTTP 的 ping 端点，或用 Native 协议收发 ping 和 pong 数据包。`Client.HealthCheck(ctx)` 是 `Ping` 的别名，已弃用。检查成功说明传输可达。要验证能否访问数据库或表，执行一条查询。
 
 `Client.Close() error` 会取消尚未完成的操作，关闭实现了 `io.Closer` 的传输对象，并等待已跟踪的操作结束。这个方法是幂等的。等所有调用方都用完共享客户端，再关闭它。关闭派生客户端也会关闭父客户端和其他派生客户端。
 
@@ -132,7 +132,7 @@ func check() (err error) {
 	defer func() { err = errors.Join(err, client.Close()) }()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return client.HealthCheck(ctx)
+	return client.Ping(ctx)
 }
 
 func main() {

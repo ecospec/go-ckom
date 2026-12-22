@@ -2,11 +2,11 @@
 
 ClickHouse 语句或表达式用 SQL 写更清楚，或者需要带类型的构建器不支持的语法时，用 `cksql`。`ckom.Fragment` 将可信的 SQL 文本、经过验证的标识符和参数值分开存放，编译器可以把它们与带类型的表达式和 SELECT 计划组合起来。
 
-<!-- src:docs/src/en/13-raw-sql-cksql.md:3d0de05e -->
+<!-- src:docs/src/en/13-raw-sql-cksql.md:680886f6 -->
 
 ## 从常量模板开始
 
-编写原始 SQL 时，默认用 `cksql.SQL(template, args...)`。模板必须是无类型的字符串常量。字符串变量、与变量拼接的结果或 `fmt.Sprintf` 的结果都无法通过编译，因此运行时的文本不会意外混入模板。每个 `?` 消耗一个实参，普通字符串实参会绑定为参数值。将得到的片段传给 `ExecFragment`、`CommandFragment` 或 `RawQueryFragment`。
+编写原始 SQL 时，默认用 `cksql.SQL(template, args...)`。模板必须是无类型的字符串常量。字符串变量、与变量拼接的结果或 `fmt.Sprintf` 的结果都无法通过编译，因此运行时的文本不会意外混入模板。每个 `?` 消耗一个实参，普通字符串实参会绑定为参数值。将得到的片段传给 `ExecFragment` 或 `RawQueryFragment`。
 
 ## 用 `Build` 和 `Format` 组合 SQL
 
@@ -77,7 +77,7 @@ func countReadings(ctx context.Context, runner ckom.Runner, database, site strin
 
 ## 指定格式和参数后执行 SQL
 
-`Client` 和 `Session` 都提供 `ExecFragment` 和 `CommandFragment` 来执行命令，也提供 `RawQueryFragment` 来查询结果行。接收字符串的方法有 `Exec`、`Command`、`ExecRaw`、`QueryRaw`、`RawQuery` 和 `QueryColumnMetadata`，它们会把字符串作为可信的 SQL 发送，绝不要用请求数据拼出这个字符串。把 SQL 字符串传给 `ExecRaw` 可以拿到 `ExecResult`，使用 HTTP 时还可从中读取原始响应体。`QueryRaw` 和 `RawQuery` 接收字符串，并返回 `*RawRows`，用于结构化解码。
+`Client` 和 `Session` 都提供 `ExecFragment` 来执行命令，也提供 `RawQueryFragment` 来查询结果行。接收字符串的方法有 `Exec`、`ExecRaw`、`QueryRaw` 和 `QueryColumnMetadata`，它们会把字符串作为可信的 SQL 发送，绝不要用请求数据拼出这个字符串。把 SQL 字符串传给 `ExecRaw` 可以拿到 `ExecResult`，使用 HTTP 时还可从中读取原始响应体。`QueryRaw` 接收字符串，并返回 `*RawRows`，用于结构化解码。`Command`、`CommandFragment` 和 `RawQuery` 分别是 `Exec`、`ExecFragment` 和 `QueryRaw` 的别名，已弃用。
 
 | API | 格式规则 |
 | --- | --- |

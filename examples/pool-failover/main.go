@@ -50,7 +50,7 @@ func selectHealthyClient(ctx context.Context, cfg ckom.Config) (*ckom.Client, er
 			continue
 		}
 		probe, cancel := context.WithTimeout(ctx, 2*time.Second)
-		err = client.HealthCheck(probe)
+		err = client.Ping(probe)
 		cancel()
 		if err == nil {
 			return client, nil
@@ -67,7 +67,7 @@ type nodeResult struct {
 }
 
 func queryNode(ctx context.Context, client *ckom.Client) (result nodeResult, err error) {
-	rows, err := client.RawQuery(ctx, nodeSQL)
+	rows, err := client.QueryRaw(ctx, nodeSQL)
 	if err != nil {
 		return result, err
 	}

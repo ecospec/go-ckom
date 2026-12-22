@@ -100,7 +100,7 @@ Native TCP applies the requested roles on the leased socket before a query or ba
 
 ## Check and close the client
 
-`Client.Ping(ctx)` calls the HTTP ping endpoint or exchanges Native ping and pong packets. `Client.HealthCheck(ctx)` delegates to `Ping`. A successful check establishes transport reachability. Use a query to verify access to a database or table.
+`Client.Ping(ctx)` calls the HTTP ping endpoint or exchanges Native ping and pong packets. `Client.HealthCheck(ctx)` is a deprecated alias for `Ping`. A successful check establishes transport reachability. Use a query to verify access to a database or table.
 
 `Client.Close() error` cancels outstanding work, closes the transport when it implements `io.Closer`, and waits for tracked work. It is idempotent. Close the shared client when its owners are done. Closing a derived client also closes its parent and other derived clients.
 
@@ -130,7 +130,7 @@ func check() (err error) {
 	defer func() { err = errors.Join(err, client.Close()) }()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return client.HealthCheck(ctx)
+	return client.Ping(ctx)
 }
 
 func main() {

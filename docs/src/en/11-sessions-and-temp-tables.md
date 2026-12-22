@@ -6,7 +6,7 @@ Use `RunInSession` when several operations need the same ClickHouse session, suc
 
 `RunInSession[T](ctx, runner, fn, opts...)` takes a `Runner` and a callback of type `func(context.Context, *Session) (T, error)`. It returns the callback's result and any relevant error. By default it generates an ID with `CreateSessionID()`, which returns `ckom_` followed by a UUID with underscores in place of hyphens. Read the active ID through `ID()` or `SessionID()`.
 
-`Session` implements the same `Runner` methods as `Client`, including SQL execution and row queries, persistent DDL, `Ping`, and `HealthCheck`. Pass the session to typed query and insert builders as their runner. `session.WithSettings(settings)` creates a view of the same session with additional defaults. Both handles share the lifetime, transport pin, and temporary-table registry. A session handle is closed when its callback exits.
+`Session` implements the same `Runner` methods as `Client`, including SQL execution and row queries, persistent DDL, and `Ping`. Pass the session to typed query and insert builders as their runner. `session.WithSettings(settings)` creates a view of the same session with additional defaults. Both handles share the lifetime, transport pin, and temporary-table registry. A session handle is closed when its callback exits.
 
 ```go id="ch11-session-stage" kind="package"
 package staging

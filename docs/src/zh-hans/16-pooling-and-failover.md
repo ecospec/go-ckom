@@ -2,7 +2,7 @@
 
 复用客户端，让多个操作共享传输连接。用 `PoolConfig` 配置 Native TCP 套接字的租用规则和 HTTP 连接，并列出建连失败时可用的备用端点。如果无法确定上一次操作的结果，先由应用判断能否重试写入或重新发起流式查询。
 
-<!-- src:docs/src/en/16-pooling-and-failover.md:37ad101e -->
+<!-- src:docs/src/en/16-pooling-and-failover.md:d3303df2 -->
 
 ## 连接数限制与超时
 
@@ -75,7 +75,7 @@ Native 在发送查询之前，如果套接字连接建立失败或 Hello 交互
 
 ## 健康探测与自定义网络配置
 
-`HealthCheck(ctx)` 是 `Ping(ctx)` 的别名。HTTP 探测 `/ping`。Native 租用一个连接，发送 Ping 并等待 Pong。一次探测只检查端点当时的状态。如果应用想绕开明确返回 503 的端点，可以先用单端点客户端逐一探测，再选择端点。
+`HealthCheck(ctx)` 是 `Ping(ctx)` 的别名，已弃用。HTTP 探测 `/ping`。Native 租用一个连接，发送 Ping 并等待 Pong。一次探测只检查端点当时的状态。如果应用想绕开明确返回 503 的端点，可以先用单端点客户端逐一探测，再选择端点。
 
 - `DialContext` 为 Native TCP 和内置 HTTP 传输提供自定义拨号器。拨号器需要响应上下文取消。
 - `RoundTripper` 替换内置 HTTP 往返传输，包括连接池、拨号器和代理配置。要触发 HTTP 故障转移，错误必须能表明建连失败发生在请求发送前。包装传输时，保留请求上下文和其中的追踪钩子。
