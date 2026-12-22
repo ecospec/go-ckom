@@ -56,6 +56,11 @@ type expressionData struct {
 	err  error
 	refs []ir.ColumnRef
 	null bool
+
+	// omits marks an omitted predicate and every expression built from one.
+	// And and Or drop omitted operands from the tree, so the node alone cannot
+	// tell a mutation that part of its WHERE is gone.
+	omits bool
 }
 
 func (e expressionData) irExpr() ir.ExprNode       { return e.node }
@@ -136,6 +141,7 @@ func makeExpr[T any](n ir.ExprNode, typ TypeInfo, children ...AnyExpr) expressio
 	for _, child := range children {
 		c := dataOf(child)
 		d.err = cmp.Or(d.err, c.err)
+		d.omits = d.omits || c.omits
 		refs.add(c.refs)
 	}
 	d.refs = refs.values
@@ -471,6 +477,7 @@ func JoinFragments(sep string, fragments ...Fragment) Fragment {
 		parts = append(parts, f.parts...)
 		child := dataOf(f)
 		d.err = cmp.Or(d.err, child.err)
+		d.omits = d.omits || child.omits
 		d.refs = append(d.refs, child.refs...)
 	}
 	return fragment(parts, d)
@@ -774,6 +781,7 @@ func compareData(op ir.BinaryOp, left, right expressionData) BoolExpr {
 	d := expressionData{
 		node: ir.Binary{Op: op, Left: left.node, Right: right.node},
 		typ:  Bool().desc, err: cmp.Or(left.err, right.err), refs: concatRefs(left.refs, right.refs),
+		omits: left.omits || right.omits,
 	}
 	if !isNullSafeComparison(op) && (left.null || right.null) {
 		d.err = cmp.Or(d.err, fmt.Errorf("comparison with NULL requires IsNull, IsNotNull, or NullSafeEq"))
@@ -889,8 +897,17 @@ func IsNull(x AnyExpr) BoolExpr {
 func IsNotNull(x AnyExpr) BoolExpr {
 	return makeExpr[bool](ir.IsNotNull{Expr: node(x)}, Bool().TypeInfo(), x)
 }
-func omitted() BoolExpr        { return makeExpr[bool](ir.OmittedSentinel{}, Bool().TypeInfo()) }
+func omitted() BoolExpr {
+	e := makeExpr[bool](ir.OmittedSentinel{}, Bool().TypeInfo())
+	e.omits = true
+	return e
+}
 func isOmitted(x AnyExpr) bool { _, ok := node(x).(ir.OmittedSentinel); return ok }
+
+// omitsPredicate reports whether x is an omitted predicate or lost one while
+// it was built. A SELECT may skip optional filters. A statement that changes
+// or stops something must not, because a skipped filter widens what it hits.
+func omitsPredicate(x AnyExpr) bool { return dataOf(x).omits }
 
 func And(predicates ...BoolExpr) BoolExpr { return booleanGroup(predicates, false) }
 func Or(predicates ...BoolExpr) BoolExpr  { return booleanGroup(predicates, true) }
@@ -908,7 +925,9 @@ func booleanGroup(predicates []BoolExpr, or bool) BoolExpr {
 	if or {
 		n = ir.Or{Exprs: nodes(active)}
 	}
-	return makeExpr[bool](n, Bool().TypeInfo(), active...)
+	e := makeExpr[bool](n, Bool().TypeInfo(), active...)
+	e.omits = e.omits || len(active) != len(predicates)
+	return e
 }
 func Not(p BoolExpr) BoolExpr {
 	if isOmitted(p) {

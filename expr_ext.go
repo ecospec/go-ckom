@@ -454,6 +454,7 @@ func Filter[T any](w WindowExpr[T], pred BoolExpr) WindowExpr[T] {
 	}
 	d.call = ir.AggregateFilter{Call: d.call, Where: p.node}
 	e.err = cmp.Or(e.err, p.err)
+	e.omits = e.omits || p.omits
 	e.refs = concatRefs(e.refs, p.refs)
 	e.node = wrapWindowCasts(d.call, d.casts)
 	return windowExpr[T]{expression[T]{e}, d}

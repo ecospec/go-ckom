@@ -277,3 +277,68 @@ func TestDDLStatementsAdminIntrospectionRBACTxBackup(t *testing.T) {
 		})
 	}
 }
+
+func TestMutationsRejectDroppedPredicates(t *testing.T) {
+	tb := NewTableBuilder("orders", NewMergeTree())
+	tenant := AddColumn(tb, Column("tenant_id", UInt32()))
+	id := AddColumn(tb, Column("id", UInt64()))
+	status := AddColumn(tb, Column("status", String()))
+	table := tb.Build(TableOptions{OrderBy: []AnyExpr{id}})
+	ref := table.Ref()
+	set := []ColumnAssignment{AssignColumn("status", Literal(String(), "void"))}
+
+	mutations := []struct {
+		name    string
+		binds   bool // ALTER and KILL are persisted DDL, which takes no bound parameters.
+		compile func(BoolExpr) error
+	}{
+		{"DELETE", true, func(where BoolExpr) error { _, err := CompileDeleteFrom(ref, where); return err }},
+		{"UPDATE", true, func(where BoolExpr) error { _, err := CompileUpdate(ref, set, where); return err }},
+		{"ALTER DELETE", false, func(where BoolExpr) error {
+			_, err := CompileAlterTable(ref, []AlterTableAction{AlterDeleteWhere{Where: where}})
+			return err
+		}},
+		{"ALTER UPDATE", false, func(where BoolExpr) error {
+			_, err := CompileAlterTable(ref, []AlterTableAction{AlterUpdateWhere{Assignments: set, Where: where}})
+			return err
+		}},
+		{"KILL", false, func(where BoolExpr) error { _, err := CompileKill(KillMutation, where); return err }},
+	}
+
+	// The caller's optional inputs are empty, so each *Opt helper omits its predicate.
+	var ids []uint64
+	var noStatus *string
+	byTenant := EqExpr(tenant, Literal(UInt32(), 7))
+	open := EqExpr(status, Literal(String(), "open"))
+	dropped := map[string]BoolExpr{
+		"omitted":             InOpt(id, ids),
+		"And with InOpt":      And(byTenant, InOpt(id, ids)),
+		"And with EqOpt":      And(byTenant, EqOpt(status, noStatus)),
+		"Or":                  Or(byTenant, NotInOpt(id, ids)),
+		"under Not":           Not(And(byTenant, InOpt(id, ids))),
+		"under nested groups": And(byTenant, Or(open, GlobalInOpt(id, ids))),
+		"under a comparison":  EqExpr(And(byTenant, InOpt(id, ids)), Literal(Bool(), true)),
+	}
+	for _, m := range mutations {
+		for name, where := range dropped {
+			if err := m.compile(where); err == nil || !strings.Contains(err.Error(), "omitted") {
+				t.Errorf("%s with %s: expected an omitted-predicate error, got %v", m.name, name, err)
+			}
+		}
+		if err := m.compile(And(byTenant, Not(open))); err != nil {
+			t.Errorf("%s with a complete predicate: %v", m.name, err)
+		}
+		if !m.binds {
+			continue
+		}
+		if err := m.compile(And(byTenant, InOpt(id, []uint64{1, 2}), EqOpt(status, new("open")))); err != nil {
+			t.Errorf("%s with every optional value present: %v", m.name, err)
+		}
+	}
+
+	// A SELECT keeps skipping omitted filters.
+	sql := compileSQL(t, From(table).Where(And(byTenant, InOpt(id, ids))).Select(id))
+	if !strings.Contains(sql.Statement, "`tenant_id` = 7") || strings.Contains(sql.Statement, " IN ") {
+		t.Fatalf("unexpected SELECT with an omitted filter: %s", sql.Statement)
+	}
+}

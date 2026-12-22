@@ -533,8 +533,8 @@ type AlterDeleteWhere struct {
 }
 
 func (a AlterDeleteWhere) lowerAlterAction() (ir.AlterTableAction, error) {
-	if isOmitted(a.Where) {
-		return nil, fmt.Errorf("DELETE WHERE requires a non-omitted predicate")
+	if omitsPredicate(a.Where) {
+		return nil, fmt.Errorf("DELETE WHERE must not contain an omitted predicate")
 	}
 	w, err := ddlExpr(nil, a.Where, nil)
 	return ir.AlterDeleteWhere{Where: w, InPartition: a.InPartition}, err
@@ -547,8 +547,8 @@ type AlterUpdateWhere struct {
 }
 
 func (a AlterUpdateWhere) lowerAlterAction() (ir.AlterTableAction, error) {
-	if isOmitted(a.Where) {
-		return nil, fmt.Errorf("UPDATE WHERE requires a non-omitted predicate")
+	if omitsPredicate(a.Where) {
+		return nil, fmt.Errorf("UPDATE WHERE must not contain an omitted predicate")
 	}
 	asgns, err := lowerAssignments(a.Assignments)
 	w, wErr := ddlExpr(err, a.Where, nil)
@@ -676,8 +676,8 @@ type DeleteOptions struct {
 
 func CompileDeleteFrom(table TableRef, where BoolExpr, opts ...DeleteOptions) (CompiledQuery, error) {
 	o := firstOpt(opts)
-	if isOmitted(where) {
-		return CompiledQuery{}, validationError("delete", fmt.Errorf("DELETE FROM requires a non-omitted WHERE predicate"))
+	if omitsPredicate(where) {
+		return CompiledQuery{}, validationError("delete", fmt.Errorf("DELETE FROM WHERE must not contain an omitted predicate"))
 	}
 	w, err := ddlExpr(nil, where, nil)
 	settings, sErr := lowerSettings(o.Settings, nil)
@@ -700,8 +700,8 @@ type UpdateOptions struct {
 
 func CompileUpdate(table TableRef, assignments []ColumnAssignment, where BoolExpr, opts ...UpdateOptions) (CompiledQuery, error) {
 	o := firstOpt(opts)
-	if isOmitted(where) {
-		return CompiledQuery{}, validationError("update", fmt.Errorf("UPDATE requires a non-omitted WHERE predicate"))
+	if omitsPredicate(where) {
+		return CompiledQuery{}, validationError("update", fmt.Errorf("UPDATE WHERE must not contain an omitted predicate"))
 	}
 	asgns, err := lowerAssignments(assignments)
 	w, wErr := ddlExpr(err, where, nil)
@@ -1026,8 +1026,8 @@ type KillOptions struct {
 
 func CompileKill(target KillTarget, where BoolExpr, opts ...KillOptions) (CompiledDDL, error) {
 	o := firstOpt(opts)
-	if isOmitted(where) {
-		return CompiledDDL{}, validationError("kill", fmt.Errorf("KILL requires a non-omitted WHERE predicate"))
+	if omitsPredicate(where) {
+		return CompiledDDL{}, validationError("kill", fmt.Errorf("KILL WHERE must not contain an omitted predicate"))
 	}
 	w, err := ddlExpr(nil, where, nil)
 	if err != nil {
