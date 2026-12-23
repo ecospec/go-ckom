@@ -57,23 +57,32 @@ func compressionWriter(dst io.Writer, compression Compression) io.WriteCloser {
 var errIncompleteUpload = errors.New("response completed before the request body was sent")
 
 type upload struct {
-	reader    *io.PipeReader
-	start     func()
-	abort     func()
-	close     func() error
-	done      chan error
-	completed atomic.Bool
-	readEOF   atomic.Bool
+	ctx          context.Context
+	reader       *io.PipeReader
+	start        func()
+	cancel       context.CancelFunc
+	abort        func()
+	close        func() error
+	done         chan error
+	completed    atomic.Bool
+	aborted      atomic.Bool
+	responseOpen atomic.Bool
+	readEOF      atomic.Bool
+
+	mu   sync.Mutex
+	err  error
+	conn *watchedConn
 }
 
 func newUpload(ctx context.Context, compression Compression, produce func(context.Context, io.Writer) error, source io.Closer) *upload {
+	parentCtx := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	pr, pw := io.Pipe()
-	u := &upload{reader: pr, done: make(chan error, 1)}
+	u := &upload{ctx: parentCtx, reader: pr, cancel: cancel, done: make(chan error, 1)}
 	u.start = sync.OnceFunc(func() {
 		go func() {
 			if ctx.Err() != nil {
-				_ = pw.Close()
+				_ = pw.CloseWithError(ctx.Err())
 				return
 			}
 			w := compressionWriter(pw, compression)
@@ -86,22 +95,42 @@ func newUpload(ctx context.Context, compression Compression, produce func(contex
 			err := produce(ctx, w)
 			if err != nil {
 				u.result(ctx, err)
-				_ = pw.CloseWithError(err)
+				_ = pw.CloseWithError(nonEOFPipeErr(err))
 				_ = w.Close()
 				return
 			}
 			err = w.Close()
 			u.result(ctx, err)
-			_ = pw.CloseWithError(err)
+			if err != nil {
+				_ = pw.CloseWithError(nonEOFPipeErr(err))
+				return
+			}
+			if !u.completed.Load() {
+				_ = pw.CloseWithError(cmp.Or(u.readAbortErr(), ctx.Err(), io.ErrClosedPipe))
+				return
+			}
+			_ = pw.Close()
 		}()
 	})
 	u.abort = sync.OnceFunc(func() {
+		if u.completed.Load() && u.readEOF.Load() {
+			cancel()
+			_ = pr.Close()
+			return
+		}
+		u.aborted.Store(true)
 		cancel()
+		if !u.responseOpen.Load() {
+			u.closeConn()
+		}
 		_ = pr.Close()
 	})
 	stop := context.AfterFunc(ctx, u.abort)
 	u.close = sync.OnceValue(func() error {
 		u.abort()
+		if !u.readEOF.Load() {
+			u.closeConn()
+		}
 		stop()
 		if source != nil {
 			return source.Close()
@@ -111,25 +140,88 @@ func newUpload(ctx context.Context, compression Compression, produce func(contex
 	return u
 }
 
+func nonEOFPipeErr(err error) error {
+	if errors.Is(err, io.EOF) {
+		return io.ErrUnexpectedEOF
+	}
+	return err
+}
+
+func (u *upload) stopPipe() {
+	u.responseOpen.Store(true)
+	u.aborted.Store(true)
+	u.cancel()
+	_ = u.reader.Close()
+}
+
+func (u *upload) attachConn(c *watchedConn) {
+	u.mu.Lock()
+	u.conn = c
+	shouldClose := u.aborted.Load() && !u.responseOpen.Load() && !u.readEOF.Load()
+	u.mu.Unlock()
+	if shouldClose {
+		_ = c.Close()
+	}
+}
+
+func (u *upload) closeConn() {
+	u.mu.Lock()
+	c := u.conn
+	u.conn = nil
+	u.mu.Unlock()
+	if c != nil {
+		_ = c.Close()
+	}
+}
+
+func (u *upload) abortErr() error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.err
+}
+
+func (u *upload) readAbortErr() error {
+	err := u.abortErr()
+	if err == nil {
+		return nil
+	}
+	return nonEOFPipeErr(err)
+}
+
 func (u *upload) Read(p []byte) (int, error) {
 	u.start()
 	n, err := u.reader.Read(p)
-	if err == io.ErrClosedPipe {
-		return n, io.EOF
+	if errors.Is(err, io.ErrClosedPipe) {
+		if u.completed.Load() && !u.aborted.Load() {
+			u.readEOF.Store(true)
+			return n, io.EOF
+		}
+		return n, cmp.Or(u.readAbortErr(), u.ctx.Err(), io.ErrClosedPipe)
 	}
-	if errors.Is(err, io.EOF) && u.completed.Load() {
-		u.readEOF.Store(true)
+	if errors.Is(err, io.EOF) {
+		if u.completed.Load() && !u.aborted.Load() {
+			u.readEOF.Store(true)
+			return n, io.EOF
+		}
+		return n, cmp.Or(u.readAbortErr(), u.ctx.Err(), io.ErrUnexpectedEOF)
 	}
 	return n, err
 }
 
 func (u *upload) result(ctx context.Context, err error) {
 	if err == nil {
-		u.completed.Store(true)
+		if !u.aborted.Load() && ctx.Err() == nil {
+			u.completed.Store(true)
+		}
 		return
 	}
 	// Closing a failed exchange's pipe can itself fail the producer or encoder.
 	if canceled := ctx.Err(); canceled == nil || !errors.Is(err, canceled) && !errors.Is(err, io.ErrClosedPipe) {
+		u.mu.Lock()
+		if u.err == nil {
+			u.err = err
+		}
+		u.mu.Unlock()
 		u.done <- err
 	}
 }
@@ -209,6 +301,7 @@ func watchUpload(ctx context.Context, conn net.Conn, up *upload) {
 	for {
 		switch c := conn.(type) {
 		case *watchedConn:
+			up.attachConn(c)
 			stop := context.AfterFunc(c.lifetime, up.abort)
 			context.AfterFunc(ctx, func() { stop() })
 			return

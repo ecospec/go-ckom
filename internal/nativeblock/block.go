@@ -15,7 +15,7 @@ import (
 
 	"github.com/ecospec/go-ckom/internal/chframe"
 	"github.com/ecospec/go-ckom/internal/chtype"
-	"github.com/ecospec/go-ckom/internal/pool"
+	"github.com/ecospec/go-ckom/internal/bufpool"
 	"github.com/ecospec/go-ckom/internal/wire"
 )
 
@@ -36,10 +36,10 @@ func (i BlockInfo) encode(w *wire.Writer) error {
 	if !i.HasBucket && bucket == 0 {
 		bucket = -1
 	}
-	w.WriteUVarInt(1)
-	w.WriteBool(i.Overflows)
-	w.WriteUVarInt(2)
-	w.WriteInt32(bucket)
+	_ = w.WriteUVarInt(1)
+	_ = w.WriteBool(i.Overflows)
+	_ = w.WriteUVarInt(2)
+	_ = w.WriteInt32(bucket)
 	return w.WriteUVarInt(0)
 }
 func (i *BlockInfo) decode(r *wire.Reader) error {
@@ -171,7 +171,7 @@ func (b *Block) encode(w output, revision int) error {
 			return err
 		}
 	}
-	w.WriteLen(len(b.Columns))
+	_ = w.WriteLen(len(b.Columns))
 	if err := w.WriteLen(b.Rows); err != nil {
 		return err
 	}
@@ -206,8 +206,8 @@ func (b *Block) preflight(revision int) error {
 	if err := b.Validate(); err != nil {
 		return err
 	}
-	scratch := pool.WireWriter(io.Discard)
-	defer pool.PutWireWriter(scratch)
+	scratch := bufpool.WireWriter(io.Discard)
+	defer bufpool.PutWireWriter(scratch)
 	w := output{Writer: scratch, stream: true, validating: true}
 	if b.Rows == 0 {
 		for _, c := range b.Columns {
@@ -236,8 +236,8 @@ func (b *Block) EncodeTo(dst io.Writer, revision int) error {
 	if err := b.preflight(revision); err != nil {
 		return err
 	}
-	w := pool.WireWriter(dst)
-	defer pool.PutWireWriter(w)
+	w := bufpool.WireWriter(dst)
+	defer bufpool.PutWireWriter(w)
 	if err := b.encode(output{Writer: w, stream: true}, revision); err != nil {
 		return err
 	}
@@ -330,8 +330,8 @@ func (b *Block) Decode(r *wire.Reader, revision int) error {
 }
 
 func (b *Block) DecodeFrom(src io.Reader, revision int) error {
-	r := pool.WireReader(src)
-	defer pool.PutWireReader(r)
+	r := bufpool.WireReader(src)
+	defer bufpool.PutWireReader(r)
 	return b.Decode(r, revision)
 }
 

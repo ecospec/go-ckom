@@ -1,8 +1,6 @@
 package cktype
 
 import (
-	"database/sql"
-	"database/sql/driver"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"fmt"
@@ -54,6 +52,14 @@ func (o Option[T]) State() OptionState { return o.state }
 
 // Get returns the contained value and whether it is present.
 func (o Option[T]) Get() (T, bool) { return o.value, o.IsPresent() }
+
+// AnyValue returns the contained value boxed as any without reflection.
+func (o Option[T]) AnyValue() (any, bool) {
+	if !o.IsPresent() {
+		return nil, false
+	}
+	return o.value, true
+}
 
 // IsUnset reports whether the option is omitted.
 func (o Option[T]) IsUnset() bool { return o.state == Unset }
@@ -126,15 +132,15 @@ func (o *Option[T]) decodePresent(decode func(*T) error) error {
 	return nil
 }
 
-// Value delegates a present value to database/sql and maps explicit null to SQL NULL.
-func (o Option[T]) Value() (driver.Value, error) {
+// SQLValue delegates a present value for SQL adapters and maps explicit null to SQL NULL.
+func (o Option[T]) SQLValue() (any, error) {
 	if err := o.checkValue(); err != nil {
 		return nil, err
 	}
 	if o.IsNull() {
 		return nil, nil
 	}
-	return driver.DefaultParameterConverter.ConvertValue(o.value)
+	return convertSQLValue(o.value)
 }
 
 // Scan maps SQL NULL to an explicit null. For other values, it uses T's
@@ -145,7 +151,7 @@ func (o *Option[T]) Scan(src any) error {
 		return nil
 	}
 	return o.decodePresent(func(v *T) error {
-		if scanner, ok := any(v).(sql.Scanner); ok {
+		if scanner, ok := any(v).(interface{ Scan(any) error }); ok {
 			return scanner.Scan(src)
 		}
 		return scanPrimitive(reflect.ValueOf(v).Elem(), reflect.ValueOf(src))

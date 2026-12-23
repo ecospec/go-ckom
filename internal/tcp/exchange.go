@@ -16,7 +16,11 @@ import (
 	"github.com/ecospec/go-ckom/internal/wire"
 )
 
-const cancelWriteTimeout = time.Second
+const (
+	cancelWriteTimeout       = time.Second
+	pinnedCancelDrainTimeout = 2 * time.Second
+	pooledCancelDrainTimeout = 250 * time.Millisecond
+)
 
 type exchange struct {
 	ctx       context.Context
@@ -24,11 +28,13 @@ type exchange struct {
 	conn      *Conn
 	stop      func() bool
 	keepLease bool
+	pinned    bool
 
 	mu   sync.Mutex
 	done bool
 	err  error
 
+	reader     sync.Mutex
 	writer     sync.Mutex
 	atBoundary bool
 	started    bool
@@ -62,9 +68,9 @@ func (c *Client) start(ctx context.Context, req QueryRequest) (*exchange, error)
 			conn.tainted = true
 		}
 	}
-	x := &exchange{ctx: ctx, lease: lease, conn: conn, handlers: req.Handlers}
+	x := &exchange{ctx: ctx, lease: lease, conn: conn, handlers: req.Handlers, pinned: c.cfg.Pinned}
 	x.mu.Lock()
-	x.stop = context.AfterFunc(ctx, func() { x.finish(ctx.Err(), true) })
+	x.stop = context.AfterFunc(ctx, func() { _ = x.finish(ctx.Err(), true) })
 	x.mu.Unlock()
 
 	if err := x.sendQuery(header.Bytes(), req.ExternalTables); err != nil {
@@ -164,8 +170,8 @@ func (x *exchange) sendData(name string, block *nativeblock.Block) error {
 	return x.write(func() error {
 		w := pool.WireWriter(nil)
 		defer pool.PutWireWriter(w)
-		w.WriteUVarInt(ClientCodeData)
-		w.WriteString(name)
+		_ = w.WriteUVarInt(ClientCodeData)
+		_ = w.WriteString(name)
 		if err := w.Err(); err != nil {
 			return err
 		}
@@ -198,7 +204,7 @@ func (w *dataWriter) Write(p []byte) (int, error) {
 // watch interrupts I/O for an operation context as well as for the exchange's
 // original context. Wait for a fired callback before returning from the call.
 func (x *exchange) watch(ctx context.Context) func() {
-	return pool.AfterFuncWait(ctx, func() { x.finish(ctx.Err(), true) })
+	return pool.AfterFuncWait(ctx, func() { _ = x.finish(ctx.Err(), true) })
 }
 
 func (x *exchange) finishOperation(ctx context.Context, err error) error {
@@ -227,17 +233,84 @@ func (x *exchange) finish(err error, cancel bool) error {
 		}
 		return nil
 	}
+	cancelSent := false
+	if !x.keepLease && errors.Is(err, errAbandoned) && x.ctx.Err() == nil && !x.conn.tainted {
+		drainTimeout := pooledCancelDrainTimeout
+		if x.pinned {
+			drainTimeout = pinnedCancelDrainTimeout
+		}
+		var released bool
+		released, cancelSent = x.tryCancelDrain(drainTimeout)
+		if released {
+			x.lease.Release()
+			return err
+		}
+	}
 	if cancel {
 		// A partial packet cannot be followed by Cancel. Interrupt its writer
 		// and close the socket instead of waiting for the writer lock.
 		raw := x.conn.raw
-		if x.writer.TryLock() {
+		if !cancelSent && x.writer.TryLock() {
 			if x.started && x.atBoundary && raw.SetWriteDeadline(time.Now().Add(cancelWriteTimeout)) == nil {
 				_, _ = wire.WriteFull(raw, []byte{ClientCodeCancel})
 			}
 			x.writer.Unlock()
 		}
-		raw.SetDeadline(time.Now())
+		_ = raw.SetDeadline(time.Now())
+	}
+	if !cancel && x.pinned && !x.keepLease {
+		if _, isServerExc := errors.AsType[*Exception](err); isServerExc &&
+			(x.conn.fr == nil || x.conn.fr.Buffered() == 0) && !x.conn.tainted {
+			x.lease.Release()
+			return err
+		}
 	}
 	return x.lease.Retire(err)
+}
+
+// tryCancelDrain sends ClientCodeCancel and drains remaining server packets up
+// to EndOfStream or a server Exception within timeout so early Rows.Close()
+// preserves pinned sessions and avoids unnecessary pooled socket churn.
+func (x *exchange) tryCancelDrain(timeout time.Duration) (released, cancelSent bool) {
+	if !x.writer.TryLock() {
+		return false, false
+	}
+	defer x.writer.Unlock()
+	if !x.reader.TryLock() {
+		return false, false
+	}
+	defer x.reader.Unlock()
+	if !x.started || !x.atBoundary {
+		return false, false
+	}
+	raw := x.conn.raw
+	if raw.SetDeadline(time.Now().Add(timeout)) != nil {
+		return false, false
+	}
+	unwatch := pool.AfterFuncWait(x.ctx, func() { _ = raw.SetDeadline(time.Now()) })
+	defer unwatch()
+	if _, err := wire.WriteFull(raw, []byte{ClientCodeCancel}); err != nil {
+		return false, false
+	}
+	cancelSent = true
+	for {
+		if x.ctx.Err() != nil {
+			return false, cancelSent
+		}
+		_, eos, err := x.readPacket(false)
+		if eos {
+			break
+		}
+		if err != nil {
+			if _, isServerExc := errors.AsType[*Exception](err); isServerExc &&
+				(x.conn.fr == nil || x.conn.fr.Buffered() == 0) {
+				break
+			}
+			return false, cancelSent
+		}
+	}
+	if x.ctx.Err() != nil || x.conn.tainted || (x.conn.fr != nil && x.conn.fr.Buffered() != 0) {
+		return false, cancelSent
+	}
+	return raw.SetDeadline(time.Time{}) == nil, cancelSent
 }

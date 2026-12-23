@@ -12,42 +12,60 @@ import (
 )
 
 const (
-	writable  = "WritableCol"
-	computed  = "ComputedCol"
-	ephemeral = "EphemeralCol"
+	roleWritable     = "writable"
+	roleMaterialized = "materialized"
+	roleAlias        = "alias"
+	roleEphemeral    = "ephemeral"
 )
 
 type table struct {
 	name, database string
+	temporary      bool
 	prefix, ref    string
-	engine         types.Type
+	selfType       types.Type
+	capType        types.Type
 	columns        []*column
 }
 
 type column struct {
-	name, key, role      string
-	typ                  types.Type
-	hasDefault, required bool
-	datatype             *expression
-	ref                  string
-}
-
-type expression struct {
-	node   ast.Expr
-	locals scope
+	name        string
+	structField string
+	role        string
+	typ         types.Type
+	hasDefault  bool
 }
 
 type value struct {
 	data any
-	code *expression
+	node ast.Expr
 }
 
 type scope map[types.Object]value
 type fields map[string]value
-type builder struct {
-	table table
-	err   error
+
+type structObj struct {
+	members fields
 }
+
+type tableDef struct {
+	table    table
+	colNames map[string]bool
+	err      error
+}
+
+type funcVal struct {
+	fn       *types.Func
+	typ      *ast.FuncType
+	body     *ast.BlockStmt
+	locals   scope
+	typeArgs []types.Type
+}
+
+type colOption struct {
+	hasDefault bool
+}
+
+type aliasedTable struct{}
 
 type discovery struct {
 	*loadedPackage
@@ -65,8 +83,50 @@ func instantiated(t types.Type, path, name string) *types.Named {
 	return named
 }
 
+func embeddedSchemaTable(t types.Type) (selfType, capType types.Type, ok bool) {
+	if t == nil {
+		return nil, nil, false
+	}
+	unaliased := types.Unalias(t)
+	if named := instantiated(unaliased, schemaPath, "Table"); named != nil && named.TypeArgs().Len() == 2 {
+		return named.TypeArgs().At(0), named.TypeArgs().At(1), true
+	}
+	st, ok := unaliased.Underlying().(*types.Struct)
+	if !ok {
+		return nil, nil, false
+	}
+	for i := range st.NumFields() {
+		f := st.Field(i)
+		if !f.Embedded() {
+			continue
+		}
+		if named := instantiated(f.Type(), schemaPath, "Table"); named != nil && named.TypeArgs().Len() == 2 {
+			if types.Identical(unaliased, types.Unalias(named.TypeArgs().At(0))) {
+				return t, named.TypeArgs().At(1), true
+			}
+		}
+	}
+	return nil, nil, false
+}
+
+func isSchemaDefPtr(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	if ptr, ok := types.Unalias(t).(*types.Pointer); ok {
+		t = ptr.Elem()
+	}
+	return instantiated(t, schemaPath, "Def") != nil
+}
+
 func discover(p *loadedPackage) ([]table, error) {
-	d := discovery{loadedPackage: p, globals: make(scope), functions: make(map[*types.Func]*ast.FuncDecl), active: make(map[*ast.FuncType]bool), called: make(map[*types.Func]bool)}
+	d := discovery{
+		loadedPackage: p,
+		globals:       make(scope),
+		functions:     make(map[*types.Func]*ast.FuncDecl),
+		active:        make(map[*ast.FuncType]bool),
+		called:        make(map[*types.Func]bool),
+	}
 	var initFuncs []*ast.FuncDecl
 	var funcs []*types.Func
 	for _, file := range p.files {
@@ -77,11 +137,11 @@ func discover(p *loadedPackage) ([]table, error) {
 			}
 			if fn.Name.Name == "init" {
 				initFuncs = append(initFuncs, fn)
-			} else {
-				obj := p.info.Defs[fn.Name].(*types.Func)
-				d.functions[obj] = fn
-				funcs = append(funcs, obj)
+				continue
 			}
+			obj := p.info.Defs[fn.Name].(*types.Func)
+			d.functions[obj] = fn
+			funcs = append(funcs, obj)
 		}
 	}
 	for _, init := range p.info.InitOrder {
@@ -100,80 +160,91 @@ func discover(p *loadedPackage) ([]table, error) {
 	}
 
 	var tables []table
-	columnRefs := make(map[*column]string)
 	var collect func(string, string, types.Type, value) error
 	collect = func(name, ref string, typ types.Type, v value) error {
-		if named := instantiated(typ, ckomPath, "Table"); named != nil {
+		if _, isAlias := v.data.(aliasedTable); isAlias {
+			return nil
+		}
+		if _, capType, isTbl := embeddedSchemaTable(typ); isTbl {
 			t, ok := v.data.(table)
 			if !ok {
 				return fmt.Errorf("%s: %w", ref, unresolved(v, "table declaration"))
 			}
-			t.prefix, t.ref, t.engine = pascal(name), ref, named.TypeArgs().At(0)
+			t.prefix = pascal(name)
+			t.ref = ref
+			t.selfType = typ
+			t.capType = capType
 			tables = append(tables, t)
+			return nil
 		}
-		if col, ok := v.data.(*column); ok && columnRefs[col] == "" {
-			if _, typ := columnType(typ); typ != nil {
-				columnRefs[col] = ref
-			}
+		members := structMembers(v.data)
+		if members == nil {
+			return nil
 		}
-		if members, ok := v.data.(fields); ok {
-			underlying := typ.Underlying()
-			if ptr, ok := underlying.(*types.Pointer); ok {
-				underlying = ptr.Elem().Underlying()
+		underlying := types.Unalias(typ).Underlying()
+		if ptr, ok := underlying.(*types.Pointer); ok {
+			underlying = types.Unalias(ptr.Elem()).Underlying()
+		}
+		st, _ := underlying.(*types.Struct)
+		if st == nil {
+			return nil
+		}
+		for i := range st.NumFields() {
+			field := st.Field(i)
+			member, exists := members[field.Name()]
+			if !exists {
+				continue
 			}
-			st, _ := underlying.(*types.Struct)
-			if st == nil {
-				return nil
-			}
-			for i := range st.NumFields() {
-				field := st.Field(i)
-				member, exists := members[field.Name()]
-				if exists {
-					if err := collect(field.Name(), ref+"."+field.Name(), field.Type(), member); err != nil {
-						return err
-					}
-				}
+			if err := collect(field.Name(), ref+"."+field.Name(), field.Type(), member); err != nil {
+				return err
 			}
 		}
 		return nil
 	}
 	for _, name := range p.pkg.Scope().Names() {
 		obj, ok := p.pkg.Scope().Lookup(name).(*types.Var)
-		if ok {
-			if err := collect(name, name, obj.Type(), d.globals[obj]); err != nil {
-				return nil, err
-			}
+		if !ok {
+			continue
+		}
+		if err := collect(name, name, obj.Type(), d.globals[obj]); err != nil {
+			return nil, err
 		}
 	}
 
-	// A standalone factory has no package-level table instance to use for binding.
+	// Standalone 0-arg factory functions have no package-level table instance.
 	for _, fn := range funcs {
 		sig := fn.Signature()
 		if d.called[fn] || sig.Params().Len() != 0 || sig.TypeParams().Len() != 0 || sig.Results().Len() != 1 {
 			continue
 		}
-		engine := instantiated(sig.Results().At(0).Type(), ckomPath, "Table")
-		if engine == nil {
+		resType := sig.Results().At(0).Type()
+		_, capType, isTbl := embeddedSchemaTable(resType)
+		if !isTbl {
 			continue
 		}
 		decl := d.functions[fn]
-		v := d.function(decl.Type, decl.Body, nil, nil, nil)
+		v := d.function(decl.Type, decl.Body, nil, nil, nil, false)
+		if _, isAlias := v.data.(aliasedTable); isAlias {
+			continue
+		}
 		t, ok := v.data.(table)
 		if !ok {
 			return nil, fmt.Errorf("%s: %w", fn.Name(), unresolved(v, "table factory"))
 		}
-		t.prefix, t.engine = pascal(fn.Name()), engine.TypeArgs().At(0)
+		t.prefix = pascal(fn.Name())
+		t.selfType = resType
+		t.capType = capType
 		tables = append(tables, t)
 	}
 	if len(tables) == 0 {
-		return nil, fmt.Errorf("no ckom.Table declarations found in %s", p.pkg.Path())
+		return nil, fmt.Errorf("no schema.Table declarations found in %s", p.pkg.Path())
 	}
 
 	slices.SortFunc(tables, func(a, b table) int { return cmp.Compare(a.prefix, b.prefix) })
 	names := make(map[string]bool)
 	for i := range tables {
 		t := &tables[i]
-		for _, name := range []string{t.prefix + "SelectRow", t.prefix + "InsertRow", t.prefix + "BatchInserter", "New" + t.prefix + "BatchInserter", "New" + t.prefix + "BatchInserterFromBatch"} {
+		for _, name := range generatedSymbolNames(t.prefix) {
 			if t.prefix == "" || names[name] || p.pkg.Scope().Lookup(name) != nil || slices.ContainsFunc(p.files, func(file *ast.File) bool {
 				return p.info.Scopes[file].Lookup(name) != nil
 			}) {
@@ -183,23 +254,56 @@ func discover(p *loadedPackage) ([]table, error) {
 		}
 		t.columns = slices.Clone(t.columns)
 		selectNames, insertNames := make(map[string]bool), make(map[string]bool)
-		for i, orig := range t.columns {
+		for j, orig := range t.columns {
 			col := *orig
-			col.ref = columnRefs[orig]
-			field := pascal(cmp.Or(col.key, col.name))
-			if field == "" || (col.role != ephemeral && selectNames[field]) || (col.role != computed && insertNames[field]) {
+			field := columnFieldName(&col)
+			if field == "" || (col.role != roleEphemeral && selectNames[field]) || (!isComputedRole(col.role) && insertNames[field]) {
 				return nil, fmt.Errorf("%s: generated field %q collides or is invalid (column %q)", t.prefix, field, col.name)
 			}
-			if col.role != ephemeral {
+			if col.role != roleEphemeral {
 				selectNames[field] = true
 			}
-			if col.role != computed {
+			if !isComputedRole(col.role) {
 				insertNames[field] = true
 			}
-			t.columns[i] = &col
+			t.columns[j] = &col
 		}
 	}
 	return tables, nil
+}
+
+func generatedSymbolNames(prefix string) []string {
+	return []string{
+		prefix + "SelectRow",
+		prefix + "InsertRow",
+		prefix + "RowPlan",
+		prefix + "BatchInserter",
+		"New" + prefix + "BatchInserter",
+		"New" + prefix + "BatchInserterFromBlock",
+	}
+}
+
+func isComputedRole(role string) bool {
+	return role == roleMaterialized || role == roleAlias
+}
+
+func columnFieldName(col *column) string {
+	if col.structField != "" && token.IsExported(col.structField) {
+		return col.structField
+	}
+	return pascal(col.name)
+}
+
+func structMembers(data any) fields {
+	switch m := data.(type) {
+	case fields:
+		return m
+	case *structObj:
+		if m != nil {
+			return m.members
+		}
+	}
+	return nil
 }
 
 func unresolved(v value, what string) error {
@@ -224,22 +328,60 @@ func (d *discovery) eval(node ast.Expr, locals scope) value {
 	switch e := ast.Unparen(node).(type) {
 	case *ast.UnaryExpr:
 		if e.Op == token.AND {
-			if v := d.eval(e.X, locals); v.data != nil {
+			v := d.eval(e.X, locals)
+			if m, ok := v.data.(fields); ok {
+				return value{data: &structObj{members: m}, node: node}
+			}
+			if v.data != nil {
 				return v
 			}
 		}
-	case *ast.Ident:
-		if v := d.lookup(d.object(e), locals); v.data != nil || v.code != nil {
+	case *ast.StarExpr:
+		if v := d.eval(e.X, locals); v.data != nil {
 			return v
+		}
+	case *ast.BinaryExpr:
+		if e.Op == token.ADD {
+			lv := d.eval(e.X, locals)
+			rv := d.eval(e.Y, locals)
+			if ls, lok := stringValue(lv); lok {
+				if rs, rok := stringValue(rv); rok {
+					return value{data: constant.MakeString(ls + rs), node: node}
+				}
+			}
+		}
+	case *ast.FuncLit:
+		return value{data: funcVal{typ: e.Type, body: e.Body, locals: maps.Clone(locals)}, node: node}
+	case *ast.IndexExpr, *ast.IndexListExpr:
+		if fn, _ := d.callee(e); fn != nil {
+			if decl := d.functions[fn.Origin()]; decl != nil {
+				return value{
+					data: funcVal{fn: fn.Origin(), typ: decl.Type, body: decl.Body, typeArgs: d.typeArgs(e, locals)},
+					node: node,
+				}
+			}
+		}
+	case *ast.Ident:
+		obj := d.object(e)
+		if v := d.lookup(obj, locals); v.data != nil || v.node != nil {
+			return v
+		}
+		if fn, ok := obj.(*types.Func); ok {
+			if decl := d.functions[fn.Origin()]; decl != nil {
+				return value{
+					data: funcVal{fn: fn.Origin(), typ: decl.Type, body: decl.Body, typeArgs: d.typeArgs(e, locals)},
+					node: node,
+				}
+			}
 		}
 	case *ast.SelectorExpr:
 		if d.info.Selections[e] != nil {
-			if obj, ok := d.eval(e.X, locals).data.(fields); ok {
+			if obj := structMembers(d.eval(e.X, locals).data); obj != nil {
 				return obj[e.Sel.Name]
 			}
 		}
 	case *ast.CompositeLit:
-		switch typ := d.info.TypeOf(e).Underlying().(type) {
+		switch typ := types.Unalias(d.info.TypeOf(e)).Underlying().(type) {
 		case *types.Struct:
 			obj := make(fields)
 			for i, elt := range e.Elts {
@@ -249,31 +391,31 @@ func (d *discovery) eval(node ast.Expr, locals scope) value {
 					obj[typ.Field(i).Name()] = d.eval(elt, locals)
 				}
 			}
-			return value{data: obj, code: &expression{e, maps.Clone(locals)}}
+			return value{data: obj, node: node}
 		case *types.Slice, *types.Array:
 			list := make([]value, 0, len(e.Elts))
 			for _, elt := range e.Elts {
 				list = append(list, d.eval(elt, locals))
 			}
-			return value{data: list, code: &expression{e, maps.Clone(locals)}}
+			return value{data: list, node: node}
 		}
 	case *ast.CallExpr:
-		if v := d.call(e, locals); v.data != nil || v.code != nil {
+		if v := d.call(e, locals); v.data != nil || v.node != nil {
 			return v
 		}
 	}
 	if c := d.info.Types[node].Value; c != nil {
-		return value{data: c, code: &expression{node, maps.Clone(locals)}}
+		return value{data: c, node: node}
 	}
-	return value{code: &expression{node, maps.Clone(locals)}}
+	return value{node: node}
 }
 
 func (d *discovery) evalList(rhs []ast.Expr, locals scope) []value {
 	var values []value
-	for _, expr := range rhs {
-		v := d.eval(expr, locals)
+	for _, ex := range rhs {
+		v := d.eval(ex, locals)
 		if group, ok := v.data.([]value); ok && len(rhs) == 1 {
-			if _, tuple := d.info.TypeOf(expr).(*types.Tuple); tuple {
+			if _, tuple := d.info.TypeOf(ex).(*types.Tuple); tuple {
 				return group
 			}
 		}
@@ -295,7 +437,15 @@ func (d *discovery) assign(lhs ast.Expr, v value, locals scope) {
 			locals[obj] = v
 		}
 	case *ast.SelectorExpr:
-		current, _ := d.eval(dst.X, locals).data.(fields)
+		target := d.eval(dst.X, locals)
+		if so, ok := target.data.(*structObj); ok && so != nil {
+			if so.members == nil {
+				so.members = make(fields)
+			}
+			so.members[dst.Sel.Name] = v
+			return
+		}
+		current, _ := target.data.(fields)
 		obj := maps.Clone(current)
 		if obj == nil {
 			obj = make(fields)
@@ -305,11 +455,17 @@ func (d *discovery) assign(lhs ast.Expr, v value, locals scope) {
 	}
 }
 
-func (d *discovery) assignList(locals scope, lhs func(int) ast.Expr, count int, rhs []ast.Expr) {
+func (d *discovery) assignList(locals scope, lhs func(int) ast.Expr, count int, rhs []ast.Expr) error {
 	values := d.evalList(rhs, locals)
+	for _, v := range values {
+		if err, failed := v.data.(error); failed {
+			return err
+		}
+	}
 	for i := range min(count, len(values)) {
 		d.assign(lhs(i), values[i], locals)
 	}
+	return nil
 }
 
 func (d *discovery) body(block *ast.BlockStmt, locals scope) ([]value, bool) {
@@ -324,12 +480,16 @@ func (d *discovery) body(block *ast.BlockStmt, locals scope) ([]value, bool) {
 			if s.Tok != token.ASSIGN && s.Tok != token.DEFINE {
 				continue
 			}
-			d.assignList(locals, func(i int) ast.Expr { return s.Lhs[i] }, len(s.Lhs), s.Rhs)
+			if err := d.assignList(locals, func(i int) ast.Expr { return s.Lhs[i] }, len(s.Lhs), s.Rhs); err != nil {
+				return []value{{data: err}}, true
+			}
 		case *ast.DeclStmt:
 			if decl, ok := s.Decl.(*ast.GenDecl); ok && decl.Tok == token.VAR {
 				for _, spec := range decl.Specs {
 					v := spec.(*ast.ValueSpec)
-					d.assignList(locals, func(i int) ast.Expr { return v.Names[i] }, len(v.Names), v.Values)
+					if err := d.assignList(locals, func(i int) ast.Expr { return v.Names[i] }, len(v.Names), v.Values); err != nil {
+						return []value{{data: err}}, true
+					}
 				}
 			}
 		case *ast.ReturnStmt:
@@ -340,7 +500,9 @@ func (d *discovery) body(block *ast.BlockStmt, locals scope) ([]value, bool) {
 			}
 		case *ast.IfStmt:
 			if s.Init != nil {
-				d.body(&ast.BlockStmt{List: []ast.Stmt{s.Init}}, locals)
+				if v, done := d.body(&ast.BlockStmt{List: []ast.Stmt{s.Init}}, locals); done {
+					return v, true
+				}
 			}
 			cond, ok := d.eval(s.Cond, locals).data.(constant.Value)
 			if ok && constant.BoolVal(cond) {
@@ -376,16 +538,26 @@ func (d *discovery) mutatesSchema(stmt ast.Stmt) bool {
 		switch n := node.(type) {
 		case *ast.CallExpr:
 			fn, _ := d.callee(n.Fun)
-			if fn != nil && fn.Pkg() != nil && fn.Pkg().Path() == ckomPath && fn.Name() == "AddColumn" {
-				found = true
+			if fn != nil && fn.Pkg() != nil && fn.Pkg().Path() == schemaPath {
+				switch fn.Name() {
+				case "Define", "DefineIn", "DefineTemporary", "Col", "Materialized", "Alias", "Ephemeral":
+					found = true
+					return false
+				}
+			}
+			for _, arg := range n.Args {
+				if isSchemaDefPtr(d.info.TypeOf(arg)) {
+					found = true
+					return false
+				}
 			}
 		case *ast.AssignStmt, *ast.ReturnStmt:
-			ast.Inspect(n, func(node ast.Node) bool {
-				expr, ok := node.(ast.Expr)
+			ast.Inspect(n, func(inner ast.Node) bool {
+				ex, ok := inner.(ast.Expr)
 				if !ok {
 					return true
 				}
-				if instantiated(d.info.TypeOf(expr), ckomPath, "Table") != nil {
+				if _, _, isTbl := embeddedSchemaTable(d.info.TypeOf(ex)); isTbl {
 					found = true
 				}
 				return !found
@@ -396,7 +568,14 @@ func (d *discovery) mutatesSchema(stmt ast.Stmt) bool {
 	return found
 }
 
-func (d *discovery) function(typ *ast.FuncType, body *ast.BlockStmt, locals scope, args []value, typeArgs []types.Type) value {
+func (d *discovery) invokeFunc(fv funcVal, args []value, ellipsis bool) value {
+	if fv.fn != nil {
+		d.called[fv.fn] = true
+	}
+	return d.function(fv.typ, fv.body, maps.Clone(fv.locals), args, fv.typeArgs, ellipsis)
+}
+
+func (d *discovery) function(typ *ast.FuncType, body *ast.BlockStmt, locals scope, args []value, typeArgs []types.Type, ellipsis bool) value {
 	if d.active[typ] {
 		return value{}
 	}
@@ -410,18 +589,36 @@ func (d *discovery) function(typ *ast.FuncType, body *ast.BlockStmt, locals scop
 		i := 0
 		for _, param := range typ.TypeParams.List {
 			for _, name := range param.Names {
-				frame[d.object(name)] = value{data: typeArgs[i]}
+				if i < len(typeArgs) {
+					frame[d.object(name)] = value{data: typeArgs[i]}
+				}
 				i++
 			}
 		}
 	}
-	i := 0
-	for _, param := range typ.Params.List {
-		for _, name := range param.Names {
-			if i < len(args) {
-				frame[d.object(name)] = args[i]
+	if typ.Params != nil {
+		i := 0
+		for pIdx, param := range typ.Params.List {
+			_, isVariadic := param.Type.(*ast.Ellipsis)
+			if len(param.Names) == 0 {
+				i++
+				continue
 			}
-			i++
+			for _, name := range param.Names {
+				if isVariadic && pIdx == len(typ.Params.List)-1 && !ellipsis {
+					if i <= len(args) {
+						frame[d.object(name)] = value{data: slices.Clone(args[i:])}
+					} else {
+						frame[d.object(name)] = value{data: []value(nil)}
+					}
+					i = len(args)
+					continue
+				}
+				if i < len(args) {
+					frame[d.object(name)] = args[i]
+				}
+				i++
+			}
 		}
 	}
 	results, done := d.body(body, frame)
@@ -441,8 +638,8 @@ func (d *discovery) function(typ *ast.FuncType, body *ast.BlockStmt, locals scop
 	return value{data: results}
 }
 
-func (d *discovery) callee(expr ast.Expr) (*types.Func, *ast.SelectorExpr) {
-	switch e := ast.Unparen(expr).(type) {
+func (d *discovery) callee(ex ast.Expr) (*types.Func, *ast.SelectorExpr) {
+	switch e := ast.Unparen(ex).(type) {
 	case *ast.IndexExpr:
 		return d.callee(e.X)
 	case *ast.IndexListExpr:
@@ -476,23 +673,42 @@ func (d *discovery) typeArgs(fun ast.Expr, locals scope) []types.Type {
 	return nil
 }
 
-// The type checked inside a generic helper still contains its type parameters.
+// concreteType substitutes type parameters captured from generic helpers.
 func concreteType(t types.Type, locals scope) types.Type {
+	if t == nil {
+		return nil
+	}
 	switch typ := types.Unalias(t).(type) {
 	case *types.TypeParam:
 		if concrete, ok := locals[typ.Obj()].data.(types.Type); ok {
 			return concrete
 		}
 	case *types.Slice:
-		return types.NewSlice(concreteType(typ.Elem(), locals))
+		elem := concreteType(typ.Elem(), locals)
+		if !types.Identical(elem, typ.Elem()) {
+			return types.NewSlice(elem)
+		}
 	case *types.Array:
-		return types.NewArray(concreteType(typ.Elem(), locals), typ.Len())
+		elem := concreteType(typ.Elem(), locals)
+		if !types.Identical(elem, typ.Elem()) {
+			return types.NewArray(elem, typ.Len())
+		}
 	case *types.Pointer:
-		return types.NewPointer(concreteType(typ.Elem(), locals))
+		elem := concreteType(typ.Elem(), locals)
+		if !types.Identical(elem, typ.Elem()) {
+			return types.NewPointer(elem)
+		}
 	case *types.Map:
-		return types.NewMap(concreteType(typ.Key(), locals), concreteType(typ.Elem(), locals))
+		k := concreteType(typ.Key(), locals)
+		v := concreteType(typ.Elem(), locals)
+		if !types.Identical(k, typ.Key()) || !types.Identical(v, typ.Elem()) {
+			return types.NewMap(k, v)
+		}
 	case *types.Named:
 		list := typ.TypeArgs()
+		if list.Len() == 0 {
+			return t
+		}
 		args := make([]types.Type, list.Len())
 		changed := false
 		for i := range args {
@@ -511,11 +727,11 @@ func concreteType(t types.Type, locals scope) types.Type {
 
 func (d *discovery) call(call *ast.CallExpr, locals scope) value {
 	if lit, ok := ast.Unparen(call.Fun).(*ast.FuncLit); ok {
-		return d.function(lit.Type, lit.Body, locals, d.evalList(call.Args, locals), nil)
+		return d.function(lit.Type, lit.Body, maps.Clone(locals), d.evalList(call.Args, locals), nil, call.Ellipsis.IsValid())
 	}
 	if id, ok := ast.Unparen(call.Fun).(*ast.Ident); ok && d.info.Uses[id] == types.Universe.Lookup("append") {
 		base := d.eval(call.Args[0], locals)
-		cols, ok := base.data.([]value)
+		items, ok := base.data.([]value)
 		if !ok && !d.zeroSlice(call.Args[0], base) {
 			return value{}
 		}
@@ -526,182 +742,232 @@ func (d *discovery) call(call *ast.CallExpr, locals scope) value {
 				return value{}
 			}
 		}
-		return value{data: append(slices.Clone(cols), tail...)}
+		return value{data: append(slices.Clone(items), tail...)}
 	}
 	fn, sel := d.callee(call.Fun)
 	if fn == nil {
+		if fv, ok := d.eval(call.Fun, locals).data.(funcVal); ok {
+			return d.invokeFunc(fv, d.evalList(call.Args, locals), call.Ellipsis.IsValid())
+		}
 		return value{}
 	}
-	if fn.Pkg() != nil && fn.Pkg().Path() == ckomPath {
+	if fn.Pkg() != nil && fn.Pkg().Path() == schemaPath {
 		if v, handled := d.dsl(fn, sel, call, locals); handled {
 			return v
 		}
 	}
 	if decl := d.functions[fn.Origin()]; decl != nil {
 		d.called[fn.Origin()] = true
-		v := d.function(decl.Type, decl.Body, nil, d.evalList(call.Args, locals), d.typeArgs(call.Fun, locals))
+		v := d.function(decl.Type, decl.Body, nil, d.evalList(call.Args, locals), d.typeArgs(call.Fun, locals), call.Ellipsis.IsValid())
 		switch v.data.(type) {
-		case table, *builder, *column, fields, []value, constant.Value, error:
+		case table, *tableDef, *column, fields, *structObj, []value, colOption, aliasedTable, constant.Value, error:
 			return v
 		}
-		// Preserve the call itself when a data type helper can be replayed in the generated file.
 	}
 	return value{}
 }
 
 func (d *discovery) dsl(fn *types.Func, sel *ast.SelectorExpr, call *ast.CallExpr, locals scope) (value, bool) {
 	name := fn.Name()
-	arg := func(i int) value { return d.eval(call.Args[i], locals) }
 	if fn.Signature().Recv() != nil {
 		if sel == nil || d.info.Selections[sel] == nil || d.info.Selections[sel].Kind() != types.MethodVal {
 			return value{}, false
 		}
 		switch name {
-		case "Build":
-			v := d.eval(sel.X, locals)
-			if b, ok := v.data.(*builder); ok {
-				if b.err != nil {
-					return value{data: b.err}, true
-				}
-				return d.options(b.table, call, 0, locals, true), true
+		case "As":
+			if _, _, isTbl := embeddedSchemaTable(d.info.TypeOf(call)); isTbl {
+				return value{data: aliasedTable{}}, true
 			}
-			return value{data: unresolved(v, "table builder")}, true
-		case "WithOptions":
-			v := d.eval(sel.X, locals)
-			if t, ok := v.data.(table); ok {
-				return d.options(t, call, 0, locals, false), true
-			}
-			return v, true
-		case "Key", "Default", "DefaultExpr", "RequiredOnInsert", "Materialized", "Alias", "Ephemeral", "Codec", "TTL", "Comment":
-			role, typ := columnType(d.info.TypeOf(call))
-			if typ == nil {
-				return value{}, false
-			}
-			v := d.eval(sel.X, locals)
-			col, ok := v.data.(*column)
-			if !ok {
-				return v, true
-			}
-			next := *col
-			next.role, next.typ = role, concreteType(typ, locals)
-			switch name {
-			case "Key":
-				v := arg(0)
-				key, ok := stringValue(v)
-				if !ok {
-					return value{data: unresolved(v, "column key")}, true
-				}
-				next.key = key
-			case "Default", "DefaultExpr":
-				next.hasDefault = true
-			case "RequiredOnInsert":
-				next.required = true
-			}
-			return value{data: &next}, true
+		case "Col", "Materialized", "Alias", "Ephemeral":
+			return d.dslColumn(name, sel, call, locals), true
+		case "Engine", "OrderBy", "PartitionBy", "PrimaryKey", "SampleBy", "Index", "Projection", "TTL", "Settings":
+			return value{}, true
 		}
 		return value{}, false
 	}
+
 	switch name {
-	case "NewTable", "NewTableIn", "NewTableBuilder", "NewTableBuilderIn":
-		var t table
-		index := 0
-		if name == "NewTableIn" || name == "NewTableBuilderIn" {
-			v := arg(0)
-			db, ok := stringValue(v)
-			if !ok {
-				return value{data: unresolved(v, "table database")}, true
-			}
-			t.database, index = db, 1
-		}
-		v := arg(index)
-		physical, ok := stringValue(v)
-		if !ok {
-			return value{data: unresolved(v, "table name")}, true
-		}
-		t.name = physical
-		if name == "NewTableBuilder" || name == "NewTableBuilderIn" {
-			return value{data: &builder{table: t}}, true
-		}
-		return d.options(t, call, index+2, locals, false), true
-	case "Column":
-		v := arg(0)
-		physical, ok := stringValue(v)
-		if !ok {
-			return value{data: unresolved(v, "physical column name")}, true
-		}
-		return value{data: &column{name: physical, role: writable, typ: concreteType(instantiated(d.info.TypeOf(call), ckomPath, writable).TypeArgs().At(0), locals), datatype: &expression{call.Args[1], maps.Clone(locals)}}}, true
-	case "AddColumn":
-		tb := arg(0)
-		if b, ok := tb.data.(*builder); ok {
-			v := arg(1)
-			if col, ok := v.data.(*column); ok {
-				b.table.columns = append(b.table.columns, col)
-			} else {
-				// Preserve the source error until Build consumes the builder.
-				b.err = cmp.Or(b.err, unresolved(v, "builder column"))
-			}
-			return v, true
-		}
-		return value{data: unresolved(tb, "table builder")}, true
-	case "BindWritable", "BindComputed", "BindEphemeral", "ColFrom":
-		return arg(1), true
+	case "Define", "DefineIn", "DefineTemporary":
+		return d.dslDefine(name, call, locals), true
+	case "Default":
+		return value{data: colOption{hasDefault: true}}, true
+	case "Codec":
+		return value{data: colOption{}}, true
 	}
 	return value{}, false
 }
 
-func (d *discovery) options(t table, call *ast.CallExpr, start int, locals scope, appendColumns bool) value {
-	if start == len(call.Args) {
-		return value{data: t}
-	}
-	if len(call.Args)-start > 1 {
-		return value{data: fmt.Errorf("expected at most one table options value")}
-	}
-	v := d.eval(call.Args[start], locals)
-	if call.Ellipsis.IsValid() {
-		opts, ok := v.data.([]value)
+func (d *discovery) dslDefine(name string, call *ast.CallExpr, locals scope) value {
+	var db string
+	nameIdx, fnIdx := 0, 1
+	if name == "DefineIn" {
+		v := d.eval(call.Args[0], locals)
+		var ok bool
+		db, ok = stringValue(v)
 		if !ok {
-			if d.zeroSlice(call.Args[start], v) {
-				return value{data: t}
+			return value{data: unresolved(v, "table database")}
+		}
+		nameIdx, fnIdx = 1, 2
+	}
+	v := d.eval(call.Args[nameIdx], locals)
+	physical, ok := stringValue(v)
+	if !ok {
+		return value{data: unresolved(v, "table name")}
+	}
+	selfType := concreteType(d.info.TypeOf(call), locals)
+	_, capType, isTbl := embeddedSchemaTable(selfType)
+	if !isTbl {
+		return value{data: fmt.Errorf("cannot resolve table type %v", selfType)}
+	}
+	def := &tableDef{
+		table: table{
+			name:      physical,
+			database:  db,
+			temporary: name == "DefineTemporary",
+			selfType:  selfType,
+			capType:   capType,
+		},
+		colNames: make(map[string]bool),
+	}
+	tblObj := &structObj{members: make(fields)}
+
+	fnExpr := call.Args[fnIdx]
+	if !d.info.Types[fnExpr].IsNil() {
+		fnVal := d.eval(fnExpr, locals)
+		fv, ok := fnVal.data.(funcVal)
+		if !ok {
+			return value{data: unresolved(fnVal, "table initializer")}
+		}
+		res := d.invokeFunc(fv, []value{{data: tblObj}, {data: def}}, false)
+		if err, failed := res.data.(error); failed {
+			return value{data: err}
+		}
+	}
+	if def.err != nil {
+		return value{data: def.err}
+	}
+	if st, ok := types.Unalias(selfType).Underlying().(*types.Struct); ok {
+		for i := range st.NumFields() {
+			field := st.Field(i)
+			if member, exists := tblObj.members[field.Name()]; exists {
+				if col, ok := member.data.(*column); ok && col.structField == "" {
+					col.structField = field.Name()
+				}
 			}
-			return value{data: unresolved(v, "variadic table options")}
 		}
-		switch len(opts) {
-		case 0:
-			return value{data: t}
-		case 1:
-		default:
-			return value{data: fmt.Errorf("expected at most one table options value")}
-		}
-		v = opts[0]
 	}
-	opts, ok := v.data.(fields)
+	return value{data: def.table}
+}
+
+func (d *discovery) dslColumn(method string, sel *ast.SelectorExpr, call *ast.CallExpr, locals scope) value {
+	recv := d.eval(sel.X, locals)
+	def, ok := recv.data.(*tableDef)
 	if !ok {
-		if v.code != nil && d.zeroVariable(v.code.node, v) {
-			return value{data: t}
-		}
-		return value{data: unresolved(v, "table options")}
+		return value{data: unresolved(recv, "table definition")}
 	}
-	cols, hasColumns := opts["Columns"]
-	if !hasColumns || (cols.code != nil && d.zeroSlice(cols.code.node, cols)) {
-		return value{data: t}
-	}
-	list, ok := cols.data.([]value)
+	v := d.eval(call.Args[0], locals)
+	physical, ok := stringValue(v)
 	if !ok {
-		return value{data: unresolved(cols, "table columns")}
+		err := unresolved(v, "physical column name")
+		def.err = cmp.Or(def.err, err)
+		return value{data: err}
 	}
-	var columns []*column
-	if appendColumns {
-		columns = slices.Clone(t.columns)
+	role, typ := columnRoleAndType(method, d.info.TypeOf(call))
+	if typ == nil {
+		err := fmt.Errorf("cannot resolve type for column %q", physical)
+		def.err = cmp.Or(def.err, err)
+		return value{data: err}
 	}
-	for _, v := range list {
-		col, ok := v.data.(*column)
+	if def.colNames[physical] {
+		err := fmt.Errorf("duplicate column %q in table %q", physical, def.table.name)
+		def.err = cmp.Or(def.err, err)
+		return value{data: err}
+	}
+	def.colNames[physical] = true
+
+	var hasDefault bool
+	if method == "Col" && len(call.Args) > 2 {
+		var err error
+		hasDefault, err = d.parseColOptions(call, 2, locals)
+		if err != nil {
+			def.err = cmp.Or(def.err, err)
+			return value{data: err}
+		}
+	}
+	col := &column{
+		name:       physical,
+		role:       role,
+		typ:        concreteType(typ, locals),
+		hasDefault: hasDefault,
+	}
+	def.table.columns = append(def.table.columns, col)
+	return value{data: col}
+}
+
+func (d *discovery) parseColOptions(call *ast.CallExpr, start int, locals scope) (bool, error) {
+	var hasDefault bool
+	for i := start; i < len(call.Args); i++ {
+		argNode := call.Args[i]
+		v := d.eval(argNode, locals)
+		if i == len(call.Args)-1 && call.Ellipsis.IsValid() {
+			if d.zeroSlice(argNode, v) {
+				continue
+			}
+			list, ok := v.data.([]value)
+			if !ok {
+				return false, unresolved(v, "variadic column options")
+			}
+			for _, item := range list {
+				opt, ok := d.resolveColOption(item, nil)
+				if !ok {
+					return false, unresolved(item, "column option")
+				}
+				hasDefault = hasDefault || opt.hasDefault
+			}
+			continue
+		}
+		opt, ok := d.resolveColOption(v, argNode)
 		if !ok {
-			return value{data: unresolved(v, "table column")}
+			return false, unresolved(v, "column option")
 		}
-		columns = append(columns, col)
+		hasDefault = hasDefault || opt.hasDefault
 	}
-	t.columns = columns
-	return value{data: t}
+	return hasDefault, nil
+}
+
+func (d *discovery) resolveColOption(v value, node ast.Expr) (colOption, bool) {
+	if opt, ok := v.data.(colOption); ok {
+		return opt, true
+	}
+	if node != nil && d.info.Types[node].IsNil() {
+		return colOption{}, true
+	}
+	if v.node != nil && d.info.Types[v.node].IsNil() {
+		return colOption{}, true
+	}
+	return colOption{}, false
+}
+
+func columnRoleAndType(method string, t types.Type) (string, types.Type) {
+	switch method {
+	case "Col":
+		if n := instantiated(t, schemaPath, "Col"); n != nil {
+			return roleWritable, n.TypeArgs().At(0)
+		}
+	case "Materialized":
+		if n := instantiated(t, schemaPath, "ComputedCol"); n != nil {
+			return roleMaterialized, n.TypeArgs().At(0)
+		}
+	case "Alias":
+		if n := instantiated(t, schemaPath, "ComputedCol"); n != nil {
+			return roleAlias, n.TypeArgs().At(0)
+		}
+	case "Ephemeral":
+		if n := instantiated(t, schemaPath, "EphemeralCol"); n != nil {
+			return roleEphemeral, n.TypeArgs().At(0)
+		}
+	}
+	return "", nil
 }
 
 func (d *discovery) zeroSlice(node ast.Expr, v value) bool {
@@ -711,26 +977,17 @@ func (d *discovery) zeroSlice(node ast.Expr, v value) bool {
 	if d.info.Types[node].IsNil() {
 		return true
 	}
-	_, slice := d.info.TypeOf(node).Underlying().(*types.Slice)
+	_, slice := types.Unalias(d.info.TypeOf(node)).Underlying().(*types.Slice)
 	return slice && d.zeroVariable(node, v)
 }
 
 func (d *discovery) zeroVariable(node ast.Expr, v value) bool {
 	id, ok := ast.Unparen(node).(*ast.Ident)
-	if !ok || v.code == nil || v.code.node != node {
+	if !ok || v.node != node {
 		return false
 	}
 	_, variable := d.object(id).(*types.Var)
 	return variable
-}
-
-func columnType(t types.Type) (string, types.Type) {
-	for _, role := range []string{writable, computed, ephemeral} {
-		if n := instantiated(t, ckomPath, role); n != nil {
-			return role, n.TypeArgs().At(0)
-		}
-	}
-	return "", nil
 }
 
 func stringValue(v value) (string, bool) {

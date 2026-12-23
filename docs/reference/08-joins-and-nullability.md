@@ -2,70 +2,81 @@
 
 # Joins and nullability
 
-Join tables, subqueries, and CTEs with typed predicates. For outer joins, choose a nullable Go destination for scalar values on the side that can be absent. Add a match marker when you need to distinguish an absent row from a matched row whose value is NULL or empty.
+Join tables, aliased self-joins, subqueries, and CTEs with typed predicates. Outer joins (`LeftJoin`, `RightJoin`, `FullJoin`, `AsofLeftJoin`) enforce `join_use_nulls = 1` by default and audit projections across the entire AST so unmatched nullable columns cannot silently decode into non-nullable Go types.
 
 ## Choose a join
 
-| Method | Scoped variant | Rows returned |
+| Method on `Query[C]` | Semantics |
+| --- | --- |
+| `InnerJoin(rel, on, opts...)` | Matching rows from both sides. |
+| `LeftJoin(rel, on, opts...)` | All left rows, with optional right matches. |
+| `RightJoin(rel, on, opts...)` | All right rows, with optional left matches. |
+| `FullJoin(rel, on, opts...)` | All rows from both sides. |
+| `CrossJoin(rel, opts...)` | Cartesian product (no `ON` predicate). |
+| `AsofJoin(rel, on, opts...)` | Inner closest-match join (equality keys + one inequality). |
+| `AsofLeftJoin(rel, on, opts...)` | Outer closest-match join retaining unmatched left rows. |
+| `LeftSemiJoin(rel, on, opts...)` / `LeftAntiJoin(rel, on, opts...)` | Semi-join and anti-join (illegal `INNER SEMI`/`ANTI` is disallowed by construction). |
+| `PasteJoin(rel)` | ClickHouse positional `PASTE JOIN`. |
+
+Customize joins with `query.JoinOption`: `query.All()`, `query.Any()`, `query.Semi()`, `query.Anti()`, `query.Global()`, `query.Local()`, and `query.Using(cols...)`. Per-source `FINAL` or `SAMPLE` modifiers can be attached directly to joined tables with `schema.Final(tbl)` and `schema.Sample(tbl, ratio)`. When combining `ArrayJoin`/`LeftArrayJoin` with `JOIN`, the compiler always emits `ARRAY JOIN` before `JOIN` in ClickHouse-valid order.
+
+## Outer-join nullability audit and 1-call barriers
+
+On `LeftJoin`, `RightJoin`, `FullJoin`, and `AsofLeftJoin`, the compiler forces `join_use_nulls = 1` by default (stored in `CompiledPlan.ForcedSettings` and inlined automatically when targeting `database/sql` via `SettingsInlineForced`). It then walks the AST of projected expressions and fails `ToSQL()` if a column from a nullable side is projected raw without handling NULL:
+
+| Handling strategy | API | Go result type |
 | --- | --- | --- |
-| `InnerJoin(rel, on, opts...)` | `InnerJoinScoped` | Matching rows from both sides. |
-| `LeftJoin(rel, on, opts...)` | `LeftJoinScoped` | Every left row, with an optional right match. |
-| `RightJoin(rel, on, opts...)` | `RightJoinScoped` | Every right row, with an optional left match. |
-| `FullJoin(rel, on, opts...)` | `FullJoinScoped` | Every row from both sides, including unmatched rows. |
-| `CrossJoin(rel, opts...)` | `CrossJoinScoped` | The Cartesian product. There is no `ON` argument. |
-| `AsofJoin(rel, on, opts...)` | `AsofJoinScoped` | Left rows with a closest right match. |
-| `AsofLeftJoin(rel, on, opts...)` | `AsofLeftJoinScoped` | Every left row, with an optional closest right match. |
-
-Each method also has a package-level helper that takes the query first. Each `Scoped` variant takes the same arguments as the corresponding join and returns `(Query[E], JoinScope)`. The returned scope refers to the newly joined relation. Use `Scope(rel)` to refer to an existing relation, such as the `FROM` side of a right join.
-
-| `JoinOption` | Effect |
-| --- | --- |
-| `All()` | Keep all matches. A left row with three right matches produces three rows. |
-| `Any()` | Use ClickHouse's `ANY` strictness to suppress match multiplication. Use ASOF or preselect a specific row if the choice must follow an ordering rule. |
-| `Global()` | Emit `GLOBAL JOIN` so ClickHouse can build the joined input on the initiating server and send it to the participating servers. |
-| `WithMatchMarker(name)` | Wrap the joined input with a `toUInt8(1)` projection under `name`. Choose a valid identifier distinct from the input's columns. |
-
-Omitting strictness leaves the choice to ClickHouse for ordinary joins. The compiler rejects conflicting strictness options, `ANY` on a full join, and explicit `ALL` or `ANY` on cross and ASOF joins. [ClickHouse JOIN reference](https://clickhouse.com/docs/reference/statements/select/join)
-
-## Preserve missing values
-
-The builder forces `join_use_nulls = 1` for left, right, full, and ASOF left joins. This applies even when you only select from the preserved side. The requirement travels with the query into subqueries, CTEs, and expression subqueries. A conflicting `join_use_nulls = 0` in query, compiler, or runtime settings fails validation before execution, including conflicts in nested queries. For ClickHouse's type-default behavior, use [raw SQL](13-raw-sql-cksql.md) and set `join_use_nulls = 0` there.
-
-For a left or ASOF left join, lift scalar projections from the right. For a right join, lift projections from the preceding left input. For a full join, lift projections from both. The compiler checks direct column projections, including aliased columns. For computed projections, choose a result type that reflects how the function handles NULL inputs.
-
-| Helper | Use |
-| --- | --- |
-| `JoinedNullable(scope, x)` | Lift `Expr[T]` to `NullableExpr[T]`, read as `cktype.Option[T]`. The expression must refer to the scoped source. |
-| `JoinedNullablePass(scope, x)` | Keep an existing `NullableExpr[T]` while checking its source. |
-| `JoinedPtr(scope, x)` | Lift a scalar to `Expr[*T]`. SQL NULL scans as a nil pointer. |
-| `LiftNullable(x)` | Lift a scalar outside a join scope, for example to give branches of an expression compatible Go types. |
-| `PassNullable(x)` | Keep an existing `NullableExpr[T]` as-is. |
-| `NullLiteral[T]()` | Represent SQL `NULL` as a `NullableExpr[T]` with `Nullable(Nothing)` SQL metadata. |
-
-Go distinguishes `Expr[T]` from `Expr[cktype.Option[T]]`. The pass-through helpers retain a single `Option[T]` layer, so an already-nullable value avoids the `Option[Option[T]]` that a second lift would produce. `JoinedNullable` checks relation identity. `LiftNullable` works on an expression alone. Both describe the nullable result for binding and preserve the underlying SQL expression.
-
-On the scope returned by a join with `WithMatchMarker`, `MatchMarker()` returns `NullableExpr[uint8]`. The value is `1` for a matched row and NULL when the marked input is absent. `IsMatched()` tests the marker with `IS NOT NULL`, and can be used as a predicate or selected as a Boolean. Use the returned scope for marker access. `Scope(rel)` carries relation identity only.
+| Preserve SQL NULL (2-state) | `expr.Nullable(rightTbl.Col)` | `cktype.Nullable[T]` (`Valid bool`, `Val T`) |
+| 1-call non-null fallback barrier | `expr.IfNull(rightTbl.Col, fallback)` or `expr.IfNullExpr(col, fbExpr)` | Concrete `T` (eliminates nested null-lifting boilerplate) |
+| Multi-branch fallback barrier | `expr.Coalesce(first, more...)` | Concrete `T` |
+| Row-match presence predicate | `rightTbl.KeyCol.IsNotNull()` / `.IsNull()` | `bool` (recognized as a null barrier) |
+| Explicit ClickHouse default-value mode | `q.JoinUseDefaults()` | Sets `join_use_nulls = 0` explicitly so unmatched rows return ClickHouse type defaults without barriers |
 
 ```go
 package joins
 
-import "github.com/ecospec/go-ckom"
+import (
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
+)
 
-func missionQuery() (ckom.CompiledQuery, error) {
-	probes := ckom.NewTableBuilder("probes", ckom.NewMemory())
-	probeID := ckom.AddColumn(probes, ckom.Column("id", ckom.UInt64()))
-	missions := ckom.NewTableBuilder("missions", ckom.NewMemory())
-	missionProbeID := ckom.AddColumn(missions, ckom.Column("probe_id", ckom.UInt64()))
-	missionName := ckom.AddColumn(missions, ckom.Column("name", ckom.Nullable(ckom.String())))
+type probesTable struct {
+	schema.Table[probesTable, schema.CapPlain]
+	ID schema.Col[uint64]
+}
 
-	q, mission := ckom.From(probes.Build()).LeftJoinScoped(missions.Build(),
-		ckom.EqExpr(probeID, missionProbeID), ckom.WithMatchMarker("mission_present"))
-	return q.Select3(probeID, ckom.JoinedNullablePass(mission, missionName),
-		ckom.As(mission.IsMatched(), "matched")).ToSQL()
+type missionsTable struct {
+	schema.Table[missionsTable, schema.CapPlain]
+	ProbeID schema.Col[uint64]
+	Name    schema.Col[string]
+}
+
+var probes = schema.Define("probes", func(t *probesTable, d *schema.Def[schema.CapPlain]) {
+	t.ID = d.Col("id", schema.UInt64())
+	d.Engine(schema.Memory())
+})
+
+var missions = schema.Define("missions", func(t *missionsTable, d *schema.Def[schema.CapPlain]) {
+	t.ProbeID = d.Col("probe_id", schema.UInt64())
+	t.Name = d.Col("name", schema.String())
+	d.Engine(schema.Memory())
+})
+
+func MissionQuery() (query.CompiledPlan, error) {
+	return query.From(probes).
+		LeftJoin(missions, probes.ID.EqExpr(missions.ProbeID)).
+		Select(
+			probes.ID,
+			expr.Nullable(missions.Name).As("mission_name"),
+			expr.Upper(expr.IfNull(missions.Name, "UNASSIGNED")).As("mission_label"),
+			missions.ProbeID.IsNotNull().As("matched"),
+		).
+		ToSQL()
 }
 ```
 
-Use `matched` to distinguish a missing mission row from a mission row with a NULL name. An empty string is still a present `cktype.Option[string]` value. [Scanning and streaming](10-scanning-and-streaming.md)
+Use `matched` (`missions.ProbeID.IsNotNull()`) to distinguish an absent mission row from a matched mission row whose name is empty. [Scanning and streaming](10-scanning-and-streaming.md)
 
 
 [Example source: left-join](../../examples/left-join/)
@@ -74,76 +85,41 @@ Use `matched` to distinguish a missing mission row from a mission row with a NUL
 
 ```sql
 CREATE TEMPORARY TABLE `probes` (
-  `probe_id` String
-)
-ENGINE = Memory
+    `probe_id` String
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **create missions**
 
 ```sql
 CREATE TEMPORARY TABLE `missions` (
-  `probe_id` String,
-  `name` String
-)
-ENGINE = Memory
+    `probe_id` String,
+    `name` String
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert probes**
 
 ```sql
-INSERT INTO `probes` (`probe_id`) FORMAT Values
-('alpha'), ('beta'), ('gamma')
+INSERT INTO `probes` (`probe_id`) VALUES ('alpha'), ('beta'), ('gamma')
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert missions**
 
 ```sql
-INSERT INTO `missions` (`probe_id`, `name`) FORMAT Values
-('alpha', 'Voyager'), ('gamma', '')
+INSERT INTO `missions` (`probe_id`, `name`) VALUES ('alpha', 'Voyager'), ('gamma', '')
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select probes**
 
 ```sql
-SELECT `probes`.`probe_id`, `missions`.`name` AS `mission`, `missions`.`matched` FROM `probes` LEFT JOIN (SELECT *, toUInt8(1) AS `matched` FROM `missions`) AS `missions` ON (`probes`.`probe_id` = `missions`.`probe_id`) ORDER BY `probes`.`probe_id` ASC LIMIT 10
+SELECT `probes`.`probe_id`, `missions`.`name` AS `mission`, `missions`.`probe_id` IS NOT NULL AS `matched` FROM `probes` LEFT JOIN `missions` ON `probes`.`probe_id` = `missions`.`probe_id` ORDER BY `probes`.`probe_id` ASC LIMIT 10
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
 -- setting join_use_nulls = 1
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -152,11 +128,6 @@ SELECT `probes`.`probe_id`, `missions`.`name` AS `mission`, `missions`.`matched`
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `missions`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **drop probes**
@@ -164,25 +135,25 @@ DROP TEMPORARY TABLE IF EXISTS `missions`
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `probes`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
-## Identify each relation occurrence
+## Zero-reflection self-joins and aliases
 
-Use `Alias(table, name)` or `table.As(name)` to create an `AliasedTable[E]` with its own source identity. In a self-join, give each occurrence a different alias and use `ColFrom(alias, column)` to bind the original column to that occurrence. Use those rebound columns in `ON`, projections, and scoped nullable helpers.
+Call `t.As("alias")` on any `schema.Table[Self, C]` struct to create an aliased copy with every column field automatically rebound to `"alias"` and a distinct `SourceID` — zero reflection and zero manual column rebinding:
 
-For a subquery or CTE, use `DerivedCol(rel, expr)` to look up the original expression's projected alias or column key. Use `DerivedColByName(rel, name, typ)` when you have the output name directly and need to provide fallback type metadata. When the builder knows the inner projection list it checks the name and uses the available projection metadata. In the compiled query, `Metadata.Joins` is a slice of `JoinInfo` values with fields `SourceID`, `SourceAlias`, and `MatchMarker`. [Query builder](06-query-builder.md)
+```text
+parent, child := Spans.As("parent"), Spans.As("child")
+query.From(parent).
+    LeftJoin(child, child.ParentID.EqExpr(parent.SpanID)).
+    Select(parent.SpanID.As("parent_id"), expr.Nullable(child.SpanID).As("child_id"))
+```
 
-## Match the closest row with ASOF
+For CTEs and subqueries, derive bound column handles with Go 1.27 generic methods `cte.Col[T any](col)`, `cte.ColByName[T any](name, typ)`, or `sub.Col[T any](col)`. [Query builder](06-query-builder.md)
 
-To price a trade with the latest quote at or before execution, put symbol equality first in `And(...)` and `GteExpr(tradeTime, quoteTime)` last. The resulting predicate is `trades.symbol = quotes.symbol AND trades.trade_time >= quotes.quote_time`. Use `GtExpr` for strictly earlier quotes. `LteExpr` and `LtExpr` choose the earliest quote at or after the trade and strictly after it, respectively. Supply exactly one closest-match inequality between left and right columns. ClickHouse validates the predicate and supported key types and join algorithms. The builder emits the `ON` form. [ClickHouse ASOF syntax](https://clickhouse.com/docs/reference/statements/select/join#asof-join-usage)
+## Match the closest row with `ASOF`
 
-`AsofLeftJoin` retains trades with no qualifying quote. In outer joins with `join_use_nulls = 1`, a liftable unmatched scalar such as a Decimal price comes back as NULL. An unmatched `Array(T)` comes back as `[]` because ClickHouse cannot wrap an array in `Nullable`. Project the array directly and select `IsMatched()` if both an absent row and a matched row with an empty array matter.
+Combine equality keys first in `.And(...)` and a single closest-match inequality last (e.g. `Trades.Symbol.EqExpr(Quotes.Symbol).And(Trades.TradeTs.GteExpr(Quotes.QuoteTs))`). `AsofLeftJoin` preserves unmatched trades under `join_use_nulls = 1`, where `expr.Nullable(Quotes.Price)` returns `cktype.Nullable[cktype.Decimal]`.
 
 
 [Example source: asof-price](../../examples/asof-price/)
@@ -191,79 +162,44 @@ To price a trade with the latest quote at or before execution, put symbol equali
 
 ```sql
 CREATE TEMPORARY TABLE `trades` (
-  `trade_id` UInt32,
-  `symbol` String,
-  `trade_time` DateTime64(3, 'UTC')
-)
-ENGINE = Memory
+    `trade_id` UInt32,
+    `symbol` String,
+    `trade_time` DateTime64(3, 'UTC')
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **create quotes**
 
 ```sql
 CREATE TEMPORARY TABLE `quotes` (
-  `symbol` String,
-  `quote_time` DateTime64(3, 'UTC'),
-  `price` Decimal(20, 5)
-)
-ENGINE = Memory
+    `symbol` String,
+    `quote_time` DateTime64(3, 'UTC'),
+    `price` Decimal(20, 5)
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert trades**
 
 ```sql
-INSERT INTO `trades` (`trade_id`, `symbol`, `trade_time`) FORMAT Values
-(6, 'BTCUSD', 1767261599000), (4, 'ETHUSD', 1767261605000), (2, 'BTCUSD', 1767261605000), (8, 'ETHUSD', 1767261610000), (5, 'DOGEUSD', 1767261620000), (1, 'BTCUSD', 1767261600000), (7, 'BTCUSD', 1767261630000), (3, 'BTCUSD', 1767261610000)
+INSERT INTO `trades` (`trade_id`, `symbol`, `trade_time`) VALUES (6, 'BTCUSD', toDateTime64('2026-01-01 09:59:59.000', 3, 'UTC')), (4, 'ETHUSD', toDateTime64('2026-01-01 10:00:05.000', 3, 'UTC')), (2, 'BTCUSD', toDateTime64('2026-01-01 10:00:05.000', 3, 'UTC')), (8, 'ETHUSD', toDateTime64('2026-01-01 10:00:10.000', 3, 'UTC')), (5, 'DOGEUSD', toDateTime64('2026-01-01 10:00:20.000', 3, 'UTC')), (1, 'BTCUSD', toDateTime64('2026-01-01 10:00:00.000', 3, 'UTC')), (7, 'BTCUSD', toDateTime64('2026-01-01 10:00:30.000', 3, 'UTC')), (3, 'BTCUSD', toDateTime64('2026-01-01 10:00:10.000', 3, 'UTC'))
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert quotes**
 
 ```sql
-INSERT INTO `quotes` (`symbol`, `quote_time`, `price`) FORMAT Values
-('BTCUSD', 1767261660000, 99999.99999), ('ETHUSD', 1767261610000, 3510.54321), ('BTCUSD', 1767261600000, 65000.00001), ('ETHUSD', 1767261603000, 3500.12345), ('BTCUSD', 1767261610000, 65010.00002)
+INSERT INTO `quotes` (`symbol`, `quote_time`, `price`) VALUES ('BTCUSD', toDateTime64('2026-01-01 10:01:00.000', 3, 'UTC'), CAST('99999.99999' AS Decimal(20, 5))), ('ETHUSD', toDateTime64('2026-01-01 10:00:10.000', 3, 'UTC'), CAST('3510.54321' AS Decimal(20, 5))), ('BTCUSD', toDateTime64('2026-01-01 10:00:00.000', 3, 'UTC'), CAST('65000.00001' AS Decimal(20, 5))), ('ETHUSD', toDateTime64('2026-01-01 10:00:03.000', 3, 'UTC'), CAST('3500.12345' AS Decimal(20, 5))), ('BTCUSD', toDateTime64('2026-01-01 10:00:10.000', 3, 'UTC'), CAST('65010.00002' AS Decimal(20, 5)))
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **match trade prices**
 
 ```sql
-SELECT `trades`.`trade_id`, `trades`.`symbol`, `quotes`.`price`, (`quotes`.`quote_present` IS NOT NULL) AS `matched` FROM `trades` LEFT ASOF JOIN (SELECT *, toUInt8(1) AS `quote_present` FROM `quotes`) AS `quotes` ON ((`trades`.`symbol` = `quotes`.`symbol`) AND (`trades`.`trade_time` >= `quotes`.`quote_time`)) ORDER BY `trades`.`trade_id` ASC
+SELECT `trades`.`trade_id`, `trades`.`symbol` AS `symbol`, `quotes`.`price` AS `price`, `quotes`.`symbol` IS NOT NULL AS `matched` FROM `trades` ASOF LEFT JOIN `quotes` ON (`trades`.`symbol` = `quotes`.`symbol` AND `trades`.`trade_time` >= `quotes`.`quote_time`) ORDER BY `trades`.`trade_id` ASC
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
 -- setting join_use_nulls = 1
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -272,11 +208,6 @@ SELECT `trades`.`trade_id`, `trades`.`symbol`, `quotes`.`price`, (`quotes`.`quot
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `quotes`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **drop trades**
@@ -284,9 +215,4 @@ DROP TEMPORARY TABLE IF EXISTS `quotes`
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `trades`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```

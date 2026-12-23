@@ -4,7 +4,7 @@
 
 ## Latest quote with ASOF JOIN
 
-Match eight trades to the latest quote for the same symbol at or before the trade time. The session creates two temporary Memory tables. `trades` holds the trade ID, symbol, and time. `quotes` holds the symbol, quote time, and `Decimal(20, 5)` price. Both times use `DateTime64(3, 'UTC')`.
+Match eight trades to the latest quote for the same symbol at or before the trade time. The session creates two temporary Memory tables via `schema.DefineTemporary`. `trades` holds the trade ID, symbol, and time. `quotes` holds the symbol, quote time, and `Decimal(20, 5)` price. Both times use `DateTime64(3, 'UTC')` bound to Go `time.Time`.
 
 Transport: `http`
 
@@ -23,79 +23,44 @@ CKOM_E2E=1 go test -tags=e2e ./examples/asof-price
 
 ```sql
 CREATE TEMPORARY TABLE `trades` (
-  `trade_id` UInt32,
-  `symbol` String,
-  `trade_time` DateTime64(3, 'UTC')
-)
-ENGINE = Memory
+    `trade_id` UInt32,
+    `symbol` String,
+    `trade_time` DateTime64(3, 'UTC')
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **create quotes**
 
 ```sql
 CREATE TEMPORARY TABLE `quotes` (
-  `symbol` String,
-  `quote_time` DateTime64(3, 'UTC'),
-  `price` Decimal(20, 5)
-)
-ENGINE = Memory
+    `symbol` String,
+    `quote_time` DateTime64(3, 'UTC'),
+    `price` Decimal(20, 5)
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert trades**
 
 ```sql
-INSERT INTO `trades` (`trade_id`, `symbol`, `trade_time`) FORMAT Values
-(6, 'BTCUSD', 1767261599000), (4, 'ETHUSD', 1767261605000), (2, 'BTCUSD', 1767261605000), (8, 'ETHUSD', 1767261610000), (5, 'DOGEUSD', 1767261620000), (1, 'BTCUSD', 1767261600000), (7, 'BTCUSD', 1767261630000), (3, 'BTCUSD', 1767261610000)
+INSERT INTO `trades` (`trade_id`, `symbol`, `trade_time`) VALUES (6, 'BTCUSD', toDateTime64('2026-01-01 09:59:59.000', 3, 'UTC')), (4, 'ETHUSD', toDateTime64('2026-01-01 10:00:05.000', 3, 'UTC')), (2, 'BTCUSD', toDateTime64('2026-01-01 10:00:05.000', 3, 'UTC')), (8, 'ETHUSD', toDateTime64('2026-01-01 10:00:10.000', 3, 'UTC')), (5, 'DOGEUSD', toDateTime64('2026-01-01 10:00:20.000', 3, 'UTC')), (1, 'BTCUSD', toDateTime64('2026-01-01 10:00:00.000', 3, 'UTC')), (7, 'BTCUSD', toDateTime64('2026-01-01 10:00:30.000', 3, 'UTC')), (3, 'BTCUSD', toDateTime64('2026-01-01 10:00:10.000', 3, 'UTC'))
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert quotes**
 
 ```sql
-INSERT INTO `quotes` (`symbol`, `quote_time`, `price`) FORMAT Values
-('BTCUSD', 1767261660000, 99999.99999), ('ETHUSD', 1767261610000, 3510.54321), ('BTCUSD', 1767261600000, 65000.00001), ('ETHUSD', 1767261603000, 3500.12345), ('BTCUSD', 1767261610000, 65010.00002)
+INSERT INTO `quotes` (`symbol`, `quote_time`, `price`) VALUES ('BTCUSD', toDateTime64('2026-01-01 10:01:00.000', 3, 'UTC'), CAST('99999.99999' AS Decimal(20, 5))), ('ETHUSD', toDateTime64('2026-01-01 10:00:10.000', 3, 'UTC'), CAST('3510.54321' AS Decimal(20, 5))), ('BTCUSD', toDateTime64('2026-01-01 10:00:00.000', 3, 'UTC'), CAST('65000.00001' AS Decimal(20, 5))), ('ETHUSD', toDateTime64('2026-01-01 10:00:03.000', 3, 'UTC'), CAST('3500.12345' AS Decimal(20, 5))), ('BTCUSD', toDateTime64('2026-01-01 10:00:10.000', 3, 'UTC'), CAST('65010.00002' AS Decimal(20, 5)))
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **match trade prices**
 
 ```sql
-SELECT `trades`.`trade_id`, `trades`.`symbol`, `quotes`.`price`, (`quotes`.`quote_present` IS NOT NULL) AS `matched` FROM `trades` LEFT ASOF JOIN (SELECT *, toUInt8(1) AS `quote_present` FROM `quotes`) AS `quotes` ON ((`trades`.`symbol` = `quotes`.`symbol`) AND (`trades`.`trade_time` >= `quotes`.`quote_time`)) ORDER BY `trades`.`trade_id` ASC
+SELECT `trades`.`trade_id`, `trades`.`symbol` AS `symbol`, `quotes`.`price` AS `price`, `quotes`.`symbol` IS NOT NULL AS `matched` FROM `trades` ASOF LEFT JOIN `quotes` ON (`trades`.`symbol` = `quotes`.`symbol` AND `trades`.`trade_time` >= `quotes`.`quote_time`) ORDER BY `trades`.`trade_id` ASC
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
 -- setting join_use_nulls = 1
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -104,11 +69,6 @@ SELECT `trades`.`trade_id`, `trades`.`symbol`, `quotes`.`price`, (`quotes`.`quot
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `quotes`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **drop trades**
@@ -116,16 +76,11 @@ DROP TEMPORARY TABLE IF EXISTS `quotes`
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `trades`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 ## Querying JSON event payloads
 
-Count created Bluesky commits and distinct DIDs by collection, then read the text and commit object for posts. The session loads six synthetic events into a native ClickHouse 26.3 `JSON` column on a temporary Memory table.
+Count created Bluesky commits and distinct DIDs by collection, then read the text and commit object for posts. The session loads six synthetic events into a native ClickHouse 26.3 `JSON` column on a temporary Memory table declared via `schema.DefineTemporary`.
 
 Transport: `http`
 
@@ -144,69 +99,44 @@ CKOM_E2E=1 go test -tags=e2e ./examples/bluesky-events
 
 ```sql
 CREATE TEMPORARY TABLE `bluesky` (
-  `data` JSON(commit.collection LowCardinality(String), commit.operation LowCardinality(String), did String, kind LowCardinality(String), time_us UInt64)
-)
-ENGINE = Memory
+    `data` JSON(commit.collection LowCardinality(String), commit.operation LowCardinality(String), did String, kind LowCardinality(String), time_us UInt64)
+) ENGINE = Memory
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert events**
 
 ```sql
-INSERT INTO `bluesky` (`data`) FORMAT Values
-('{"commit":{"collection":"app.bsky.feed.post","operation":"create","record":{"langs":["en"],"text":"hello"},"rev":"rev-1732206349000167"},"did":"did:plc:alice","kind":"commit","time_us":1732206349000167}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"create","record":{"subject":"at://did:plc:alice/app.bsky.feed.post/1"},"rev":"rev-1732206350000000"},"did":"did:plc:bob","kind":"commit","time_us":1732206350000000}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"create","record":{"subject":"at://did:plc:carol/app.bsky.feed.post/2"},"rev":"rev-1732206351000000"},"did":"did:plc:alice","kind":"commit","time_us":1732206351000000}'), ('{"commit":{"collection":"app.bsky.feed.post","operation":"create","record":{"langs":["fr"],"text":"bonjour"},"rev":"rev-1732206352000000"},"did":"did:plc:carol","kind":"commit","time_us":1732206352000000}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"delete","record":{},"rev":"rev-1732206353000000"},"did":"did:plc:bob","kind":"commit","time_us":1732206353000000}'), ('{"commit":{"collection":"app.bsky.graph.follow","operation":"create","record":{"subject":"did:plc:carol"},"rev":"rev-1732206354000000"},"did":"did:plc:alice","kind":"commit","time_us":1732206354000000}')
+INSERT INTO `bluesky` (`data`) VALUES ('{"commit":{"collection":"app.bsky.feed.post","operation":"create","record":{"langs":["en"],"text":"hello"},"rev":"rev-1732206349000167"},"did":"did:plc:alice","kind":"commit","time_us":1732206349000167}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"create","record":{"subject":"at://did:plc:alice/app.bsky.feed.post/1"},"rev":"rev-1732206350000000"},"did":"did:plc:bob","kind":"commit","time_us":1732206350000000}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"create","record":{"subject":"at://did:plc:carol/app.bsky.feed.post/2"},"rev":"rev-1732206351000000"},"did":"did:plc:alice","kind":"commit","time_us":1732206351000000}'), ('{"commit":{"collection":"app.bsky.feed.post","operation":"create","record":{"langs":["fr"],"text":"bonjour"},"rev":"rev-1732206352000000"},"did":"did:plc:carol","kind":"commit","time_us":1732206352000000}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"delete","record":{},"rev":"rev-1732206353000000"},"did":"did:plc:bob","kind":"commit","time_us":1732206353000000}'), ('{"commit":{"collection":"app.bsky.graph.follow","operation":"create","record":{"subject":"did:plc:carol"},"rev":"rev-1732206354000000"},"did":"did:plc:alice","kind":"commit","time_us":1732206354000000}')
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **count created events by collection**
 
 ```sql
-SELECT `bluesky`.`data`.commit.collection AS `collection`, count() AS `events`, uniqExact(`bluesky`.`data`.did) AS `users` FROM `bluesky` WHERE ((`bluesky`.`data`.kind = {orm_param1:String}) AND (`bluesky`.`data`.commit.operation = {orm_param2:String})) GROUP BY `bluesky`.`data`.commit.collection ORDER BY count() DESC, `bluesky`.`data`.commit.collection ASC
--- param orm_param1 = commit
--- param orm_param2 = create
+SELECT `bluesky`.`data`.commit.collection AS `collection`, count() AS `events`, uniqExact(`bluesky`.`data`.did) AS `users` FROM `bluesky` WHERE (`bluesky`.`data`.kind = {ckp_1:String}) AND (`bluesky`.`data`.commit.operation = {ckp_2:String}) GROUP BY `bluesky`.`data`.commit.collection ORDER BY count() DESC, `bluesky`.`data`.commit.collection ASC
+-- param ckp_1 = commit
+-- param ckp_2 = create
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
 **read posts**
 
 ```sql
-SELECT `bluesky`.`data`.did AS `did`, `bluesky`.`data`.time_us AS `time_us`, `bluesky`.`data`.commit.record.text.:String AS `text`, `bluesky`.`data`.^commit AS `commit` FROM `bluesky` WHERE ((`bluesky`.`data`.kind = {orm_param1:String}) AND (`bluesky`.`data`.commit.operation = {orm_param2:String}) AND (`bluesky`.`data`.commit.collection = {orm_param3:String})) ORDER BY `bluesky`.`data`.time_us ASC
--- param orm_param1 = commit
--- param orm_param2 = create
--- param orm_param3 = app.bsky.feed.post
+SELECT `bluesky`.`data`.did AS `did`, `bluesky`.`data`.time_us AS `time_us`, `bluesky`.`data`.`commit`.`record`.`text`.:String AS `text`, `bluesky`.`data`.^`commit` AS `commit` FROM `bluesky` WHERE (`bluesky`.`data`.kind = {ckp_1:String}) AND (`bluesky`.`data`.commit.operation = {ckp_2:String}) AND (`bluesky`.`data`.commit.collection = {ckp_3:String}) ORDER BY `bluesky`.`data`.time_us ASC
+-- param ckp_1 = commit
+-- param ckp_2 = create
+-- param ckp_3 = app.bsky.feed.post
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -216,17 +146,12 @@ SELECT `bluesky`.`data`.did AS `did`, `bluesky`.`data`.time_us AS `time_us`, `bl
 DROP TEMPORARY TABLE IF EXISTS `bluesky`
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 ## Roll up change data capture
 
-`orders_cdc` uses a temporary `ReplacingMergeTree(_peerdb_version)` keyed by `order_id`. Two synchronous inserts simulate a refund, a delete tombstone, and a pending order becoming paid. The first `INSERT SELECT` runs `FINAL` and filters `_peerdb_is_deleted = 0` into the Memory table `current_orders`. The second rolls up paid orders into the Memory table `daily_revenue`.
+`orders_cdc` uses a temporary `ReplacingMergeTree(_peerdb_version)` keyed by `order_id`, declared with `schema.DefineTemporary` and capability `schema.CapFinalizable`. Two synchronous inserts simulate a refund, a delete tombstone, and a pending order becoming paid. The first `INSERT SELECT` runs `query.From(ordersCDC).Pipe(query.Final)` and filters `_peerdb_is_deleted = 0` into the Memory table `current_orders`. The second rolls up paid orders into the Memory table `daily_revenue`.
 
 Transport: `http`
 
@@ -245,123 +170,74 @@ CKOM_E2E=1 go test -tags=e2e ./examples/cdc-rollup
 
 ```sql
 CREATE TEMPORARY TABLE `orders_cdc` (
-  `order_id` UInt32,
-  `customer_id` String,
-  `status` String,
-  `amount` Decimal(18, 2),
-  `created_at` DateTime64(3, 'UTC'),
-  `_peerdb_is_deleted` Int8,
-  `_peerdb_version` UInt64
-)
-ENGINE = ReplacingMergeTree(`_peerdb_version`)
+    `order_id` UInt32,
+    `customer_id` String,
+    `status` String,
+    `amount` Decimal(18, 2),
+    `created_at` DateTime64(3, 'UTC'),
+    `_peerdb_is_deleted` Int8,
+    `_peerdb_version` UInt64
+) ENGINE = ReplacingMergeTree(`_peerdb_version`)
 ORDER BY `order_id`
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **create current_orders**
 
 ```sql
 CREATE TEMPORARY TABLE `current_orders` (
-  `order_id` UInt32,
-  `customer_id` String,
-  `status` String,
-  `amount` Decimal(18, 2),
-  `day` Date
-)
-ENGINE = Memory
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
+    `order_id` UInt32,
+    `customer_id` String,
+    `status` String,
+    `amount` Decimal(18, 2),
+    `day` Date
+) ENGINE = Memory
 ```
 
 **create daily_revenue**
 
 ```sql
 CREATE TEMPORARY TABLE `daily_revenue` (
-  `day` Date,
-  `orders` UInt64,
-  `revenue` Decimal(38, 2)
-)
-ENGINE = Memory
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
+    `day` Date,
+    `orders` UInt64,
+    `revenue` Decimal(38, 2)
+) ENGINE = Memory
 ```
 
 **insert orders_cdc**
 
 ```sql
-INSERT INTO `orders_cdc` (`order_id`, `customer_id`, `status`, `amount`, `created_at`, `_peerdb_is_deleted`, `_peerdb_version`) FORMAT Values
+INSERT INTO `orders_cdc` (`order_id`, `customer_id`, `status`, `amount`, `created_at`, `_peerdb_is_deleted`, `_peerdb_version`) VALUES (1, 'c1', 'paid', CAST('120.00' AS Decimal(18, 2)), toDateTime64('2026-02-01 09:00:00.000', 3, 'UTC'), 0, 1), (2, 'c2', 'paid', CAST('80.50' AS Decimal(18, 2)), toDateTime64('2026-02-01 15:30:00.000', 3, 'UTC'), 0, 1), (3, 'c1', 'paid', CAST('42.00' AS Decimal(18, 2)), toDateTime64('2026-02-02 08:00:00.000', 3, 'UTC'), 0, 1), (4, 'c3', 'pending', CAST('10.00' AS Decimal(18, 2)), toDateTime64('2026-02-02 23:59:59.999', 3, 'UTC'), 0, 1)
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert orders_cdc**
 
 ```sql
-INSERT INTO `orders_cdc` (`order_id`, `customer_id`, `status`, `amount`, `created_at`, `_peerdb_is_deleted`, `_peerdb_version`) FORMAT Values
+INSERT INTO `orders_cdc` (`order_id`, `customer_id`, `status`, `amount`, `created_at`, `_peerdb_is_deleted`, `_peerdb_version`) VALUES (2, 'c2', 'refunded', CAST('80.50' AS Decimal(18, 2)), toDateTime64('2026-02-01 15:30:00.000', 3, 'UTC'), 0, 2), (3, 'c1', 'paid', CAST('42.00' AS Decimal(18, 2)), toDateTime64('2026-02-02 08:00:00.000', 3, 'UTC'), 1, 2), (4, 'c3', 'paid', CAST('10.00' AS Decimal(18, 2)), toDateTime64('2026-02-02 23:59:59.999', 3, 'UTC'), 0, 2)
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert current_orders**
 
 ```sql
-INSERT INTO `current_orders` (`order_id`, `customer_id`, `status`, `amount`, `day`) SELECT `orders_cdc`.`order_id`, `orders_cdc`.`customer_id`, `orders_cdc`.`status`, `orders_cdc`.`amount`, toDate(`orders_cdc`.`created_at`, 'UTC') AS `day` FROM `orders_cdc` FINAL WHERE (`orders_cdc`.`_peerdb_is_deleted` = {orm_param1:Int8})
--- param orm_param1 = 0
+INSERT INTO `current_orders` SELECT `orders_cdc`.`order_id`, `orders_cdc`.`customer_id`, `orders_cdc`.`status`, `orders_cdc`.`amount`, toDate(`orders_cdc`.`created_at`, 'UTC') AS `day` FROM `orders_cdc` FINAL WHERE `orders_cdc`.`_peerdb_is_deleted` = {ckp_1:Int8}
+-- param ckp_1 = 0
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
 -- setting optimize_move_to_prewhere_if_final = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert daily_revenue**
 
 ```sql
-INSERT INTO `daily_revenue` (`day`, `orders`, `revenue`) SELECT `current_orders`.`day`, count() AS `orders`, CAST(sum(`current_orders`.`amount`) AS Decimal(38, 2)) AS `revenue` FROM `current_orders` WHERE (`current_orders`.`status` = {orm_param1:String}) GROUP BY `current_orders`.`day`
--- param orm_param1 = paid
+INSERT INTO `daily_revenue` SELECT `current_orders`.`day`, count() AS `orders`, CAST(sum(`current_orders`.`amount`) AS Decimal(38, 2)) AS `revenue` FROM `current_orders` WHERE `current_orders`.`status` = {ckp_1:String} GROUP BY `current_orders`.`day`
+-- param ckp_1 = paid
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **select daily_revenue**
 
 ```sql
 SELECT `daily_revenue`.`day`, `daily_revenue`.`orders`, `daily_revenue`.`revenue` FROM `daily_revenue` ORDER BY `daily_revenue`.`day` ASC
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -369,38 +245,23 @@ SELECT `daily_revenue`.`day`, `daily_revenue`.`orders`, `daily_revenue`.`revenue
 
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `daily_revenue`
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **drop current_orders**
 
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `current_orders`
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **drop orders_cdc**
 
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `orders_cdc`
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
-## Generated batch inserts and typed reads
+## Typed columnar batches and mapped reads
 
-Generate a typed batch inserter and row structs from `schema.go`. The first Native-format batch over HTTP omits the quantity column so ClickHouse applies its default. The second includes an explicit quantity. Both readers verify exact decimal scale, millisecond timestamps, and the materialized uppercase channel.
+Bind a typed batch inserter (`ckexec.NewInsertBlock` with Go 1.27 generic `ib.Col(col)`) and zero-allocation row plan (`ckexec.Bind` + `ckexec.QueryMapped`) directly from `schema.go`. The first Native-format batch over HTTP omits the `quantity` column so ClickHouse applies `DEFAULT 2`. The second batch includes an explicit quantity. Both `ckexec.QueryMapped` and `ckexec.ScanStructs` verify exact decimal scale, millisecond UTC timestamps, and the materialized `channel_upper` column.
 
 Transport: `http`
 
@@ -419,44 +280,28 @@ CKOM_E2E=1 go test -tags=e2e ./examples/codegen-typed-batch
 
 ```sql
 CREATE TABLE `ckom_example_codegen_orders` (
-  `id` UInt64,
-  `quantity` UInt32 DEFAULT 2,
-  `amount` Decimal(18, 2),
-  `created_at` DateTime64(3, 'UTC'),
-  `channel` LowCardinality(String),
-  `channel_upper` String MATERIALIZED upper(`channel`)
-)
-ENGINE = MergeTree
+    `id` UInt64,
+    `quantity` UInt32 DEFAULT 2,
+    `amount` Decimal(18, 2),
+    `created_at` DateTime64(3, 'UTC'),
+    `channel` LowCardinality(String),
+    `channel_upper` String MATERIALIZED upper(`channel`)
+) ENGINE = MergeTree()
 ORDER BY `id`
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **inspect schema**
 
 ```sql
-SELECT name, type, default_kind FROM system.columns WHERE database = currentDatabase() AND table = {orm_param1:String} ORDER BY position
--- param orm_param1 = ckom_example_codegen_orders
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = JSON
+SELECT name, type, default_kind FROM system.columns WHERE database = currentDatabase() AND table = {ckp_1:String} ORDER BY position
+-- param ckp_1 = ckom_example_codegen_orders
+-- format = Native
 ```
 
 **insert with server default**
 
 ```sql
 INSERT INTO `ckom_example_codegen_orders` (`id`, `amount`, `created_at`, `channel`) FORMAT Native
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = Native
 ```
 
@@ -464,52 +309,32 @@ INSERT INTO `ckom_example_codegen_orders` (`id`, `amount`, `created_at`, `channe
 
 ```sql
 INSERT INTO `ckom_example_codegen_orders` (`id`, `quantity`, `amount`, `created_at`, `channel`) FORMAT Native
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = Native
 ```
 
-**read with RowBinder**
+**read with RowPlan**
 
 ```sql
-SELECT `ckom_example_codegen_orders`.`id` AS `ID`, `ckom_example_codegen_orders`.`quantity`, `ckom_example_codegen_orders`.`amount`, `ckom_example_codegen_orders`.`created_at`, `ckom_example_codegen_orders`.`channel`, `ckom_example_codegen_orders`.`channel_upper` FROM `ckom_example_codegen_orders` ORDER BY `ckom_example_codegen_orders`.`id` ASC
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = JSON
+SELECT `ckom_example_codegen_orders`.`id`, `ckom_example_codegen_orders`.`quantity`, `ckom_example_codegen_orders`.`amount`, `ckom_example_codegen_orders`.`created_at`, `ckom_example_codegen_orders`.`channel`, `ckom_example_codegen_orders`.`channel_upper` FROM `ckom_example_codegen_orders` ORDER BY `ckom_example_codegen_orders`.`id` ASC
+-- format = Native
 ```
 
-**scan generated struct**
+**scan typed struct**
 
 ```sql
-SELECT `ckom_example_codegen_orders`.`id` AS `ID`, `ckom_example_codegen_orders`.`quantity`, `ckom_example_codegen_orders`.`amount`, `ckom_example_codegen_orders`.`created_at`, `ckom_example_codegen_orders`.`channel`, `ckom_example_codegen_orders`.`channel_upper` FROM `ckom_example_codegen_orders` ORDER BY `ckom_example_codegen_orders`.`id` ASC
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = JSON
+SELECT `ckom_example_codegen_orders`.`id`, `ckom_example_codegen_orders`.`quantity`, `ckom_example_codegen_orders`.`amount`, `ckom_example_codegen_orders`.`created_at`, `ckom_example_codegen_orders`.`channel`, `ckom_example_codegen_orders`.`channel_upper` FROM `ckom_example_codegen_orders` ORDER BY `ckom_example_codegen_orders`.`id` ASC
+-- format = Native
 ```
 
 **drop orders**
 
 ```sql
-DROP TABLE `ckom_example_codegen_orders` SYNC
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
+DROP TABLE IF EXISTS `ckom_example_codegen_orders` SYNC
 ```
 
 ## Exact Decimal totals
 
-A session-scoped Memory table stores probes with a String ID, a `Decimal(20, 5)` signal, and an Int16 status. The query binds the active status, groups by probe, and sums the active signals. Only `alpha` remains.
+A session-scoped Memory table declared with `schema.DefineTemporary` stores probes with a String ID, a `Decimal(20, 5)` signal, and an Int16 status. The query binds the active status, groups by probe, and sums the active signals. Only `alpha` remains.
 
 Transport: `http`
 
@@ -528,46 +353,26 @@ CKOM_E2E=1 go test -tags=e2e ./examples/decimal-sum
 
 ```sql
 CREATE TEMPORARY TABLE `probes` (
-  `probe_id` String,
-  `signal` Decimal(20, 5),
-  `status` Int16
-)
-ENGINE = Memory
+    `probe_id` String,
+    `signal` Decimal(20, 5),
+    `status` Int16
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert probes**
 
 ```sql
-INSERT INTO `probes` (`probe_id`, `signal`, `status`) FORMAT Values
-('alpha', 1.10001, 1), ('alpha', 2.20002, 1), ('beta', 9.99999, 0)
+INSERT INTO `probes` (`probe_id`, `signal`, `status`) VALUES ('alpha', CAST('1.10001' AS Decimal(20, 5)), 1), ('alpha', CAST('2.20002' AS Decimal(20, 5)), 1), ('beta', CAST('9.99999' AS Decimal(20, 5)), 0)
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select probes**
 
 ```sql
-SELECT `probes`.`probe_id`, CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) AS `total`, toTypeName(CAST(sum(`probes`.`signal`) AS Decimal(38, 5))) AS `total_type` FROM `probes` WHERE (`probes`.`status` = {orm_param1:Int16}) GROUP BY `probes`.`probe_id` ORDER BY CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) DESC, `probes`.`probe_id` ASC LIMIT 20
--- param orm_param1 = 1
+SELECT `probes`.`probe_id`, CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) AS `total`, toTypeName(CAST(sum(`probes`.`signal`) AS Decimal(38, 5))) AS `total_type` FROM `probes` WHERE `probes`.`status` = {ckp_1:Int16} GROUP BY `probes`.`probe_id` ORDER BY CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) DESC, `probes`.`probe_id` ASC LIMIT 20
+-- param ckp_1 = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -576,16 +381,11 @@ SELECT `probes`.`probe_id`, CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) AS `t
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `probes`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 ## Filtering Map signals
 
-Filter interactions by a named model signal and threshold. The session creates a temporary Memory table with an interaction ID and a `Map(String, Float64)` of scores. Signal names and thresholds are bound query parameters.
+Filter interactions by a named model signal and threshold. The session creates a temporary Memory table via `schema.DefineTemporary` with an interaction ID and a `Map(String, Float64)` of scores. Signal names and thresholds are bound query parameters.
 
 Transport: `http`
 
@@ -604,48 +404,28 @@ CKOM_E2E=1 go test -tags=e2e ./examples/dynamic-signals
 
 ```sql
 CREATE TEMPORARY TABLE `interactions` (
-  `interaction_id` String,
-  `signals` Map(String, Float64)
-)
-ENGINE = Memory
+    `interaction_id` String,
+    `signals` Map(String, Float64)
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert interactions**
 
 ```sql
-INSERT INTO `interactions` (`interaction_id`, `signals`) FORMAT Values
-('above', {'new_model':0.9,'legacy_model':0.2}), ('boundary', {'new_model':0.8}), ('below', {'new_model':0.79}), ('zero', {'new_model':0.0}), ('missing', {'legacy_model':0.99}), ('empty', {})
+INSERT INTO `interactions` (`interaction_id`, `signals`) VALUES ('above', {'legacy_model':0.2,'new_model':0.9}), ('boundary', {'new_model':0.8}), ('below', {'new_model':0.79}), ('zero', {'new_model':0.0}), ('missing', {'legacy_model':0.99}), ('empty', {})
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **filter model signals**
 
 ```sql
-SELECT `interactions`.`interaction_id`, arrayElement(`interactions`.`signals`, {orm_param1:String}) AS `score` FROM `interactions` WHERE (mapContains(`interactions`.`signals`, {orm_param2:String}) AND (arrayElement(`interactions`.`signals`, {orm_param3:String}) >= {orm_param4:Float64})) ORDER BY `interactions`.`interaction_id` ASC
--- param orm_param1 = new_model
--- param orm_param2 = new_model
--- param orm_param3 = new_model
--- param orm_param4 = 0.8
+SELECT `interactions`.`interaction_id`, `interactions`.`signals`[{ckp_1:String}] AS `score` FROM `interactions` WHERE (mapContains(`interactions`.`signals`, {ckp_2:String})) AND (`interactions`.`signals`[{ckp_3:String}] >= {ckp_4:Float64}) ORDER BY `interactions`.`interaction_id` ASC
+-- param ckp_1 = new_model
+-- param ckp_2 = new_model
+-- param ckp_3 = new_model
+-- param ckp_4 = 0.8
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -654,16 +434,11 @@ SELECT `interactions`.`interaction_id`, arrayElement(`interactions`.`signals`, {
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `interactions`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 ## Left join with NULLs
 
-Two session-scoped Memory tables store String probe IDs and mission names. A left join keeps every probe and attaches its mission when present.
+Two session-scoped Memory tables declared with `schema.DefineTemporary` store String probe IDs and mission names. A left join keeps every probe and attaches its mission when present.
 
 Transport: `http`
 
@@ -682,76 +457,41 @@ CKOM_E2E=1 go test -tags=e2e ./examples/left-join
 
 ```sql
 CREATE TEMPORARY TABLE `probes` (
-  `probe_id` String
-)
-ENGINE = Memory
+    `probe_id` String
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **create missions**
 
 ```sql
 CREATE TEMPORARY TABLE `missions` (
-  `probe_id` String,
-  `name` String
-)
-ENGINE = Memory
+    `probe_id` String,
+    `name` String
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert probes**
 
 ```sql
-INSERT INTO `probes` (`probe_id`) FORMAT Values
-('alpha'), ('beta'), ('gamma')
+INSERT INTO `probes` (`probe_id`) VALUES ('alpha'), ('beta'), ('gamma')
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert missions**
 
 ```sql
-INSERT INTO `missions` (`probe_id`, `name`) FORMAT Values
-('alpha', 'Voyager'), ('gamma', '')
+INSERT INTO `missions` (`probe_id`, `name`) VALUES ('alpha', 'Voyager'), ('gamma', '')
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select probes**
 
 ```sql
-SELECT `probes`.`probe_id`, `missions`.`name` AS `mission`, `missions`.`matched` FROM `probes` LEFT JOIN (SELECT *, toUInt8(1) AS `matched` FROM `missions`) AS `missions` ON (`probes`.`probe_id` = `missions`.`probe_id`) ORDER BY `probes`.`probe_id` ASC LIMIT 10
+SELECT `probes`.`probe_id`, `missions`.`name` AS `mission`, `missions`.`probe_id` IS NOT NULL AS `matched` FROM `probes` LEFT JOIN `missions` ON `probes`.`probe_id` = `missions`.`probe_id` ORDER BY `probes`.`probe_id` ASC LIMIT 10
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
 -- setting join_use_nulls = 1
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -760,11 +500,6 @@ SELECT `probes`.`probe_id`, `missions`.`name` AS `mission`, `missions`.`matched`
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `missions`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **drop probes**
@@ -772,16 +507,11 @@ DROP TEMPORARY TABLE IF EXISTS `missions`
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `probes`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 ## Safe literal search
 
-A session-scoped Memory table stores a String probe ID and a `DateTime64(3, 'UTC')` observation time. The query returns probe IDs containing `Needle%_\tail` at or after midnight UTC on 2026-01-01. The fixture includes wildcard lookalikes and a literal match one millisecond before the cutoff.
+A session-scoped Memory table declared with `schema.DefineTemporary` stores a String probe ID and a `DateTime64(3, 'UTC')` observation time. The query returns probe IDs containing `Needle%_\tail` at or after midnight UTC on 2026-01-01. The fixture includes wildcard lookalikes and a literal match one millisecond before the cutoff.
 
 Transport: `http`
 
@@ -800,46 +530,26 @@ CKOM_E2E=1 go test -tags=e2e ./examples/literal-search
 
 ```sql
 CREATE TEMPORARY TABLE `probes` (
-  `probe_id` String,
-  `seen_at` DateTime64(3, 'UTC')
-)
-ENGINE = Memory
+    `probe_id` String,
+    `seen_at` DateTime64(3, 'UTC')
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert probes**
 
 ```sql
-INSERT INTO `probes` (`probe_id`, `seen_at`) FORMAT Values
-('Needle%_\\tail', 1767225600000), ('NeedleX_\\tail', 1767225600000), ('Needle%X\\tail', 1767225600000), ('Needle%_tail', 1767225600000), ('old-Needle%_\\tail', 1767225599999)
+INSERT INTO `probes` (`probe_id`, `seen_at`) VALUES ('Needle%_\\tail', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('NeedleX_\\tail', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('Needle%X\\tail', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('Needle%_tail', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('old-Needle%_\\tail', toDateTime64('2025-12-31 23:59:59.999', 3, 'UTC'))
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select probes**
 
 ```sql
-SELECT `probes`.`probe_id` FROM `probes` WHERE ((`probes`.`probe_id` LIKE {orm_param1:String}) AND (`probes`.`seen_at` >= {orm_param2:DateTime64(3, 'UTC')})) ORDER BY `probes`.`probe_id` ASC LIMIT 5
--- param orm_param1 = %Needle\\%\\_\\\\tail%
--- param orm_param2 = 2026-01-01 00:00:00.000
+SELECT `probes`.`probe_id` FROM `probes` WHERE (position(`probes`.`probe_id`, {ckp_1:String}) > 0) AND (`probes`.`seen_at` >= {ckp_2:DateTime64(3, 'UTC')}) ORDER BY `probes`.`probe_id` ASC LIMIT 5
+-- param ckp_1 = Needle%_\\tail
+-- param ckp_2 = 2026-01-01 00:00:00.000
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -848,16 +558,11 @@ SELECT `probes`.`probe_id` FROM `probes` WHERE ((`probes`.`probe_id` LIKE {orm_p
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `probes`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
-## Streaming and row-atomic Native batches
+## Streaming and row-aligned Native batches
 
-Open a Native connection and stream two columnar blocks with `Batch`, `AppendColumn`, and `Flush`. `Send` waits for the server to acknowledge the insert. A second batch uses a checkpoint to reject and roll back an incomplete row, then commits a complete row. The example streams five structs back and verifies a count of 5 and a sum of 150.
+Open a Native TCP connection via `ckexec/native` and stream two columnar blocks using `ckexec.NewInsertBlock`, Go 1.27 generic `ib.Col(col)`, `AppendSlice`, and `Flush`. `Commit` waits for the server to acknowledge the insert. A second `InsertBlock` demonstrates row-alignment validation rejecting a partial row before `Reset`, then commits a complete row. The example streams five structs back with `ckexec.StreamMapped` and verifies a count of 5 and a sum of 150 with `ckexec.QueryMapped`.
 
 Transport: `native`
 
@@ -876,10 +581,9 @@ CKOM_E2E=1 go test -tags=e2e ./examples/native-tcp-batch
 
 ```sql
 CREATE TABLE `ckom_example_native_readings` (
-  `id` UInt64,
-  `units` UInt64
-)
-ENGINE = MergeTree
+    `id` UInt64,
+    `units` UInt64
+) ENGINE = MergeTree()
 ORDER BY `id`
 ```
 
@@ -890,7 +594,7 @@ INSERT INTO `ckom_example_native_readings` (`id`, `units`) FORMAT Native
 -- format = Native
 ```
 
-**insert an atomic row**
+**insert an aligned row**
 
 ```sql
 INSERT INTO `ckom_example_native_readings` (`id`, `units`) FORMAT Native
@@ -900,8 +604,8 @@ INSERT INTO `ckom_example_native_readings` (`id`, `units`) FORMAT Native
 **stream readings**
 
 ```sql
-SELECT `ckom_example_native_readings`.`id`, `ckom_example_native_readings`.`units` FROM `ckom_example_native_readings` WHERE (`ckom_example_native_readings`.`id` >= {orm_param1:UInt64}) ORDER BY `ckom_example_native_readings`.`id` ASC
--- param orm_param1 = 1
+SELECT `ckom_example_native_readings`.`id`, `ckom_example_native_readings`.`units` FROM `ckom_example_native_readings` WHERE `ckom_example_native_readings`.`id` >= {ckp_1:UInt64} ORDER BY `ckom_example_native_readings`.`id` ASC
+-- param ckp_1 = 1
 -- setting max_block_size = 2
 -- format = Native
 ```
@@ -916,12 +620,12 @@ SELECT count(), sum(`ckom_example_native_readings`.`units`) FROM `ckom_example_n
 **drop readings**
 
 ```sql
-DROP TABLE `ckom_example_native_readings` SYNC
+DROP TABLE IF EXISTS `ckom_example_native_readings` SYNC
 ```
 
-## Trace ClickHouse queries
+## Trace ClickHouse queries with ckotel and slog
 
-`RunInSession` creates a temporary Memory table `readings(probe_id String, signal Float64)`, inserts three readings, and queries `avg(signal)` by probe. The report gives alpha 2 and beta 4.
+`ckexec.RunInSession` creates a temporary Memory table `readings(probe_id String, signal Float64)` defined with `schema.DefineTemporary`, inserts three readings, and queries `avg(signal)` by probe. The report gives alpha 2 and beta 4.
 
 Transport: `http`
 
@@ -940,10 +644,9 @@ CKOM_E2E=1 go test -tags=e2e ./examples/otel-tracing
 
 ```sql
 CREATE TEMPORARY TABLE `readings` (
-  `probe_id` String,
-  `signal` Float64
-)
-ENGINE = Memory
+    `probe_id` String,
+    `signal` Float64
+) ENGINE = Memory
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -954,16 +657,13 @@ ENGINE = Memory
 **insert readings**
 
 ```sql
-INSERT INTO `readings` (`probe_id`, `signal`) FORMAT Values
+INSERT INTO `readings` (`probe_id`, `signal`) VALUES ('alpha', 1.5), ('alpha', 2.5), ('beta', 4.0)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select readings**
@@ -991,7 +691,7 @@ DROP TEMPORARY TABLE IF EXISTS `readings`
 
 ## Pooled HTTP requests and endpoint failover
 
-Configure a pooled HTTP client and try a closed loopback port before the ClickHouse URL. Since the first dial fails before any request is sent, the transport can use the next endpoint. A local server then returns HTTP 503 to demonstrate application-level routing with `HealthCheck`. The HTTP transport treats 503 as a rejected request and returns it to the caller. The probe helper can still select a healthy endpoint before running the example query.
+Configure a pooled `ckexec/ckhttp` client and try a closed loopback port before the ClickHouse URL. Since the first dial fails before any request is sent, `ckhttp.FailoverInOrder` transparently uses the next endpoint. A local server then returns HTTP 503 to demonstrate application-level routing with `client.Ping`. The HTTP driver treats 503 as `ckexec.ExecutionStateRejected` and returns it to the caller, while the probe helper routes around the rejected endpoint before running the query.
 
 Transport: `http`
 
@@ -1018,9 +718,9 @@ SELECT toUInt8(1) AS ready, hostName() AS node, currentDatabase() AS database
 -- format = JSON
 ```
 
-## Log queries and tag HTTP requests
+## Log queries with slog, custom plugins, metrics, and HTTP headers
 
-`RunInSession` creates a temporary Memory table `readings(probe_id String, signal Float64)`, inserts three rows, and queries `avg(signal)` per probe. The report gives alpha 2 and beta 4.
+`ckexec.RunInSession` creates a temporary Memory table `readings(probe_id String, signal Float64)` defined with `schema.DefineTemporary`, inserts three rows, and queries `avg(signal)` per probe. The report gives alpha 2 and beta 4.
 
 Transport: `http`
 
@@ -1039,10 +739,9 @@ CKOM_E2E=1 go test -tags=e2e ./examples/query-plugins
 
 ```sql
 CREATE TEMPORARY TABLE `readings` (
-  `probe_id` String,
-  `signal` Float64
-)
-ENGINE = Memory
+    `probe_id` String,
+    `signal` Float64
+) ENGINE = Memory
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -1053,16 +752,13 @@ ENGINE = Memory
 **insert readings**
 
 ```sql
-INSERT INTO `readings` (`probe_id`, `signal`) FORMAT Values
+INSERT INTO `readings` (`probe_id`, `signal`) VALUES ('alpha', 1.5), ('alpha', 2.5), ('beta', 4.0)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select readings**
@@ -1090,7 +786,7 @@ DROP TEMPORARY TABLE IF EXISTS `readings`
 
 ## Merge exact request latency percentiles
 
-`ckom_example_latency_requests` stores raw requests in a `MergeTree`. The materialized view `ckom_example_latency_mv` keeps HTTP 200–299 rows and writes UTC minute states to `ckom_example_latency_minutes` (`AggregatingMergeTree`). Each tenant and operation has separate `countState`, `avgState` and `quantilesExactState(0.95, 0.99)` states.
+`ckom_example_latency_requests` stores raw requests in a `MergeTree` defined with `schema.Define`. The materialized view `ckom_example_latency_mv` keeps HTTP 200-299 rows and writes UTC minute states to `ckom_example_latency_minutes` (`AggregatingMergeTree`). Each tenant and operation has separate `countState`, `avgState`, and `quantilesExactState(0.95, 0.99)` states.
 
 Transport: `http`
 
@@ -1109,13 +805,12 @@ CKOM_E2E=1 go test -tags=e2e ./examples/request-latency
 
 ```sql
 CREATE TABLE `ckom_example_latency_requests` (
-  `tenant_id` String,
-  `operation` String,
-  `occurred_at` DateTime64(3, 'UTC'),
-  `status` UInt16,
-  `latency_ms` Float64
-)
-ENGINE = MergeTree
+    `tenant_id` String,
+    `operation` String,
+    `occurred_at` DateTime64(3, 'UTC'),
+    `status` UInt16,
+    `latency_ms` Float64
+) ENGINE = MergeTree()
 ORDER BY (`tenant_id`, `operation`, `occurred_at`)
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -1128,14 +823,13 @@ ORDER BY (`tenant_id`, `operation`, `occurred_at`)
 
 ```sql
 CREATE TABLE `ckom_example_latency_minutes` (
-  `tenant_id` String,
-  `operation` String,
-  `minute` DateTime64(3, 'UTC'),
-  `requests_state` AggregateFunction(count),
-  `average_state` AggregateFunction(avg, Float64),
-  `latency_state` AggregateFunction(quantilesExact(0.95, 0.99), Float64)
-)
-ENGINE = AggregatingMergeTree
+    `tenant_id` String,
+    `operation` String,
+    `minute` DateTime64(3, 'UTC'),
+    `requests_state` AggregateFunction(count),
+    `average_state` AggregateFunction(avg, Float64),
+    `latency_state` AggregateFunction(quantilesExact(0.95, 0.99), Float64)
+) ENGINE = AggregatingMergeTree()
 ORDER BY (`tenant_id`, `operation`, `minute`)
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -1147,8 +841,7 @@ ORDER BY (`tenant_id`, `operation`, `minute`)
 **create ckom_example_latency_mv**
 
 ```sql
-CREATE MATERIALIZED VIEW `ckom_example_latency_mv` TO `ckom_example_latency_minutes`
-AS SELECT `ckom_example_latency_requests`.`tenant_id`, `ckom_example_latency_requests`.`operation`, CAST(toStartOfInterval(`ckom_example_latency_requests`.`occurred_at`, INTERVAL 1 MINUTE, 'UTC') AS DateTime64(3, 'UTC')) AS `minute`, countState() AS `requests_state`, avgState(`ckom_example_latency_requests`.`latency_ms`) AS `average_state`, quantilesExactState(0.95, 0.99)(`ckom_example_latency_requests`.`latency_ms`) AS `latency_state` FROM `ckom_example_latency_requests` WHERE ((`ckom_example_latency_requests`.`status` >= 200) AND (`ckom_example_latency_requests`.`status` < 300)) GROUP BY `ckom_example_latency_requests`.`tenant_id`, `ckom_example_latency_requests`.`operation`, CAST(toStartOfInterval(`ckom_example_latency_requests`.`occurred_at`, INTERVAL 1 MINUTE, 'UTC') AS DateTime64(3, 'UTC'))
+CREATE MATERIALIZED VIEW `ckom_example_latency_mv` TO `ckom_example_latency_minutes` AS SELECT `ckom_example_latency_requests`.`tenant_id`, `ckom_example_latency_requests`.`operation`, CAST(toStartOfInterval(`ckom_example_latency_requests`.`occurred_at`, INTERVAL 1 Minute, 'UTC') AS DateTime64(3, 'UTC')) AS `minute`, countState() AS `requests_state`, avgState(`ckom_example_latency_requests`.`latency_ms`) AS `average_state`, quantilesExactState(0.95, 0.99)(`ckom_example_latency_requests`.`latency_ms`) AS `latency_state` FROM `ckom_example_latency_requests` WHERE (`ckom_example_latency_requests`.`status` >= 200) AND (`ckom_example_latency_requests`.`status` < 300) GROUP BY `ckom_example_latency_requests`.`tenant_id`, `ckom_example_latency_requests`.`operation`, CAST(toStartOfInterval(`ckom_example_latency_requests`.`occurred_at`, INTERVAL 1 Minute, 'UTC') AS DateTime64(3, 'UTC'))
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -1159,39 +852,33 @@ AS SELECT `ckom_example_latency_requests`.`tenant_id`, `ckom_example_latency_req
 **insert ckom_example_latency_requests**
 
 ```sql
-INSERT INTO `ckom_example_latency_requests` (`tenant_id`, `operation`, `occurred_at`, `status`, `latency_ms`) FORMAT Values
+INSERT INTO `ckom_example_latency_requests` (`tenant_id`, `operation`, `occurred_at`, `status`, `latency_ms`) VALUES ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 1.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 2.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 3.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 4.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 5.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 6.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 7.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 8.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 9.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 10.0), ('alpha', 'GetUser', toDateTime64('2026-01-01 00:00:15.000', 3, 'UTC'), 200, 100.0), ('beta', 'Search', toDateTime64('2026-01-01 00:00:20.000', 3, 'UTC'), 200, 500.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:01:00.000', 3, 'UTC'), 200, 5.0), ('alpha', 'Search', toDateTime64('2025-12-31 23:59:59.999', 3, 'UTC'), 200, 9999.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:30.000', 3, 'UTC'), 199, 9999.0)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert ckom_example_latency_requests**
 
 ```sql
-INSERT INTO `ckom_example_latency_requests` (`tenant_id`, `operation`, `occurred_at`, `status`, `latency_ms`) FORMAT Values
+INSERT INTO `ckom_example_latency_requests` (`tenant_id`, `operation`, `occurred_at`, `status`, `latency_ms`) VALUES ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 11.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 12.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 13.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 14.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 15.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 16.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 17.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 18.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 19.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 20.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:59.999', 3, 'UTC'), 299, 21.0), ('alpha', 'GetUser', toDateTime64('2026-01-01 00:00:45.000', 3, 'UTC'), 200, 200.0), ('beta', 'Search', toDateTime64('2026-01-01 00:00:50.000', 3, 'UTC'), 200, 700.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:01:59.999', 3, 'UTC'), 200, 15.0), ('beta', 'Search', toDateTime64('2026-01-01 00:01:00.000', 3, 'UTC'), 200, 40.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:02:00.000', 3, 'UTC'), 200, 9999.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:30.000', 3, 'UTC'), 300, 9999.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:30.000', 3, 'UTC'), 500, 9999.0)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select ckom_example_latency_minutes**
 
 ```sql
-SELECT `ckom_example_latency_minutes`.`tenant_id`, `ckom_example_latency_minutes`.`operation`, `ckom_example_latency_minutes`.`minute`, countMerge(`ckom_example_latency_minutes`.`requests_state`) AS `requests`, avgMerge(`ckom_example_latency_minutes`.`average_state`) AS `average_ms`, arrayElement(quantilesExactMerge(0.95, 0.99)(`ckom_example_latency_minutes`.`latency_state`), 1) AS `p95_ms`, arrayElement(quantilesExactMerge(0.95, 0.99)(`ckom_example_latency_minutes`.`latency_state`), 2) AS `p99_ms` FROM `ckom_example_latency_minutes` WHERE ((`ckom_example_latency_minutes`.`minute` >= {orm_param1:DateTime64(3, 'UTC')}) AND (`ckom_example_latency_minutes`.`minute` < {orm_param2:DateTime64(3, 'UTC')})) GROUP BY `ckom_example_latency_minutes`.`tenant_id`, `ckom_example_latency_minutes`.`operation`, `ckom_example_latency_minutes`.`minute` ORDER BY `ckom_example_latency_minutes`.`tenant_id` ASC, `ckom_example_latency_minutes`.`operation` ASC, `ckom_example_latency_minutes`.`minute` ASC
--- param orm_param1 = 2026-01-01 00:00:00.000
--- param orm_param2 = 2026-01-01 00:02:00.000
+SELECT `ckom_example_latency_minutes`.`tenant_id`, `ckom_example_latency_minutes`.`operation`, `ckom_example_latency_minutes`.`minute`, countMerge(`ckom_example_latency_minutes`.`requests_state`) AS `requests`, avgMerge(`ckom_example_latency_minutes`.`average_state`) AS `average_ms`, arrayElement(quantilesExactMerge(0.95, 0.99)(`ckom_example_latency_minutes`.`latency_state`), 1) AS `p95_ms`, arrayElement(quantilesExactMerge(0.95, 0.99)(`ckom_example_latency_minutes`.`latency_state`), 2) AS `p99_ms` FROM `ckom_example_latency_minutes` WHERE (`ckom_example_latency_minutes`.`minute` >= {ckp_1:DateTime64(3, 'UTC')}) AND (`ckom_example_latency_minutes`.`minute` < {ckp_2:DateTime64(3, 'UTC')}) GROUP BY `ckom_example_latency_minutes`.`tenant_id`, `ckom_example_latency_minutes`.`operation`, `ckom_example_latency_minutes`.`minute` ORDER BY `ckom_example_latency_minutes`.`tenant_id` ASC, `ckom_example_latency_minutes`.`operation` ASC, `ckom_example_latency_minutes`.`minute` ASC
+-- param ckp_1 = 2026-01-01 00:00:00.000
+-- param ckp_2 = 2026-01-01 00:02:00.000
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -1233,9 +920,9 @@ DROP TABLE IF EXISTS `ckom_example_latency_requests` SYNC
 -- setting wait_end_of_query = 1
 ```
 
-## Temporary tables in a pinned HTTP session
+## Temporary tables, CTEs, and LIFO cleanup in a pinned HTTP session
 
-Seed a permanent MergeTree lookup and create a temporary Memory table inside `RunInSession`. Join staging rows to the lookup through the pinned session. The unmatched row is excluded, leaving three pencils and one eraser. An unscoped query checks that the temp table is private while the session is active. After cleanup, the example checks the original session ID and verifies that the closed Go session rejects queries.
+Seed a permanent MergeTree lookup table and create two temporary Memory tables (`schema.DefineTemporary` + `session.CreateTemporaryTable`) inside `ckexec.RunInSession`. A named CTE (`query.CTE` + `query.FromCTE`) left-joins staging rows with adjustments inside the pinned session before joining the permanent lookup table, excluding unmatched product IDs and yielding four pencils and one eraser. An unscoped client verifies the temporary tables are private while the session is active. On session exit, `RunInSession` drops the temporary tables in LIFO order (`adjustments`, then `staging`), rejects queries on the closed session handle with `ErrorKindSession` / `ExecutionStateNotSent`, and confirms via `WithSessionCheck(true)` that the temporary table is gone on the server.
 
 Transport: `http`
 
@@ -1254,10 +941,9 @@ CKOM_E2E=1 go test -tags=e2e ./examples/session-temp-table
 
 ```sql
 CREATE TABLE `ckom_example_session_products` (
-  `product_id` UInt64,
-  `product_name` String
-)
-ENGINE = MergeTree
+    `product_id` UInt64,
+    `product_name` String
+) ENGINE = MergeTree()
 ORDER BY `product_id`
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -1269,26 +955,36 @@ ORDER BY `product_id`
 **insert products**
 
 ```sql
-INSERT INTO `ckom_example_session_products` (`product_id`, `product_name`) FORMAT Values
+INSERT INTO `ckom_example_session_products` (`product_id`, `product_name`) VALUES (10, 'pencil'), (20, 'eraser')
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **create temporary staging**
 
 ```sql
 CREATE TEMPORARY TABLE `ckom_example_session_staging` (
-  `product_id` UInt64,
-  `units` UInt32
-)
-ENGINE = Memory
+    `product_id` UInt64,
+    `units` UInt32
+) ENGINE = Memory
+-- setting date_time_output_format = iso
+-- setting http_write_exception_in_output_format = 0
+-- setting output_format_json_quote_64bit_integers = 1
+-- setting output_format_json_quote_decimals = 1
+-- setting wait_end_of_query = 1
+```
+
+**create temporary adjustments**
+
+```sql
+CREATE TEMPORARY TABLE `ckom_example_session_adjustments` (
+    `product_id` UInt64,
+    `delta` UInt32
+) ENGINE = Memory
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -1299,16 +995,25 @@ ENGINE = Memory
 **insert staging rows**
 
 ```sql
-INSERT INTO `ckom_example_session_staging` (`product_id`, `units`) FORMAT Values
+INSERT INTO `ckom_example_session_staging` (`product_id`, `units`) VALUES (10, 3), (20, 1), (99, 5)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
+```
+
+**insert adjustment rows**
+
+```sql
+INSERT INTO `ckom_example_session_adjustments` (`product_id`, `delta`) VALUES (10, 1)
+-- setting async_insert = 0
+-- setting date_time_output_format = iso
+-- setting http_write_exception_in_output_format = 0
+-- setting output_format_json_quote_64bit_integers = 1
+-- setting output_format_json_quote_decimals = 1
+-- setting wait_end_of_query = 1
 ```
 
 **check independent visibility**
@@ -1323,19 +1028,32 @@ EXISTS TEMPORARY TABLE `ckom_example_session_staging`
 -- format = JSON
 ```
 
-**join lookup and staging**
+**join CTE and lookup**
 
 ```sql
-SELECT `p`.`product_name`, `s`.`units` FROM `ckom_example_session_staging` AS `s` INNER JOIN `ckom_example_session_products` AS `p` ON (`s`.`product_id` = `p`.`product_id`) ORDER BY `s`.`product_id` ASC
+WITH `staged_orders` AS (SELECT `s`.`product_id` AS `product_id`, CAST(plus(`s`.`units`, ifNull(`a`.`delta`, {ckp_1:UInt32})) AS UInt32) AS `units` FROM `ckom_example_session_staging` AS `s` LEFT JOIN `ckom_example_session_adjustments` AS `a` ON `s`.`product_id` = `a`.`product_id`) SELECT `p`.`product_name`, `staged_orders`.`units` FROM `staged_orders` INNER JOIN `ckom_example_session_products` AS `p` ON `staged_orders`.`product_id` = `p`.`product_id` ORDER BY `staged_orders`.`product_id` ASC
+-- param ckp_1 = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
+-- setting join_use_nulls = 1
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
-**drop temporary staging**
+**drop temporary adjustments (LIFO)**
+
+```sql
+DROP TEMPORARY TABLE IF EXISTS `ckom_example_session_adjustments`
+-- setting date_time_output_format = iso
+-- setting http_write_exception_in_output_format = 0
+-- setting output_format_json_quote_64bit_integers = 1
+-- setting output_format_json_quote_decimals = 1
+-- setting wait_end_of_query = 1
+```
+
+**drop temporary staging (LIFO)**
 
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `ckom_example_session_staging`
@@ -1361,7 +1079,7 @@ EXISTS TEMPORARY TABLE `ckom_example_session_staging`
 **drop lookup**
 
 ```sql
-DROP TABLE `ckom_example_session_products` SYNC
+DROP TABLE IF EXISTS `ckom_example_session_products` SYNC
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -1371,7 +1089,7 @@ DROP TABLE `ckom_example_session_products` SYNC
 
 ## Support ticket queue with typed validation
 
-Build a queue of new and open tickets in a session-scoped Memory table. The schema uses a `UInt32` ticket ID, `Enum8` status and priority, a normalized email, and a native `JSON` account object with a typed `plan` path and a `seats` field.
+Build a queue of new and open tickets in a session-scoped Memory table defined with `schema.DefineTemporary`. The schema uses a `UInt32` ticket ID, `Enum8` status and priority, a normalized email, and a native `JSON` account object with a typed `plan` path and a `seats` field.
 
 Transport: `http`
 
@@ -1390,13 +1108,12 @@ CKOM_E2E=1 go test -tags=e2e ./examples/support-tickets
 
 ```sql
 CREATE TEMPORARY TABLE `tickets` (
-  `ticket_id` UInt32,
-  `status` Enum8('new' = 1, 'open' = 2, 'pending' = 3, 'hold' = 4, 'solved' = 5, 'closed' = 6),
-  `priority` Enum8('low' = 1, 'normal' = 2, 'high' = 3, 'urgent' = 4),
-  `requester_email` String,
-  `account` JSON(plan String)
-)
-ENGINE = Memory
+    `ticket_id` UInt32,
+    `status` Enum8('new' = 1, 'open' = 2, 'pending' = 3, 'hold' = 4, 'solved' = 5, 'closed' = 6),
+    `priority` Enum8('low' = 1, 'normal' = 2, 'high' = 3, 'urgent' = 4),
+    `requester_email` String,
+    `account` JSON(plan String)
+) ENGINE = Memory
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
@@ -1409,25 +1126,21 @@ ENGINE = Memory
 **insert_tickets**
 
 ```sql
-INSERT INTO `tickets` (`ticket_id`, `status`, `priority`, `requester_email`, `account`) FORMAT Values
-(101, 'open', 'normal', 'ana@example.com', '{"plan":"team","seats":12}'), (102, 'new', 'urgent', 'ben@example.com', '{"plan":"enterprise","seats":400}'), (103, 'pending', 'high', 'cy@example.com', '{"plan":"free","seats":1}'), (104, 'solved', 'urgent', 'dee@example.com', '{"plan":"team","seats":5}'), (105, 'open', 'urgent', 'eve@example.com', '{"plan":"free","seats":2}')
+INSERT INTO `tickets` (`ticket_id`, `status`, `priority`, `requester_email`, `account`) VALUES (101, 'open', 'normal', 'ana@example.com', '{"plan":"team","seats":12}'), (102, 'new', 'urgent', 'ben@example.com', '{"plan":"enterprise","seats":400}'), (103, 'pending', 'high', 'cy@example.com', '{"plan":"free","seats":1}'), (104, 'solved', 'urgent', 'dee@example.com', '{"plan":"team","seats":5}'), (105, 'open', 'urgent', 'eve@example.com', '{"plan":"free","seats":2}')
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **query_ticket_queue**
 
 ```sql
-SELECT `tickets`.`ticket_id`, `tickets`.`status`, `tickets`.`priority`, `tickets`.`requester_email`, `tickets`.`account`.plan AS `plan` FROM `tickets` WHERE (`tickets`.`status` IN {orm_param1:Array(Enum8('new' = 1, 'open' = 2, 'pending' = 3, 'hold' = 4, 'solved' = 5, 'closed' = 6))}) ORDER BY `tickets`.`priority` DESC, `tickets`.`ticket_id` ASC
--- param orm_param1 = ['new','open']
+SELECT `tickets`.`ticket_id`, `tickets`.`status`, `tickets`.`priority`, `tickets`.`requester_email`, `tickets`.`account`.plan AS `plan` FROM `tickets` WHERE `tickets`.`status` IN {ckp_1:Array(Enum8('new' = 1, 'open' = 2, 'pending' = 3, 'hold' = 4, 'solved' = 5, 'closed' = 6))} ORDER BY `tickets`.`priority` DESC, `tickets`.`ticket_id` ASC
+-- param ckp_1 = ['new','open']
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
@@ -1453,7 +1166,7 @@ DROP TEMPORARY TABLE IF EXISTS `tickets`
 
 ## Trace list with filters and a total
 
-Page through one project's traces in a session-scoped Memory table. The schema stores trace and user IDs, latency, `Array(String)` tags, cost as `Decimal(18, 6)`, and timestamps as `DateTime64(3, 'UTC')`.
+Page through one project's traces in a session-scoped Memory table defined with `schema.DefineTemporary`. The schema stores trace and user IDs, latency, `Array(String)` tags, cost as `Decimal(18, 6)`, and timestamps as `DateTime64(3, 'UTC')`.
 
 Transport: `http`
 
@@ -1472,16 +1185,15 @@ CKOM_E2E=1 go test -tags=e2e ./examples/trace-list
 
 ```sql
 CREATE TEMPORARY TABLE `traces` (
-  `project_id` String,
-  `trace_id` String,
-  `name` String,
-  `user_id` String,
-  `tags` Array(String),
-  `latency_ms` Float64,
-  `total_cost` Decimal(18, 6),
-  `timestamp` DateTime64(3, 'UTC')
-)
-ENGINE = Memory
+    `project_id` String,
+    `trace_id` String,
+    `name` String,
+    `user_id` String,
+    `tags` Array(String),
+    `latency_ms` Float64,
+    `total_cost` Decimal(18, 6),
+    `timestamp` DateTime64(3, 'UTC')
+) ENGINE = Memory
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -1493,24 +1205,20 @@ ENGINE = Memory
 **insert_traces**
 
 ```sql
-INSERT INTO `traces` (`project_id`, `trace_id`, `name`, `user_id`, `tags`, `latency_ms`, `total_cost`, `timestamp`) FORMAT Values
-('acme', 't1', 'chat', 'alice', ['prod'], 820.0, 0.001200, 1772359200000), ('acme', 't2', 'chat', 'bob', ['prod', 'beta'], 2400.0, 0.004500, 1772359500000), ('acme', 't3', 'summarize', 'alice', ['prod'], 1500.0, 0.002000, 1772359800000), ('acme', 't4', 'chat', 'alice', ['staging'], 3100.0, 0.006100, 1772360100000), ('acme', 't5', 'chat', 'carol', [], 450.0, 0.000700, 1772360100000), ('other', 'x1', 'chat', 'alice', ['prod'], 9000.0, 0.100000, 1772360400000)
+INSERT INTO `traces` (`project_id`, `trace_id`, `name`, `user_id`, `tags`, `latency_ms`, `total_cost`, `timestamp`) VALUES ('acme', 't1', 'chat', 'alice', ['prod'], 820.0, CAST('0.001200' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:00:00.000', 3, 'UTC')), ('acme', 't2', 'chat', 'bob', ['prod','beta'], 2400.0, CAST('0.004500' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:05:00.000', 3, 'UTC')), ('acme', 't3', 'summarize', 'alice', ['prod'], 1500.0, CAST('0.002000' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:10:00.000', 3, 'UTC')), ('acme', 't4', 'chat', 'alice', ['staging'], 3100.0, CAST('0.006100' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:15:00.000', 3, 'UTC')), ('acme', 't5', 'chat', 'carol', [], 450.0, CAST('0.000700' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:15:00.000', 3, 'UTC')), ('other', 'x1', 'chat', 'alice', ['prod'], 9000.0, CAST('0.100000' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:20:00.000', 3, 'UTC'))
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **list_traces**
 
 ```sql
-SELECT `traces`.`trace_id`, `traces`.`name`, `traces`.`user_id`, `traces`.`latency_ms`, `traces`.`total_cost`, `traces`.`timestamp` FROM `traces` WHERE (`traces`.`project_id` = {orm_param1:String}) ORDER BY `traces`.`timestamp` DESC, `traces`.`trace_id` ASC LIMIT 2 OFFSET 0
--- param orm_param1 = acme
+SELECT `traces`.`trace_id`, `traces`.`name`, `traces`.`user_id`, `traces`.`latency_ms`, `traces`.`total_cost`, `traces`.`timestamp` FROM `traces` WHERE `traces`.`project_id` = {ckp_1:String} ORDER BY `traces`.`timestamp` DESC, `traces`.`trace_id` ASC LIMIT 2 OFFSET 0
+-- param ckp_1 = acme
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -1523,8 +1231,8 @@ SELECT `traces`.`trace_id`, `traces`.`name`, `traces`.`user_id`, `traces`.`laten
 **count_traces**
 
 ```sql
-SELECT count() AS `count` FROM `traces` WHERE (`traces`.`project_id` = {orm_param1:String})
--- param orm_param1 = acme
+SELECT count() AS `count` FROM `traces` WHERE `traces`.`project_id` = {ckp_1:String}
+-- param ckp_1 = acme
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -1548,7 +1256,7 @@ DROP TEMPORARY TABLE IF EXISTS `traces`
 
 ## Merge minute usage totals
 
-`ckom_example_usage_events` is a `MergeTree` keyed by tenant, user, meter, and event time. An insert-triggered materialized view `ckom_example_usage_mv` buckets timestamps into UTC minutes and writes `sumState(units)` and `countState()` to `ckom_example_usage_minutes`, an `AggregatingMergeTree`.
+`ckom_example_usage_events` is a `MergeTree` keyed by tenant, user, meter, and event time, defined with `schema.Define`. An insert-triggered materialized view `ckom_example_usage_mv` buckets timestamps into UTC minutes and writes `sumState(units)` and `countState()` to `ckom_example_usage_minutes`, an `AggregatingMergeTree`.
 
 Transport: `http`
 
@@ -1567,13 +1275,12 @@ CKOM_E2E=1 go test -tags=e2e ./examples/usage-metering
 
 ```sql
 CREATE TABLE `ckom_example_usage_events` (
-  `tenant_id` String,
-  `user_id` String,
-  `meter` String,
-  `occurred_at` DateTime64(3, 'UTC'),
-  `units` UInt64
-)
-ENGINE = MergeTree
+    `tenant_id` String,
+    `user_id` String,
+    `meter` String,
+    `occurred_at` DateTime64(3, 'UTC'),
+    `units` UInt64
+) ENGINE = MergeTree()
 ORDER BY (`tenant_id`, `user_id`, `meter`, `occurred_at`)
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -1586,14 +1293,13 @@ ORDER BY (`tenant_id`, `user_id`, `meter`, `occurred_at`)
 
 ```sql
 CREATE TABLE `ckom_example_usage_minutes` (
-  `tenant_id` String,
-  `user_id` String,
-  `meter` String,
-  `minute` DateTime64(3, 'UTC'),
-  `usage_state` AggregateFunction(sum, UInt64),
-  `events_state` AggregateFunction(count)
-)
-ENGINE = AggregatingMergeTree
+    `tenant_id` String,
+    `user_id` String,
+    `meter` String,
+    `minute` DateTime64(3, 'UTC'),
+    `usage_state` AggregateFunction(sum, UInt64),
+    `events_state` AggregateFunction(count)
+) ENGINE = AggregatingMergeTree()
 ORDER BY (`tenant_id`, `user_id`, `meter`, `minute`)
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -1605,8 +1311,7 @@ ORDER BY (`tenant_id`, `user_id`, `meter`, `minute`)
 **create ckom_example_usage_mv**
 
 ```sql
-CREATE MATERIALIZED VIEW `ckom_example_usage_mv` TO `ckom_example_usage_minutes`
-AS SELECT `ckom_example_usage_events`.`tenant_id`, `ckom_example_usage_events`.`user_id`, `ckom_example_usage_events`.`meter`, CAST(toStartOfInterval(`ckom_example_usage_events`.`occurred_at`, INTERVAL 1 MINUTE, 'UTC') AS DateTime64(3, 'UTC')) AS `minute`, sumState(`ckom_example_usage_events`.`units`) AS `usage_state`, countState() AS `events_state` FROM `ckom_example_usage_events` GROUP BY `ckom_example_usage_events`.`tenant_id`, `ckom_example_usage_events`.`user_id`, `ckom_example_usage_events`.`meter`, CAST(toStartOfInterval(`ckom_example_usage_events`.`occurred_at`, INTERVAL 1 MINUTE, 'UTC') AS DateTime64(3, 'UTC'))
+CREATE MATERIALIZED VIEW `ckom_example_usage_mv` TO `ckom_example_usage_minutes` AS SELECT `ckom_example_usage_events`.`tenant_id`, `ckom_example_usage_events`.`user_id`, `ckom_example_usage_events`.`meter`, CAST(toStartOfInterval(`ckom_example_usage_events`.`occurred_at`, INTERVAL 1 Minute, 'UTC') AS DateTime64(3, 'UTC')) AS `minute`, sumState(`ckom_example_usage_events`.`units`) AS `usage_state`, countState() AS `events_state` FROM `ckom_example_usage_events` GROUP BY `ckom_example_usage_events`.`tenant_id`, `ckom_example_usage_events`.`user_id`, `ckom_example_usage_events`.`meter`, CAST(toStartOfInterval(`ckom_example_usage_events`.`occurred_at`, INTERVAL 1 Minute, 'UTC') AS DateTime64(3, 'UTC'))
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -1617,40 +1322,34 @@ AS SELECT `ckom_example_usage_events`.`tenant_id`, `ckom_example_usage_events`.`
 **insert ckom_example_usage_events**
 
 ```sql
-INSERT INTO `ckom_example_usage_events` (`tenant_id`, `user_id`, `meter`, `occurred_at`, `units`) FORMAT Values
+INSERT INTO `ckom_example_usage_events` (`tenant_id`, `user_id`, `meter`, `occurred_at`, `units`) VALUES ('alpha', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 2), ('alpha', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:00:59.999', 3, 'UTC'), 3), ('alpha', 'blair', 'api_tokens', toDateTime64('2026-01-01 00:00:15.000', 3, 'UTC'), 7), ('beta', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:00:20.000', 3, 'UTC'), 11), ('alpha', 'alex', 'storage_bytes', toDateTime64('2026-01-01 00:00:30.000', 3, 'UTC'), 13), ('alpha', 'alex', 'api_tokens', toDateTime64('2025-12-31 23:59:59.999', 3, 'UTC'), 1000)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert ckom_example_usage_events**
 
 ```sql
-INSERT INTO `ckom_example_usage_events` (`tenant_id`, `user_id`, `meter`, `occurred_at`, `units`) FORMAT Values
+INSERT INTO `ckom_example_usage_events` (`tenant_id`, `user_id`, `meter`, `occurred_at`, `units`) VALUES ('alpha', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:00:30.000', 3, 'UTC'), 5), ('alpha', 'blair', 'api_tokens', toDateTime64('2026-01-01 00:01:00.000', 3, 'UTC'), 17), ('beta', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:01:59.999', 3, 'UTC'), 19), ('alpha', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:01:00.000', 3, 'UTC'), 23), ('alpha', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:02:00.000', 3, 'UTC'), 2000)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select ckom_example_usage_minutes**
 
 ```sql
-SELECT `ckom_example_usage_minutes`.`tenant_id`, `ckom_example_usage_minutes`.`user_id`, `ckom_example_usage_minutes`.`minute`, sumMerge(`ckom_example_usage_minutes`.`usage_state`) AS `usage`, countMerge(`ckom_example_usage_minutes`.`events_state`) AS `events` FROM `ckom_example_usage_minutes` WHERE ((`ckom_example_usage_minutes`.`meter` = {orm_param1:String}) AND (`ckom_example_usage_minutes`.`minute` >= {orm_param2:DateTime64(3, 'UTC')}) AND (`ckom_example_usage_minutes`.`minute` < {orm_param3:DateTime64(3, 'UTC')})) GROUP BY `ckom_example_usage_minutes`.`tenant_id`, `ckom_example_usage_minutes`.`user_id`, `ckom_example_usage_minutes`.`minute` ORDER BY `ckom_example_usage_minutes`.`tenant_id` ASC, `ckom_example_usage_minutes`.`user_id` ASC, `ckom_example_usage_minutes`.`minute` ASC
--- param orm_param1 = api_tokens
--- param orm_param2 = 2026-01-01 00:00:00.000
--- param orm_param3 = 2026-01-01 00:02:00.000
+SELECT `ckom_example_usage_minutes`.`tenant_id`, `ckom_example_usage_minutes`.`user_id`, `ckom_example_usage_minutes`.`minute`, sumMerge(`ckom_example_usage_minutes`.`usage_state`) AS `usage`, countMerge(`ckom_example_usage_minutes`.`events_state`) AS `events` FROM `ckom_example_usage_minutes` WHERE (`ckom_example_usage_minutes`.`meter` = {ckp_1:String}) AND (`ckom_example_usage_minutes`.`minute` >= {ckp_2:DateTime64(3, 'UTC')}) AND (`ckom_example_usage_minutes`.`minute` < {ckp_3:DateTime64(3, 'UTC')}) GROUP BY `ckom_example_usage_minutes`.`tenant_id`, `ckom_example_usage_minutes`.`user_id`, `ckom_example_usage_minutes`.`minute` ORDER BY `ckom_example_usage_minutes`.`tenant_id` ASC, `ckom_example_usage_minutes`.`user_id` ASC, `ckom_example_usage_minutes`.`minute` ASC
+-- param ckp_1 = api_tokens
+-- param ckp_2 = 2026-01-01 00:00:00.000
+-- param ckp_3 = 2026-01-01 00:02:00.000
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -1694,7 +1393,7 @@ DROP TABLE IF EXISTS `ckom_example_usage_events` SYNC
 
 ## Website pageviews and distinct visitors
 
-Count pageviews and exact distinct visitors by path in one site's event stream. The session-scoped Memory table stores site, user, event kind, pathname, and `DateTime64(3, 'UTC')` timestamps.
+Count pageviews and exact distinct visitors by path in one site's event stream. The session-scoped Memory table declared with `schema.DefineTemporary` stores site, user, event kind, pathname, and `DateTime64(3, 'UTC')` timestamps mapped to Go `time.Time`.
 
 Transport: `http`
 
@@ -1713,51 +1412,31 @@ CKOM_E2E=1 go test -tags=e2e ./examples/website-analytics
 
 ```sql
 CREATE TEMPORARY TABLE `website_events` (
-  `site_id` String,
-  `user_id` String,
-  `name` String,
-  `pathname` String,
-  `timestamp` DateTime64(3, 'UTC')
-)
-ENGINE = Memory
+    `site_id` String,
+    `user_id` String,
+    `name` String,
+    `pathname` String,
+    `timestamp` DateTime64(3, 'UTC')
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert_website_events**
 
 ```sql
-INSERT INTO `website_events` (`site_id`, `user_id`, `name`, `pathname`, `timestamp`) FORMAT Values
-('example.com', 'alice', 'pageview', '/', 1767225600000), ('example.com', 'alice', 'pageview', '/', 1767268800000), ('example.com', 'bob', 'pageview', '/', 1767311999999), ('example.com', 'alice', 'pageview', '/pricing', 1767268800000), ('example.com', 'before', 'pageview', '/', 1767225599999), ('example.com', 'at-end', 'pageview', '/', 1767312000000), ('other.example', 'other', 'pageview', '/', 1767268800000), ('example.com', 'custom', 'signup', '/', 1767268800000)
+INSERT INTO `website_events` (`site_id`, `user_id`, `name`, `pathname`, `timestamp`) VALUES ('example.com', 'alice', 'pageview', '/', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('example.com', 'alice', 'pageview', '/', toDateTime64('2026-01-01 12:00:00.000', 3, 'UTC')), ('example.com', 'bob', 'pageview', '/', toDateTime64('2026-01-01 23:59:59.999', 3, 'UTC')), ('example.com', 'alice', 'pageview', '/pricing', toDateTime64('2026-01-01 12:00:00.000', 3, 'UTC')), ('example.com', 'before', 'pageview', '/', toDateTime64('2025-12-31 23:59:59.999', 3, 'UTC')), ('example.com', 'at-end', 'pageview', '/', toDateTime64('2026-01-02 00:00:00.000', 3, 'UTC')), ('other.example', 'other', 'pageview', '/', toDateTime64('2026-01-01 12:00:00.000', 3, 'UTC')), ('example.com', 'custom', 'signup', '/', toDateTime64('2026-01-01 12:00:00.000', 3, 'UTC'))
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **query_pageviews**
 
 ```sql
-SELECT `website_events`.`pathname`, count() AS `pageviews`, uniqExact(`website_events`.`user_id`) AS `visitors` FROM `website_events` WHERE ((`website_events`.`site_id` = {orm_param1:String}) AND (`website_events`.`name` = {orm_param2:String}) AND (`website_events`.`timestamp` >= {orm_param3:DateTime64(3, 'UTC')}) AND (`website_events`.`timestamp` < {orm_param4:DateTime64(3, 'UTC')})) GROUP BY `website_events`.`pathname` ORDER BY `website_events`.`pathname` ASC
--- param orm_param1 = example.com
--- param orm_param2 = pageview
--- param orm_param3 = 2026-01-01 00:00:00.000
--- param orm_param4 = 2026-01-02 00:00:00.000
+SELECT `website_events`.`pathname`, count() AS `pageviews`, uniqExact(`website_events`.`user_id`) AS `visitors` FROM `website_events` WHERE (`website_events`.`site_id` = {ckp_1:String}) AND (`website_events`.`name` = {ckp_2:String}) AND (`website_events`.`timestamp` >= {ckp_3:DateTime64(3, 'UTC')}) AND (`website_events`.`timestamp` < {ckp_4:DateTime64(3, 'UTC')}) GROUP BY `website_events`.`pathname` ORDER BY `website_events`.`pathname` ASC
+-- param ckp_1 = example.com
+-- param ckp_2 = pageview
+-- param ckp_3 = 2026-01-01 00:00:00.000
+-- param ckp_4 = 2026-01-02 00:00:00.000
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -1766,9 +1445,4 @@ SELECT `website_events`.`pathname`, count() AS `pageviews`, uniqExact(`website_e
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `website_events`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```

@@ -41,8 +41,6 @@ func (c *ColQBit) truncate(n int) {
 func (c *ColQBit) shape() (int, int, error) {
 	var bits int
 	switch c.Element {
-	case chtype.Int8:
-		bits = 8
 	case chtype.BFloat16:
 		bits = 16
 	case chtype.Float32:
@@ -59,18 +57,12 @@ func (c *ColQBit) shape() (int, int, error) {
 }
 func (c *ColQBit) AppendAny(v any) error {
 	switch x := v.(type) {
-	case cktype.QBit[int8]:
-		return c.AppendAny(x.Values())
 	case cktype.QBit[cktype.BFloat16]:
 		return c.AppendAny(x.Values())
 	case cktype.QBit[float32]:
 		return c.AppendAny(x.Values())
 	case cktype.QBit[float64]:
 		return c.AppendAny(x.Values())
-	case []int8:
-		if c.Element == chtype.Int8 {
-			return c.appendBits(len(x), func(i int) uint64 { return uint64(uint8(x[i])) })
-		}
 	case []cktype.BFloat16:
 		if c.Element == chtype.BFloat16 {
 			return c.appendBits(len(x), func(i int) uint64 { return uint64(x[i].Bits()) })
@@ -129,12 +121,6 @@ func (c *ColQBit) RowAny(row int) any {
 		return b
 	}
 	switch width {
-	case 8:
-		v := make([]int8, c.Dim)
-		for i := range v {
-			v[i] = int8(uint8(bitsAt(i)))
-		}
-		return v
 	case 16:
 		v := make([]cktype.BFloat16, c.Dim)
 		for i := range v {

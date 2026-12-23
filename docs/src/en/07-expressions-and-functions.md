@@ -1,70 +1,66 @@
 # Expressions and functions
 
-Compose ClickHouse expressions from typed columns, bound values, predicates, and functions. The Go result type controls typed selection and scanning. SQL type metadata carries ClickHouse details such as a Decimal scale or the input signature of an aggregate state.
+Layer 2a (`expr`) merges expressions, predicates, kind-constrained scalar functions, composable aggregates, window frames, JSON paths, and lazy dynamic filters into one zero-transport package. `expr` imports zero `schema`, `query`, `ckexec`, networking, `database/sql`, or `unsafe` packages.
 
-## Build a typed expression
+## `Expr[T]` universal methods and Go 1.27 generic casts
 
-`Expr[T]` represents an expression whose Go result is `T`. `BoolExpr` is `Expr[bool]` and `NullableExpr[T]` is `Expr[cktype.Option[T]]`. Use `AnyExpr` for a collection of expressions with different result types.
+`expr.Expr[T]` is a concrete immutable value carrying static Go type `T` (embedded by `schema.Col[T]`, `schema.ComputedCol[T]`, `expr.Agg[T]`, and `expr.Window[T]`). Only universal SQL operations live as methods on `Expr[T]` so domain-specific functions never pollute autocomplete on unrelated types:
 
-| Builder | Use |
+| Category | Methods on `Expr[T]` |
 | --- | --- |
-| `Param(typ DataType[T], value T)` | Bind a value as a typed ClickHouse parameter. Use it for runtime inputs. |
-| `Literal(typ DataType[T], value T)` | Render a typed inline literal. Use it for constants, including values in persisted DDL, where bound parameters are forbidden. |
-| `As(expr Expr[T], alias string)` | Assign a projection alias while preserving `T`. |
-| `Cast(expr AnyExpr, target DataType[T])`, `CastToTypeInfo[T](expr, target TypeInfo)` | Emit SQL `CAST` with a typed declaration or a parsed type descriptor. |
-| `BinaryExpr[T](op string, left, right AnyExpr)` | Build a comparison, arithmetic, or concatenation expression. The operators are `=`, `!=`, `<`, `<=`, `>`, `>=`, `<=>`, `+`, `-`, `*`, `/`, `%`, and `\|\|`. Choose a Go result type that matches what ClickHouse returns. |
-| `UnaryExpr[T](op string, expr AnyExpr)` | Apply unary `-`, `+`, or `~`. |
-| `FuncExpr[T](name string, args ...AnyExpr)` | Emit a function call with a Go result type. |
-| `TypedFuncExpr[T](name string, typ TypeInfo, args ...AnyExpr)` | Emit a call with explicit ClickHouse result metadata. |
-| `ParametricFuncExpr[T](name string, params []AnyExpr, args ...AnyExpr)` | Emit `name(params)(args)`, with separate parameter and argument lists. |
-| `DistinctFuncExpr[T](name string, args ...AnyExpr)` | Emit a call whose argument list starts with `DISTINCT`. |
-| `WithExprType(expr Expr[T], typ TypeInfo)` | Attach result metadata without adding a SQL cast. Read available metadata with `ExprTypeInfo(expr)`. |
+| Value comparisons | `Eq(v)`, `Neq(v)`, `Lt(v)`, `Lte(v)`, `Gt(v)`, `Gte(v)`, `Between(lo, hi)` |
+| Expression comparisons | `EqExpr(e)`, `NeqExpr(e)`, `LtExpr(e)`, `LteExpr(e)`, `GtExpr(e)`, `GteExpr(e)`, `BetweenExpr(lo, hi)` |
+| Variadic set membership | `In(vals...)`, `NotIn(vals...)`, `GlobalIn(vals...)`, `GlobalNotIn(vals...)` (binds one typed `Array(T)` parameter) |
+| Subquery membership | `InSubquery(q)`, `NotInSubquery(q)`, `GlobalInSubquery(q)`, `GlobalNotInSubquery(q)` |
+| Nullability checks | `IsNull()`, `IsNotNull()` (also recognized as outer-join null barriers) |
+| Alias & ordering | `As(alias)` (context-aware; zero `.Ref()`), `Asc()`, `Desc()`, `ResultName()`, `AliasName()` |
+| Go 1.27 generic casts | `Cast[U any](typ cktype.Type[U]) Expr[U]` · `TryCast[U any](typ cktype.Type[U]) Expr[cktype.Nullable[U]]` (`accurateCastOrNull`) |
 
-Function builders validate function names as identifiers. The server resolves overloads and determines the actual SQL result type. Supply result metadata when another builder needs it for type-dependent behavior, such as `SumDecimal`. [Types and values](05-types-and-values.md)
+Build inline constants with `expr.Lit(typ, val)`, explicit bound parameters with `expr.Param(typ, val)`, arbitrary scalar functions with `expr.Call(name, retType, args...)`, tuples with `expr.Tuple(items...)`, and searched `CASE` expressions with `expr.Case[T]().When(cond, then).Else(fb).End()`.
 
-## Predicates
+## Arithmetic: `Number` vs exact `Decimal`
 
-Use `Eq`, `Neq`, `Gt`, `Gte`, `Lt`, or `Lte` with a typed expression and a Go value. They bind the value as a parameter. Use the corresponding `EqExpr`, `NeqExpr`, `GtExpr`, `GteExpr`, `LtExpr`, or `LteExpr` for two expressions of the same Go type. The `EqOpt`, `NeqOpt`, `GtOpt`, `GteOpt`, `LtOpt`, and `LteOpt` variants accept a `*T` and omit the predicate when the pointer is nil.
+Standard arithmetic (`expr.Add`, `expr.Sub`, `expr.Mul`, `expr.Div`, `expr.SafeDiv`) is constrained to `expr.Number` (Go integers and floats only — rejecting `string`, `bool`, and `cktype.Decimal` at compile time). `expr.SafeDiv` emits `(a / nullIf(b, 0))` returning 2-state `Expr[cktype.Nullable[float64]]`.
 
-| Predicate | Behavior |
+Exact ClickHouse `Decimal` arithmetic uses dedicated precision-preserving helpers:
+
+| Function | Return type & behavior |
 | --- | --- |
-| `IsNull(x)`, `IsNotNull(x)` | Test for SQL NULL. Ordinary comparison helpers reject an explicitly NULL operand. |
-| `NullSafeEq(left, value)`, `NullSafeEqExpr(left, right)` | Emit `<=>` for null-safe equality. An explicit null value is allowed. |
-| `Between(x, low, high)`, `BetweenExpr(x, low, high)` | Test inclusive bounds supplied as values or expressions. Bounds must be non-null. |
-| `And(predicates...)`, `Or(predicates...)`, `Not(predicate)` | Compose boolean expressions. Omitted predicates are skipped. An empty group or the negation of an omitted predicate is itself omitted. |
-| `Exists(q)`, `NotExists(q)` | Test whether a subquery yields any rows. |
+| `expr.AddDecimal(a, b, scale...)` | `Expr[cktype.Decimal]` (no float coercion; optional output scale) |
+| `expr.SubDecimal(a, b, scale...)` | `Expr[cktype.Decimal]` |
+| `expr.MultiplyDecimal(a, b, scale)` | `Expr[cktype.Decimal]` (`multiplyDecimal(a, b, scale)`) |
+| `expr.DivideDecimal(a, b, scale)` | `Expr[cktype.Decimal]` (`divideDecimal(a, b, scale)`) |
+| `expr.DivideDecimalOpt(a, b, scale)` | Accepts `Decimal` or `Nullable[Decimal]` (`DecimalLike`) and returns `Expr[cktype.Nullable[cktype.Decimal]]` |
+| `expr.SafeDivideDecimal(a, b, scale)` | Guards against ClickHouse vectorized division-by-zero (`Code 153`) and returns SQL `NULL` (`Expr[cktype.Nullable[cktype.Decimal]]`) when `b` is 0 or `NULL` |
 
-### Membership and bound lists
+## Lazy dynamic filters, keyset pagination, and search
 
-- `In(x, values)` and `NotIn(x, values)` accept a `[]T`. An empty slice makes `In` false and `NotIn` true. `InOpt` and `NotInOpt` omit the predicate for an empty or nil slice.
-- `InExprs(x, exprs...)` and `NotInExprs(x, exprs...)` accept expressions of the left operand's Go type.
-- `InSubquery(x, q)` and `NotInSubquery(x, q)` compare against the results of a single-column query. Select a compatible type.
+`expr.Bool` supports `.And(others...)`, `.Or(others...)`, `.Not()`, and `.As(alias)`, plus package-level `expr.And`, `expr.Or`, `expr.Not`, `expr.True()`, `expr.False()`, and `expr.Omitted()`.
 
-The normal value-list path binds a typed array. The compiler measures the escaped HTTP parameter text in UTF-16 code units, counting supplementary characters as two units. It targets at most 40,000 code units per chunk, including the array delimiters and separators. It preserves whole elements, so one oversized element can exceed that target on its own. Multiple chunks are joined with `arrayConcat` in the SQL and retain the original order. If the type is unknown and the values infer different types, the compiler uses individual parameters. The compiler's overall parameter limits still apply. [Query builder](06-query-builder.md)
-
-### Literal search, patterns, and arrays
-
-Use the literal match helpers for search text. Each escapes backslash, percent, and underscore before adding the wildcards for its match position. The case-insensitive helpers use `ILIKE` with the same escaping.
-
-| Match | Case-sensitive | Case-insensitive |
+| Filter helper | Empty / false behavior | Security & safety contract |
 | --- | --- | --- |
-| Anywhere | `Contains`, `ContainsOpt` | `ContainsIgnoreCase`, `ContainsIgnoreCaseOpt` |
-| Prefix | `StartsWith`, `StartsWithOpt` | `StartsWithIgnoreCase`, `StartsWithIgnoreCaseOpt` |
-| Suffix | `EndsWith`, `EndsWithOpt` | `EndsWithIgnoreCase`, `EndsWithIgnoreCaseOpt` |
+| `expr.Opt(ptr, fn)` | Returns `Omitted()` when `ptr == nil` | Fail-open optional UI filter; taints predicate so `ckadmin` rejects it on `DELETE`/`UPDATE`. |
+| `expr.OptSlice(vals, fn)` | Returns `Omitted()` when `len(vals) == 0` | Accepts variadic method values directly (e.g. `expr.OptSlice(statuses, tbl.Status.In)`). |
+| `expr.When(cond, func() expr.Bool)` | Returns `Omitted()` when `!cond` | Lazy closure prevents eager nil-pointer dereference bugs (`expr.When(p != nil, func() expr.Bool { ... })`). |
+| `expr.RequiredSlice(vals, fn)` | Returns `expr.False()` (`0 = 1`) when `len(vals) == 0` | Fail-closed authorization filter for tenant/RBAC lists — never silently drops the constraint. |
 
-The `Opt` forms accept `*string`. A nil pointer omits the filter, while a pointer to an empty string supplies an empty search term.
+For MergeTree primary-key-pruning-safe pagination (preserving index granules where tuple comparisons break them), use OR-expanded keyset helpers:
 
-Use `Like`, `ILike`, `NotLike`, or `NotILike` when the input is a ClickHouse pattern. These bind the whole pattern and preserve wildcard and escape semantics. Their `Expr` forms accept a pattern expression, and their `Opt` forms omit a nil pattern. [Literal search example](06-query-builder.md#inspect-sql-and-parameters)
+- `expr.KeysetLt2(c1, v1, c2, v2)` emits `((c1 < v1) OR ((c1 = v1) AND (c2 < v2)))`.
+- `expr.KeysetGt2(c1, v1, c2, v2)` emits `((c1 > v1) OR ((c1 = v1) AND (c2 > v2)))`.
+- `expr.KeysetCursor(c1, c2, cursor, desc)` accepts `*expr.Cursor2[A, B]` and returns `Omitted()` when `cursor == nil`.
 
-For an array expression, `Has` tests for a single item, `HasAny` and `HasAll` test any or all items in a slice, and `HasSubstr` tests for a contiguous subsequence in the same order. Use `HasExpr`, `HasAnyExpr`, `HasAllExpr`, or `HasSubstrExpr` when the right side is an expression.
+String and ClickHouse 26.x full-text search predicates: `expr.Contains` (escapes `\`, `%`, `_` before adding wildcards), `expr.Like`, `expr.ILike`, `expr.Regexp`, `expr.HasToken`, `expr.HasTokenCaseInsensitive`, `expr.HasAnyTokens`, `expr.HasAllTokens`, `expr.StartsWith`, `expr.EndsWith`, and `expr.MultiSearchAnyCaseInsensitive`.
 
 ## Window expressions
 
-A `WindowExpr[T]` can serve as an `Expr[T]` or take an `OVER` clause. Attach `OVER` to window functions such as `RowNumber`, and to aggregates when computing over a frame. `WindowOver(w, spec WindowSpec)` attaches a specification directly. `fn.Over(w, spec ...ckom.WindowSpec)` accepts up to one specification and emits `OVER ()` when omitted. Build a specification with `fn.Window(fn.PartitionBy(...), fn.OrderBy(...), fn.Frame(...))`. Window ordering is independent of the outer query's result ordering.
+`expr.Window[T]` embeds `expr.Expr[T]` and exposes `.Over(spec)`, `.OverNamed(name)`, `.IgnoreNulls()`, and `.RespectNulls()`. Built-in window functions include `expr.RowNumber()`, `expr.Rank()`, `expr.DenseRank()`, and `expr.LagInFrame(ex, offset...)`; any `expr.Agg[T]` also supports `.Over(spec)` and `.OverNamed(name)`.
 
-Use `Rows(start)` or `Range(start)` for a single-bound frame with an implicit end at the current row. Use `RowsBetween(start, end)` or `RangeBetween(start, end)` for both bounds. `ROWS` counts row positions and `RANGE` uses the ordering values and their peers. The bound constructors are `UnboundedPreceding()`, `Preceding(n uint64)`, `CurrentRow()`, `Following(n uint64)`, and `UnboundedFollowing()`. The compiler rejects invalid bound ordering. ClickHouse checks whether the frame is compatible with the ordering expressions.
+Build window specifications with `expr.WindowDef().PartitionBy(...).OrderBy(...)` and frame clauses:
 
-`CastWindow(w, target TypeInfo)` keeps a call window-capable and puts the cast around the result of the call with `OVER`. `WithWindowType(w, typ)` attaches metadata without adding a cast. For unwrapped SQL functions, use `FuncWindowExpr[T]`, `DistinctWindowExpr[T]`, or `ParametricWindowExpr[T]` when you need to attach `OVER`.
+- `RowsBetween(start, end)`, `RangeBetween(start, end)`, `GroupsBetween(start, end)`, `Ref(name)`
+- Numeric bounds: `UnboundedPreceding()`, `Preceding(n)`, `CurrentRow()`, `Following(n)`, `UnboundedFollowing()`
+- Time-based `RANGE` interval bounds: `expr.PrecedingInterval(5, cktype.Minute)` and `expr.FollowingInterval(5, cktype.Minute)`
 
 ```go id="ch07-running-total" kind="program"
 package main
@@ -72,115 +68,75 @@ package main
 import (
 	"fmt"
 	"log"
+	"time"
 
-	"github.com/ecospec/go-ckom"
-	"github.com/ecospec/go-ckom/fn"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-func main() {
-	builder := ckom.NewTableBuilder("usage_samples", ckom.NewMemory())
-	account := ckom.AddColumn(builder, ckom.Column("account", ckom.String()))
-	sequence := ckom.AddColumn(builder, ckom.Column("sequence", ckom.UInt64()))
-	units := ckom.AddColumn(builder, ckom.Column("units", ckom.UInt32()))
-	samples := builder.Build()
+type usageTable struct {
+	schema.Table[usageTable, schema.CapPlain]
+	Account    schema.Col[string]
+	RecordedAt schema.Col[time.Time]
+	Units      schema.Col[uint64]
+}
 
-	window := fn.Window(
-		fn.PartitionBy(account),
-		fn.OrderBy(ckom.Asc(sequence)),
-		fn.Frame(ckom.RowsBetween(ckom.UnboundedPreceding(), ckom.CurrentRow())),
-	)
-	running := ckom.As(fn.Over(fn.Sum[uint64](units), window), "running_units")
-	query, err := ckom.From(samples).OrderBy(ckom.Asc(account), ckom.Asc(sequence)).
-		Select3(account, sequence, running).ToSQL(ckom.PrettySQL())
+var usage = schema.Define("usage_samples", func(t *usageTable, d *schema.Def[schema.CapPlain]) {
+	t.Account = d.Col("account", schema.String())
+	t.RecordedAt = d.Col("recorded_at", schema.DateTime64(3, "UTC"))
+	t.Units = d.Col("units", schema.UInt64())
+	d.Engine(schema.Memory())
+})
+
+func main() {
+	w5m := expr.WindowDef().
+		PartitionBy(usage.Account).
+		OrderBy(usage.RecordedAt.Asc()).
+		RangeBetween(expr.PrecedingInterval(5, cktype.Minute), expr.CurrentRow())
+
+	rolling := expr.Sum(usage.Units).OverNamed("w5m").As("rolling_5m")
+	plan, err := query.From(usage).
+		Select(usage.Account, usage.RecordedAt, rolling).
+		Window("w5m", w5m).
+		OrderBy(usage.Account.Asc(), usage.RecordedAt.Asc()).
+		ToSQL()
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Println(query.Statement)
+	fmt.Println(plan.Statement)
 }
 ```
 
-| Function in `fn` | Result |
-| --- | --- |
-| `RowNumber()`, `Rank()`, `DenseRank()` | `uint64`. Number rows from 1, rank tied rows with gaps after ties, or rank with no gaps. |
-| `LagInFrame(x, offsetAndDefault ...any)`, `LeadInFrame(x, offsetAndDefault ...any)` | Read an earlier or later row within the frame. The optional offset is a nonnegative integer or expression. The optional default follows the offset and can be an expression or a value of the exact Go type of `x`. |
-| `FirstValue(x)`, `LastValue(x)` | Read the first or last value in the frame. Include the end of the partition in the frame when you need the partition's last value. |
+## Composable aggregates and Code 43 state safety
 
-## Aggregates in fn
+`expr.Agg[T]` embeds `expr.Expr[T]` and supports ClickHouse combinators cleanly without exponential function proliferation:
 
-The aggregate helpers in this table return `WindowExpr` values. Use them directly with `GroupBy` or pass them to `fn.Over` when the server supports that aggregate as a window function.
+- Constructors: `expr.Count()`, `expr.CountCol(ex)`, `expr.Sum(ex)` (works uniformly on `Number` and `cktype.Decimal`), `expr.SumArray(arr)`, `expr.Avg(ex)`, `expr.Min(ex)`, `expr.Max(ex)`, `expr.ArgMax(val, by)`, `expr.ArgMin(val, by)`, `expr.UniqExact(ex)`, `expr.UniqCombined(ex)`, `expr.QuantileTDigest(level, ex)`, `expr.QuantilesTDigest(levels, ex)`, and `expr.WindowFunnel(windowSec, ts, conds...).Modes(expr.FunnelStrictOrder, expr.FunnelStrictDeduplication, ...)`.
+- Combinators on `Agg[T]`: `.If(cond)` (e.g. `expr.Count().If(cond)` emits `countIf`), `.Distinct()`, `.OrDefault()`, `.OrNull()` (returns `Window[cktype.Nullable[T]]`), `.Filter(cond)` (`FILTER (WHERE ...)`), `.Over(spec)`, `.OverNamed(name)`.
 
-| Function | Result and behavior |
-| --- | --- |
-| `Count()`, `CountOf(x)`, `CountIf(pred)` | `uint64` count of all rows, rows where `x` is non-NULL, or rows that satisfy the predicate. |
-| `Sum[R](x)`, `SumIf[R](x, pred)` | Sum with a widened result. Use `int64` for standard signed integers, `uint64` for standard unsigned integers, and `float64` for ordinary floats and BFloat16. Wide integers keep their width. The conditional form sums matching rows. |
-| `SumDecimal(x)`, `SumIfDecimal(x, pred)` | `cktype.Decimal`. Preserve the input scale and widen the precision using a SQL cast. |
-| `Avg(x)` | `float64` arithmetic mean. |
-| `Min(x)`, `Max(x)` | The smallest or largest value, with the Go type of `x`. |
-| `ArgMax(value, key)`, `ArgMin(value, key)` | A value associated with the extreme key. Use a key that breaks ties if the choice must be deterministic. |
-| `GroupArray(x)`, `GroupArrayLimit(limit uint64, x)` | Collect non-NULL values. The second form requires a positive limit. Avoid relying on aggregate input order. |
-| `Quantile[R](level float64, x)`, `Quantiles[R](levels []float64, x)` | Estimate one quantile or a slice of quantiles in level order. Levels must be in `[0, 1]`, and the plural form requires at least one. Choose `R` for the server result, commonly `float64` for numeric inputs. |
-| `Uniq(args...)`, `UniqExact(args...)`, `UniqCombined64(args...)` | Approximate, exact, or combined 64-bit-hash distinct counts of argument combinations, as `uint64`. Each requires at least one expression. |
-| `WindowFunnel(window uint64, timestamp AnyExpr, conds ...BoolExpr)` | `uint8` length of the longest successive sequence matched within the window. Supply at least one condition. |
-| `Retention(conds ...BoolExpr)` | `[]uint8` flags for the first condition and its co-occurrence with each later condition in the group. Supply 1–32 conditions. |
+### Aggregate state and merge (fail-fast Code 43 protection)
 
-### Aggregate state and merge
+- `.State()` produces `Expr[cktype.AggState[T]]` preserving the exact pre-state aggregate name (e.g. `sum` vs `sumIf` vs `quantileTDigest(0.99)`).
+- `.StateIf(cond)` appends `-StateIf` (`sumStateIf(x, cond)`), which produces `AggregateFunction(sum, T)` mergeable with `sumMerge` (distinct from `sumIfState` which requires `sumIfMerge`).
+- `expr.Merge(st)` automatically derives `<AggFunc>Merge` (including parametric prefixes like `quantileTDigestMerge(0.99)`) directly from `st`'s `AggregateFunction` descriptor. Explicit `expr.SumMerge`, `expr.SumIfMerge`, `expr.ArgMaxMerge`, and `expr.QuantileTDigestMerge` fail fast in `ToSQL()` if the state signature mismatches, catching ClickHouse `Code 43` before hitting the server.
 
-Use `State` to produce `Expr[cktype.AggState[T]]` for partial aggregation. Store it in a matching `AggregateFunction` column, then use `Merge` to return the final value of type `T`. Use `MergeState` when another aggregation stage still needs a state. Keep the function signature, input types, and any parameters consistent across stages.
-
-| Family | Build a state | Finalize merged states | Keep a merged state |
-| --- | --- | --- | --- |
-| Count | `CountState()`, `CountOfState(x)` | `CountMerge(x)` | `CountMergeState(x)` |
-| Sum | `SumState[R](x)` | `SumMerge(x)` | `SumMergeState(x)` |
-| Average | `AvgState(x)` | `AvgMerge(x)` | `AvgMergeState(x)` |
-| Minimum | `MinState(x)` | `MinMerge(x)` | `MinMergeState(x)` |
-| Maximum | `MaxState(x)` | `MaxMerge(x)` | `MaxMergeState(x)` |
-| Value by maximum key | `ArgMaxState(value, key)` | `ArgMaxMerge(x)` | Use `fn.Call[cktype.AggState[T]]("argMaxMergeState", x)`. |
-| Quantile | `QuantileState[R](level, x)` | `QuantileMerge(level, x)` | Use `fn.ParametricCall[cktype.AggState[R]]("quantileMergeState", params, x)` with the matching level. |
-| Approximate distinct | `UniqState(args...)` | `UniqMerge(x)` | `UniqMergeState(x)` |
-
-The request-latency example stores count, average, and exact quantile states. It uses parametric expressions for the exact quantile combinators and projects the p95 and p99 elements individually after merging. [Request latency example](../../../examples/request-latency/README.md)
+The request-latency example merges count, average, and exact quantile states via `expr.Merge`. [Request latency example](../../../examples/request-latency/README.md)
 
 <!-- docgen:example name="request-latency" -->
 
-The usage-metering example writes count and sum states through a materialized view and merges them by tenant, user, and minute when reading the rollup. [Usage metering example](../../../examples/usage-metering/README.md)
+The usage-metering example writes `sumState` and `countState` through a materialized view and merges them with `expr.SumMerge` and `expr.Merge`. [Usage metering example](../../../examples/usage-metering/README.md)
 
 <!-- docgen:example name="usage-metering" -->
 
-## Date and interval functions
+## Temporal, collection, JSON, Dynamic, and vector functions
 
-`fn.DateUnit` defines `UnitNanosecond`, `UnitMicrosecond`, `UnitMillisecond`, `UnitSecond`, `UnitMinute`, `UnitHour`, `UnitDay`, `UnitWeek`, `UnitMonth`, `UnitQuarter`, and `UnitYear`. `fn.Interval{Value, Unit}` pairs a `uint64` count with a `DateUnit`. Use `fn.NewInterval(5, fn.UnitMinute)` to describe a five-minute bucket. The consuming helper validates the unit and requires a positive count.
-
-| Function in `fn` | Result and behavior |
+| Area | Functions in `expr` |
 | --- | --- |
-| `Now(tz ...string)`, `ToDateTime(x, tz ...string)` | `time.Time` for the current query-analysis time or a converted DateTime. |
-| `ToDate(x, tz ...string)` | `cktype.Date`. |
-| `ToUnixTimestamp(x, tz ...string)` | `uint32` seconds since the Unix epoch. |
-| `ToYYYYMM(x, tz ...string)`, `ToYYYYMMDD(x, tz ...string)` | `uint32` calendar values in the given numeric form. |
-| `ToStartOfMinute`, `ToStartOfFiveMinutes`, `ToStartOfFifteenMinutes`, `ToStartOfHour`, `ToStartOfDay` | Round an instant down to a bucket and return an expression typed as `time.Time`. These helpers accept an optional timezone. |
-| `ToStartOfWeek(x, opts ...any)`, `ToStartOfMonth(x)` | Expressions typed as `cktype.Date`. The week helper accepts an optional `int` mode from 0 to 9, an optional timezone string, or both in that order. |
-| `ToStartOfInterval(x, interval, tz ...string)`, `ToStartOfIntervalAs[R](x, interval, tz ...string)` | Round down to an interval. The first returns `Expr[time.Time]`. The second lets you choose an `Instant` result type for the server overload and settings in use. |
-| `DateDiff(unit, start, end, tz ...string)` | `int64` count of unit boundaries crossed from start to end. |
-
-Use at most one timezone where the signature accepts `tz ...string`. `ckom.Instant` includes `time.Time`, `cktype.DateTime64`, `cktype.Date`, and `cktype.Date32`. Date rounding overloads and server settings can affect the SQL result type. Use `ckom.Cast` to pin it when a downstream column requires a specific type, as the latency and metering examples do for `DateTime64`.
-
-## Scalar and collection functions
-
-| Function in `fn` | Use |
-| --- | --- |
-| `If(cond, thenVal, elseVal)`, `MultiIf[T](args...)` | Choose a branch. `If` takes two results of the same Go type. `MultiIf` takes condition/value pairs followed by a fallback. Make sure ClickHouse can find a common SQL type for the results. |
-| `Coalesce[T](args...)`, `NullIf(left, right)` | Return the first non-NULL value, or return NULL when the two arguments are equal. `NullIf` has a nullable result. |
-| `Length(x)`, `Empty(x)`, `NotEmpty(x)` | Measure a string in bytes or a collection in elements, or test whether its length is zero or nonzero. |
-| `Lower(x)`, `Upper(x)`, `Trim(x)` | Convert ASCII letter case or trim leading and trailing ASCII whitespace. |
-| `Substring(x, offset, length ...any)`, `Concat(args...)` | Slice bytes using a one-based offset and optional length, or concatenate arguments. Offset and length may be integers or expressions. |
-| `ReplaceAll(x, pattern, replacement)`, `Match(x, pattern)`, `Extract(x, pattern)` | Replace literal text, test a regular expression, or extract a regex match. The pattern and replacement arguments accept strings or expressions. Strings are bound as parameters. |
-| `ArrayJoin(arr)`, `ArrayMap[R](lambda, arr, more...)`, `ArrayFilter(lambda, arr, more...)` | Expand elements into rows, map elements through a lambda, or keep matching elements. Pass lambdas as `ckom.Fragment` and keep SQL lambda syntax developer-authored. |
-| `ArrayDistinct(arr)`, `ArraySort(arr, lambda ...ckom.Fragment)` | Deduplicate elements or sort them ascending, with an optional lambda for the sort key. |
-| `ArraySlice(arr, offset, length ...any)`, `ArrayElement(arr, index)` | Slice or select by a one-based position. Negative element indexes count from the end. Pass positions as integers or expressions. |
-| `ArrayFlatten(arr)`, `ArrayConcat(first, rest...)`, `ArrayExcept(source, except)`, `ArrayRemove(arr, elem)` | Flatten nested arrays, concatenate, remove elements present in a second array, or remove every occurrence of one element. |
-| `MapContains(m, key)`, `MapKeys(m)`, `MapValues(m)` | Test key presence or read the key or value array. The map expression uses ordered `cktype.MapEntry` values, and `MapContains` takes a typed key expression. |
-| `JSONExtract(x, typ, path...)`, `JSONPath[T](col, path, typ ...ckom.DataType[T])`, `JSONAllPaths(col)` | Extract a typed value with keys, indices, or path expressions, project a native JSON path, or list native JSON paths as `[]string`. |
-| `DynamicType(x)`, `VariantType(x)` | Read the active type name as a string. |
-| `Tuple2(a, b)`, `Tuple3(a, b, c)`, `TupleElement[R](tuple, indexOrName, defaultVal...)` | Build a typed pair or triple, or read a field by name or one-based index with an optional fallback expression. |
-| `CityHash64(args...)` | Hash one or more arguments to a `uint64` with ClickHouse's CityHash function. |
-| `Numbers(args ...any)` | Build a table function for `FromTableFn`. [Query builder](06-query-builder.md#expand-arrays-and-read-table-functions) |
-| `Call[T](name, args...)`, `ParametricCall[T](name, params, args...)` | Build an ordinary or parametric call for a function without a dedicated helper. The caller supplies the correct result type and arguments. |
+| Temporal | `Now(tz...)`, `Now64(prec, tz...)`, `ToDate(ts)`, `ToDateTime(ts, tz...)`, `ToDateTime64(ts, prec, tz...)`, `ToYYYYMM(ts)`, `ToStartOfInterval(ts, iv, opts...)` (`Origin`, `OriginTime`, `IntervalTZ`), `Interval(n, unit)`, `AddInterval(ts, iv)`, `SubInterval(ts, iv)` |
+| Strings & nulls | `Lower`, `Upper`, `Nullable` (2-state lift), `IfNull`, `IfNullExpr`, `IfNullOpt`, `IfNullOptExpr`, `Coalesce`, `CoalesceOpt`, `NullIf`, `NullIfExpr` |
+| Arrays & lambdas | `Has`, `ArrayConcat`, `ArraySort(fn, primary, parallel...)`, `ArrayFold(fn, init, arrs...)`, `LambdaParam`, `Lambda1`, `Lambda2` |
+| Maps, JSON & Dynamic | `MapAt`, `MapContains`, `JSONPath(doc, typ, segments...)`, `JSONSubobject(doc, segments...)`, `ExtractType(col, typ)` |
+| Vectors | `CosineDistance(col, target)`, `CosineDistanceTransposed(col, target, bits)` (for `QBit`) |
+| Decimal conversions | `ToDecimal128(ex, scale)`, `ToDecimal256(ex, scale)` |

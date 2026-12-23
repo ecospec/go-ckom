@@ -239,7 +239,17 @@ func (c *ColLowCardinality) DecodeColumn(r *wire.Reader, rows int) error {
 	if n == 0 {
 		return fmt.Errorf("nativeblock: empty LowCardinality dictionary")
 	}
-	if err := c.Dictionary.DecodeColumn(r, n); err != nil {
+	if c.Nullable && n > 0 {
+		if mc, ok := c.Dictionary.(maskedColumn); ok {
+			nulls := make([]byte, n)
+			nulls[0] = 1
+			if err := mc.decodeColumnMasked(r, n, nulls); err != nil {
+				return err
+			}
+		} else if err := c.Dictionary.DecodeColumn(r, n); err != nil {
+			return err
+		}
+	} else if err := c.Dictionary.DecodeColumn(r, n); err != nil {
 		return err
 	}
 	keys, err := readCount(r, maxItems, true)

@@ -46,6 +46,8 @@ func (c *ColBool) AppendSlice(src []bool) { c.Data = append(c.Data, src...) }
 
 type boolCodec struct{}
 
+var _ fieldCodec[bool] = boolCodec{}
+
 func (boolCodec) name() string { return "Bool" }
 func (boolCodec) width() int   { return 1 }
 func (boolCodec) readField(b []byte) (bool, int, error) {
@@ -62,6 +64,8 @@ type ColTime struct {
 	fieldColumn[cktype.Time, timeCodec]
 }
 type timeCodec struct{}
+
+var _ fieldCodec[cktype.Time] = timeCodec{}
 
 func (timeCodec) name() string { return "Time" }
 func (timeCodec) width() int   { return 4 }

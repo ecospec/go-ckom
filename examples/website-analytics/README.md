@@ -1,8 +1,8 @@
 # Website analytics
 
-Count pageviews and exact distinct visitors by path in one site's event stream. The session-scoped Memory table stores site, user, event kind, pathname, and `DateTime64(3, 'UTC')` timestamps.
+Count pageviews and exact distinct visitors by path in one site's event stream. The session-scoped Memory table declared with `schema.DefineTemporary` stores site, user, event kind, pathname, and `DateTime64(3, 'UTC')` timestamps mapped to Go `time.Time`.
 
-The ClickHouse 26.3 query scopes events to one site and the `pageview` kind in a UTC half-open `[from, to)` window, then applies `count()` and `uniqExact(user_id)` per path. `/` has three views and two visitors. `/pricing` has one view and one visitor. Distinct visitors can appear on multiple paths.
+The ClickHouse 26.3 query scopes events to one site and the `pageview` kind in a UTC half-open `[from, to)` window, then applies `expr.Count()` and `expr.UniqExact(events.UserID)` per path via `query.From(events)` and `ckexec.ScanStructs`. `/` has three views and two visitors. `/pricing` has one view and one visitor. Distinct visitors can appear on multiple paths.
 
 From the repository root, run the offline tests and capture the SQL without ClickHouse.
 

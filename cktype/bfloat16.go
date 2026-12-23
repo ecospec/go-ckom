@@ -2,7 +2,6 @@ package cktype
 
 import (
 	"bytes"
-	"database/sql/driver"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -93,8 +92,8 @@ func (b BFloat16) AppendBinary(dst []byte) ([]byte, error) {
 // ReadBinary consumes one raw bfloat16 pattern.
 func (b *BFloat16) ReadBinary(src []byte) (int, error) { return readUint16(b, src) }
 
-// Value supplies a float64 to database/sql.
-func (b BFloat16) Value() (driver.Value, error) { return float64(b.Float32()), nil }
+// SQLValue supplies a float64 for SQL parameter adapters.
+func (b BFloat16) SQLValue() (any, error) { return float64(b.Float32()), nil }
 
 // Scan accepts numeric driver values, BFloat16 values, and floating-point text.
 func (b *BFloat16) Scan(src any) error {

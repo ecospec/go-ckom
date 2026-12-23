@@ -149,12 +149,12 @@ func (c *Compressor) CompressBlock(src, dst []byte) (int, error) {
 			ref3 := c.get(h, si+2)
 
 			// Check the second match at si+1
-			si += 1
+			si++
 			offset = si - ref2
 
 			if !validMatch(src, ref2, offset, uint32(match>>8)) {
 				// No match. Check the third match at si+2
-				si += 1
+				si++
 				offset = si - ref3
 				c.put(h, si)
 

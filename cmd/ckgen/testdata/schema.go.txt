@@ -1,9 +1,13 @@
 package schema
 
 import (
+	"net/netip"
+	"time"
+
 	"example.test/schema/state"
-	c "github.com/ecospec/go-ckom"
 	optional "github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/expr"
+	s "github.com/ecospec/go-ckom/schema"
 )
 
 type Status = state.Status
@@ -11,129 +15,169 @@ type Status = state.Status
 const (
 	db     = "audit"
 	idName = "user_" + "id"
-	idKey  = "account_uuid"
 )
 
 var ckgenContext = "context"
 var context = 7
-var table c.Table[c.Memory]
-var b struct {
-	ID       c.WritableCol[uint64]
-	Code     c.WritableCol[string]
-	Count    c.WritableCol[uint64]
-	Note     c.WritableCol[optional.Option[string]]
-	Maybe    c.WritableCol[optional.Option[string]]
-	Helper   c.EphemeralCol[string]
-	Material c.ComputedCol[uint64]
-	Alias    c.ComputedCol[string]
+var b = "shadow"
+
+type batchRecordsTable struct {
+	s.Table[batchRecordsTable, s.CapPlain]
+	AccountUUID  s.Col[uint64]
+	Code         s.Col[string]
+	Counter      s.Col[uint64]
+	Note         s.Col[optional.Nullable[string]]
+	Maybe        s.Col[optional.Nullable[string]]
+	InsertOnly   s.EphemeralCol[string]
+	StoredValue  s.ComputedCol[uint64]
+	VirtualValue s.ComputedCol[string]
 }
+
+var table batchRecordsTable
+var tableAlias batchRecordsTable
 
 func init() {
-	tb := c.NewTableBuilderIn(db, "batch_records", c.NewMemory())
-	configure(tb)
-	table = tb.Build().WithOptions(c.TableOptions{Comment: "retains builder columns"})
+	table = s.DefineIn(db, "batch_records", configure)
+	tableAlias = table.As("br")
 }
 
-func configure(tb *c.TableBuilder[c.Memory]) {
-	b.ID = c.AddColumn(tb, c.Column(idName, c.UInt64()).Key(idKey).RequiredOnInsert())
-	b.Code = c.AddColumn(tb, c.Column("code", c.FixedString(2)))
-	b.Count = c.AddColumn(tb, c.Column("counter", c.UInt64()).Default(3))
-	b.Note = c.AddColumn(tb, c.Column("note", c.Nullable(c.String())).Default(optional.Null[string]()))
-	b.Maybe = c.AddColumn(tb, c.Column("maybe", c.Nullable(c.String())))
-	b.Helper = c.AddColumn(tb, c.Column("helper", c.String()).Ephemeral().Key("insert_only"))
-	b.Material = c.AddColumn(tb, c.Column("stored_value", c.UInt64()).Materialized(c.Literal(c.UInt64(), 7)))
-	b.Alias = c.AddColumn(tb, c.Column("virtual_value", c.String()).Alias(c.Literal(c.String(), "alias")))
+func configure(t *batchRecordsTable, d *s.Def[s.CapPlain]) {
+	d.Engine(s.Memory())
+	t.AccountUUID = d.Col(idName, s.UInt64())
+	t.Code = d.Col("code", s.FixedString(2))
+	t.Counter = d.Col("counter", s.UInt64(), s.Default(expr.Lit(s.UInt64(), uint64(3))))
+	t.Note = d.Col("note", s.Nullable(s.String()), s.Default(expr.Lit(s.Nullable(s.String()), optional.NullValue[string]())))
+	t.Maybe = d.Col("maybe", s.Nullable(s.String()))
+	t.InsertOnly = d.Ephemeral("helper", s.String())
+	configureComputed(t, d)
 }
 
-var (
-	enabled = c.Column("enabled", c.Bool())
-	Scalars = newScalars("scalars", enabled)
-)
+func configureComputed(t *batchRecordsTable, d *s.Def[s.CapPlain]) {
+	t.StoredValue = d.Materialized("stored_value", s.UInt64(), expr.Lit(s.UInt64(), uint64(7)))
+	t.VirtualValue = d.Alias("virtual_value", s.String(), expr.Lit(s.String(), "alias"))
+}
 
-func newScalars(name string, flag c.WritableCol[bool]) c.Table[c.Memory] {
+type scalarsTable struct {
+	s.Table[scalarsTable, s.CapMergeTree]
+	Enabled      s.Col[bool]
+	Total        s.Col[optional.Decimal]
+	CreatedAt    s.Col[time.Time]
+	CreatedTicks s.Col[optional.Ticks64]
+	OccurredAt   s.Col[time.Time]
+	SrcIPv4      s.Col[netip.Addr]
+	RequestUUID  s.Col[optional.UUID]
+	Items        s.Col[[]int32]
+	Labels       s.Col[map[string]uint64]
+	Payload      s.Col[optional.JSONDoc]
+	Status       s.Col[string]
+	Message      s.Col[string]
+	Scratch      s.EphemeralCol[string]
+}
+
+var Scalars = newScalars("scalars")
+
+func newScalars(name string) scalarsTable {
 	precision := uint8(3)
-	extra := []c.AnyColumn{
-		flag,
-		c.Column("total", c.Decimal(18, 2)),
-		c.Column("created_at", c.DateTime64(precision, "UTC")),
-		c.Column("occurred_at", c.DateTime("UTC")),
-		c.Column("src_ipv4", c.IPv4()),
-		c.Column("request_uuid", c.UUID()),
-		c.Column("items", c.Array(c.Int32())),
-		c.Column("labels", c.Map(c.String(), c.UInt64())),
-		c.Column("pair", c.Tuple2(c.UInt64(), c.String())),
-		c.Column("status", c.Enum8As[state.Status](c.EnumMember{Label: "ready", Value: 1})),
-		c.Column("message", c.String()).DefaultExpr(c.Literal(c.String(), "hello")),
-		c.Column("scratch", c.FixedString(2)).Ephemeral(),
-	}
-	t := c.NewTable(name, c.Memory{}, c.TableOptions{Columns: []c.AnyColumn{c.Column("removed", c.String())}})
-	return t.WithOptions(c.TableOptions{Columns: extra})
+	return s.Define(name, func(t *scalarsTable, d *s.Def[s.CapMergeTree]) {
+		d.Engine(s.MergeTree())
+		t.Enabled = d.Col("enabled", s.Bool())
+		t.Total = d.Col("total", s.Decimal(18, 2))
+		t.CreatedAt = d.Col("created_at", s.DateTime64(precision, "UTC"))
+		t.CreatedTicks = d.Col("created_ticks", s.DateTime64Ticks(precision, "UTC"))
+		t.OccurredAt = d.Col("occurred_at", s.DateTime("UTC"))
+		t.SrcIPv4 = d.Col("src_ipv4", s.IPv4())
+		t.RequestUUID = d.Col("request_uuid", s.UUID())
+		t.Items = d.Col("items", s.Array(s.Int32()))
+		t.Labels = d.Col("labels", s.Map(s.String(), s.UInt64()))
+		t.Payload = d.Col("payload", s.JSON())
+		t.Status = d.Col("status", s.Enum8(s.EnumMember{Name: "ready", Value: 1}))
+		t.Message = d.Col("message", s.String(), s.Default(expr.Lit(s.String(), "hello")))
+		t.Scratch = d.Ephemeral("scratch", s.FixedString(2))
+		_ = d.Col("extra_note", s.String())
+		d.OrderBy(t.CreatedAt)
+	})
 }
 
-var multiValue, multiCol = func() (tbl c.Table[c.Memory], col c.WritableCol[int32]) {
-	tb := c.NewTableBuilder("multi_value", c.Memory{})
-	col = c.AddColumn(tb, c.Column("range", c.Int32()))
-	tbl = tb.Build()
-	return
-}()
+type tempScratchTable struct {
+	s.Table[tempScratchTable, s.CapPlain]
+	Key s.Col[string]
+}
 
-var base = c.NewTable("bound", c.Memory{})
-var prebound = c.BindWritable(base, c.Column("name", c.String()))
-var boundEphemeral = c.BindEphemeral(base, c.Column("helper", c.String()).Ephemeral())
-var boundComputed = c.BindComputed(base, c.Column("computed", c.String()).Alias(c.Literal(c.String(), "x")))
-var Bound = base.WithOptions(c.TableOptions{Columns: []c.AnyColumn{c.ColFrom(base, prebound), boundEphemeral, boundComputed}})
+var TempScratch = s.DefineTemporary("temp_scratch", func(t *tempScratchTable, d *s.Def[s.CapPlain]) {
+	d.Engine(s.Memory())
+	t.Key = d.Col("key", s.String())
+})
 
-var globalBuilder = c.NewTableBuilder("global_builder", c.Memory{})
-var globalAdded = c.AddColumn(globalBuilder, c.Column("one", c.UInt64()))
-var after = c.Column("two", c.String())
-var globalOptions = []c.TableOptions{{Columns: []c.AnyColumn{after}}}
-var GlobalTable = globalBuilder.Build(globalOptions...)
+type separateTable struct {
+	s.Table[separateTable, s.CapPlain]
+	ReadOnly  s.ComputedCol[string]
+	WriteOnly s.EphemeralCol[string]
+}
 
 var catalog = &struct {
-	Separate c.Table[c.Memory]
+	Separate separateTable
 }{
-	Separate: c.NewTable("separate", c.Memory{}, c.TableOptions{Columns: []c.AnyColumn{
-		c.Column("alias_for_read", c.String()).Alias(c.Literal(c.String(), "x")).Key("same"),
-		c.Column("ephemeral_for_write", c.String()).Ephemeral().Key("same"),
-	}}),
+	Separate: s.Define("separate", func(t *separateTable, d *s.Def[s.CapPlain]) {
+		d.Engine(s.Memory())
+		t.ReadOnly = d.Alias("alias_for_read", s.String(), expr.Lit(s.String(), "x"))
+		t.WriteOnly = d.Ephemeral("ephemeral_for_write", s.String())
+	}),
 }
 
-func MakeStandalone() (result c.Table[c.Memory]) {
-	var base []c.AnyColumn
-	var options []c.TableOptions
-	tb := c.NewTableBuilder("standalone", c.Memory{})
-	{
-		if yes := true; yes {
-			const width = 2
-			var dt = c.FixedString(width)
-			extras := []c.AnyColumn{c.Column("code", dt)}
-			options = append(options, c.TableOptions{Columns: append(base, extras...)})
-		}
+type standaloneTable struct {
+	s.Table[standaloneTable, s.CapPlain]
+	Code s.Col[string]
+}
+
+func MakeStandalone() (result standaloneTable) {
+	var opts []s.ColOption
+	if yes := true; yes {
+		opts = append(opts, s.Codec(s.LZ4))
 	}
-	var defaults c.TableOptions
-	result = tb.Build(options...).WithOptions(defaults)
+	result = s.Define("standalone", func(t *standaloneTable, d *s.Def[s.CapPlain]) {
+		d.Engine(s.Memory())
+		const width = 2
+		t.Code = d.Col("code", s.FixedString(width), opts...)
+	})
 	return
 }
 
-func MissFalseBranch() c.Table[c.Memory] {
-	var rec c.Table[c.Memory]
+type emptyTable struct {
+	s.Table[emptyTable, s.CapPlain]
+}
+
+func MissFalseBranch() emptyTable {
+	var rec emptyTable
 	if false {
-		rec = c.NewTable("wrong", c.Memory{})
+		rec = s.Define("wrong", func(t *emptyTable, d *s.Def[s.CapPlain]) {
+			d.Engine(s.Memory())
+			_ = d.Col("removed", s.String())
+		})
 	} else {
-		rec = c.NewTableBuilder("right", c.Memory{}).Build([]c.TableOptions{}...)
+		rec = s.Define("right", func(_ *emptyTable, d *s.Def[s.CapPlain]) {
+			d.Engine(s.Memory())
+		})
 	}
 	return rec
 }
 
-var EmptySlice = c.NewTable("empty_slice", c.Memory{}).WithOptions(c.TableOptions{Columns: []c.AnyColumn{}})
+var EmptyTable = s.Define("empty_table", func(*emptyTable, *s.Def[s.CapPlain]) {})
 
-var Generic = makeGeneric[state.Status](c.Memory{})
+type genericTable[T ~string] struct {
+	s.Table[genericTable[T], s.CapPlain]
+	StatusList     s.Col[[]T]
+	NullableStatus s.Col[optional.Nullable[T]]
+	StatusByID     s.Col[map[uint64]T]
+}
 
-func makeGeneric[T ~string, E c.Engine](engine E) c.Table[E] {
-	typ := c.Enum8As[T](c.EnumMember{Label: "ready", Value: 1})
-	return c.NewTableIn("generic_db", "generic", engine, c.TableOptions{Columns: []c.AnyColumn{
-		c.Column("status_list", c.Array(typ)),
-		c.Column("nullable_status", c.Nullable(typ)),
-		c.Column("status_by_id", c.Map(c.UInt64(), typ)),
-	}})
+var Generic = makeGeneric[state.Status]()
+
+func makeGeneric[T ~string]() genericTable[T] {
+	typ := optional.NewType[T]("String")
+	return s.DefineIn("generic_db", "generic", func(t *genericTable[T], d *s.Def[s.CapPlain]) {
+		d.Engine(s.Memory())
+		t.StatusList = d.Col("status_list", s.Array(typ))
+		t.NullableStatus = d.Col("nullable_status", s.Nullable(typ))
+		t.StatusByID = d.Col("status_by_id", s.Map(s.UInt64(), typ))
+	})
 }

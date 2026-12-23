@@ -1,8 +1,6 @@
 package cktype
 
 import (
-	"database/sql"
-	"database/sql/driver"
 	"encoding"
 	"encoding/binary"
 	"errors"
@@ -15,14 +13,14 @@ import (
 type temporalValue interface {
 	encoding.TextAppender
 	encoding.TextMarshaler
-	driver.Valuer
+	SQLValue() (any, error)
 	String() string
 	MarshalJSON() ([]byte, error)
 }
 
 type temporalDestination interface {
 	encoding.TextUnmarshaler
-	sql.Scanner
+	Scan(any) error
 	UnmarshalJSON([]byte) error
 }
 
@@ -38,7 +36,7 @@ func checkTemporalText[T temporalValue](t *testing.T, v T, spelling string) {
 	raw, err = v.MarshalJSON()
 	requireOK(t, err)
 	equalTo(t, string(raw), `"`+spelling+`"`)
-	sqlValue, err := v.Value()
+	sqlValue, err := v.SQLValue()
 	requireOK(t, err)
 	equalTo(t, sqlValue, any(spelling))
 	var got T
@@ -292,7 +290,7 @@ func TestTimeAndTime64(t *testing.T) {
 	equalTo(t, d.Seconds(), int32(45000))
 	_, err := d.MarshalJSON()
 	requireOK(t, err)
-	_, err = d.Value()
+	_, err = d.SQLValue()
 	requireOK(t, err)
 	var t64 Time64
 	requireOK(t, t64.UnmarshalJSON([]byte(`"12:30:00.321Z"`)))
@@ -316,7 +314,7 @@ func TestTimeAndTime64(t *testing.T) {
 	requireError(t, errOnly(invalid.AppendBinary(nil)))
 	requireError(t, errOnly(invalid.MarshalText()))
 	requireError(t, errOnly(invalid.MarshalJSON()))
-	requireError(t, errOnly(invalid.Value()))
+	requireError(t, errOnly(invalid.SQLValue()))
 	requireError(t, d.Scan(invalid))
 	requireError(t, d.Scan(&invalid))
 	_, err = d.ReadBinary(binary.LittleEndian.AppendUint32(nil, uint32(invalid)))

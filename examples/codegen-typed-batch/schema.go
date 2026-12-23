@@ -1,19 +1,30 @@
 package main
 
 import (
-	"github.com/ecospec/go-ckom"
-	"github.com/ecospec/go-ckom/fn"
+	"time"
+
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-//go:generate go run ../../cmd/ckgen -out generated_schema_gen.go -tags ckgen
+type ordersTable struct {
+	schema.Table[ordersTable, schema.CapMergeTree]
+	ID           schema.Col[uint64]
+	Quantity     schema.Col[uint32]
+	Amount       schema.Col[cktype.Decimal]
+	CreatedAt    schema.Col[time.Time]
+	Channel      schema.Col[string]
+	ChannelUpper schema.ComputedCol[string]
+}
 
-var (
-	ordersBuilder = ckom.NewTableBuilder("ckom_example_codegen_orders", ckom.NewMergeTree())
-	orderID       = ckom.AddColumn(ordersBuilder, ckom.Column("id", ckom.UInt64()).Key("ID").RequiredOnInsert())
-	quantity      = ckom.AddColumn(ordersBuilder, ckom.Column("quantity", ckom.UInt32()).Default(2))
-	amount        = ckom.AddColumn(ordersBuilder, ckom.Column("amount", ckom.Decimal(18, 2)))
-	createdAt     = ckom.AddColumn(ordersBuilder, ckom.Column("created_at", ckom.DateTime64(3, "UTC")))
-	channel       = ckom.AddColumn(ordersBuilder, ckom.Column("channel", ckom.LowCardinality(ckom.String())))
-	channelUpper  = ckom.AddColumn(ordersBuilder, ckom.Column("channel_upper", ckom.String()).Materialized(fn.Upper(channel)))
-	orders        = ordersBuilder.Build(ckom.TableOptions{OrderBy: []ckom.AnyExpr{orderID}})
-)
+var orders = schema.Define("ckom_example_codegen_orders", func(t *ordersTable, d *schema.Def[schema.CapMergeTree]) {
+	d.Engine(schema.MergeTree())
+	t.ID = d.Col("id", schema.UInt64())
+	t.Quantity = d.Col("quantity", schema.UInt32(), schema.Default(expr.Lit(schema.UInt32(), uint32(2))))
+	t.Amount = d.Col("amount", schema.Decimal(18, 2))
+	t.CreatedAt = d.Col("created_at", schema.DateTime64(3, "UTC"))
+	t.Channel = d.Col("channel", schema.LowCardinality(schema.String()))
+	t.ChannelUpper = d.Materialized("channel_upper", schema.String(), expr.Upper(t.Channel))
+	d.OrderBy(t.ID)
+})

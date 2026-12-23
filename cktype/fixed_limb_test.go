@@ -69,7 +69,11 @@ func TestDecimalFixedBinaryScaleAndOverflow(t *testing.T) {
 		t.Fatalf("inexact conversion: %v", err)
 	}
 	src := binary.LittleEndian.AppendUint32(nil, 1_000_000_000)
-	if _, n, err := spec.ReadBinary(src); n != 0 || err == nil {
-		t.Fatalf("out of range coefficient read: %d, %v", n, err)
+	got, n, err := spec.ReadBinary(src)
+	if n != 4 || err != nil || got.String() != "1000000000" {
+		t.Fatalf("storage-width wire coefficient read = %v, %d, %v", got, n, err)
+	}
+	if _, err := spec.AppendBinary(nil, got); err == nil {
+		t.Fatalf("AppendBinary accepted coefficient >= 10^Precision")
 	}
 }

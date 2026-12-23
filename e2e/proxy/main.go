@@ -33,10 +33,11 @@ func main() {
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	if err := run(ctx, *listen, *upstream, *prefix, *caFile, *serverName, *readyFile); err != nil {
+		stop()
 		log.Fatal(err)
 	}
+	stop()
 }
 
 func run(ctx context.Context, listen, upstream, prefix, caFile, serverName, readyFile string) error {

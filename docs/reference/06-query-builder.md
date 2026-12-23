@@ -2,60 +2,56 @@
 
 # Query builder
 
-Build a ClickHouse SELECT from typed columns and expressions, then choose how to decode its rows. Query methods return new builders, so a base query can supply a page, a count, or an aggregate without changing the original filters.
+Layer 3a (`query`) provides the immutable, stateless ClickHouse `SELECT` and `INSERT` query builder. Every builder method returns a new `Query[C]` value, so one base query can safely derive a page, a count query, or an aggregate without mutating shared filters. `query` imports zero `ckexec`, networking, `database/sql`, `log/slog`, or `unsafe` packages.
 
 ## Source and projection
 
-Use `From(table)` for a table or aliased table. It returns `Query[E]` with the concrete engine type. Use package-level `Select(exprs ...AnyExpr)` for a SELECT without a source. On a query, `Select(exprs ...AnyExpr)` replaces the current projection. If you omit the projection, a schema-backed table expands its readable columns. A derived source without an explicit projection can fall back to `SELECT *`.
+Start a query from a table (`query.From(tbl)`), a CTE (`query.FromCTE(cte)`), or an aliased subquery (`query.FromSubquery(sub)`).
 
-| Selection method | Result |
+- `Select(cols ...expr.SelectItem)` appends projections (columns, aliased expressions, aggregates, window functions).
+- `ReplaceSelect(cols ...expr.SelectItem)` replaces the existing projection list (useful when deriving `expr.Count()` from a base filtered query).
+- `ClearPagination()` clears `ORDER BY`, `LIMIT BY`, `LIMIT`, and `OFFSET` in one step.
+- `Distinct()` and `DistinctOn(exprs...)` emit `SELECT DISTINCT` / `SELECT DISTINCT ON (...)`.
+
+### Context-aware aliases and projection metadata
+
+Call `.As("alias")` on any `expr.Expr[T]`, `expr.Agg[T]`, `expr.Window[T]`, or `expr.Bool`. Context-aware rendering automatically resolves declared `SELECT` aliases in `GROUP BY`, `HAVING`, `QUALIFY`, `ORDER BY`, `LIMIT BY`, and `INTERPOLATE` — no `.Ref()` helper is needed.
+
+Compiled projection names, aliases, canonical `TypeSQL`, nullability, and `SourceID` are exposed in `CompiledPlan.Projections []query.ProjectionMeta`.
+
+## Capability-gated modifiers (`Pipe`, `PipeWhen`, and `Apply`)
+
+`Query[C]` carries the table's 3-tier capability tag (`CapPlain`, `CapMergeTree`, `CapFinalizable`). Apply capability-checked modifiers left-to-right using the Go 1.27 concrete generic method `Query[C].Pipe[A any]`:
+
+```text
+func (q Query[C]) Pipe[A any](fn func(Query[C], ...A) Query[C], args ...A) Query[C]
+```
+
+| Modifier | Capability bound | SQL effect |
+| --- | --- | --- |
+| `q.Pipe(query.Final)` | `schema.FinalizableCap` | Emits `FINAL` on the `FROM` source. Rejected on plain `MergeTree` and `Memory` at compile time. |
+| `q.Pipe(query.Prewhere, p1, p2)` | `schema.MergeTreeCap` | Emits `PREWHERE p1 AND p2`. Rejected on `CapPlain` tables at compile time. |
+| `q.Pipe(query.Sample, ratio, offset...)` | `schema.MergeTreeCap` | Emits `SAMPLE ratio [OFFSET offset]`. |
+| `q.PipeWhen(cond, fn)` | Same `C` | Lazily invokes `fn(q)` only when `cond` is true, avoiding eager nil-pointer dereference bugs. |
+| `q.Apply(mods ...query.Mod)` | Any `C` (non-generic) | Applies reusable `query.Mod` helpers (`query.Where`, `query.OrderBy`, `query.Limit`, `query.Offset`, `query.Settings`, or custom tenant/pagination functions taking `query.Builder`) across any table capability. |
+
+## Grouping, filtering, ordering, and pagination
+
+| Method | SQL clause & behavior |
 | --- | --- |
-| `Select1(a)` | `QueryRows[T]` for the value type of `a`. |
-| `Select2(a, b)`, `Select3(a, b, c)`, `Select4(a, b, c, d)`, `Select5(a, b, c, d, e)` | `QueryRows` of `Row2` through `Row5`, with typed fields `V1` through the final position. |
-| `SelectRow[R](func(*RowBinder, *R))` | Bind each expression to a field on the supplied row. The callback must use the same projections and field bindings on each invocation. |
-| `ScanStructs[R](cols ...AnyExpr)` | Match named projections to exported struct fields using the `db` tag, then the `ch` tag, then the Go field name. Omitting `cols` uses the current projection. |
+| `Where(preds ...expr.Bool)` | Accumulates predicates with `AND`. Omitted optional filters (`expr.Opt`, `expr.OptSlice`, `expr.When`) are skipped cleanly. |
+| `GroupBy(cols ...expr.GroupItem)` / `GroupByAll()` | Groups rows; supports partial `query.Rollup(...)`, `query.Cube(...)`, `query.GroupingSets(...)`, and `expr.Grouping(...)`. |
+| `Having(preds ...expr.Bool)` | Filters grouped rows after aggregation. |
+| `Window(name, spec)` | Declares a named `WINDOW name AS (...)` clause referenced via `.OverNamed(name)`. |
+| `Qualify(preds ...expr.Bool)` | Emits ClickHouse `QUALIFY` filtering after window evaluation. |
+| `WithTotals()` | Emits `WITH TOTALS` (sets `CompiledPlan.WithTotals = true` and requires `CapTotals`). |
+| `OrderBy(orders ...expr.Order)` / `OrderByAll()` | Uses `col.Asc()` / `col.Desc()` with optional `.NullsFirst()`, `.NullsLast()`, `.Collate(c)`, and `.WithFill(opts...)`. |
+| `Interpolate(items ...query.InterpolateItem)` | Emits `INTERPOLATE (...)` using bare LOCF `query.Carry(col)` or `query.InterpolateAs(col, ex)`. |
+| `Limit(n)`, `Offset(n)`, `LimitBy(n, cols...)`, `LimitByOffset(n, off, cols...)` | Standard pagination and ClickHouse per-key `LIMIT BY`. |
+| `Settings(kvs ...query.SettingKV)` | Attaches query-level settings via `query.Setting(key, val)`. |
+| `Format(name)` | Explicitly attaches a SQL `FORMAT` suffix when compiling standalone SQL. |
 
-`QueryRows[T]` exposes `All`, `One`, and `Stream`. Use `One` when exactly one row is expected. It returns `ErrNoRows` or `ErrMultipleRows` when the cardinality differs. [Scanning and streaming](10-scanning-and-streaming.md)
-
-### Projection names and conflicts
-
-A direct column uses its physical name or the logical name supplied by `.Key`. `As(expr, name)` supplies an explicit output name and preserves the Go expression type. Use `AsAny(expr, name)` when the expression is already an `AnyExpr`, such as an element of a heterogeneous projection slice. Alias computed expressions when you need named scanning or access from an outer query.
-
-Give projections distinct names, especially when selecting the same physical name from two joined sources. The compiler rejects duplicate output keys or aliases even when the columns come from different tables. `ScanStructs` also requires every output name to resolve to a struct field. `CompiledQuery.Metadata.Projections` contains `ProjectionInfo{Key, Alias, Type, Column}` entries. `Column` is a `*ColumnInfo` for direct columns, with the source identity, physical name, logical key, type metadata, and role flags. [Joins and nullability](08-joins-and-nullability.md)
-
-## Filters and source modifiers
-
-`Where(predicates ...BoolExpr)` combines predicates with AND and appends them to earlier filters. The optional predicate helpers omit their conditions when the input is absent. Use `Or` for an alternative group. `Distinct()` adds `SELECT DISTINCT` over the projection. [Expressions and functions](07-expressions-and-functions.md)
-
-| Modifier | Use |
-| --- | --- |
-| `Prewhere(q, predicates...)` | Add a `PREWHERE` filter. The package-level function requires `Query[E]` with `E` satisfying `MergeTreeFamily`. |
-| `Final(q)` | Apply `FINAL` to the source table. The package-level function requires `FinalizableEngine`. Use it when the read needs the engine's merge semantics. |
-| `Sample(q, ratio float64, offset ...float64)` | Sample a MergeTree-family source with a positive finite ratio and up to one nonnegative finite offset. |
-| `SampleExpr(q, ratio AnyExpr, offset ...AnyExpr)` | Supply sampling expressions, such as a UInt64 literal for a target row count. The source still needs a compatible sampling key. |
-
-## Grouping, order, and pagination
-
-| Method | Use |
-| --- | --- |
-| `GroupBy(exprs ...AnyExpr)` | Group rows by one or more expressions. |
-| `Having(predicates ...BoolExpr)` | Filter after aggregation. Use `Where` for filters that should apply to input rows. |
-| `WithTotals()` | Add `WITH TOTALS` to a grouped query. Use `AllWithTotals(ctx, runner, opts...)` on its typed selection. |
-| `OrderBy(orders ...Order)` | Append keys created with `Asc(expr)` or `Desc(expr)`. Add a unique tie-breaker for stable pagination. |
-| `Limit(n uint64)`, `Offset(n uint64)` | Set the page size and row offset. |
-| `LimitExpr(expr AnyExpr)`, `OffsetExpr(expr AnyExpr)` | Supply expressions for the row limit or offset. Literal inputs must be nonnegative integers. |
-| `LimitBy(limit uint64, by ...AnyExpr)`, `LimitByOffset(limit, offset uint64, by ...AnyExpr)` | Limit rows per grouping key without collapsing them into aggregate rows. The offset applies per key. |
-| `Settings(settings ...Setting)` | Add a SQL `SETTINGS` clause. Use `SettingKV(key, value)` for a value or `SettingExpr(key, expr)` for an expression. Distinct keys are required. |
-
-`TotalsResult[T]` contains `Rows []T`, `HasTotals bool`, `Totals T`, and `Statistics QueryStatistics`. Check `HasTotals` before reading `Totals`. Use HTTP `JSON` or Native TCP when you need the separate totals row. Check ClickHouse's totals settings when combining `WITH TOTALS` with `HAVING`.
-
-### Count the filtered rows or the complete result
-
-`CountRows() QueryRows[uint64]` counts an ungrouped, non-distinct query before pagination. It keeps the source and filters, removes ordering and `LIMIT BY`, `LIMIT`, and `OFFSET`, and selects `count()`. It rejects grouping, `HAVING`, `WITH TOTALS`, `DISTINCT`, and unions. Use it for a total alongside an ordered page.
-
-`CountQuery() QueryRows[uint64]` wraps the complete SELECT in an outer count. It counts the rows the inner query would yield, including the effects of grouping, distinct selection, set operations, and limits. Execute either count with `.One(ctx, runner)`.
-
-The trace list builds optional filters, orders by timestamp and trace ID, and uses `CountRows` for the total before paging. [Trace list example](../../examples/trace-list/README.md)
+The trace-list example applies optional filters with `expr.Opt` and `expr.Has`, stable keyset-friendly ordering, and derives a separate `ckexec.Scalar[uint64]` count query from the same immutable base query. [Trace list example](../../examples/trace-list/README.md)
 
 
 [Example source: trace-list](../../examples/trace-list/)
@@ -64,16 +60,15 @@ The trace list builds optional filters, orders by timestamp and trace ID, and us
 
 ```sql
 CREATE TEMPORARY TABLE `traces` (
-  `project_id` String,
-  `trace_id` String,
-  `name` String,
-  `user_id` String,
-  `tags` Array(String),
-  `latency_ms` Float64,
-  `total_cost` Decimal(18, 6),
-  `timestamp` DateTime64(3, 'UTC')
-)
-ENGINE = Memory
+    `project_id` String,
+    `trace_id` String,
+    `name` String,
+    `user_id` String,
+    `tags` Array(String),
+    `latency_ms` Float64,
+    `total_cost` Decimal(18, 6),
+    `timestamp` DateTime64(3, 'UTC')
+) ENGINE = Memory
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -85,24 +80,20 @@ ENGINE = Memory
 **insert_traces**
 
 ```sql
-INSERT INTO `traces` (`project_id`, `trace_id`, `name`, `user_id`, `tags`, `latency_ms`, `total_cost`, `timestamp`) FORMAT Values
-('acme', 't1', 'chat', 'alice', ['prod'], 820.0, 0.001200, 1772359200000), ('acme', 't2', 'chat', 'bob', ['prod', 'beta'], 2400.0, 0.004500, 1772359500000), ('acme', 't3', 'summarize', 'alice', ['prod'], 1500.0, 0.002000, 1772359800000), ('acme', 't4', 'chat', 'alice', ['staging'], 3100.0, 0.006100, 1772360100000), ('acme', 't5', 'chat', 'carol', [], 450.0, 0.000700, 1772360100000), ('other', 'x1', 'chat', 'alice', ['prod'], 9000.0, 0.100000, 1772360400000)
+INSERT INTO `traces` (`project_id`, `trace_id`, `name`, `user_id`, `tags`, `latency_ms`, `total_cost`, `timestamp`) VALUES ('acme', 't1', 'chat', 'alice', ['prod'], 820.0, CAST('0.001200' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:00:00.000', 3, 'UTC')), ('acme', 't2', 'chat', 'bob', ['prod','beta'], 2400.0, CAST('0.004500' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:05:00.000', 3, 'UTC')), ('acme', 't3', 'summarize', 'alice', ['prod'], 1500.0, CAST('0.002000' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:10:00.000', 3, 'UTC')), ('acme', 't4', 'chat', 'alice', ['staging'], 3100.0, CAST('0.006100' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:15:00.000', 3, 'UTC')), ('acme', 't5', 'chat', 'carol', [], 450.0, CAST('0.000700' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:15:00.000', 3, 'UTC')), ('other', 'x1', 'chat', 'alice', ['prod'], 9000.0, CAST('0.100000' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:20:00.000', 3, 'UTC'))
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **list_traces**
 
 ```sql
-SELECT `traces`.`trace_id`, `traces`.`name`, `traces`.`user_id`, `traces`.`latency_ms`, `traces`.`total_cost`, `traces`.`timestamp` FROM `traces` WHERE (`traces`.`project_id` = {orm_param1:String}) ORDER BY `traces`.`timestamp` DESC, `traces`.`trace_id` ASC LIMIT 2 OFFSET 0
--- param orm_param1 = acme
+SELECT `traces`.`trace_id`, `traces`.`name`, `traces`.`user_id`, `traces`.`latency_ms`, `traces`.`total_cost`, `traces`.`timestamp` FROM `traces` WHERE `traces`.`project_id` = {ckp_1:String} ORDER BY `traces`.`timestamp` DESC, `traces`.`trace_id` ASC LIMIT 2 OFFSET 0
+-- param ckp_1 = acme
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -115,8 +106,8 @@ SELECT `traces`.`trace_id`, `traces`.`name`, `traces`.`user_id`, `traces`.`laten
 **count_traces**
 
 ```sql
-SELECT count() AS `count` FROM `traces` WHERE (`traces`.`project_id` = {orm_param1:String})
--- param orm_param1 = acme
+SELECT count() AS `count` FROM `traces` WHERE `traces`.`project_id` = {ckp_1:String}
+-- param ckp_1 = acme
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -139,7 +130,7 @@ DROP TEMPORARY TABLE IF EXISTS `traces`
 ```
 
 
-The website analytics example filters to a half-open time range and groups by path. It projects `Count` and `UniqExact` under explicit aliases so each aggregate maps to a struct field. [Website analytics example](../../examples/website-analytics/README.md)
+The website-analytics example filters a half-open UTC window and groups `expr.Count()` and `expr.UniqExact(...)` by path. [Website analytics example](../../examples/website-analytics/README.md)
 
 
 [Example source: website-analytics](../../examples/website-analytics/)
@@ -148,51 +139,31 @@ The website analytics example filters to a half-open time range and groups by pa
 
 ```sql
 CREATE TEMPORARY TABLE `website_events` (
-  `site_id` String,
-  `user_id` String,
-  `name` String,
-  `pathname` String,
-  `timestamp` DateTime64(3, 'UTC')
-)
-ENGINE = Memory
+    `site_id` String,
+    `user_id` String,
+    `name` String,
+    `pathname` String,
+    `timestamp` DateTime64(3, 'UTC')
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert_website_events**
 
 ```sql
-INSERT INTO `website_events` (`site_id`, `user_id`, `name`, `pathname`, `timestamp`) FORMAT Values
-('example.com', 'alice', 'pageview', '/', 1767225600000), ('example.com', 'alice', 'pageview', '/', 1767268800000), ('example.com', 'bob', 'pageview', '/', 1767311999999), ('example.com', 'alice', 'pageview', '/pricing', 1767268800000), ('example.com', 'before', 'pageview', '/', 1767225599999), ('example.com', 'at-end', 'pageview', '/', 1767312000000), ('other.example', 'other', 'pageview', '/', 1767268800000), ('example.com', 'custom', 'signup', '/', 1767268800000)
+INSERT INTO `website_events` (`site_id`, `user_id`, `name`, `pathname`, `timestamp`) VALUES ('example.com', 'alice', 'pageview', '/', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('example.com', 'alice', 'pageview', '/', toDateTime64('2026-01-01 12:00:00.000', 3, 'UTC')), ('example.com', 'bob', 'pageview', '/', toDateTime64('2026-01-01 23:59:59.999', 3, 'UTC')), ('example.com', 'alice', 'pageview', '/pricing', toDateTime64('2026-01-01 12:00:00.000', 3, 'UTC')), ('example.com', 'before', 'pageview', '/', toDateTime64('2025-12-31 23:59:59.999', 3, 'UTC')), ('example.com', 'at-end', 'pageview', '/', toDateTime64('2026-01-02 00:00:00.000', 3, 'UTC')), ('other.example', 'other', 'pageview', '/', toDateTime64('2026-01-01 12:00:00.000', 3, 'UTC')), ('example.com', 'custom', 'signup', '/', toDateTime64('2026-01-01 12:00:00.000', 3, 'UTC'))
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **query_pageviews**
 
 ```sql
-SELECT `website_events`.`pathname`, count() AS `pageviews`, uniqExact(`website_events`.`user_id`) AS `visitors` FROM `website_events` WHERE ((`website_events`.`site_id` = {orm_param1:String}) AND (`website_events`.`name` = {orm_param2:String}) AND (`website_events`.`timestamp` >= {orm_param3:DateTime64(3, 'UTC')}) AND (`website_events`.`timestamp` < {orm_param4:DateTime64(3, 'UTC')})) GROUP BY `website_events`.`pathname` ORDER BY `website_events`.`pathname` ASC
--- param orm_param1 = example.com
--- param orm_param2 = pageview
--- param orm_param3 = 2026-01-01 00:00:00.000
--- param orm_param4 = 2026-01-02 00:00:00.000
+SELECT `website_events`.`pathname`, count() AS `pageviews`, uniqExact(`website_events`.`user_id`) AS `visitors` FROM `website_events` WHERE (`website_events`.`site_id` = {ckp_1:String}) AND (`website_events`.`name` = {ckp_2:String}) AND (`website_events`.`timestamp` >= {ckp_3:DateTime64(3, 'UTC')}) AND (`website_events`.`timestamp` < {ckp_4:DateTime64(3, 'UTC')}) GROUP BY `website_events`.`pathname` ORDER BY `website_events`.`pathname` ASC
+-- param ckp_1 = example.com
+-- param ckp_2 = pageview
+-- param ckp_3 = 2026-01-01 00:00:00.000
+-- param ckp_4 = 2026-01-02 00:00:00.000
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -201,31 +172,24 @@ SELECT `website_events`.`pathname`, count() AS `pageviews`, uniqExact(`website_e
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `website_events`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
 ## Subqueries, CTEs, and set operations
 
-| Operation | API |
+| Feature | API |
 | --- | --- |
-| Read a SELECT as a relation | Use `AsSubquery(q, alias ...string)` to create the source and `FromSubquery(source)` to read it. `FromSubquery(q, alias)` also accepts a query directly. Both accept up to one alias. |
-| Use a scalar subquery in an expression | Use `SubqueryExpr[T](q, typ ...TypeInfo)` with up to one result type descriptor. Select a single column and make sure the result has scalar cardinality for the expression. |
-| Define a CTE | Use `NewCTE(name, q)` for a named CTE or `NewAnonymousCTE(q)` for a compiler-generated name. Use `CTE.As(alias)` to alias a source occurrence. |
-| Add a CTE to a query | Use `Query.With(ctes ...CTE)` to declare CTEs in scope. `FromCTE(cte, alias ...string)` uses a CTE as the source and includes its definition automatically. |
-| Combine SELECTs | Use `UnionAll(branches ...AnyQuery)` to retain all rows or `UnionDistinct(branches ...AnyQuery)` to deduplicate. Align projection counts, positions, and server-compatible types across branches. |
+| Named table CTE | `query.CTE(name, q)`, `query.MaterializedCTE(name, q)`, `query.NotMaterializedCTE(name, q)`. Auto-hoisted into `WITH` whenever used in `FromCTE` or any `JOIN`. Derive typed columns via Go 1.27 generic methods `cte.Col[T any](col)` or `cte.ColByName[T any](name, typ)`. |
+| Scalar CTE | `query.ScalarCTE[T](name, ex)` returns a `ScalarRef[T]` that embeds `expr.Expr[T]` and auto-hoists `WITH ex AS name` wherever referenced. |
+| Recursive CTE | `query.RecursiveCTE[Self](name, defineCols, buildBody)` embeds `query.RecursiveTable` and binds forward columns via pointer promotion and `(*RecursiveDef).Col[T any]` (zero `self.Handle()`). |
+| Explicit `WITH` | `q.With(defs ...query.CTEDef)` explicitly attaches CTE definitions when needed. |
+| Aliased subquery | `sub := query.Subquery("alias", innerQ)`; read via `query.FromSubquery(sub)` or join against `sub`; derive columns via Go 1.27 generic `sub.Col[T any](col)`. |
+| Set operations | `q.UnionAll(other)` and `q.UnionDistinct(other)` combine queries with branch-local scope and positional validation. |
 
-Use `DerivedCol(source, projectedExpr)` to reference an inner projection by its column key or alias. Use `DerivedColByName(source, name, typ)` when you have a known output name and type. If you need to bind a reference to an aliased relation, build the reference from the same relation occurrence you pass as the source. To sort or limit the combined result of a union, wrap it with `FromSubquery` and apply those clauses to the outer query.
+## Array expansion and external tables
 
-## Expand arrays and read table functions
-
-`ArrayJoin(items ...AnyExpr)` expands array elements into rows. `LeftArrayJoin(items ...AnyExpr)` preserves a row with an empty array by yielding a default element. Use `ArrayJoinElem(array, "item")` to get the aliased join expression and a typed `Col[T]`. Pass the first return value into the join clause and use the second in filters or projections on that query.
-
-`NewTableFn(name, args ...AnyExpr)` builds a table function. Pass it to `FromTableFn` and use `DerivedColByName` for named outputs. `fn.Numbers(args ...any)` accepts one to three arguments, each a nonnegative integer or a query expression. It exposes a UInt64 column named `number`.
+- **`ArrayJoin` / `LeftArrayJoin`**: Pair with `item, elem := query.ArrayElem(tbl.Tags, "tag")`. Pass `item` to `q.ArrayJoin(item)` or `q.LeftArrayJoin(item)` and use the typed `elem` (`expr.Expr[T]`) in `Select`, `Where`, or `GroupBy`. `ARRAY JOIN` always renders before `JOIN` clauses in ClickHouse-valid order.
+- **`ExternalTables`**: Attach external lookup tables with `query.NewExternalTable(name, format, []query.ExternalTableColumn{query.ExternalCol(name, typ)}, data)` and `q.ExternalTables(ext)`.
 
 ```go
 package main
@@ -234,39 +198,58 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/ecospec/go-ckom"
-	"github.com/ecospec/go-ckom/fn"
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
+type spansTable struct {
+	schema.Table[spansTable, schema.CapFinalizable]
+	Service    schema.Col[string]
+	DurationMS schema.Col[uint64]
+	Tags       schema.Col[[]string]
+}
+
+var spans = schema.Define("spans", func(t *spansTable, d *schema.Def[schema.CapFinalizable]) {
+	t.Service = d.Col("service", schema.LowCardinality(schema.String()))
+	t.DurationMS = d.Col("duration_ms", schema.UInt64())
+	t.Tags = d.Col("tags", schema.Array(schema.String()))
+	d.Engine(schema.ReplacingMergeTree())
+	d.OrderBy(t.Service)
+})
+
 func main() {
-	source := fn.Numbers(10)
-	number := ckom.DerivedColByName(source, "number", ckom.UInt64())
-	query := ckom.FromTableFn(source).
-		Where(ckom.Gte(number, 5)).
-		OrderBy(ckom.Asc(number)).
-		Limit(3).
-		Select1(number)
-	compiled, err := query.ToSQL(ckom.PrettySQL())
+	tagItem, tag := query.ArrayElem(spans.Tags, "tag")
+	slow := query.CTE("slow_spans",
+		query.From(spans).
+			Pipe(query.Final).
+			Pipe(query.Prewhere, spans.DurationMS.Gte(100)).
+			ArrayJoin(tagItem).
+			Select(spans.Service, tag),
+	)
+	plan, err := query.FromCTE(slow).
+		Select(slow.Col(spans.Service), slow.Col(tag), expr.Count().As("hits")).
+		GroupBy(slow.Col(spans.Service), slow.Col(tag)).
+		OrderBy(expr.Count().Desc()).
+		Limit(20).
+		ToSQL()
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Println(compiled.Statement)
+	fmt.Println(plan.Statement)
 }
 ```
 
-## Inspect SQL and parameters
+## Compile to `CompiledPlan`
 
-`ToSQL(opts ...ToSQLOption) (CompiledQuery, error)` validates and compiles a query offline. `Statement` contains the SQL with typed placeholders. `Params` holds Go values, `ParamTypes` holds the ClickHouse types by placeholder name, and `HTTPParams` holds ClickHouse-escaped text with unprefixed names. `DefaultSettings`, `ForcedSettings`, and `Metadata` describe runtime requirements and projections. `Body` is available for statements such as inserts with a separate payload.
+`q.ToSQL(opts ...query.CompileOption) (query.CompiledPlan, error)` validates and compiles the query offline with zero driver coupling:
 
-| Compiler option | Use |
-| --- | --- |
-| `PrettySQL()` | Format the statement for inspection. |
-| `WithCompilerSettings(settings ...Setting)` | Supply caller settings to the compiler for validation against settings the query requires. |
-| `WithMaxASTDepth(n int)` | Bound expression and query nesting. The default is 128. |
-| `WithMaxParams(n int)` | Bound the parameter count. The default is 10,000. |
-| `WithMaxParamBytes(n int)` | Bound the total serialized parameter bytes. The default is 16 MiB. |
+- **`Statement`**: Single-statement-verified ClickHouse SQL with `{ckp_N:Type}` placeholders by default.
+- **`OrderedParams []query.BoundParam`**: Each parameter carries `Name`, `Ordinal`, `TypeSQL`, raw `Value`, and pre-formatted `HTTPText` (TSV-escaped) and `NativeText` (FieldDump-quoted).
+- **`ForcedSettings` / `UserSettings` / `EffectiveSettings()`**: Controlled by `query.WithTarget(target)` (`query.DefaultTarget()`, `query.HTTPTarget()`, `query.StdSQLTarget(positional...)`), `query.WithParamDialect(...)`, `query.WithParamPrefix(...)`, and `query.WithSettingsMode(...)` (`SettingsWireOutOfBand`, `SettingsInlineForced`, `SettingsInlineAll`).
+- **`RequiredCaps`**: Bitmask (`CapTotals`, `CapJSON`, `CapVariant`, `CapDynamic`, `CapQBit`, `CapStreaming`, `CapBatch`, `CapExternalTables`, `CapNativeParams`) checked fail-fast by Layer 4 drivers before execution.
 
-The literal search example binds a search term containing wildcard characters and a backslash. The capture shows the placeholder in the SQL and the separately escaped value sent over HTTP. [Literal search example](../../examples/literal-search/README.md)
+The literal-search example binds a substring containing `%`, `_`, and `\`, demonstrating separate SQL placeholder compilation and escaped parameter transport. [Literal search example](../../examples/literal-search/README.md)
 
 
 [Example source: literal-search](../../examples/literal-search/)
@@ -275,46 +258,26 @@ The literal search example binds a search term containing wildcard characters an
 
 ```sql
 CREATE TEMPORARY TABLE `probes` (
-  `probe_id` String,
-  `seen_at` DateTime64(3, 'UTC')
-)
-ENGINE = Memory
+    `probe_id` String,
+    `seen_at` DateTime64(3, 'UTC')
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert probes**
 
 ```sql
-INSERT INTO `probes` (`probe_id`, `seen_at`) FORMAT Values
-('Needle%_\\tail', 1767225600000), ('NeedleX_\\tail', 1767225600000), ('Needle%X\\tail', 1767225600000), ('Needle%_tail', 1767225600000), ('old-Needle%_\\tail', 1767225599999)
+INSERT INTO `probes` (`probe_id`, `seen_at`) VALUES ('Needle%_\\tail', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('NeedleX_\\tail', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('Needle%X\\tail', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('Needle%_tail', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('old-Needle%_\\tail', toDateTime64('2025-12-31 23:59:59.999', 3, 'UTC'))
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select probes**
 
 ```sql
-SELECT `probes`.`probe_id` FROM `probes` WHERE ((`probes`.`probe_id` LIKE {orm_param1:String}) AND (`probes`.`seen_at` >= {orm_param2:DateTime64(3, 'UTC')})) ORDER BY `probes`.`probe_id` ASC LIMIT 5
--- param orm_param1 = %Needle\\%\\_\\\\tail%
--- param orm_param2 = 2026-01-01 00:00:00.000
+SELECT `probes`.`probe_id` FROM `probes` WHERE (position(`probes`.`probe_id`, {ckp_1:String}) > 0) AND (`probes`.`seen_at` >= {ckp_2:DateTime64(3, 'UTC')}) ORDER BY `probes`.`probe_id` ASC LIMIT 5
+-- param ckp_1 = Needle%_\\tail
+-- param ckp_2 = 2026-01-01 00:00:00.000
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -323,9 +286,4 @@ SELECT `probes`.`probe_id` FROM `probes` WHERE ((`probes`.`probe_id` LIKE {orm_p
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `probes`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```

@@ -1,77 +1,118 @@
-# 会话与临时表
+# 会话、临时表与事务
 
-多项操作需要共用一个 ClickHouse 会话时，用 `RunInSession`。例如，先把数据写入临时暂存表，再与持久表做连接。所有相互依赖的操作都用回调传入的 `*Session` 执行，这样它们会共用同一个绑定好的传输资源。退出回调时，会话会删除登记过的临时表。
+当多项操作必须落在同一个 ClickHouse 会话中——例如填充会话级临时表并与持久表连接，或通过 `s.RunInTx` 运行显式 ClickHouse 事务——使用 `ckexec.RunInSession`。所有后续操作都以 `*ckexec.Session`（或 `*ckexec.Tx`）作为 `ckexec.Executor` 和 `ckexec.BatchExecutor`，确保传输绑定与退出时的 LIFO 清理。
 
-<!-- src:docs/src/en/11-sessions-and-temp-tables.md:aea84b63 -->
+<!-- src:docs/src/en/11-sessions-and-temp-tables.md:cddf512a -->
 
-## 在回调中执行会话操作
+## 运行作用域临时表工作流
 
-`RunInSession[T](ctx, runner, fn, opts...)` 接收一个 `Runner` 和一个类型为 `func(context.Context, *Session) (T, error)` 的回调。它返回回调结果以及本次调用中的相关错误。默认用 `CreateSessionID()` 生成 ID。它返回带 `ckom_` 前缀的 UUID，UUID 中的连字符会换成下划线。用 `ID()` 或 `SessionID()` 读取当前会话 ID。
-
-`Session` 实现的 `Runner` 方法与 `Client` 相同，包括执行 SQL、查询结果行、对持久对象执行 DDL，以及调用 `Ping`。使用带类型的查询和插入构建器时，把会话作为执行器传入。`session.WithSettings(settings)` 返回同一会话的另一个句柄，并附加默认设置。两个句柄共享生命周期、绑定的传输资源和临时表登记记录。回调一退出，会话句柄就会关闭。
+`ckexec.RunInSession[T](ctx, drv, fn, opts...)` 在 `SessionExecutor`（`*native.Client` 或 `*ckhttp.Client`）上打开一个固定 `SessionHandle`，调用 `fn(ctx, session)` 并在退出时关闭会话。默认使用 `ckexec.CreateSessionID()` 生成唯一 ClickHouse 会话标识（通过 `session.ID()` 读取）。
 
 ```go id="ch11-session-stage" kind="package"
 package staging
 
 import (
 	"context"
+	"errors"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-func stagedIDs(ctx context.Context, runner ckom.Runner, ids []uint64) ([]uint64, error) {
-	b := ckom.NewTableBuilder("stage_ids", ckom.NewMemory())
-	id := ckom.AddColumn(b, ckom.Column("id", ckom.UInt64()))
-	table := b.Build(ckom.TableOptions{Temporary: true})
-	return ckom.RunInSession(ctx, runner, func(ctx context.Context, session *ckom.Session) ([]uint64, error) {
-		if err := session.CreateTemporaryTable(ctx, table); err != nil {
+type stageIDsTable struct {
+	schema.Table[stageIDsTable, schema.CapPlain]
+	ID schema.Col[uint64]
+}
+
+var stageIDs = schema.DefineTemporary("stage_ids", func(t *stageIDsTable, d *schema.Def[schema.CapPlain]) {
+	t.ID = d.Col("id", schema.UInt64())
+	d.Engine(schema.Memory())
+})
+
+type stageRow struct {
+	ID uint64 `db:"id"`
+}
+
+func StagedIDs(ctx context.Context, drv ckexec.Executor, ids []uint64) ([]stageRow, error) {
+	return ckexec.RunInSession(ctx, drv, func(ctx context.Context, session *ckexec.Session) (rows []stageRow, err error) {
+		if err := session.CreateTemporaryTable(ctx, stageIDs); err != nil {
 			return nil, err
 		}
-		batch, err := ckom.Batch(ctx, session, table, id)
+		spec, err := query.InsertInto(stageIDs).Columns(stageIDs.ID).BatchSpec()
 		if err != nil {
 			return nil, err
 		}
-		defer batch.Abort(ctx)
-		if err := ckom.AppendColumn(batch, id, ids); err != nil {
+		ib, err := ckexec.NewInsertBlock(ctx, session, spec)
+		if err != nil {
 			return nil, err
 		}
-		if err := batch.Send(ctx); err != nil {
+		defer func() { err = errors.Join(err, ib.Close()) }()
+		idW, err := ib.Col(stageIDs.ID)
+		if err != nil {
 			return nil, err
 		}
-		return ckom.From(table).OrderBy(ckom.Asc(id)).Select1(id).All(ctx, session)
+		idW.AppendSlice(ids)
+		if err := ib.Commit(ctx); err != nil {
+			return nil, err
+		}
+		q := query.From(stageIDs).Select(stageIDs.ID).OrderBy(stageIDs.ID.Asc())
+		res, err := ckexec.ScanStructs[stageRow](ctx, session, q)
+		return res.Rows, err
 	})
 }
 ```
 
-`CreateTemporaryTable(ctx, table, opts...)` 根据模式编译创建临时表的语句，并登记表名以便清理。临时表名不带数据库名。`Memory` 常用于会话内的暂存表。`CreateTemporaryTableRaw(ctx, name, sql, opts...)` 接收一个表名和一条完整、可信的语句，例如 `CREATE TEMPORARY TABLE stage_ids (id UInt64) ENGINE = Memory`。传入的表名必须与语句的目标表一致。这个方法会验证输入只含一条语句，并且必须在拥有临时表的会话中调用。两个方法都会先登记表名，再发送命令。即使命令的执行结果无法确认，清理时也会尝试删除这张表。如果自行执行命令创建了临时表，调用 `RegisterTempTable(name)` 把它纳入清理范围。重复登记同一个表名也可以。
+- `session.CreateTemporaryTable(ctx, tbl, opts...)`：从任意 `schema.Table` 编译 `CreateTemporaryDDL()`，在**发送 DDL 前**校验并登记表名，随后在固定会话上执行。
+- `session.CreateTemporaryTableRaw(ctx, name, ddl, opts...)`：先登记 `name`，再在当前会话执行可信单语句临时表 DDL。
+- `session.RegisterTempTable(name)`：为外部创建的临时表登记 LIFO 清理（重复登记自动去重）。
 
 <!-- docgen:example name="session-temp-table" -->
 
 ## 配置会话
 
-| `SessionOption` | 作用 |
+| `ckexec.SessionOption` | 作用 |
 | --- | --- |
-| `WithSession(id)`、`WithSessionName(id)`、`WithSessionIDOpt(id)` | 三种写法等效，都用于显式指定 ID。传入空 ID 时会自动生成。 |
-| `WithSessionCheck(check)` | 用 `session_check = 1` 请求使用服务器上已有的 HTTP 会话。传入 `true` 时，必须显式指定 ID，并从顶层调用 `RunInSession`。 |
-| `WithSessionTimeout(seconds)` | 设置 HTTP 服务器会话超时，单位为秒。传入零值时沿用服务器默认值。 |
-| `WithSessionSettings(settings)` | 为会话添加 ClickHouse 设置。 |
-| `WithSessionHeaders(headers)` | 用 `http.Header` 添加 HTTP 请求头。 |
-| `WithSessionParams(params)` | 用 `map[string]any` 添加默认的具名查询参数。 |
-| `WithSessionOnCleanupError(func([]error, string))` | 接收所有清理错误和会话 ID。 |
-| `WithSessionCleanupTimeout(duration)` | 为清理单独设置时限。零值表示沿用已配置的请求超时。未配置请求超时时，使用 30 秒。 |
+| `WithSessionID(id)` | 指定显式 ClickHouse `session_id`（为空时由 `CreateSessionID` 生成）。 |
+| `WithSessionCheck(check)` | 启用 ClickHouse `session_check = 1`（要求在顶层会话上配合显式 `WithSessionID` 使用）。 |
+| `WithSessionTimeout(seconds)` | 设置 ClickHouse `session_timeout` 秒数（零值沿用服务端默认）。 |
+| `WithSessionSettings(kvs...)` | 为会话内全部语句附加默认 `query.SettingKV`。 |
+| `WithSessionCleanupTimeout(d)` | 退出时 LIFO 临时表清理使用的独立超时截止时间。 |
+| `WithSessionOnCleanupError(fn)` | 回调 `func(errs []error, sessionID string)`，接收清理与释放租约阶段的错误。 |
 
-嵌套会话会继承设置、请求头和默认参数。子会话选项可以覆盖继承来的值。嵌套会话有自己的 ID、绑定的传输资源、临时表登记记录，以及按 ID 划分的队列项。它不能复用任何仍处于活动状态的祖先会话的 ID，也不能设置 `session_check = 1`。父会话的临时表仍归父会话所有。
+嵌套 `RunInSession` 会打开独立子会话（独立 ID、独立绑定与独立临时表注册表），禁止复用任何祖先会话 ID 或设置嵌套 `session_check = 1`。
 
-## 传输绑定与并发
+## 传输绑定、FIFO 并发队列与清理
 
-使用 Native TCP 时，会话会租用并绑定一条物理连接。连接一旦丢失，临时状态也随之丢失。使用 HTTP 时，会话会绑定到一个已配置的端点，发往该端点的请求会携带会话 ID。同一端点上的请求可以使用连接池中的不同连接。这样，会话内的操作始终发往保存会话状态的服务器。嵌套的 Native 会话需要单独的连接。[客户端与传输](03-clients-and-transports.md)
+- **Native TCP（`ckexec/native`）**：在会话生命周期内独占一条物理 TCP 套接字租约。若物理连接断开或调用 `Retire()`，句柄拒绝静默重连到新的无状态连接，以免丢失临时表状态或进行中的事务。
+- **HTTP(S)（`ckexec/ckhttp`）**：固定单个端点、携带 `session_id`，并通过 `ckexec.SessionQueue`（支持 O(1) 取消的双向链表 FIFO 队列）控制同一会话的并发（`SessionMaxConcurrentRequests` 默认为 `1`）。若命名会话中的流被提前关闭，后台恢复会发出会话外 `KILL QUERY WHERE query_id = {ckp_1:String} SYNC` 并以 10 ms → 250 ms 指数退避探测 `SELECT 1`（仅在 `SESSION_IS_LOCKED` 期间重试），待锁释放后再归还队列槽位。
+- **LIFO 逆序清理**：回调退出后，`RunInSession` 关闭新请求入口，并使用受 `WithSessionCleanupTimeout` 约束的独立上下文，按**逆序（LIFO）**执行 `DROP TEMPORARY TABLE IF EXISTS`。回调主错误始终保留；若回调成功而清理失败且未配置 `OnCleanupError` 钩子，清理错误将包装为会话错误返回。
 
-根客户端为每个实际使用的会话 ID 维护一个先进先出队列。派生出不同默认设置的客户端及其会话，都共享根客户端的队列。`Config.SessionMaxConcurrentRequests` 也可以用 `WithSessionMaxConcurrentRequests` 设置，默认值为 `1`。取消排队中的请求时，只需 O(1) 的时间就能移除对应的等待项。不同会话 ID 各用独立的队列项，没有 ID 的请求不经过队列。会话内的操作相互依赖时，保留默认并发限制。即使提高客户端的限制，请求重叠时 ClickHouse 仍可能返回 `SESSION_IS_LOCKED`。
+## ClickHouse 显式事务会话（`RunInTx` 与 `BeginTx`）
 
-流式查询会占用一个并发名额，直到读完或关闭结果流。提前关闭具名会话中的流时，运行时会尝试在会话外执行 `KILL QUERY WHERE query_id = {id:String} SYNC`。接着在原会话中用 `SELECT 1` 探测，遇到 `SESSION_IS_LOCKED` 就按指数退避重试，每次等待从 `10 ms` 起，最长 `250 ms`。运行时会在请求超时前尽力恢复会话。恢复期间仍占用并发名额，让队列中的下一个请求等待会话解锁。开始依赖前一步结果的操作前，先读完或关闭结果流。[扫描与流式读取](10-scanning-and-streaming.md)
+ClickHouse 的显式事务（`BEGIN TRANSACTION`、`COMMIT`、`ROLLBACK`、`SET TRANSACTION SNAPSHOT`）属于**服务端实验性特性、强绑定会话且受引擎限制**（仅限非复制 MergeTree 家族；不支持分布式表或跨引擎混写；需服务端开启事务配置）。go-ckom 诚实建模这一真实边界，而非伪装通用 OLTP ACID：
 
-## 清理与错误处理
+- 事务入口严格挂在 `*ckexec.Session` 下（`s.RunInTx` 与 `s.BeginTx`）——绝不暴露在无状态连接池客户端上，编译期杜绝 `BEGIN` 与 `COMMIT` 漂移到不同连接。
+- `s.RunInTx(ctx, func(ctx context.Context, tx *ckexec.Tx) error, opts...)` 执行 `BEGIN TRANSACTION`（可选通过 `ckexec.WithTxSnapshot(csn)` 发送 `SET TRANSACTION SNAPSHOT` 及 `ckexec.WithTxSettings(...)` 附加设置），向回调传入同时实现 `Executor`、`BatchExecutor` 和 `CreateTemporaryTable` 的 `*ckexec.Tx`，回调返回错误或发生 panic 时自动 `Rollback`，返回 `nil` 时执行 `Commit`。
+- 服务端错误（如未启用事务或引擎不支持）携原错误码原样透传。若提交中途断链或 `ctx` 取消，返回错误标记为 `ckexec.ExecutionStateUnknown` 且物理租约立即退役。
 
-回调退出时，`RunInSession` 会停止会话接收普通请求，再按登记顺序的逆序执行 `DROP TEMPORARY TABLE IF EXISTS`，删除登记过的临时表。清理使用新的上下文和独立的超时设置，所以即使回调的上下文已取消，清理也能继续。它会尝试删除每一张登记过的表，然后释放绑定的传输资源。这个生命周期只管理登记过的临时表。创建或删除持久对象时，用 [DDL 方法](12-ddl-and-migrations.md)。
+```go id="ch11-session-tx" kind="package"
+package txworkflow
 
-如果配置了 `WithSessionOnCleanupError`，钩子会收到删除临时表和关闭绑定资源时收集到的错误。调用方可以记录日志，也可以保留这些错误，另行报告。没有配置钩子时，如果回调成功但清理失败，函数会返回会话错误，包装合并后的清理错误。如果回调已经返回错误，无论是否配置钩子，函数都返回回调的错误。
+import (
+	"context"
+
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/query"
+)
+
+func ApplyAtomicBatch(ctx context.Context, drv ckexec.Executor, insertPlan query.CompiledPlan) error {
+	_, err := ckexec.RunInSession(ctx, drv, func(ctx context.Context, s *ckexec.Session) (struct{}, error) {
+		return struct{}{}, s.RunInTx(ctx, func(ctx context.Context, tx *ckexec.Tx) error {
+			_, err := ckexec.Run(ctx, tx, insertPlan)
+			return err
+		})
+	})
+	return err
+}
+```

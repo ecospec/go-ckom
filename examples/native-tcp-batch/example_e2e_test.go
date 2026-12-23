@@ -4,18 +4,26 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/ckexec/native"
 	"github.com/ecospec/go-ckom/cksql"
 )
+
+func execDDL(ctx context.Context, exec ckexec.Executor, frag cksql.Fragment) error {
+	plan, err := frag.ToSQL()
+	if err != nil {
+		return err
+	}
+	_, err = ckexec.Run(ctx, exec, plan)
+	return err
+}
 
 func TestNativeTCPBatchE2E(t *testing.T) {
 	if os.Getenv("CKOM_E2E") != "1" {
@@ -27,12 +35,15 @@ func TestNativeTCPBatchE2E(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	cfg := ckom.Config{
-		Protocol: ckom.ProtocolNative, Addrs: []string{addr}, Database: "default",
-		Auth: ckom.Auth{Username: os.Getenv("CKOM_E2E_USER"), Password: os.Getenv("CKOM_E2E_PASSWORD")},
-		Pool: ckom.PoolConfig{MaxOpenConns: 1, MaxIdleConns: 1},
+	cfg := native.Config{
+		Addrs:        []string{addr},
+		Database:     "default",
+		Username:     os.Getenv("CKOM_E2E_USER"),
+		Password:     os.Getenv("CKOM_E2E_PASSWORD"),
+		MaxOpenConns: 1,
+		MaxIdleConns: 1,
 	}
-	admin, err := ckom.Open(cfg)
+	admin, err := native.Open(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,13 +53,13 @@ func TestNativeTCPBatchE2E(t *testing.T) {
 		}
 	})
 	database := fmt.Sprintf("ckom_ex_native_tcp_batch_%d", time.Now().UnixNano())
-	if err := admin.ExecFragment(ctx, cksql.Build("CREATE DATABASE ", cksql.Identifier(database))); err != nil {
+	if err := execDDL(ctx, admin, cksql.SQL("CREATE DATABASE ?", cksql.Ident(database))); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if err := admin.ExecFragment(cleanup, cksql.Build("DROP DATABASE ", cksql.Identifier(database), " SYNC")); err != nil {
+		if err := execDDL(cleanup, admin, cksql.SQL("DROP DATABASE IF EXISTS ? SYNC", cksql.Ident(database))); err != nil {
 			t.Error(err)
 		}
 	})
@@ -60,15 +71,9 @@ func TestNativeTCPBatchE2E(t *testing.T) {
 		dials.Add(1)
 		return dialer.DialContext(ctx, network, address)
 	}
-	transport, err := ckom.NewNativeTransport(cfg)
+	client, err := native.Open(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
-	}
-	ckom.WithTransport(transport)(&cfg)
-	ckom.WithProtocol(ckom.ProtocolNative)(&cfg)
-	client, err := ckom.Open(cfg)
-	if err != nil {
-		t.Fatal(errors.Join(err, transport.(io.Closer).Close()))
 	}
 	t.Cleanup(func() {
 		if err := client.Close(); err != nil {
@@ -84,6 +89,6 @@ func TestNativeTCPBatchE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := dials.Load(); got != 1 {
-		t.Fatalf("Native dial count after Stream, aggregate query and ping = %d, want one reused socket", got)
+		t.Fatalf("Native dial count after StreamMapped, aggregate query and ping = %d, want one reused socket", got)
 	}
 }

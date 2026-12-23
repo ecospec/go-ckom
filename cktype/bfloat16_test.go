@@ -77,7 +77,7 @@ func TestBFloat16Codecs(t *testing.T) {
 	requireError(t, err)
 	equalTo(t, n, 0)
 	equalTo(t, d, b)
-	val, err := b.Value()
+	val, err := b.SQLValue()
 	requireOK(t, err)
 	for _, src := range []any{b, &b, float32(-1.25), val, []byte("-1.25"), "-1.25"} {
 		requireOK(t, d.Scan(src))

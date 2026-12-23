@@ -31,10 +31,10 @@ func ParseTraceContext(traceparent, tracestate string) (TraceContext, error) {
 		(len(traceparent) > 55 && (traceparent[:2] == "00" || traceparent[55] != '-')) {
 		return out, errors.New("tcp: invalid W3C traceparent")
 	}
-	hex.Decode(out.TraceID[:], []byte(traceparent[3:35]))
-	hex.Decode(out.SpanID[:], []byte(traceparent[36:52]))
+	_, _ = hex.Decode(out.TraceID[:], []byte(traceparent[3:35]))
+	_, _ = hex.Decode(out.SpanID[:], []byte(traceparent[36:52]))
 	var flags [1]byte
-	hex.Decode(flags[:], []byte(traceparent[53:55]))
+	_, _ = hex.Decode(flags[:], []byte(traceparent[53:55]))
 	if !out.validIDs() {
 		return TraceContext{}, errors.New("tcp: invalid W3C trace or span ID")
 	}

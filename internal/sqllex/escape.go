@@ -70,7 +70,7 @@ func appendFloatSQL(dst []byte, x float64, format byte) []byte {
 	}
 	start := len(dst)
 	dst = strconv.AppendFloat(dst, x, format, -1, 64)
-	if bytes.IndexAny(dst[start:], ".eE") < 0 {
+	if !bytes.ContainsAny(dst[start:], ".eE") {
 		dst = append(dst, ".0"...)
 	}
 	return dst

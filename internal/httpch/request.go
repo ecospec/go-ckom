@@ -66,12 +66,20 @@ type Param struct {
 	Value any
 }
 
+type ExternalTable struct {
+	Name      string
+	Structure string
+	Format    string
+	Data      []byte
+}
+
 type QueryRequest struct {
 	RequestOptions
 	SQL            string
 	Params         map[string]Param
 	RawParams      map[string]string
 	InternalParams map[string]Param
+	ExternalTables []ExternalTable
 }
 
 type InsertRequest struct {
@@ -147,8 +155,9 @@ func headerNameOK(s string) bool {
 	}
 	for i := range len(s) {
 		c := s[i]
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
-			strings.ContainsRune("!#$%&'*+-.^`_|~", rune(c))) {
+		isToken := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			strings.ContainsRune("!#$%&'*+-.^`_|~", rune(c))
+		if !isToken {
 			return false
 		}
 	}
@@ -547,10 +556,39 @@ func statementSQL(stmt, format string) (string, error) {
 	return sql + "\nFORMAT " + format, nil
 }
 
+func validateExternalTables(tables []ExternalTable) error {
+	if len(tables) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(tables))
+	for _, ext := range tables {
+		if sqllex.ValidateIdentifier(ext.Name) != nil {
+			return validation("invalid external table name")
+		}
+		if seen[ext.Name] {
+			return validation("duplicate external table name")
+		}
+		seen[ext.Name] = true
+		if strings.TrimSpace(ext.Structure) == "" || !metadataTextOK(ext.Structure) {
+			return validation("invalid external table structure")
+		}
+		if ext.Format != "" && sqllex.ValidateIdentifier(ext.Format) != nil {
+			return validation("invalid external table format")
+		}
+	}
+	return nil
+}
+
 func (t *Transport) statement(ctx context.Context, req QueryRequest, format string, streaming, eager, data bool) (*requestPlan, error) {
 	sql, err := statementSQL(req.SQL, format)
 	if err != nil {
 		return nil, err
+	}
+	if err := validateExternalTables(req.ExternalTables); err != nil {
+		return nil, err
+	}
+	if data && len(req.ExternalTables) > 0 {
+		return nil, validation("HTTP external tables cannot be combined with a streaming request body")
 	}
 	params, err := queryParams(req)
 	if err != nil {
@@ -563,12 +601,15 @@ func (t *Transport) statement(ctx context.Context, req QueryRequest, format stri
 	if err := t.statementSettings(p, req.RequestOptions, streaming, eager); err != nil {
 		return nil, err
 	}
-	p.applyCompression(true)
+	// ClickHouse HTTP cannot decompress multipart/form-data bodies via
+	// Content-Encoding / decompress=1; skip body compression for multipart payloads.
+	isMultipart := !data && (len(params) > 0 || len(req.ExternalTables) > 0)
+	p.applyCompression(!isMultipart)
 	switch {
 	case data:
 		p.query.Set("query", sql)
 		maps.Copy(p.query, params)
-	case len(params) == 0:
+	case !isMultipart:
 		p.headers.Set("Content-Type", "text/plain; charset=utf-8")
 		p.payload = sql
 	default:
@@ -583,13 +624,26 @@ func (t *Transport) statement(ctx context.Context, req QueryRequest, format stri
 				return nil, err
 			}
 		}
+		for _, ext := range req.ExternalTables {
+			p.query.Set(ext.Name+"_structure", ext.Structure)
+			if ext.Format != "" {
+				p.query.Set(ext.Name+"_format", ext.Format)
+			}
+			part, err := mw.CreateFormFile(ext.Name, ext.Name)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := part.Write(ext.Data); err != nil {
+				return nil, err
+			}
+		}
 		if err := mw.Close(); err != nil {
 			return nil, err
 		}
 		p.headers.Set("Content-Type", mw.FormDataContentType())
 		p.payload = buf.String()
 	}
-	if p.payload != "" && p.requestCompression != CompressionNone {
+	if !isMultipart && p.payload != "" && p.requestCompression != CompressionNone {
 		buf := pool.Buffer()
 		defer pool.PutBuffer(buf)
 		w := compressionWriter(buf, p.requestCompression)

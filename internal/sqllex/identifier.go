@@ -55,6 +55,27 @@ func ValidatePath(path string) error {
 	return nil
 }
 
+// FormatJSONSegments quotes each explicit JSON path segment using backticks
+// when required, cleanly preserving nested paths, flat dotted OTel keys
+// (e.g. "http.response.status_code"), and special characters (e.g. "@timestamp").
+func FormatJSONSegments(segments []string) (string, error) {
+	if len(segments) == 0 {
+		return "", errors.New("JSON path requires at least one segment")
+	}
+	var out strings.Builder
+	for i, seg := range segments {
+		q, err := QuoteBacktick(seg)
+		if err != nil {
+			return "", fmt.Errorf("JSON path segment %d: %w", i, err)
+		}
+		if i > 0 {
+			out.WriteByte('.')
+		}
+		out.WriteString(q)
+	}
+	return out.String(), nil
+}
+
 // ValidPlainText accepts UTF-8 text without ASCII control characters.
 func ValidPlainText(s string) bool {
 	return utf8.ValidString(s) && !strings.ContainsFunc(s, func(r rune) bool { return r < ' ' || r == 127 })

@@ -130,9 +130,15 @@ func TestScalarText(t *testing.T) {
 		{"IPv6", netip.MustParseAddr("2001:db8::1"), "2001:db8::1", "'2001:db8::1'"},
 		{"IPv6", "::ffff:1.2.3.4", "::ffff:1.2.3.4", "'::ffff:1.2.3.4'"},
 		{"Date", date, "2000-02-29", "'2000-02-29'"},
+		{"Date", "2000-02-29", "2000-02-29", "'2000-02-29'"},
+		{"Date", time.Date(2000, 2, 29, 12, 0, 0, 0, time.UTC), "2000-02-29", "'2000-02-29'"},
 		{"Date32", date32, "1900-01-01", "'1900-01-01'"},
+		{"Date32", "1900-01-01", "1900-01-01", "'1900-01-01'"},
+		{"Date32", time.Date(1900, 1, 1, 0, 0, 0, 0, time.UTC), "1900-01-01", "'1900-01-01'"},
 		{"Time", clock, "-123:45:06", "'-123:45:06'"},
+		{"Time", "-123:45:06", "-123:45:06", "'-123:45:06'"},
 		{"Time64(2)", clock64, "-00:00:00.12", "'-00:00:00.12'"},
+		{"Time64(2)", "-00:00:00.12", "-00:00:00.12", "'-00:00:00.12'"},
 		{"DateTime('Asia/Shanghai')", epoch, "1970-01-01 00:00:00", "'1970-01-01 08:00:00'"},
 		{"DateTime64(3, 'Asia/Shanghai')", usingUTC, "1969-12-31 23:59:59.999", "'1970-01-01 07:59:59.999'"},
 		{"DateTime64(6)", wide, "2299-12-31 23:59:59.123456", "'2299-12-31 23:59:59.123456'"},
@@ -143,6 +149,8 @@ func TestScalarText(t *testing.T) {
 		{"DateTime('Asia/Shanghai')", label("2025-01-01 12:34:56"), "2025-01-01 12:34:56", "'2025-01-01 12:34:56'"},
 		{"DateTime", "a'\\;", `a'\\;`, `'a\'\\;'`},
 		{"JSON", cktype.MustParseJSONDoc([]byte(`{"x": 18446744073709551615}`)), `{"x": 18446744073709551615}`, `'{"x": 18446744073709551615}'`},
+		{"JSON", `{"a":1}`, `{"a":1}`, `'{"a":1}'`},
+		{"JSON", []byte(`{"a":2}`), `{"a":2}`, `'{"a":2}'`},
 		{"Object('json')", cktype.JSONDoc{}, "{}", "'{}'"},
 		{"IntervalDay", cktype.MustNewInterval(5, cktype.Day), "5", "INTERVAL 5 DAY"},
 		{"IntervalHour", cktype.MustNewInterval(-3, cktype.Hour), "-3", "INTERVAL -3 HOUR"},
@@ -182,10 +190,20 @@ func TestContainerText(t *testing.T) {
 		{"Map(String, Bool)", []cktype.MapEntry[string, bool]{{Key: "z", Value: true}, {Key: "a", Value: false}, {Key: "z", Value: false}}, "{'z':TRUE,'a':FALSE,'z':FALSE}", "{'z':true,'a':false,'z':false}"},
 		{"Array(Nothing)", []any{}, "[]", "[]"},
 		{"Map(UInt8, String)", map[uint8]string(nil), "{}", "{}"},
-		{"QBit(Int8, 2)", cktype.MustNewQBit([]int8{-3, 127}), "[-3,127]", "[-3,127]"},
 		{"QBit(Float32, 2)", cktype.MustNewQBit([]float32{1.25, 2}), "[1.25,2]", "[1.25,2.0]"},
 		{"QBit(Float64, 1)", cktype.MustNewQBit([]float64{1.25}), "[1.25]", "[1.25]"},
 		{"QBit(BFloat16, 1)", cktype.MustNewQBit([]cktype.BFloat16{cktype.BFloat16FromFloat32(1.25)}), "[1.25]", "[1.25]"},
+		{"Tuple(a UInt8, b String)", struct {
+			A      uint8
+			hidden string
+			B      string
+		}{A: 7, hidden: "skip", B: "hi"}, "(7,'hi')", "(7,'hi')"},
+		{"Nested(a UInt8, b String)", []struct {
+			A uint8
+			B string
+		}{{A: 1, B: "x"}, {A: 2, B: "y"}}, "[(1,'x'),(2,'y')]", "[(1,'x'),(2,'y')]"},
+		{"Variant(String, UInt64)", cktype.NullVariant(), `\N`, "NULL"},
+		{"Dynamic", cktype.NullDynamic(), `\N`, "NULL"},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
 			d := MustParse(tc.desc)
@@ -226,9 +244,9 @@ func TestTextValidationAndDefault(t *testing.T) {
 		{"Enum8('ok'=1)", "unknown"}, {"Enum16('ok'=-1000)", -1},
 		{"UUID", "00112233445566778899aabbccddeeff"}, {"UUID", 123}, {"IPv4", "::1"},
 		{"IPv4", "1.2.invalid.4"}, {"IPv6", "fe80::1%eth0"}, {"IPv6", 42},
-		{"Date", "1970-01-01"}, {"Date32", cktype.Date32(math.MinInt32)}, {"Time", cktype.Time(math.MaxInt32)},
+		{"Date", "bad-date"}, {"Date32", cktype.Date32(math.MinInt32)}, {"Time", cktype.Time(math.MaxInt32)},
 		{"Time64(2)", cktype.MustParseTime64("00:00:00.121", 3)}, {"Time64(2)", 12},
-		{"DateTime64(3)", 1}, {"JSON", "{}"},
+		{"DateTime64(3)", 1}, {"JSON", "not-json"},
 		{"IntervalDay", cktype.MustNewInterval(5, cktype.Hour)},
 		{"IntervalDay", cktype.Interval{}},
 		{"MultiPoint", cktype.MultiPoint{{math.NaN(), 0}}},
@@ -279,5 +297,63 @@ func TestSQLFloat32FixedPoint(t *testing.T) {
 		if err != nil || got != tc.want {
 			t.Errorf("SQL Float32 %g = %q, %v; want %q", tc.value, got, err, tc.want)
 		}
+	}
+}
+
+func TestFormatTypedSQLLiteralAndVariantDynamic(t *testing.T) {
+	vStr, err := cktype.NewVariant("String", "hi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vBad, err := cktype.NewVariant("Bool", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dynDec, err := cktype.NewDynamic("Decimal(10, 2)", cktype.MustParseDecimal("12.3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		desc string
+		val  any
+		want string
+	}{
+		{"Nullable(Decimal(10, 2))", nil, "NULL"},
+		{"Decimal(10, 2)", cktype.MustParseDecimal("12.3"), "CAST('12.30' AS Decimal(10, 2))"},
+		{"Decimal64(4)", "-99.5", "CAST('-99.5000' AS Decimal(18, 4))"},
+		{"Int128", "-170141183460469231731687303715884105728", "CAST('-170141183460469231731687303715884105728' AS Int128)"},
+		{"UInt128", "340282366920938463463374607431768211455", "CAST('340282366920938463463374607431768211455' AS UInt128)"},
+		{"Int256", "-9223372036854775809", "CAST('-9223372036854775809' AS Int256)"},
+		{"UInt256", "18446744073709551616", "CAST('18446744073709551616' AS UInt256)"},
+		{"Date", "2025-01-15", "toDate('2025-01-15')"},
+		{"Date32", "1900-01-01", "toDate32('1900-01-01')"},
+		{"DateTime", time.Date(2025, 1, 15, 12, 30, 0, 0, time.UTC), "toDateTime('2025-01-15 12:30:00')"},
+		{"DateTime('UTC')", time.Date(2025, 1, 15, 12, 30, 0, 0, time.UTC), "toDateTime('2025-01-15 12:30:00', 'UTC')"},
+		{"DateTime64(3)", time.Date(2025, 1, 15, 12, 30, 0, 123_000_000, time.UTC), "toDateTime64('2025-01-15 12:30:00.123', 3)"},
+		{"DateTime64(3, 'UTC')", time.Date(2025, 1, 15, 12, 30, 0, 123_000_000, time.UTC), "toDateTime64('2025-01-15 12:30:00.123', 3, 'UTC')"},
+		// Ordinary 8..64-bit integers stay bare.
+		{"UInt8", uint8(18), "18"},
+		{"UInt64", uint64(3600), "3600"},
+		{"Int64", int64(-42), "-42"},
+		// Variant and Dynamic formatting.
+		{"Variant(String, UInt64)", vStr, "'hi'"},
+		{"Dynamic", dynDec, "CAST('12.30' AS Decimal(10, 2))"},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			got, err := FormatTypedSQLLiteral(MustParse(tc.desc), tc.val)
+			if err != nil || got != tc.want {
+				t.Fatalf("FormatTypedSQLLiteral(%s) = %q, %v; want %q", tc.desc, got, err, tc.want)
+			}
+		})
+	}
+	// Non-member Variant rejected.
+	if _, err := FormatTypedSQLLiteral(MustParse("Variant(String, UInt64)"), vBad); err == nil {
+		t.Fatal("accepted non-member Variant")
+	}
+	if _, err := FormatHTTPParam(MustParse("Variant(String, UInt64)"), vBad); err == nil {
+		t.Fatal("HTTP accepted non-member Variant")
+	}
+	if got, err := FormatHTTPParam(MustParse("Variant(String, UInt64)"), vStr); err != nil || got != "hi" {
+		t.Fatalf("HTTP Variant = %q, %v", got, err)
 	}
 }

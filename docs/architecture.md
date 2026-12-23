@@ -1,321 +1,235 @@
-# go-ckom Architecture and Engineering Decision Record
+# go-ckom v2 Architecture and Engineering Decision Record
 
 ## Overview
 
-**Status** The library and verification harness are implemented. The recorded release snapshot covers 19 root-module packages and the separate `contrib/otel` module. The E2E harness and 18 runnable examples exercise the public API, and `cmd/docgen` captures example SQL and builds the reference. The live verification baseline is ClickHouse `26.3.76.2` (Native revision `54583`, Docker image `clickhouse/clickhouse-server:26.3`). See [verification results](#6-verification-and-zero-rot-documentation).
+**Status** go-ckom v2 is implemented as a strict 4-layer, generics-first ClickHouse SQL builder and decoupled execution toolkit for Go 1.27+. The root module (`github.com/ecospec/go-ckom`) has zero external dependencies (`go 1.27`, zero `require` directives, `CGO_ENABLED=0` clean). Core SQL compilation layers (`cktype`, `expr`, `schema`, `query`, `cksql`, `ckadmin`) import zero networking, transport, `database/sql`, `log/slog`, or `unsafe` packages. Execution and drivers live in Layer 4 (`ckexec`, `ckexec/native`, `ckexec/ckhttp`, `ckexec/stdsql`, `ckexec/ckotel`) and independent `contrib/` submodules (`contrib/otel`, `contrib/clickhousev2`, `contrib/chgo`).
 
-go-ckom is a typed ClickHouse query, schema, and execution library. It uses a columnar core over Native TCP and HTTP(S), a shared type registry, and a parameterized SQL compiler in a Go standard library-only root module. The compatibility contract covers ClickHouse 24.x–26.x. Individual engine, type, and serialization features depend on the server release and settings. [Quickstart](../README.md) · [Compatibility and benchmarks](reference/20-compatibility-and-benchmarks.md)
+The compatibility contract covers ClickHouse 24.x–26.x with Native client revision `54460`. Individual engine, type, transaction, and serialization features depend on the server release and settings. [Quickstart](../README.md) · [Public API Reference](api.md) · [Compatibility and benchmarks](reference/20-compatibility-and-benchmarks.md)
 
-Four reference audits informed the implementation. The parity audit recorded the TypeScript behavior of ck-orm v0.0.34 at `d705b67791d3ca988db89ae01d5ad133e1cb5242`. The protocol audit covered pinned Go clients, codecs, server source, published benchmarks, and licenses. The DSL audit recorded the original compiler and SQL probes. The verification audit recorded the upstream Docker verification, E2E inventory, and documentation controls. The audit documents are not part of this repository. The upstream measurements below retain their baselines, and [Relationship to ck-orm](#7-relationship-to-ck-orm) records where go-ckom differs from ck-orm on purpose.
-
-1. [Zero-external-dependency philosophy and package DAG](#1-zero-external-dependency-philosophy-and-package-dag)
-2. [Dual-transport protocol architecture](#2-dual-transport-protocol-architecture)
-3. [`database/sql` evaluation](#3-databasesql-evaluation)
-4. [Go 1.27 type system and dual-path query and write architecture](#4-go-127-type-system-and-dual-path-query-and-write-architecture)
-5. [Security, sessions, errors, telemetry, and Atlas DDL export](#5-security-sessions-errors-telemetry-and-atlas-ddl-export)
-6. [Verification and zero-rot documentation](#6-verification-and-zero-rot-documentation)
+1. [Zero-external-dependency philosophy and strict 4-layer DAG](#1-zero-external-dependency-philosophy-and-strict-4-layer-dag)
+2. [Decoupled Builder-to-Execution contract and multi-driver interop](#2-decoupled-builder-to-execution-contract-and-multi-driver-interop)
+3. [Go 1.27 generics, concrete generic methods, and schema/query model](#3-go-127-generics-concrete-generic-methods-and-schemaquery-model)
+4. [Dual-transport protocol architecture (Native TCP and HTTP)](#4-dual-transport-protocol-architecture-native-tcp-and-http)
+5. [Streaming, cancellation, sessions, transactions, telemetry, and security](#5-streaming-cancellation-sessions-transactions-telemetry-and-security)
+6. [Verification, CI gates, and zero-rot documentation](#6-verification-ci-gates-and-zero-rot-documentation)
 7. [Relationship to ck-orm](#7-relationship-to-ck-orm)
 
-## 1. Zero-external-dependency philosophy and package DAG
+## 1. Zero-external-dependency philosophy and strict 4-layer DAG
 
-The root `go.mod` declares `go 1.27` and has zero `require` directives. With `GOWORK=off`, the only selected module is `github.com/ecospec/go-ckom`. Both transports, the DSL, `sqlcompat`, and the root-module tools build with `CGO_ENABLED=0`. `make check-zerodep` verifies these constraints.
+The root `go.mod` declares `go 1.27` and has zero `require` directives. With `GOWORK=off`, `go list -m all` emits only `github.com/ecospec/go-ckom`. All root packages and commands build with `CGO_ENABLED=0`. `make check-zerodep` and `TestRootZeroDependencyModule` enforce this contract.
 
-| Audited root | Go directive | Direct requirements | Declared indirect requirements | Selected external modules | External modules in root package import closure |
-| --- | --- | ---: | ---: | ---: | ---: |
-| `go-ckom` | `1.27` | 0 | 0 | 0 | 0 |
-| `ClickHouse/ch-go` | `1.26.0` | 20 | 10 | 46 | 20 |
-| `ClickHouse/clickhouse-go/v2` | `1.26.0` | 12 | 47 | 98 | 14 |
+In-tree pure-Go codecs cover ClickHouse CityHash128 (`CH128`) and raw LZ4 block compression, with caller-supplied codec hooks for ZSTD. Third-party driver and OpenTelemetry SDK adapters are isolated in independent Go modules under `contrib/`:
 
-The audit's selected-module figures exclude the main module and include modules selected for tooling and tests. The import-closure figures measure the root package on Darwin/arm64, excluding the main module and standard library. The upstream clients share compression dependencies through `ch-go`, including LZ4, CityHash, and Zstandard. go-ckom uses in-tree portable LZ4 and CityHash implementations and exposes a codec hook for Zstandard.
+- `contrib/otel`: OpenTelemetry Go SDK (`go.opentelemetry.io/otel v1.47.0`) tracing and metrics plugins.
+- `contrib/clickhousev2`: `github.com/ClickHouse/clickhouse-go/v2 v2.52.0` (`driver.Conn` wrapper and `BuildWireCall`).
+- `contrib/chgo`: `github.com/ClickHouse/ch-go v0.76.0` (`*ch.Client` / `*chpool.Pool` wrapper and `BuildProtoQuery`).
+- `e2e/bench`: Isolated five-library comparative benchmark module.
+
+### Layered architecture and dependency boundaries
+
+Every layer depends strictly downward. Lower layers have zero knowledge of upper layers. Three independent gates verify this invariant: `TestStrictUnidirectionalDAG` in `architecture_test.go`, `make check-dag`, and `depguard` rules in `.golangci.yml`.
+
+```text
+Layer 1:   cktype ──▶ internal/chtype, internal/ast (with internal/sqllex)
+Layer 2a:  expr   (depends on cktype, internal/{ast,chtype,sqllex})
+Layer 2b:  schema (depends on cktype, expr, internal/{ast,chtype,sqllex})
+Layer 3a:  query  (depends on cktype, expr, schema, internal/{ast,chtype,sqllex})
+Layer 3b:  cksql  (depends on cktype, expr, query, internal/{ast,chtype,sqllex}; zero reflect)
+Layer 3c:  ckadmin (depends on expr, schema, query, internal/{ast,chtype,sqllex})
+Layer 4:   ckexec (depends on Layers 1-3, internal/{ast,errcodes,sqllex}; zero net/http/sql; zero unsafe under -tags=purego)
+           ├── ckexec/ckotel  (zero net/http/sql)
+           ├── ckexec/native  (depends on ckexec, query, internal/{tcp,pool,nativeblock,chframe,...}; zero net/http)
+           ├── ckexec/ckhttp  (depends on ckexec, query, ckadmin, internal/{httpch,nativeblock,chframe,...}; zero internal/tcp)
+           └── ckexec/stdsql  (SOLE package in the repository importing database/sql and database/sql/driver)
+Contrib:   contrib/otel · contrib/clickhousev2 · contrib/chgo (independent go.mod files)
+```
 
 ### Package DAG
 
-The table lists direct project imports in topological order for the core and tools. It reflects `go list -f '{{.ImportPath}}: {{.Imports}}' ./...`. A dash identifies a package with only standard library imports.
+The table lists direct repository imports in topological order as verified by `TestStrictUnidirectionalDAG` and `go list -f '{{.ImportPath}}: {{.Imports}}' ./...`. A dash indicates only Go standard library imports.
 
-| Package | Direct project imports | Responsibility |
-| --- | --- | --- |
-| `cktype/` | — | Exact Go values and value-level conversion, independent of grammar and transport |
-| `internal/wire/` | — | Bounded varints, length-prefixed strings, little-endian binary reads and writes, reusable buffers |
-| `internal/cityhash/` | — | ClickHouse CH128 checksum |
-| `internal/lz4block/` | — | Portable independent raw LZ4 block codec |
-| `internal/pool/` | — | Context-aware Native socket leases, open and idle limits, health and retirement bookkeeping |
-| `internal/sqllex/` | — | Identifiers, single-statement SQL lexer, escapers, and statement fingerprint |
-| `internal/errcodes/` | — | Closed lookup tables for 647 ClickHouse error codes and 64 HTTP status codes |
-| `internal/chtype/` | `cktype`, `internal/wire`, `internal/sqllex` | Canonical type grammar, descriptors, bounds, recursive parameter and column/field codecs |
-| `internal/ir/` | `cktype`, `internal/chtype`, `internal/sqllex` | Immutable expression, query, and schema nodes, SQL/parameter compiler, and deterministic DDL compiler |
-| `internal/chframe/` | `internal/wire`, `internal/cityhash`, `internal/lz4block` | Checksum-verified compression frames, chunking and optional codec dispatch |
-| `internal/nativeblock/` | `cktype`, `internal/chframe`, `internal/chtype`, `internal/wire` | Native block envelope, column metadata, state prefixes, and column buffers |
-| `internal/tcp/` | `internal/wire`, `internal/chtype`, `internal/chframe`, `internal/nativeblock`, `internal/pool`, `internal/sqllex`, `internal/errcodes` | Native handshake, packets, and exchange lifecycle |
-| `internal/httpch/` | `internal/wire`, `internal/chtype`, `internal/chframe`, `internal/nativeblock`, `internal/sqllex`, `internal/errcodes` | HTTP(S) request envelopes, format readers, body ownership, and terminal errors |
-| `internal/irbridge/` | `internal/chtype`, `internal/ir` | The interface through which `ckadmin` reads the internal form of root values. The root package registers its implementation at initialization. |
-| Root `ckom` | `cktype`, `internal/chframe`, `internal/chtype`, `internal/errcodes`, `internal/httpch`, `internal/ir`, `internal/irbridge`, `internal/nativeblock`, `internal/pool`, `internal/sqllex`, `internal/tcp` | Public client, schema, queries, binding, batches, sessions, and plugin contracts |
-| `cksql/` | Root `ckom`, `cktype` | Composable SQL fragments with typed holes and identifiers |
-| `fn/` | Root `ckom`, `cktype` | Typed ClickHouse functions, aggregate descriptors, and result inference |
-| `otel/` | Root `ckom` | Dependency-free tracer interface and W3C trace propagation through the public plugin contract |
-| `sqlcompat/` | Root `ckom`, `cktype` | Stdlib `database/sql` compatibility over the primary client |
-| `ckadmin/` | Root `ckom`, `cktype`, `internal/chtype`, `internal/ir`, `internal/irbridge`, `internal/sqllex` | Compile-only management statements: object DDL, `ALTER TABLE`, `DELETE` and `UPDATE`, introspection, access control, transactions, and backups |
-| `cmd/ckgen` | — | Optional Go schema generator using standard tooling and the Go command. Generated files use public APIs. |
-| `cmd/docgen` | — | Standard library reference generation, example capture, and translation checks |
-| `e2e/proxy` | — | Local forward CONNECT and reverse proxy for transport tests |
-
-The 18 example commands use the public packages `ckom`, `cktype`, `fn`, `cksql`, and `otel` as needed. The tagged E2E tests exercise the client and transport behavior against a live server through public APIs.
-
-`contrib/otel/go.mod` isolates the optional OpenTelemetry SDK v1.47.0 bridge. `e2e/bench/go.mod` isolates the five-library comparative benchmarks and pins ch-go, clickhouse-go/v2, Uptrace, and the GORM ClickHouse driver. Both modules import go-ckom through their own module graphs. Run their checks with `GOWORK=off` to verify them independently of the root graph.
+| Layer / Role | Package | Direct repository imports | Responsibility |
+| --- | --- | --- | --- |
+| Root Anchor | `github.com/ecospec/go-ckom` (`ckom`) | — | Zero-import root module anchor exposing `Version` and module overview |
+| Layer 1 | `cktype/` | — | Exact ClickHouse Go values (`Decimal`, `Int128/256`, `UInt128/256`, `Date`, `Date32`, `DateTime64`, `Ticks64`, `Time`, `Time64`, `UUID`, `BFloat16`, 2-state `Nullable[T]`, 3-state `Optional[T]`/`Option[T]`, `JSONDoc`, `Variant`, `Dynamic`, `QBit[T]`, `AggState[T]`, geometry) and parameter formatting |
+| Internal | `internal/sqllex/` | — | Identifiers, single-statement SQL lexer, escapers, and structural fingerprints |
+| Internal | `internal/wire/` | — | Bounded varints, length-prefixed strings, little-endian binary I/O |
+| Internal | `internal/bufpool/` | `internal/wire` | Reusable byte/buffer pools for pure wire/block helpers |
+| Internal | `internal/cityhash/` | — | Pure-Go ClickHouse `CH128` checksum |
+| Internal | `internal/lz4block/` | — | Pure-Go portable raw LZ4 block codec |
+| Internal | `internal/errcodes/` | — | Closed lookup tables for 647 ClickHouse error codes and 64 HTTP status codes |
+| Internal | `internal/chtype/` | `cktype`, `internal/sqllex`, `internal/wire` | Canonical ClickHouse type grammar, `TypeDesc`, bounds, and parameter/column codecs |
+| Internal | `internal/ast/` | `cktype`, `internal/chtype`, `internal/sqllex` | Immutable query, expression, and DDL AST with context-aware alias rendering |
+| Layer 2a | `expr/` | `cktype`, `internal/ast`, `internal/chtype`, `internal/sqllex` | Immutable typed `Expr[T]`, `Bool`, `Agg[T]`, `Window[T]`, kind-constrained functions, composable aggregates, `JSONPath`, keyset cursors, lazy filters |
+| Layer 2b | `schema/` | `cktype`, `expr`, `internal/ast`, `internal/chtype`, `internal/sqllex` | Pointer-promoted `Define`, `Table[Self, C]`, 3-tier open `Engine[C]`, `Col`/`ComputedCol`/`EphemeralCol`, ClickHouse type descriptors, DDL compilers |
+| Layer 3a | `query/` | `cktype`, `expr`, `schema`, `internal/ast`, `internal/chtype`, `internal/sqllex` | Immutable `Query[C]`, `Pipe[A]`/`PipeWhen`/`Apply`, CTEs (table, scalar, recursive), `InsertInto`/`BatchSpec`, driver-agnostic `CompiledPlan` |
+| Layer 3b | `cksql/` | `cktype`, `expr`, `query`, `internal/ast`, `internal/chtype`, `internal/sqllex` | Constant `SQL` and compiler-sealed `Embed(embed.FS, ...)` templates producing `query.CompiledPlan` (zero `reflect`) |
+| Layer 3c | `ckadmin/` | `expr`, `schema`, `query`, `internal/ast`, `internal/chtype`, `internal/sqllex` | Pure-compile `LightweightDelete`, `AlterDelete`, `AlterUpdate`, `Optimize`, `DropPartition`, `ReplacePartition`, `KillQuery`, explicit transaction statements |
+| Internal | `internal/chframe/` | `internal/wire`, `internal/cityhash`, `internal/lz4block` | Checksum-verified ClickHouse compression frames and optional ZSTD hook dispatch |
+| Internal | `internal/nativeblock/` | `cktype`, `internal/bufpool`, `internal/chframe`, `internal/chtype`, `internal/sqllex`, `internal/wire` | Native block envelope, column metadata, state prefixes, and column buffers |
+| Internal | `internal/pool/` | `internal/bufpool`, `internal/chframe`, `internal/wire` | Context-aware Native socket leases, open/idle limits, health and retirement |
+| Internal | `internal/tcp/` | `internal/chframe`, `internal/chtype`, `internal/errcodes`, `internal/nativeblock`, `internal/pool`, `internal/sqllex`, `internal/wire` | Native TCP handshake, packet exchange, `ClientCancel`, and block framing |
+| Internal | `internal/httpch/` | `internal/chframe`, `internal/chtype`, `internal/errcodes`, `internal/nativeblock`, `internal/pool`, `internal/sqllex`, `internal/wire` | HTTP(S) envelopes, streaming format readers, tagged `__exception__` detection |
+| Layer 4 | `ckexec/` | `cktype`, `expr`, `schema`, `query`, `ckadmin`, `internal/ast`, `internal/errcodes`, `internal/sqllex` | Open `Executor`/`BatchExecutor`/`SessionExecutor`, 5-tier read stack, `InsertBlock`, `InsertStructs`, pinned `Session` + `Tx`, `QueryPlugin`, `NewSlogPlugin` |
+| Layer 4 | `ckexec/ckotel/` | `ckexec` | Zero-dependency W3C Trace Context and OpenTelemetry Database Semantic Conventions contracts |
+| Layer 4 | `ckexec/native/` | `query`, `ckexec`, `ckexec/internal/{nbconv,tlsutil}`, `internal/{chframe,chtype,errcodes,nativeblock,pool,sqllex,tcp}` | Built-in zero-dependency Native TCP driver and physical-lease sessions |
+| Layer 4 | `ckexec/ckhttp/` | `query`, `ckadmin`, `ckexec`, `ckexec/internal/{nbconv,tlsutil}`, `internal/{chframe,httpch,nativeblock,sqllex}` | Built-in zero-dependency HTTP(S) driver and FIFO-queued named sessions |
+| Layer 4 | `ckexec/stdsql/` | `cktype`, `query`, `ckadmin`, `ckexec`, `internal/chtype`, `internal/sqllex` | Sole `database/sql` importer: `Compile`, `Wrap`, `OpenDB`/`NewConnector` |
+| Tools | `cmd/ckgen`, `cmd/docgen`, `e2e/proxy` | stdlib only | Optional schema codegen, documentation/API generation, and TLS/proxy E2E harness |
 
 ### In-tree source and provenance
 
-The project license is Apache-2.0. Attributed ports and fixtures retain their Apache-2.0, MIT, or BSD-3-Clause terms. The notice inventory records upstream revisions, original and local paths, modifications, and PR head SHAs where applicable. `LICENSES/` contains the corresponding upstream texts. Redistributable artifacts carry the applicable license and attribution materials, including BSD-3-Clause binary notices and applicable Apache-2.0 §4 notices. [License](../LICENSE) · [Third-party notices](../THIRD_PARTY_NOTICES.md)
+The project license is Apache-2.0. Attributed ports and fixtures retain their Apache-2.0, MIT, or BSD-3-Clause terms. `LICENSES/` contains the upstream license texts, and `THIRD_PARTY_NOTICES.md` records upstream revisions, paths, and modifications. [License](../LICENSE) · [Third-party notices](../THIRD_PARTY_NOTICES.md)
 
-## 2. Dual-transport protocol architecture
+## 2. Decoupled Builder-to-Execution contract and multi-driver interop
 
-Native TCP and HTTP Native share scalar and column codecs. HTTP RowBinary field codecs and typed JSON hydration use the same type descriptors. The transports own their envelopes, authentication, connection reuse, cancellation, and completion. Packet revision, server release, query format, and a type's serialization mode are separate inputs to compatibility checks.
+Layer 3 builders produce immutable compilation artifacts with zero driver or connection coupling:
 
-### Native TCP
+- **`query.CompiledPlan`**:
+  - `Statement string`: single-statement-verified parameterized ClickHouse SQL using `{ckp_N:Type}` placeholders by default.
+  - `OrderedParams []query.BoundParam`: each bound parameter carries `Name`, `Ordinal`, `Type` (`chtype.TypeDesc`), canonical `TypeSQL`, raw `Value`, and **pre-formatted `HTTPText` (TSV-escaped) and `NativeText` (FieldDump-quoted)** representations.
+  - `Projections []query.ProjectionMeta`: compiled projection names, aliases, canonical `TypeSQL`, nullability, and `SourceID`.
+  - `ForcedSettings map[string]any` and `UserSettings []query.SettingKV`: controlled by `query.SettingsMode` (`SettingsWireOutOfBand`, `SettingsInlineForced`, `SettingsInlineAll`) via `query.CompileTarget`.
+  - `RequiredCaps query.DriverCapabilities`, `WithTotals bool`, and `ExternalTables []query.ExternalTableSpec`: checked fail-fast against a driver's `Capabilities()` before wire execution (`ckexec.ErrMissingCapability`).
+- **`query.InsertSpec`**: immutable columnar batch target metadata (`Database`, `Table`, `Statement`, `Columns []InsertColSpec`, `Settings`, `RequiredCaps`) decoupled completely from table definitions.
 
-- **Negotiation** The client advertises `54460`, the contract floor for 24.x–26.x. It records the peer revision and negotiates `min(peer, client)`. It reads invariant `ServerHello` fields before applying field gates and rejects peers below the floor. `ClientHello` sends client name and version, revision, database, username, and password. `ServerHello` supplies server name and version, revision, timezone, display name, and patch at this baseline. The succeeding Client Addendum carries the quota-key string at `54458` and above.
-- **Packet state** Packet IDs are unsigned varints. The audited server enum describes client codes `0..14` and server codes `0..18`. The client implements the baseline subset and treats an unexpected packet as a protocol failure. An exchange begins with Hello (`0` in each direction). The client sends Query (`1`), optional external Data (`2`), and a zero-column, zero-row Data delimiter. For inserts, it consumes the server's Data (`1`) sample schema and `TableColumns` (`11`) metadata as applicable before sending typed input. A zero-row block with columns still conveys schema. An empty Data delimiter ends insert input. `EndOfStream` (`5`) or a terminal `Exception` (`2`) ends the response. Premature EOF surfaces as an error.
-- **Blocks and side channels** At the baseline, the TCP Data envelope carries a temporary/external table name outside compression. The Native block starts with `BlockInfo`, then the column count and row count. `BlockInfo` has overflow flag tag `1`, signed bucket tag `2`, and terminator `0`. Each column has name and type followed by `has_custom_serialization` at `>=54454`. The writer emits a zero marker, and the reader rejects unsupported custom layouts. Recursive type state prefixes, including dictionary and advanced-type state, are independent of that marker. The client consumes `Progress` (`3`) with elapsed nanoseconds at `54460`, `ProfileInfo` (`6`), `Totals` (`7`), `Extremes` (`8`), `Log` (`10`), and `ProfileEvents` (`14`) even when observers are absent. Totals and extremes have separate result accessors. Baseline Log and ProfileEvents blocks are uncompressed. `Exception` carries the code, name, message, stack, and nested flag. The typed error preserves the server code.
-- **ClientInfo and parameters** ClientInfo encodes the revision-gated initial identity, timestamp, client metadata, quota key, distributed depth, trace information, and replica fields. W3C tracing uses a presence byte, 16 trace-ID bytes, 8 span-ID bytes, trace-state String, and a flags byte. The wire encoding reverses bytes within each 64-bit ID word and preserves word order. The client sends typed settings and revision `54459+` query parameters. Native binding applies ClickHouse escaped-text encoding followed by quoted Field dump escaping (`fieldDumpEscaper`).
-- **Statement bodies** The Native encoder validates the SQL as a single UTF-8 statement with no NUL bytes. It accepts a separate body only for statements starting with `INSERT`, rejects NUL bytes in that body, and preserves other format payload bytes in the length-prefixed query string.
-- **Roles** Native applies client-selected roles on the leased socket before a query or batch, and runs `SET ROLE DEFAULT` when a later execution omits a cached client-managed selection. Zero-argument `WithRoles()` and `WithExecRoles()`, or `Roles: []string{}`, select `SET ROLE NONE` on Native. HTTP query parameters cannot express `SET ROLE NONE`, so an effective empty role list fails client validation before the statement is sent. Manual `SET ROLE` and `SET DEFAULT ROLE` invalidate the role cache. A pinned session reapplies client-managed roles when the next execution specifies them, and preserves a manual `SET ROLE` while executions omit them. A pooled socket is retired after either manual role statement.
-- **Lease and cancellation** The pool leases a socket to one query owner at a time. It uses `net.Dialer.DialContext` and `tls.Client.HandshakeContext` under a finite budget and checks idle leases with `Ping` and `Pong` (`4` in both directions). Cancellation sends `ClientCancel` (`3`) through the serialized writer at a safe packet boundary under a short deadline. If blocked I/O prevents a safe write, the socket deadline interrupts it and the pool retires the connection. Early stream close follows the same ownership rules. A socket returns to the pool only at a synchronized packet and decompressor boundary with a known terminal state. Failover rotates endpoints for safe establishment failures and preserves the original error on retirement.
+Layer 4 (`ckexec`) defines open, unsealed contracts that any built-in, contrib, or custom driver can implement:
 
-### HTTP(S)
+- `ckexec.Executor`: `Capabilities()`, `CompileTarget()`, `QueryBlocks(ctx, plan, opts...)`, `ExecPlan(ctx, plan, opts...)`.
+- `ckexec.BatchExecutor`: `Capabilities()`, `OpenInsert(ctx, spec, opts...) (ColumnSliceSink, error)`.
+- `ckexec.SessionExecutor`: extends `Executor` with `OpenSession(ctx, cfg) (SessionHandle, error)`.
 
-- **Connection lifecycle** HTTP uses `net/http` and a reusable `http.Transport`, with `ProxyFromEnvironment` as its default proxy policy. The pool configuration exposes `MaxIdleConns`, `MaxIdleConnsPerHost`, `MaxConnsPerHost`, `IdleConnTimeout`, and `ResponseHeaderTimeout`. The request context bounds body streaming. Streamed inserts propagate cancellation and body close to a bounded producer. Reading to the format's terminal boundary or closing the body releases the response resources.
-- **Formats** HTTP requests `client_protocol_version=54460` for `Native` output and decodes with that output revision. `Native` inserts use revision `0`, starting at column and row counts without TCP packet wrapping, `BlockInfo`, or a revision-gated custom-serialization byte. Other formats include `RowBinary` with a declared schema, `RowBinaryWithNamesAndTypes` with validated header metadata, `JSON` envelopes, `JSONEachRow` streaming, and caller-selected raw formats. Streamed inserts send `INSERT ... FORMAT ...` in the `query` parameter and format data in the body. The request builder rejects contradictory API and SQL format selections.
-- **Binding and auth** A `{orm_paramN:Type}` placeholder maps to `param_orm_paramN`. HTTP binding applies `namedStringEscaper` and URL-encodes once with `url.Values`. Top-level and nested text have distinct escaping rules that preserve SQL NULL and literal `\N` as distinct values. HTTP forwards textual W3C `traceparent` and `tracestate`. Auth supports Basic or `X-ClickHouse-User` with `X-ClickHouse-Key`, TLS Bearer JWT from a caller provider, and mTLS with the configured certificate and auth selection. Credential and session affinity constrain endpoint selection and redirect handling.
-- **Buffering and terminal errors** `wait_end_of_query=1` requests server-buffered completion. Streaming favors early rows and bounded client memory. Both paths verify the body because HTTP 200 can precede a server exception. The transport reads bounded error bodies for non-success status and removes HTTP content coding before format validation. For ClickHouse frame failures it also retains a bounded raw diagnostic tail. Parsed terminal failures preserve server code and query ID even after some good rows were delivered.
+### Multi-driver interoperability
 
-The 25.11+ tagged in-band body framing observed by the protocol audit is as follows.
+| Driver / Bridge | Package | Capabilities & Design |
+| --- | --- | --- |
+| Built-in Native TCP | `ckexec/native` | Pooled Native TCP client, LZ4/ZSTD frames, physical-lease sessions, streaming `InsertBlock` and bounded-chunk `InsertJSONEachRowStream` |
+| Built-in HTTP(S) | `ckexec/ckhttp` | Pooled `http.Transport`, `Native` / `JSON` / `JSONEachRow` / `RowBinaryWithNamesAndTypes`, tagged `__exception__` framing, named FIFO sessions |
+| `database/sql` bridge | `ckexec/stdsql` | Sole `database/sql` importer: zero-wrapper `Compile(plan)`, `Wrap(*sql.DB|*sql.Conn|*sql.Tx)` preserving `WITH TOTALS` via `NextResultSet()`, and `OpenDB`/`NewConnector` with default Native insert-batch `BeginTx` + opt-in `WithSessionTransactions()` |
+| `clickhouse-go/v2` | `contrib/clickhousev2` | `Wrap(driver.Conn)` implementing `Executor`+`BatchExecutor`, plus `BuildWireCall(plan)` injecting pre-formatted `NativeText` via `clickhouse.WithParameters` |
+| `ch-go` | `contrib/chgo` | `Wrap(Doer)` (`*ch.Client` / `*chpool.Pool`) implementing `Executor`+`BatchExecutor`, plus `BuildProtoQuery(plan)` emitting FieldDump-safe `proto.Parameter` values |
 
-```text
-\r\n__exception__\r\n
-<tag>\r\n
-<error message with final newline>
-<decimal message byte length> <tag>\r\n
-__exception__\r\n
-```
+## 3. Go 1.27 generics, concrete generic methods, and schema/query model
 
-The HTTP reader verifies the header-announced `X-ClickHouse-Exception-Tag`, anchored marker, footer tag, and byte length. It recognizes the older untagged format at a valid legacy terminal boundary or after a format parse failure, using a 64 KiB tail look-behind. Ordinary strings and JSON properties can contain marker text. Successful EOF requires a complete block, row, or document boundary. Incomplete compression frames, bad gzip footers, and truncated rows surface as errors. The client checks a 200 insert body to completion and reports stream errors through the final read or `Err()` even after delivering a valid prefix.
+go-ckom v2 requires Go 1.27+ and uses Go 1.27 concrete generic methods (`golang/go#49085`) directly on core types. Every generic method is statically type-checked at compile time with zero `any` boxing:
 
-### Compression and framing
+| Package | Concrete Go 1.27 generic method | Purpose |
+| --- | --- | --- |
+| `expr` | `func (e Expr[T]) Cast[U any](typ cktype.Type[U]) Expr[U]` | Cast an expression into `Expr[U]` |
+| `expr` | `func (e Expr[T]) TryCast[U any](typ cktype.Type[U]) Expr[cktype.Nullable[U]]` | Emit `accurateCastOrNull` returning 2-state `Nullable[U]` |
+| `schema` | `func (d *Def[C]) Col[T any](name string, typ cktype.Type[T], opts ...ColOption) Col[T]` | Declare writable column inferring `T` from descriptor |
+| `schema` | `func (d *Def[C]) Materialized[T any](...) ComputedCol[T]` / `Alias[T any](...)` / `Ephemeral[T any](...)` | Declare read-only computed and write-only ephemeral columns |
+| `query` | `func (q Query[C]) Pipe[A any](fn func(Query[C], ...A) Query[C], args ...A) Query[C]` | Left-to-right capability-checked modifiers (`query.Final`, `query.Prewhere`, `query.Sample`) |
+| `query` | `func (c TableCTE) Col[T any](col expr.TypedExpr[T]) expr.Expr[T]` / `ColByName[T any](...)` | Derive typed column handles on a CTE |
+| `query` | `func (d *RecursiveDef) Col[T any](name string, typ cktype.Type[T]) expr.Expr[T]` | Declare forward columns inside `RecursiveCTE` |
+| `query` | `func (s SubqueryRef) Col[T any](col expr.TypedExpr[T]) expr.Expr[T]` | Derive typed column handles on an aliased subquery |
+| `ckexec` | `func (b *InsertBlock) Col[T any](col schema.InsertCol[T]) (*ColWriter[T], error)` | Bind a statically typed `*ColWriter[T]` for a writable or ephemeral column |
+| `ckexec` | `func (b *Binder[R]) Bind[T any](col expr.TypedExpr[T], dst *T)` / `BindAt[T any]` / `BindName[T any]` | Compile a reusable zero-alloc `*RowPlan[R]` validated against `reflect.TypeFor[R]()` |
 
-The frame codec uses the pure-Go ClickHouse `CH128` variant of CityHash128 v1.0.2, with the offset-16 load and XOR updates in its long path. Test vectors verify low/high word order. LZ4 uses a portable raw block codec with compression bound `n + n/255 + 16`. The decoder handles overlapping matches, including offset one, and bounds lengths and offsets by the buffer and output limit. The reference audit measured about 243 physical lines for the CityHash extraction and 455–478 for the fast LZ4 slice.
+### Schema, capabilities, and type values
 
-| ClickHouse frame field | Encoding |
-| --- | --- |
-| Checksum | 16 bytes CH128, low and high words in little-endian order, over the following header and payload |
-| Method | 1 byte, `0x02` for uncompressed, `0x82` for LZ4 (including LZ4HC payloads), `0x90` for ZSTD |
-| Compressed size | 4 bytes `u32LE`, includes the 9-byte method and size header, excludes checksum |
-| Uncompressed size | 4 bytes `u32LE` |
-| Payload | `compressed_size - 9` bytes |
+- **Zero-reflection pointer-promoted table definitions**: Embed `schema.Table[Self, C]` in a Go struct and construct it with `schema.Define`, `schema.DefineIn`, or `schema.DefineTemporary`. Calling `t.As("alias")` rebinds all column fields and generates a distinct `SourceID` with zero reflection.
+- **3-tier open engine capability model**: Engines carry `schema.CapPlain`, `schema.CapMergeTree`, or `schema.CapFinalizable`. `schema.Distributed[C](local Engine[C], cfg)` preserves `C` so local `ReplacingMergeTree` and production `Distributed(SharedReplacingMergeTree, ...)` share the exact Go type `schema.Table[T, schema.CapFinalizable]`. `schema.CustomEngine[C]` opens the model to any specialized or future engine.
+- **Compile-time column roles**: `schema.Col[T]` is readable and writable; `schema.ComputedCol[T]` (`MATERIALIZED` / `ALIAS`) embeds `expr.Expr[T]` but omits `schema.InsertColumn` and `.Set`; `schema.EphemeralCol[T]` implements `schema.InsertCol[T]` and omits `expr.AnyExpr`.
+- **2-state `cktype.Nullable[T]` vs 3-state `cktype.Optional[T]`**:
+  - `cktype.Nullable[T]` (`Valid bool`, `Val T`) represents SQL `Nullable(T)` expressions, outer-join lifts (`expr.Nullable`), `NullIf`, `SafeDivideDecimal`, and `JSONPath`.
+  - `cktype.Optional[T]` (alias of `cktype.Option[T]`: `Unset`, `NullState`, `Present`) represents explicit write omission (`DEFAULT`) vs SQL `NULL` vs present values via `col.SetOptional(opt)`.
+- **Exact numeric and temporal representation**:
+  - `cktype.Decimal` uses a 3-tier internal representation (inline `int64`, inline 2-limb `Int128`, and owned `*big.Int`) with strict checked unscaled constructors (`DecimalFromUnscaledInt64`, `DecimalFromUnscaledInt128`, `DecimalFromUnscaledBigInt`) and exact SQL arithmetic (`expr.AddDecimal`, `SubDecimal`, `MultiplyDecimal`, `DivideDecimal`, `DivideDecimalOpt`, `SafeDivideDecimal`).
+  - `schema.DateTime64(p, tz...)` maps directly to Go `time.Time` with wire formatting that avoids `UnixNano()` overflow across `1900..2299`; `schema.DateTime64Ticks(p, tz...)` binds to GC-free `cktype.Ticks64`.
+- **Context-aware alias rendering and ClickHouse-sound aggregates**: `e.As("alias")` automatically resolves declared aliases in `GROUP BY`, `HAVING`, `QUALIFY`, `ORDER BY`, `LIMIT BY`, and `INTERPOLATE`. `expr.Agg[T]` supports `.If`, `.Distinct`, `.OrDefault`, `.OrNull`, `.Filter`, `.Over`, `.OverNamed`, `.State`, and `.StateIf`; `expr.Merge(st)` derives `<AggFunc>Merge` and fails fast in `ToSQL()` on ClickHouse Code 43 mismatches.
+- **Outer joins and null barriers**: `LeftJoin`, `RightJoin`, `FullJoin`, and `AsofLeftJoin` force `join_use_nulls = 1` by default and audit projections across the full AST for unhandled nullable references; wrap right-side columns with `expr.Nullable(col)` or a null barrier (`expr.IfNull`, `expr.Coalesce`, `IsNull`/`IsNotNull`), or opt into ClickHouse default values explicitly with `.JoinUseDefaults()`.
 
-The reader rejects compressed sizes below 9, invalid hashes, and unexpected decoded lengths, including for method `0x02`. The default reader caps are 128 MiB each for compressed payload and uncompressed size, checked before allocation or conversion. The transports write independent frames containing at most `1048576` bytes (1 MiB) of **uncompressed input** each. A full wire frame may exceed 1 MiB. A frame boundary can cut through a column value, state prefix, or Native packet payload. TCP packet chunking is a distinct feature at revision `54470`. The reference audit recorded the reduction to a 256 MiB decompressed ceiling in the server change under discussion and the two Go clients' 1 MiB PRs. [ClickHouse issue #135099](https://github.com/ClickHouse/ClickHouse/issues/135099), [ch-go PR #1259](https://github.com/ClickHouse/ch-go/pull/1259), [clickhouse-go PR #2180](https://github.com/ClickHouse/clickhouse-go/pull/2180)
+### 5-tier read stack and columnar write stack
 
-HTTP content coding uses stdlib gzip and deflate. The ClickHouse HTTP `compress=1` and `decompress=1` switches select checksummed framing independently of `Accept-Encoding` and `Content-Encoding`. Callers supply ZSTD codecs through `Config.ZSTDCompress` and `Config.ZSTDDecompress`. ZSTD requests without the required hook return an error. The audit measured 14,888 non-test Go lines and 26,541 total Go lines under the inspected upstream `zstd/` tree. The codec hook keeps that dependency outside the core.
+| Tier | API (`ckexec`) | Allocation & safety profile |
+| --- | --- | --- |
+| Tier 1 | `Scalar[T]` / `ScalarPlan[T]` | Single-value read (`ErrNoRows` on empty result) |
+| Tier 2 | `ScanStructs[R]` / `ScanPlanStructs[R]` | Cached `ch`/`db` tag or snake_case struct hydration returning `Result[R]` (`Rows`, `Totals`, `Extremes`, `Stats`) |
+| Tier 3a/3b/3c | `Bind[R]` + `QueryMapped` / `ReadInto` / `StreamMapped` | Pre-compiled `*RowPlan[R]` validated once against `reflect.TypeFor[R]()` (rejecting embedded pointer fields); `ReadInto` reuses `(*dst)[:0]`; `StreamMapped` returns Go 1.27 `iter.Seq2[R, error]`. `-tags=purego` drops `unsafe` completely |
+| Tier 4 | `ReadBlocks` / `ReadPlanBlocks` | Zero-copy `ColumnBlock` callback using `ColSlice`, `ColTicks`, `ColBytes` (100% `unsafe`-free; slices valid only within the callback) |
+| Tier 5 | `QueryDynamic` / `QueryPlanDynamic` | Runtime-indexed `*DynamicCursor` for dynamic projections |
 
-### ClickHouse 24.x–26.x type codecs
+Write paths cover `query.InsertInto(...).Row(...).ToSQL()` + `ckexec.Run`, `query.InsertInto(...).FromSelect(...)`, ergonomic `ckexec.InsertStructs[R]`, reusable streaming columnar `ckexec.NewInsertBlock` (`ib.Col(col)`, `Append`/`AppendSlice`, `AppendBytes`, `AppendTicks`, `Flush`, `Reset`, `Commit`, idempotent `Close`), and bounded-chunk `InsertJSONEachRowStream` on both HTTP (`io.Pipe`) and Native TCP.
 
-| Family | Codec behavior and compatibility gate |
-| --- | --- |
-| Scalar and fixed-width | Fixed-width little-endian signed and unsigned integers, IEEE floats, `Bool`, varint-length `String`, and bounded `FixedString`. Enum handling validates labels and signed member widths. `BFloat16` carries its exact 16-bit representation. The upstream integration audit gated it at 24.11+. |
-| Wide numbers and decimals | Two or four least-significant-first limbs for 128-/256-bit integers, with signed two's complement. Decimals use signed fixed-width coefficients at 32/64/128/256 bits and the scale from the descriptor. Tests cover extreme values, precision, and rescaling. |
-| UUID and IP | UUID values use RFC byte order in memory and swap within each 64-bit lane on the wire. IPv4 uses the little-endian conventional 32-bit value and IPv6 uses 16 network-order bytes. IPv4-mapped IPv6 has separate test vectors. |
-| Temporal | `Date` and `Date32` are day counts, `DateTime` is second ticks, and `DateTime64` uses signed 64-bit scaled ticks with descriptor timezone. `Time` and `Time64` require server support. Tests cover negative times, pre-epoch timestamps, and named zones. |
-| `LowCardinality` and `Nullable` | Native `LowCardinality` uses dictionary/key metadata and fixed-width indexes. Native `Nullable` has a null map plus nested values, while RowBinary uses a flag and encodes a nested field only for present values. Nested prefixes are separate from payloads. |
-| `Array`, `Tuple`, `Map` | Native Array and Map use cumulative offsets and flattened columns. Tuple uses ordered child columns. Decoding validates monotonic offsets and allocation bounds. Map retains ordered entries and duplicate keys. RowBinary uses counts and row-order fields. |
-| Aggregate types | `SimpleAggregateFunction(F,T)` delegates to `T`. `AggregateFunction` uses signature-specific state codecs where registered. A query can finalize unsupported states in SQL and read the resulting value. |
-| `Variant` | Native mode `0` uses a `u64LE` prefix, recursive member state, byte discriminators in canonical alternative order, and dense member columns. `0xff` means NULL. RowBinary interleaves the discriminator and selected value. Writes validate member order and schema. |
-| `Dynamic` | Native supports legacy mode `1` with its max-types field and flattened mode `3` with size-dependent indexes and a dedicated NULL index. The decoder rejects unsupported legacy SharedVariant members. The server audit also recorded V2 mode `2`, which removes the max-types field at revision `54473`, and MergeTree disk mode `4`. |
-| `JSON` | Native supports legacy object mode `0`, String mode `1`, and flattened mode `3`, which materializes dynamic and overflow paths. The codec rejects unsupported legacy overflow. The server audit also recorded V2 object mode `2` at revision `54473`. RowBinary uses path/value pairs or negotiated String payloads. Its `0x30` binary type descriptor is versioned independently of the Native column mode. Legacy `Object('json')` is a separate schema case. |
-| `QBit` | Two-argument floating `QBit(T,N)` uses MSB-first Native bit planes with `ceil(N/8)` bytes per row per plane. Tests cover exact Float64 values and dimensions crossing byte boundaries. RowBinary emits length and scalar elements. Three-argument stride layouts and newer element families such as `Int8` are outside this codec baseline. |
+## 4. Dual-transport protocol architecture (Native TCP and HTTP)
 
-The E2E suite probes server capabilities and exercises types with their actual output settings. Tagged binary formats retain alternatives, exact numeric values, and path distinctions that untyped JSON can lose. Decoders enforce bounds on malformed, truncated, and deeply nested data. [Compatibility and benchmarks](reference/20-compatibility-and-benchmarks.md)
+Native TCP (`ckexec/native`) and HTTP(S) (`ckexec/ckhttp`) share the same canonical type descriptors (`internal/chtype`), compression frame codec (`internal/chframe`), and Native block codec (`internal/nativeblock`), while each transport owns its connection pool, authentication, cancellation, and session pinning.
 
-## 3. `database/sql` evaluation
+### Native TCP (`ckexec/native`)
 
-### Measured cost and source attribution
+- **Negotiation and packets**: Advertises revision `54460` (24.x–26.x contract floor), negotiates `min(peer, client)`, sends Client Addendum quota key (`54458+`), typed `query_parameters` (`54459+`, FieldDump-quoted `NativeText`), and W3C `TraceContext` inside `ClientInfo` (reversing bytes within each 64-bit ID word). Consumes `Progress`, `ProfileInfo`, `Totals`, `Extremes`, `Log`, and `ProfileEvents` side channels.
+- **Socket leasing and roles**: Each exchange leases one handshaken socket exclusively. Idle leases are checked with `Ping`/`Pong`. Client-managed RBAC roles (`WithRoles`) are tracked per socket; omitting roles runs `SET ROLE DEFAULT`, empty `WithRoles()` runs `SET ROLE NONE`, and manual `SET ROLE` retires pooled sockets.
+- **Compression**: Checksummed ClickHouse frames (`CH128`, 1 MiB max uncompressed chunk, 128 MiB default read cap) supporting `CompressionNone`, `CompressionLZ4`, and caller-hooked `CompressionZSTD`.
 
-The published `clickhouse-go/v2` measurements compare the standard SQL API with the upstream ClickHouse API. They are elapsed-time results for specific programs and are independent of go-ckom performance. The write programs append one million rows to a ClickHouse `Null` table and include input construction in the timed window. The column-building comparator also includes construction of its growing input slices. [Pinned upstream benchmark](https://github.com/ClickHouse/clickhouse-go/blob/8d1e509ce57219472232d909ea16176470ea36b1/README.md)
+### HTTP(S) (`ckexec/ckhttp`)
 
-| Workload | Standard SQL | ClickHouse API | Elapsed increase |
-| --- | ---: | ---: | ---: |
-| Write, row append | 604.953 ms | 368.245 ms | +64.3% |
-| Read, row scan | 883.196 ms | 731.359 ms | +20.8% |
-| Write, column-building comparator | 604.953 ms | 581.322 ms | +4.1% |
+- **Formats and parameters**: Defaults to `Native` (with `client_protocol_version=54460` for reads and revision `0` for `FORMAT Native` inserts), and also supports `JSON`, `JSONEachRow`, and `RowBinaryWithNamesAndTypes`. Parameters map `{ckp_N:Type}` to `param_ckp_N` using TSV-escaped `HTTPText`.
+- **In-band exception detection**: Verifies ClickHouse 25.11+ tagged `\r\n__exception__\r\n<tag>\r\n...` frames against `X-ClickHouse-Exception-Tag` and byte length, with a 64 KiB anchored legacy look-behind fallback so HTTP 200 mid-stream errors never silently truncate results.
+- **Compression and proxies**: Supports HTTP gzip/deflate content coding and ClickHouse LZ4/ZSTD framing (`compress=1` / `decompress=1`), `ProxyFromEnvironment` by default, explicit `ProxyURL`, `DisableProxy`, and custom `RoundTripper` / `DialContext`.
 
-Source inspection explains the extra work without assigning a measured cost to individual operations. The SQL write path boxes inputs and checks `[]driver.NamedValue`, constructs `[]driver.Value`, then constructs `[]any` before calling the driver's row `Batch.Append`. The SQL read path calls `Column.Row` per cell, boxes it as a driver value, and `database/sql.Rows.Scan` performs a second conversion pass for caller destinations, including reflection on applicable paths. The ClickHouse API's row scanner also incurs per-cell work. Typed column buffers can decode or append in bulk before any opt-in row materialization.
+## 5. Streaming, cancellation, sessions, transactions, telemetry, and security
 
-### Feature and correctness boundaries
+### First-class `ctx` cancellation and query termination
 
-- A standard statement has no column-oriented equivalent to `PrepareBatch`, `Batch.Column`, `Flush`, and `Send`. The audited `Begin`/`Prepare`/`Commit` path buffers rows and calls `Batch.Send` at commit. This upstream behavior provides batch submission, with rollback limited to discarding staged work and retiring the connection.
-- `WITH TOTALS` needs a separate result. The audited SQL wrapper can put totals in `NextResultSet`, but has no dedicated extremes channel. Standard SQL has no counterparts for ClickHouse `Progress`, `ProfileInfo`, `ProfileEvents`, and `Logs` callbacks. The reference driver exposes several via driver-specific context options.
-- The seven standard `driver.Value` types are `nil`, `int64`, `float64`, `bool`, `[]byte`, `string`, and `time.Time`. Wide integers, precise decimals, ordered maps, typed tuples, nullable values, `Variant`, `Dynamic`, `JSON`, aggregate states, and QBit require ClickHouse-specific representations or explicit scalar projections. Even `UInt64` can exceed `MaxInt64`. A scalar conversion policy must either preserve the value exactly, such as via documented decimal text, or return an unsupported conversion error.
-- `database/sql` can silently retry on `driver.ErrBadConn`. Returning that signal after query bytes may have reached ClickHouse can repeat a write whose outcome is unknown. Retire the socket while preserving the original error and execution state at that boundary.
+- **Native TCP**: When `ctx` cancels or a consumer breaks out of `StreamMapped` / closes a `BlockStream` early, the driver sends `ClientCancel` (packet `3`) at a safe packet boundary under a short deadline. If blocked I/O prevents a safe write, `SetDeadline(time.Now())` interrupts the socket and permanently retires the connection from the pool.
+- **HTTP(S)**: Cancels the HTTP request context and closes the response body. For an abandoned named-session stream, background recovery issues an out-of-session `KILL QUERY WHERE query_id = {ckp_1:String} SYNC` and probes `SELECT 1` with 10 ms → 250 ms exponential backoff while `SESSION_IS_LOCKED` persists before releasing the session's FIFO concurrency slot.
+- **Explicit termination and retry safety**: Bind a custom ID with `ckexec.WithQueryID(id)` and compile `ckadmin.KillQuery(id).Sync()` to terminate queries explicitly. Once bytes may have reached ClickHouse, errors carry `ckexec.ExecutionStateUnknown` and the client never replays writes automatically.
 
-### Decision
+### Pinned sessions, LIFO temporary tables, and explicit transactions
 
-The primary API owns typed columns, batches, protocol metadata, cancellation, pooling, and sessions. The stdlib-only `sqlcompat` adapter uses that client for DDL, non-transactional migrations, and scalar queries. `sqlcompat.NewConnector` supplies a `driver.Connector` for `sql.OpenDB`. Existing clients are borrowed by default, and DSN connectors own the client they open. The adapter's pooled connections are logical and leave transport leases to the primary client.
+- **`ckexec.RunInSession`**: Pins a physical socket lease on Native TCP or an endpoint + `session_id` + O(1)-cancellable FIFO `SessionQueue` on HTTP. `s.CreateTemporaryTable(ctx, tbl)` registers the table name before execution and drops all registered temporary tables in **LIFO order** on exit under an independent cleanup deadline (`WithSessionCleanupTimeout`), preserving the callback's primary error and reporting cleanup errors via `WithSessionOnCleanupError`.
+- **Explicit ClickHouse transactions**: ClickHouse's explicit transactions (`BEGIN TRANSACTION` / `COMMIT` / `ROLLBACK` / `SET TRANSACTION SNAPSHOT`) are experimental, session-scoped, and engine-constrained (non-replicated MergeTree family; not general OLTP ACID). Layer 3c `ckadmin` provides pure-compile transaction statements, and Layer 4 scopes `s.RunInTx(ctx, fn, opts...)` and `s.BeginTx(ctx, opts...)` strictly to `*ckexec.Session` so `BEGIN` and `COMMIT` cannot drift across pooled connections. `RunInTx` automatically rolls back on error or panic, propagates ClickHouse server errors verbatim, and marks mid-commit disconnects as `ExecutionStateUnknown` while retiring the lease.
 
-The adapter implements `driver.ExecerContext`, `driver.QueryerContext`, `driver.Pinger`, `driver.Validator`, `driver.SessionResetter`, and `driver.NamedValueChecker` alongside the required connection and rows interfaces. Rows expose database type names, scan types, nullability, lengths, and Decimal precision and scale. The adapter accepts scalar `sql.Named` bindings and returns exact text for values such as wide integers and Decimals. `UInt64` uses `int64` when it fits and decimal text otherwise, with `sqlcompat.WithUInt64OverflowError` available for strict callers.
+### Closed errors, `slog`, and layered OpenTelemetry
 
-For `IN (...)` and `NOT IN (...)`, lists of at least two plain placeholders such as `?` or `$1` collapse into one bound `Array(T)` when all values are non-nil and share an inferred scalar type. Mixed types, nulls, and expressions keep their scalar bindings.
-
-Native `BeginTx` with default options supports preparing a single insert shape, appending rows, and submitting the batch at commit. Transactions outside this insert batch contract return `sqlcompat.ErrTransactionsUnsupported`. The live suite exercises Goose-style DDL and version-table queries over both transports. Use Goose's ClickHouse dialect and mark SQL migrations with `-- +goose NO TRANSACTION`. The adapter exposes `driver.ErrBadConn` only at safe retry points. Once a request may have reached ClickHouse, it preserves the original failure and suppresses automatic replay. [Live benchmark results](#6-verification-and-zero-rot-documentation)
-
-## 4. Go 1.27 type system and dual-path query and write architecture
-
-### Language constraints and exact types
-
-The compiler probes in the DSL report used `go1.27.4 darwin/arm64`. go-ckom uses concrete generic methods such as `Query[E].Select1[T]` and `(*RowBinder).Bind[T]`. Interfaces cannot declare generic methods, and a method receiver cannot narrow an existing type parameter. The package-level `Final[E FinalizableEngine]` and `Prewhere[E MergeTreeFamily]` helpers encode those narrower bounds. Nullable lifting uses package-level helpers to avoid recursive receiver instantiation with `Option[T]`. Already-nullable expressions use a pass-through helper to preserve one option layer.
-
-| `cktype` value | Representation and validation |
-| --- | --- |
-| `Decimal` and `DecimalSpec` | Decimal holds an exact signed coefficient and scale. It uses an inline `int64` fast path, two inline limbs for signed 128-bit values, and an owned `*big.Int` for larger coefficients and intermediates. `DecimalSpec` owns declared precision `P` in `1..76`, scale `S` in `0..P`, and storage width. The storage boundary rescales and checks `abs(coefficient) < 10^P`. Inexact scale reduction requires explicit quantization. |
-| `Int128`, `UInt128`, `Int256`, `UInt256`, `UUID` | Integers use fixed limbs, checked narrowing, and exact parsing and conversions. UUID uses a 16-byte value in RFC order and swaps lanes in the codec. |
-| `Option[T]` | `Unset` is the zero state and denotes omission or `DEFAULT`. `NullState` explicitly encodes NULL for nullable schemas. `Present` carries a typed value, including zero, false, or an empty string. A missing projected field is a decode error. Insert and JSON boundaries preserve the three states. |
-| `Date32`, `DateTime64`, `Time`, `Time64`, `BFloat16` | Civil day counts and exact scaled ticks have checked bounds and separate timezone interpretation. ClickHouse `Time` and `Time64` represent clock values or elapsed time and require server support. `BFloat16` preserves the exact 16-bit representation. |
-| `JSONDoc`, `Variant`, `Dynamic`, `AggState[T]`, `QBit` | Bounded, owned JSON documents with explicit path and null semantics. Tagged Variant members and Dynamic payloads retain ClickHouse type identity. Aggregate state carries an immutable payload and function signature with `T` denoting its merge result. QBit preserves element width and schema dimension, with stride gated by codec and server capability. |
-
-### Engine and column capabilities
-
-`Table[E Engine]` and `Query[E Engine]` carry engine identity in their type parameters. `MergeTreeFamily` gates `PREWHERE` and `SAMPLE`, with a valid sampling key required where applicable. `FinalizableEngine` covers supported merge semantics for Replacing, Summing, Aggregating, Collapsing, and VersionedCollapsing families. Ordinary `MergeTree` rejected `FINAL` on both DSL probe releases. Graphite and Coalescing have distinct engine descriptors and depend on server support. `AlterableEngine` limits applicable schema operations. `Memory` and `Log` expose their own capabilities. `View` and `MaterializedView` are readable relation kinds with dedicated DDL nodes. The compiler checks capabilities known from the schema, while server-dependent support follows the ClickHouse release and configuration.
-
-`WritableCol[T]` supports typed reads and writes. `ComputedCol[T]` exposes read-only `MATERIALIZED` and `ALIAS` expressions, and `EphemeralCol[T]` models write-only `EPHEMERAL` columns. Defaulted writable columns may be omitted. The compiler preserves logical source IDs through aliases and projections and validates ownership, computed status, and uniqueness when columns are combined dynamically.
-
-### One SQL IR and parameter namespace
-
-- `cksql` constructs immutable fragments from trusted SQL text, identifier nodes, typed parameter holes, and other fragments. Identifier segments and type grammar are validated separately. `cksql.Raw` marks trusted text. The complete SQL API rejects unterminated or multiple statements.
-- One `{orm_paramN:Type}` collector carries parameter names, types, raw values, and forced settings across CTEs, subqueries, union branches, and insert-select. Placeholders refer to the shared type registry. The transports apply their own escaping after SQL lowering.
-- Ordinary `IN` and `NOT IN` value lists use typed Array parameters. The compiler splits these at a 40,000 UTF-16 code-unit budget between elements, preserving order and keeping an oversized single element intact. Nonliteral operands use an expression list. `Contains`, `StartsWith`, and `EndsWith` escape literal backslashes, `%`, and `_` before adding wildcards. A caller-authored `LIKE` or `ILIKE` retains its pattern semantics.
-- The compiler validates inner, outer, cross, and ASOF join shape and source identity. Nullable joins force `join_use_nulls = 1` and reject conflicting settings even when nested. A projected match marker such as `toUInt8(1)` becomes NULL on an unmatched side and stays present for a matched row with all-null or empty data. Scalar and whole-row nullability survive derived references.
-- The compiler renders `WITH` CTEs, `SELECT`, `FROM` with per-source `FINAL` and `SAMPLE`, joins and `ARRAY JOIN`, `PREWHERE`, `WHERE`, `GROUP BY` with `WITH TOTALS`, `HAVING`, `ORDER BY`, `LIMIT BY`, ordinary limits and offsets, and settings in deterministic order. The transport adds the requested format. `UNION ALL` and `UNION DISTINCT` preserve branch-local scope and validate positional arity and type compatibility. Totals use a separate result channel.
-- `fn` descriptors validate input types and infer the ClickHouse result used for decoding. `fn.SumDecimal` and `fn.SumIfDecimal` expose `Decimal(min(76, max(38, P)), S)` using a result cast, consistent with the parity audit. A cast on the input changes the accumulator type and becomes part of the stored signature for state functions. The result cast cannot recover an overflowed accumulator.
-
-### Zero-codegen reads and writes
-
-`Select1` yields the value directly. `Select2` through `Select5` produce typed `Row2` through `Row5` values. `SelectRow` with `(*RowBinder).Bind[T]` declares the projection and typed destination mapping. A prototype validates the binder shape, while execution binds to local destinations. `ScanStructs[R]` offers an opt-in reflection path with cached field mapping, explicit `db` tags, and errors for duplicate or missing aliases. Retained results own their variable-length values.
-
-`QueryRows[T]` exposes `All` for materialization, `One` for a single result, and `Stream` returning `iter.Seq2[T, error]`. Immutable query plans share frozen AST nodes and allocate mutable state for each execution. Streams acquire lazily, stop on `yield == false`, and cancel or drain according to the transport. A terminal error is reported once after any good prefix rows. Row hydration consumes decoded values from the response format.
-
-`TypedBatch`, `BatchWriter`, and `AppendColumn[T]` fill typed column buffers for bulk ingest. Batch code checks table ownership, schema, and equal lengths before sending a block and rolls back partial local appends on error. Native blocks have a fixed column layout. Omitted columns are handled at the plan boundary, and incompatible mixed-omission batches fail before transmission. `InsertBuilder.Values` emits SQL `DEFAULT` where needed and keeps omission, NULL, and a present zero value distinct. `InsertFromSelect` checks target insertable columns and aligns output by position. Streaming `JSONEachRow` uses a typed encoder with transport backpressure and defined temporal and omission rules.
-
-### Optional generation
-
-`cmd/ckgen` uses `go/parser`, `go/ast`, `go/types`, `go list -json -compiled -export -deps`, and `go/importer.ForCompiler` backed by the selected export files. The Go tool resolves build settings, and explicit schema declarations serve as generator inputs. The generator emits table-specific row types and batch inserters such as `OrdersSelectRow`, `OrdersInsertRow`, and `OrdersBatchInserter`. The generated code is formatted deterministically and uses the same public APIs and codecs as handwritten code. `ckgen -check` detects drift. [Generated typed batch example](../examples/codegen-typed-batch/README.md)
-
-## 5. Security, sessions, errors, telemetry, and Atlas DDL export
-
-### Session lifecycle and cancellation
-
-`RunInSession` creates a child session with an explicit or generated `ckom_` ID, normalizes the effective identity once, and pins HTTP sessions to an endpoint and Native sessions to a physical lease. Children inherit applicable defaults. Nested calls use distinct sessions, reject reuse of ancestor IDs and nested `session_check=1`, and maintain their own temporary-object registry. A top-level `session_check=1` requires an explicit ID. Losing a pinned Native lease ends its session continuity.
-
-Each root client shares a FIFO concurrency queue with its descendants, keyed by the effective nonempty session ID. Stateless requests bypass it. Doubly linked waiters allow O(1) removal on cancellation. The limiter clears closures, listeners, and idle keys (`PERF-002`). Admission and release are idempotent. Canceled waiters leave the queue without executing. A stream holds its slot until exhaustion. Early close schedules bounded recovery and returns promptly while the slot remains held.
-
-For an abandoned named HTTP session stream, recovery attempts out-of-session `KILL QUERY WHERE query_id = {id:String} SYNC` with the bound original query ID, a fresh request ID, and applicable auth and replica routing. It polls `SELECT 1` in the affected session even if the kill fails. A parsed `SESSION_IS_LOCKED` is the only retryable probe error. The interval increases from 10 ms up to 250 ms, subject to the configured request timeout or a 30 s default. Each probe is bounded by the remaining budget. Success, a different probe failure, or budget exhaustion releases the local slot. Native cancellation follows the packet and lease boundary in §2. Cancellation can leave server execution unknown, and the client avoids automatic write replay in that state.
-
-The session validates and registers temporary names before creation, deduplicates them, and cleans them in reverse order with `DROP TEMPORARY TABLE IF EXISTS` on the owning session and a separate cleanup deadline. It collects cleanup and lease-close failures, including failure to obtain a cleanup acknowledgement. `WithSessionOnCleanupError` reports these alongside the callback's outcome. Without a hook, a successful callback can return a cleanup error, and a failed callback retains its original error.
-
-### Closed errors and telemetry
-
-Error kinds are `client_validation`, `session`, `internal`, `decode`, `request_failed`, `timeout`, and `aborted`. Errors carry safe operation and transport metadata where applicable, including query ID, server code, and decoded field or row location. Errors preserve causes for `errors.Is` and `errors.As` where safe. `ExecutionState` records what the exchange established independently of error kind.
-
-For server rejections, both HTTP and Native TCP keep `Error.Message` and `err.Error()` sanitized. The rendered error uses the server code and name or HTTP status where available. Callers can inspect bounded diagnostics explicitly in HTTP's `Error.ResponseText`, which is empty on authentication failures, or Native TCP's `Error.Exception`. Those fields can contain SQL and parameter values echoed by ClickHouse.
-
-| State | Meaning |
-| --- | --- |
-| `not_sent` | The operation failed locally or the transport proved that it did not send the request. |
-| `rejected` | A definitive server failure or known response/decoding failure was observed. An insert can have acknowledged earlier blocks or other side effects. |
-| `unknown` | Transmission, timeout, cancellation, or an incomplete exchange left the server outcome uncertain. |
-
-`QueryPlugin` uses per-execution scopes, starts hooks in registration order, and finishes them in reverse order. Each scope ends exactly once, including early consumer stop and terminal errors with partial rows. Hook failures leave the application outcome intact. `NewSlogPlugin` and the dependency-free `otel` tracer interface use the same lifecycle. `contrib/otel` supplies the OpenTelemetry bridge. Validated W3C trace fields propagate through the selected transport. With no logger or plugins configured, the direct path skips event creation, fingerprinting, dispatch, and observer-only stream accounting (`PERF-006`). Tests compare observed and unobserved requests on the wire.
-
-The classifier uses the audited fixture of 647 ClickHouse error code/name pairs from v26.3.48.2 and 64 HTTP status codes. The fixture test verifies the SHA-256 of ordered compact JSON with `clickhouse` pairs and `http` codes against `2c7a3e4dd80f08f3ac552c32cf6698942a8fe3bfb8a7d979066ffa4c8a496925`. The numeric code and fixed lookup select a bounded category, with `_OTHER` for unknowns. Default instrumentation emits safe operation, outcome, duration, and available row and byte statistics. It omits raw SQL, parameters, response bodies, arbitrary exception names, messages, stacks, credentials, and headers. Diagnostic export is opt-in and applies redaction and size limits.
+- **Closed error model**: `*ckexec.Error` carries a closed `ErrorKind` (`client_validation`, `session`, `internal`, `decode`, `request_failed`, `timeout`, `aborted`) and 3-state `ExecutionState` (`not_sent`, `rejected`, `unknown`). `ckexec.ClassifyError(err)` maps errors onto the closed 647 ClickHouse code + 64 HTTP status vocabulary for low-cardinality telemetry.
+- **Zero-overhead `QueryPlugin` fast path**: Plugins start in registration order and finish in reverse order exactly once, with panic isolation. When no plugins or logger are configured, `ckexec.Observe` skips event construction, fingerprinting, and hook dispatch completely.
+- **`log/slog` and OTel**: `ckexec.NewSlogPlugin(logger, opts...)` emits safe low-cardinality attributes (`op`, `transport`, `query_id`, `duration_ms`, `rows`, `bytes`, `execution_state`, `error_kind`, `ch_code`, plus `trace_id`/`span_id` when trace context is present) with zero raw SQL or credentials by default. `ckexec/ckotel` provides zero-dependency W3C propagation and OpenTelemetry Database Semantic Conventions contracts (`db.system.name=clickhouse`, `db.operation.name`, `db.namespace`, `db.query.summary`, `error.type`); `contrib/otel` bridges them to the OpenTelemetry Go SDK for both Tracing and Metrics.
 
 ### Security and reliability invariants
 
-| Audit item | Implemented behavior |
+| ID | Invariant |
 | --- | --- |
-| `F1` | Schema and descriptor validation check `Enum8` and `Enum16` members against their signed widths and escape enum labels independently. |
-| `SEC-002` | One parameter collector preserves names, types, raw values, and forced settings across nested and outer plans. |
-| `SEC-003` | The session validates and registers temporary names, cleans up its own temporary objects, and preserves the callback error. |
-| `SEC-004` | HTTP detects exceptions at protocol boundaries with tag and length checks when announced and anchored legacy fallback. Valid prefix rows survive errors, including corrupt or truncated bodies. |
-| `SEC-005` | Default diagnostics use closed classification tables and safe, owned fields. Explicitly enabled diagnostics apply bounded redaction. The original error remains available to the caller. |
-| `SEC-006` | Malformed DSNs return a fixed diagnostic without credentials. Valid DSNs strip URL userinfo after extracting auth. |
-| `REL-001` | One normalized effective session ID drives the wire, limiter, routing, and events. Explicit disable is distinct from omission. |
-| `REL-002` | Upload paths validate before acquiring sources, close each source once, and preserve the primary failure. A failed, stalled producer can finish shutdown after the session slot is released. A close error surfaces when it is the only failure. |
-| `REL-003` | Logger and hook failures are contained on successful and failing query paths. |
-| `REL-004` | The API validates synchronously. Streamed uploads report producer failures at the operation boundary. |
-| `REL-005` | The HTTP request builder canonicalizes header names before merging and applies protected transport, session, and routing headers last. |
+| `F1` | `Enum8` and `Enum16` descriptors validate signed widths and escape labels independently. |
+| `SEC-001` | `cksql.SQL` requires compile-time string constants and `cksql.Embed` requires compiler-sealed `embed.FS` plus a constant path; `ckadmin` rejects empty, omitted, or optional-filter-tainted `WHERE` predicates on `DELETE` and `UPDATE`. |
+| `SEC-002` | A single parameter collector assigns `{ckp_N:Type}` placeholders and carries pre-formatted `HTTPText`/`NativeText` and forced settings across CTEs, subqueries, unions, and `INSERT ... SELECT`. |
+| `SEC-003` | Pinned sessions validate and register temporary table names before creation, drop them in LIFO order under an independent deadline, and preserve the callback's primary error. |
+| `SEC-004` | HTTP detects in-band exceptions via tagged framing when announced and bounded 64 KiB legacy fallback, preserving valid prefix rows before surfacing the terminal error. |
+| `SEC-005` | Default `slog` and `ckotel` telemetry emits only closed classifications and low-cardinality fields; diagnostic SQL/error export is opt-in and passes through `RedactDiagnostic` with byte caps. |
+| `SEC-006` | Valid DSNs extract credentials and strip userinfo from endpoints; malformed DSNs return a fixed diagnostic without echoing credentials. |
+| `REL-001` | One normalized effective session ID drives wire parameters, FIFO queueing, endpoint affinity, and telemetry. |
+| `REL-002` | Streaming uploads validate inputs before opening sinks, close resources idempotently, and preserve primary failures. |
+| `REL-003` | Logger and plugin panics are isolated so query results and remaining finish hooks complete. |
 
-The single-statement lexer recognizes single and double quotes, backtick identifiers, `--` and `#` line comments, `/* ... */` block comments, and matching `$tag$...$tag$` heredocs. It handles escaped and doubled delimiters in their appropriate states, counts a semicolon only in SQL code, permits trailing terminators and comments, and rejects further code or unterminated syntax. Placeholder allocation is separate. The typed compiler validates arbitrary identifiers and types at the trust boundary and binds values.
-
-### Deterministic DDL and Atlas
-
-`ExportDDL(schema Schema, opts ExportOptions) ([]byte, error)` returns validated SQL. `ExportSchemaSQL(w io.Writer, schema Schema, opts ExportOptions) error` writes the validated output to a writer and propagates write errors. Both validate the entire schema before output. They emit UTF-8 with LF, stable indentation and terminators, quoted qualified identifiers, and typed literals. Persisted DDL has zero parameter slots.
-
-The exporter orders relation dependencies topologically, breaking ties by qualified name, and rejects duplicate names, unresolvable dependencies, and cycles. It preserves semantic order for columns, keys, codecs, TTL actions, and projections, and sorts map-like settings by key. It emits engine, partition, primary/order/sample keys, TTL, settings, and table comments in consistent order. View dependencies include materialized view `TO` destinations. Session temporary objects use a separate export mode.
-
-`IF NOT EXISTS` and `ON CLUSTER` are explicit deployment options. Plain canonical SQL serves as Atlas desired state. To verify a migration, run `atlas migrate diff initial --to file://schema.sql --dev-url ...` against a disposable, version-matched ClickHouse dev database, apply it to a clean dev database, and check that the next diff is empty. Compare schema semantics because the server can normalize equivalent expressions in `SHOW CREATE`. The DSL report executed its DDL fixture on 24.8.14.39 and 26.8.52.10. Its Atlas CLI probe reached the ClickHouse driver login requirement, with no Atlas diff or replay result recorded. [Atlas ClickHouse guide](https://atlasgo.io/guides/clickhouse)
-
-## 6. Verification and zero-rot documentation
-
-The recorded go-ckom live snapshot below used `clickhouse/clickhouse-server:26.3`, reporting version `26.3.76.2` and Native revision `54583`. The harness probes HTTP and Native independently, records server settings and capabilities, seeds shared fixtures, and exercises wire behavior, error completion, backpressure, session recovery, and failover. Its industry suites cover FinTech, AI/APM, metering, CDC, clickstream, social JSON, and IoT with deterministic data and independent result checks. The RealWorld and Adversarial suites also cover binary insert payloads, multiple Native dictionaries, compressed mid-stream HTTP exceptions, and writes with lost acknowledgments. [E2E guide](../e2e/README.md)
-
-| Suite | Recorded result |
-| --- | --- |
-| Root unit and integration | 1,819 passing checks across 19 packages, 96.7% aggregate statement coverage |
-| `contrib/otel` | 16 passing checks, 100.0% coverage |
-| Live E2E · `CKOM_E2E_LOAD=1 bash ./e2e/run.sh` | 1,014 passing assertions (104 top-level, 910 subtests) |
-| Proxy, HTTPS, Native TLS, and mTLS · `bash ./e2e/run-proxy.sh` | 23 passing assertions (4 top-level, 19 subtests) |
-| `TestLoadStreamingMillion` | HTTP 3.94 s / 2.76 MB peak sampled heap growth. Native 6.68 s / 2.54 MB peak sampled heap growth. |
-
-The earlier Docker reference audit used ClickHouse `26.3.76.2` on `linux/arm64`, with independent HTTP and Native probes. It counted 34 ck-orm E2E files and 14 runnable examples, with 278 passed, 3 skipped, and 0 failed across 48 files in the combined upstream run.
+## 6. Verification, CI gates, and zero-rot documentation
 
 | Make target | Verification contract |
 | --- | --- |
-| `test` | Offline package tests and runnable examples via `go test ./...`. |
-| `race` | `go test -race ./...` for shared builders, transport and session bookkeeping, hooks, and close paths. |
-| `cover` | `go test -covermode=atomic -coverpkg=./... -coverprofile=coverage.out ./...` for cross-package statement coverage. Track fault and ambiguity cases independently. |
-| `vet` | `go vet ./...` for package analysis. |
-| `check-zerodep` | Reject `require` directives or any output beyond the exact root module line with `GOWORK=off`. Build with `CGO_ENABLED=0`. |
-| `e2e` | Run the Compose harness through `bash ./e2e/run.sh`. Execute the same behavioral contract against Native and HTTP. |
-| `e2e-proxy` | Run `bash ./e2e/run-proxy.sh` for TLS, mTLS, proxy routing, RBAC, and failure paths. |
-| `bench` | Run the isolated five-library suite, validate live row counts on ClickHouse 26.3, and capture raw metrics and environment metadata. |
-| `docs-check` | Run `go run ./cmd/docgen --check`, `go run ./cmd/docgen --check-i18n`, and `go test ./docs/...`. |
-
-### Live 100,000-row benchmarks
-
-Five-library benchmarks ran on Apple M1 Max with Go `1.27.4` and Docker ClickHouse `26.3.77.6` (revision `54584`). Each operation processes 100,000 rows using the same `Memory` schema and fixture. The table reports the median-time sample from three runs of three iterations. Each write is independently counted and truncated outside the timing window. The timed reads distinguish full row materialization, row-by-row scan, and reusable column buffers. [Full benchmark results and raw samples](../e2e/bench/README.md)
-
-| Path | Write rows/s | Read rows/s |
-| --- | ---: | ---: |
-| go-ckom Native TypedBatch / ScanStructs | 1,293,266 | 2,477,912 |
-| go-ckom Native BatchWriter / RowBinder | 968,686 | 952,239 |
-| go-ckom sqlcompat Native TxBatch / scan | 817,533 | 1,303,808 |
-| ch-go Proto (uncompressed) | 1,179,543 | 4,414,153 |
-| clickhouse-go/v2 Native Batch / Select | 1,100,826 | 1,980,446 |
-| Uptrace Insert / Select | 1,153,230 | 2,711,562 |
-| GORM CreateInBatches / Find | 701,343 | 1,146,667 |
+| `make test:unit` (`test-unit`) | `GOWORK=off go test -race ./...` and `GOWORK=off CGO_ENABLED=0 go test -tags=purego ./...` (100% offline, zero containers) — covers Layer 1–4 unit tests, compile-time negative tests, `TestRootZeroDependencyModule`, `TestStrictUnidirectionalDAG`, `TestExportedAPISnapshotAndBudgets`, and offline tests for all 18 examples. |
+| `make test:e2e` (`test-e2e`, `e2e`) | Runs `bash ./e2e/run.sh` with `//go:build e2e` against live ClickHouse over both Native TCP and HTTP(S). |
+| `make e2e-proxy` | Runs `bash ./e2e/run-proxy.sh` for HTTPS, Native TLS, mTLS, forward CONNECT, and reverse proxy routing. |
+| `make lint` | `GOWORK=off golangci-lint run ./...` enforcing `.golangci.yml` v2 linters and `depguard` layer rules. |
+| `make check-dag` | Verifies via `go list -deps` that Layers 1–3 (`cktype`, `expr`, `schema`, `query`, `cksql`, `ckadmin`) and pure compiler internals import zero forbidden transport/SQL/logging packages. |
+| `make check-zerodep` | Verifies zero `require` directives in `go.mod`, single-module `go list -m all` with `GOWORK=off`, and `CGO_ENABLED=0 go build ./...`. |
+| `make docs-check` | Runs `cmd/docgen --check`, `cmd/docgen --check-i18n`, and `go test ./docs/...` (compiling every Go code fence in authored Markdown and verifying every relative link). |
+| `make bench` | Runs the isolated five-library benchmark suite in `e2e/bench`. [Benchmark guide](../e2e/bench/README.md) |
 
 ### Documentation checks
 
-`cmd/docgen` renders the English and Simplified Chinese references, English chapter pages, and LLM files from ordered Markdown sources. It rebases relative links and checks translation source hashes, Go fence IDs, and example markers. For all 18 runnable examples it captures statements, parameter values, settings, and formats from `-capture-json`. The example tests exercise capture offline, and the tagged live tests run the examples against ClickHouse. [English reference](reference.md) · [Examples catalog](examples/index.md) · [LLM index](llms.txt)
-
-`docs/docs_test.go` compiles authored Go fences against the root module in a temporary module with `GOWORK=off`, checks relative link targets, and runs the generator's drift and i18n checks. `make docs-check` is the entry point for these checks. [Makefile](../Makefile) · [Documentation style guide](src/STYLE.md)
+`cmd/docgen` renders `docs/api.md` (extracting exported types, functions, and Go 1.27 concrete generic methods across all layers and `contrib/` submodules), `docs/reference.md`, `docs/reference/*.md`, `docs/zh-hans/reference.md`, `docs/examples/index.md` (from `-capture-json` across all 18 runnable examples), `docs/llms.txt`, and `docs/llms-full.txt`. `docs/docs_test.go` compiles every authored Go code fence against the local root module with `GOWORK=off`, validates every relative Markdown link, and verifies zero docgen/i18n drift. [Makefile](../Makefile) · [Documentation style guide](src/STYLE.md)
 
 ## 7. Relationship to ck-orm
 
-go-ckom takes its query model and safety rules from ck-orm, its TypeScript counterpart. The reference point is ck-orm v0.0.34 at `d705b67791d3ca988db89ae01d5ad133e1cb5242`. The table lists the deliberate differences in behavior that both libraries have, so a reader can tell a decision from drift. It does not list features only go-ckom has, such as `database/sql` compatibility in `sqlcompat`.
+go-ckom draws its ClickHouse query safety principles from ck-orm (TypeScript) while adopting a Go-native layered architecture, Go 1.27 generics, and first-class Native TCP columnar execution.
 
-| Topic | ck-orm | go-ckom | Reason |
+| Topic | ck-orm (TypeScript) | go-ckom v2 (Go 1.27+) | Reason |
 | --- | --- | --- | --- |
-| Where a statement runs | A builder comes from a client, and awaiting it sends it. | A builder is a value with no client. `ctx` and a `*Client` or `*Session` are arguments of the call that sends it. | Go passes cancellation explicitly, and one builder can run on any client or session. |
-| Right side of a left join | The builder forces `join_use_nulls = 1` and infers the right side as nullable. | The builder forces the same setting. The caller lifts each right-side projection with `JoinedNullable`, and the compiler rejects a direct column projection that is not lifted. | A Go column has one static type. It cannot change with the join it is used in. |
-| Repeated `where` | A later call replaces the predicates of an earlier call. | Calls accumulate and are joined with `AND`. | Replacing a predicate widens the query without an error. |
-| Optional filters | `where`, `and`, and `or` skip an `undefined` predicate. A predicate whose value is `undefined` throws. | Go has no `undefined`. `EqOpt`, `InOpt`, and the other `Opt` helpers return an omitted predicate for a nil pointer or an empty slice, and `Where`, `And`, and `Or` skip it. The `ckadmin` compilers for `DELETE`, `UPDATE`, and `KILL` reject a predicate that omitted anything. | The skip exists to build SELECT filters from optional input. In a statement that changes or stops something, a skipped filter widens the effect. |
-| Required insert columns | The insert row type requires every column without `DEFAULT`, so an omission fails type checking. | `Insert(...).Values` and `InsertFromSelect` return an error when the statement is built if a column without a declared default is missing. `DefaultValue(col, cktype.None[T]())` requests the default on purpose. | Go cannot derive a required field set per table for free-form assignments, so the check runs when the statement is built. |
-| Management statements | Out of scope. `ALTER` and migrations stay in the application's migration tool. | Schema comparison and versioning are out of scope in the same way. The `ckadmin` package compiles `ALTER TABLE`, access control, backup, and similar statements without sending them. The root package does not contain them. | A Go service often issues these statements itself. A separate package holds the root package to ck-orm's scope. |
+| Builder vs execution | Builders hang off a client and awaiting executes them. | Layer 3 `Query[C]` and `InsertBuilder[C]` are pure immutable values with zero transport imports; `ctx` and an open `ckexec.Executor` / `*ckexec.Session` are passed at execution time in Layer 4. | Keeps the SQL builder zero-dependency, testable offline, and interoperable across Native TCP, HTTP, `database/sql`, `clickhouse-go/v2`, and `ch-go`. |
+| Outer-join nullability | Infers nullable right-side types in TypeScript and forces `join_use_nulls = 1`. | Forces `join_use_nulls = 1` by default and audits the AST for unguarded outer-join columns. Callers project `expr.Nullable(col)` (2-state `cktype.Nullable[T]`) or apply a 1-call null barrier (`expr.IfNull`), or opt into ClickHouse defaults via `.JoinUseDefaults()`. | Go columns have a single static type; explicit 2-state lifting and AST auditing prevent silent type mismatches without losing ClickHouse's zero-overhead default option. |
+| Repeated `Where` | Later call replaces earlier predicates. | `Where` accumulates predicates with `AND`. | Replacing a filter silently widens a query. |
+| Optional filters and mutations | Skips `undefined` predicates. | `expr.Opt`, `expr.OptSlice`, and lazy `expr.When` produce omitted tainted predicates skipped by `SELECT WHERE`; `expr.RequiredSlice` fails closed (`0 = 1`) for tenant/RBAC filters. `ckadmin` rejects omitted or tainted `WHERE` predicates on `DELETE` and `UPDATE`. | Prevents optional UI filters from silently turning a tenant-scoped `DELETE`/`UPDATE` into a broader mutation. |
+| Omitted vs NULL insert inputs | Uses `undefined` vs `null`. | Separates 2-state `cktype.Nullable[T]` (for SQL `Nullable(T)`) from 3-state `cktype.Optional[T]` (`None` = `DEFAULT`, `Null` = SQL `NULL`, `Some` = value) via `col.SetOptional`. | Eliminates ambiguity between SQL NULL, Go zero values, and omitted `DEFAULT` columns. |
+| Management & transactions | Out of scope. | Pure-compile `ckadmin` package compiles mutations, partition/optimize operations, `KILL QUERY`, and explicit transaction statements without performing network I/O; `ckexec.Session` exposes `RunInTx`/`BeginTx` strictly on pinned sessions. | Gives Go services safe, auditable operational statements while keeping schema diffing/AutoMigrate out of core scope. |
 
-Two controls keep the root package at that scope. `TestExportedAPI` compares the names it exports with `testdata/exported_api.txt`, as ck-orm pins its public exports in `public_api.test.ts`. The [package DAG](#package-dag) shows `ckadmin` layered on the root package.
+`TestExportedAPISnapshotAndBudgets` pins the exact public symbol inventory across all 12 root-module packages in `testdata/exported_api.txt` (1,648 symbols total; root package exports only `Version`).

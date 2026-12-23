@@ -287,7 +287,7 @@ func TestDecimalCodecs(t *testing.T) {
 	raw, err = d.MarshalJSON()
 	requireOK(t, err)
 	equalTo(t, string(raw), `"-1.250"`)
-	val, err := d.Value()
+	val, err := d.SQLValue()
 	requireOK(t, err)
 	equalTo(t, val, any("-1.250"))
 	for _, src := range []any{"1.250", []byte("1.250"), MustParseDecimal("1.250"), new(MustParseDecimal("1.250"))} {
@@ -330,15 +330,36 @@ func TestDecimalCodecs(t *testing.T) {
 		}
 		for _, sign := range []int64{-1, 1} {
 			o := new(big.Int).Mul(pow10(int32(tc.p)), big.NewInt(sign))
-			_, n, err := s.ReadBinary(appendSignedLE(nil, o, width))
-			equalTo(t, n, 0)
-			requireError(t, err)
+			out, n, err := s.ReadBinary(appendSignedLE(nil, o, width))
+			requireOK(t, err)
+			equalTo(t, n, width)
+			equalTo(t, out.Coefficient().Cmp(o), 0)
+			equalTo(t, out.Scale(), 1)
 			v, err := DecimalFromBigInt(o, 1)
 			requireOK(t, err)
 			dst, err := s.AppendBinary([]byte{1, 2}, v)
 			requireError(t, err)
 			equalTo(t, string(dst), "\x01\x02")
 		}
+	}
+	// ClickHouse server arithmetic (sum(Decimal(38,18)), +, WITH TOTALS) can emit
+	// full signed 128-bit values exceeding 10^38 - 1 on the wire.
+	spec38 := DecimalSpec{Precision: 38, Scale: 18}
+	maxI128 := MustParseInt128("170141183460469231731687303715884105727")
+	minI128 := MustParseInt128("-170141183460469231731687303715884105728")
+	for _, tc := range []struct {
+		raw  Int128
+		want string
+	}{
+		{maxI128, "170141183460469231731.687303715884105727"},
+		{minI128, "-170141183460469231731.687303715884105728"},
+	} {
+		wire, err := tc.raw.AppendBinary(nil)
+		requireOK(t, err)
+		got, n, err := spec38.ReadBinary(wire)
+		requireOK(t, err)
+		equalTo(t, n, 16)
+		equalTo(t, got.String(), tc.want)
 	}
 	for _, s := range []DecimalSpec{{0, 0}, {77, 0}, {1, 2}} {
 		requireError(t, errOnly(NewDecimalSpec(s.Precision, s.Scale)))

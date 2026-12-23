@@ -494,3 +494,84 @@ func TestPingFailures(t *testing.T) {
 		})
 	}
 }
+
+func TestPinnedEarlyRowsClosePreservesSocket(t *testing.T) {
+	for _, reply := range []string{"eos", "cancelled_exception"} {
+		t.Run(reply, func(t *testing.T) {
+			ready := make(chan struct{})
+			// Single connection handler: if the client retired and dialed a second
+			// connection, mockServer would fail the test!
+			addr := mockServer(t, func(raw net.Conn) {
+				p := queryPeer(t, raw, ClientRevision, nil)
+				p.sendBlock(t, ServerCodeData, testBlock(t, 1), 0)
+				close(ready)
+				equal(t, get(t, p.ReadUVarInt), ClientCodeCancel)
+				// Simulate an in-flight block arriving before the server finishes cancel.
+				p.sendBlock(t, ServerCodeData, testBlock(t, 2), 0)
+				if reply == "eos" {
+					p.send(t, ServerCodeEndOfStream)
+				} else {
+					p.exception(t, 394)
+				}
+				// Next query MUST reuse the exact same pinned connection!
+				p.ping(t)
+				equal(t, p.query(t, ClientRevision).sql, "SELECT 2")
+				p.delimiter(t, nil)
+				p.sendBlock(t, ServerCodeData, testBlock(t, 42), 0)
+				p.send(t, ServerCodeEndOfStream)
+			})
+			c := mockClient(t, Config{Addrs: []string{addr}, Pinned: true})
+			rows, err := c.QueryRows(t.Context(), QueryRequest{SQL: "SELECT 1"})
+			mustOK(t, err)
+			equal(t, rows.Next(t.Context()), true)
+			<-ready
+			mustOK(t, rows.Close())
+			// Second Close is a no-op.
+			mustOK(t, rows.Close())
+			var got uint64
+			mustOK(t, c.Query(t.Context(), QueryRequest{SQL: "SELECT 2"}, func(b *nativeblock.Block) error {
+				got = b.Columns[0].Column.RowAny(0).(uint64)
+				return nil
+			}))
+			equal(t, got, uint64(42))
+		})
+	}
+}
+
+func TestPooledEarlyRowsCloseReusesSocket(t *testing.T) {
+	for _, reply := range []string{"eos", "cancelled_exception"} {
+		t.Run(reply, func(t *testing.T) {
+			ready := make(chan struct{})
+			// Single mockServer handler verifies the pooled client reuses the same TCP socket.
+			addr := mockServer(t, func(raw net.Conn) {
+				p := queryPeer(t, raw, ClientRevision, nil)
+				p.sendBlock(t, ServerCodeData, testBlock(t, 1), 0)
+				close(ready)
+				equal(t, get(t, p.ReadUVarInt), ClientCodeCancel)
+				p.sendBlock(t, ServerCodeData, testBlock(t, 2), 0)
+				if reply == "eos" {
+					p.send(t, ServerCodeEndOfStream)
+				} else {
+					p.exception(t, 394)
+				}
+				p.ping(t)
+				equal(t, p.query(t, ClientRevision).sql, "SELECT 2")
+				p.delimiter(t, nil)
+				p.sendBlock(t, ServerCodeData, testBlock(t, 99), 0)
+				p.send(t, ServerCodeEndOfStream)
+			})
+			c := mockClient(t, Config{Addrs: []string{addr}, Pinned: false})
+			rows, err := c.QueryRows(t.Context(), QueryRequest{SQL: "SELECT 1"})
+			mustOK(t, err)
+			equal(t, rows.Next(t.Context()), true)
+			<-ready
+			mustOK(t, rows.Close())
+			var got uint64
+			mustOK(t, c.Query(t.Context(), QueryRequest{SQL: "SELECT 2"}, func(b *nativeblock.Block) error {
+				got = b.Columns[0].Column.RowAny(0).(uint64)
+				return nil
+			}))
+			equal(t, got, uint64(99))
+		})
+	}
+}

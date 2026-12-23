@@ -203,6 +203,9 @@ func (c *decimalColumn[T]) encode(w output) error {
 	return writeFixed(w, c.Data)
 }
 func (c *decimalColumn[T]) DecodeColumn(r *wire.Reader, rows int) error {
+	return c.decodeColumnMasked(r, rows, nil)
+}
+func (c *decimalColumn[T]) decodeColumnMasked(r *wire.Reader, rows int, nulls []byte) error {
 	n, err := c.width()
 	if err != nil {
 		return err
@@ -210,8 +213,21 @@ func (c *decimalColumn[T]) DecodeColumn(r *wire.Reader, rows int) error {
 	if rows > 0 && !r.AllowsAllocation(n) {
 		return wire.ErrSizeLimitExceeded
 	}
-	spec := c.spec()
-	return readFixed(&c.values, r, rows, func(data []T) error { return checkCoefficient(spec, data) })
+	if nulls == nil {
+		return readFixed(&c.values, r, rows, nil)
+	}
+	idx := 0
+	return readFixed(&c.values, r, rows, func(part []T) error {
+		base := idx
+		idx += len(part)
+		var zero T
+		for i := range part {
+			if nulls[base+i] != 0 {
+				part[i] = zero
+			}
+		}
+		return nil
+	})
 }
 
 type ColEnum8 struct{ enumColumn[int8] }
@@ -289,4 +305,26 @@ func (c *enumColumn[T]) encode(w output) error {
 }
 func (c *enumColumn[T]) DecodeColumn(r *wire.Reader, rows int) error {
 	return readFixed(&c.values, r, rows, c.check)
+}
+func (c *enumColumn[T]) decodeColumnMasked(r *wire.Reader, rows int, nulls []byte) error {
+	if nulls == nil {
+		return c.DecodeColumn(r, rows)
+	}
+	idx := 0
+	return readFixed(&c.values, r, rows, func(part []T) error {
+		base := idx
+		idx += len(part)
+		for i, v := range part {
+			if nulls[base+i] != 0 {
+				if len(c.members) > 0 {
+					part[i] = T(c.members[0].Value)
+				}
+				continue
+			}
+			if _, ok := c.labels[v]; !ok {
+				return fmt.Errorf("nativeblock: unknown enum code %d", v)
+			}
+		}
+		return nil
+	})
 }

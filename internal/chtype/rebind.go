@@ -85,8 +85,7 @@ func RebindInstantUTC(d TypeDesc, hasSubSecond bool) TypeDesc {
 		if n.kind == DateTime32 {
 			n.kind = DateTime
 		}
-		if hasSubSecond {
-			n.kind = DateTime64
+		if hasSubSecond && n.kind == DateTime64 {
 			n.precision = max(n.precision, 3)
 		}
 		return TypeDesc{&n}
@@ -132,7 +131,7 @@ func rebind(d TypeDesc, vals []any, budget *int) (TypeDesc, datetimeEvidence, er
 	var evidence datetimeEvidence
 	var groups [][]any
 	switch d.Kind() {
-	case Array:
+	case Array, Nested:
 		groups = make([][]any, 1)
 	case Map:
 		groups = make([][]any, 2)
@@ -162,12 +161,17 @@ func rebind(d TypeDesc, vals []any, budget *int) (TypeDesc, datetimeEvidence, er
 				if t.Time().Nanosecond() != 0 {
 					evidence |= fractionEvidence
 				}
+			case cktype.Ticks64:
+				evidence |= instantEvidence
+				if t.Precision > 0 {
+					evidence |= fractionEvidence
+				}
 			default:
 				if reflect.ValueOf(v).Kind() == reflect.String {
 					evidence |= stringEvidence
 				}
 			}
-		case Array, Tuple:
+		case Array, Tuple, Nested:
 			items, err := sequence(d, v)
 			if err != nil {
 				return TypeDesc{}, 0, err
@@ -207,6 +211,18 @@ func rebind(d TypeDesc, vals []any, budget *int) (TypeDesc, datetimeEvidence, er
 	n.fields = slices.Clone(n.fields)
 	n.args = slices.Clone(n.args)
 	for i, group := range groups {
+		if d.Kind() == Nested {
+			bound, observed, err := rebind(d.NestedRecord(), group, budget)
+			if err != nil {
+				return TypeDesc{}, 0, err
+			}
+			if observed.mixed() {
+				return TypeDesc{}, 0, fmt.Errorf("chtype: %s parameter mixes datetime instants with datetime strings", d.Kind())
+			}
+			evidence |= observed
+			n.fields = bound.fields
+			continue
+		}
 		var child *TypeDesc
 		if d.Kind() == Tuple {
 			child = &n.fields[i].Type

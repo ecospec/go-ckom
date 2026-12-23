@@ -76,7 +76,7 @@ func TestJSONDoc(t *testing.T) {
 	data, err = d.AppendText([]byte{'x'})
 	requireOK(t, err)
 	equalTo(t, string(data), "x"+original)
-	sqlValue, err := d.Value()
+	sqlValue, err := d.SQLValue()
 	requireOK(t, err)
 	equalTo(t, sqlValue, any(original))
 	var got JSONDoc

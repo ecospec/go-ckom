@@ -33,6 +33,13 @@ type Column interface {
 type StateEncoder interface{ EncodeState(*wire.Writer) error }
 type StateDecoder interface{ DecodeState(*wire.Reader) error }
 
+// maskedColumn is implemented by columns that validate decoded values so
+// Nullable and LowCardinality(Nullable(...)) can skip domain/range checks on
+// NULL placeholder slots.
+type maskedColumn interface {
+	decodeColumnMasked(r *wire.Reader, rows int, nulls []byte) error
+}
+
 type output struct {
 	*wire.Writer
 	stream     bool

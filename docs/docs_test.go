@@ -270,6 +270,42 @@ func TestDocgenCheckAndI18n(t *testing.T) {
 	}
 }
 
+func TestGeneratedV2APIGenericMethods(t *testing.T) {
+	root := repoRoot(t)
+	data, err := os.ReadFile(filepath.Join(root, "docs", "api.md"))
+	if err != nil {
+		t.Fatalf("read docs/api.md: %v", err)
+	}
+	content := string(data)
+	for _, want := range []string{
+		"github.com/ecospec/go-ckom/cktype",
+		"github.com/ecospec/go-ckom/expr",
+		"github.com/ecospec/go-ckom/schema",
+		"github.com/ecospec/go-ckom/query",
+		"github.com/ecospec/go-ckom/cksql",
+		"github.com/ecospec/go-ckom/ckadmin",
+		"github.com/ecospec/go-ckom/ckexec",
+		"github.com/ecospec/go-ckom/ckexec/ckotel",
+		"github.com/ecospec/go-ckom/ckexec/native",
+		"github.com/ecospec/go-ckom/ckexec/ckhttp",
+		"github.com/ecospec/go-ckom/ckexec/stdsql",
+		"github.com/ecospec/go-ckom/contrib/otel",
+		"github.com/ecospec/go-ckom/contrib/clickhousev2",
+		"github.com/ecospec/go-ckom/contrib/chgo",
+		"func (q Query[C]) Pipe[A any](",
+		"func (e Expr[T]) Cast[U any](",
+		"func (e Expr[T]) TryCast[U any](",
+		"func (d *Def[C]) Col[T any](",
+		"func (b *InsertBlock) Col[T any](",
+		"func (b *Binder[R]) Bind[T any](",
+		"func (c TableCTE) Col[T any](",
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("docs/api.md missing %q", want)
+		}
+	}
+}
+
 // scanDoc keeps fence bodies separate from prose and reports zero-based source lines.
 func scanDoc(lines []string, fence func(start, end int, info string), prose func(first int, text string)) {
 	for i := 0; i < len(lines); {

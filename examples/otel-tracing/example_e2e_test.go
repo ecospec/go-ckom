@@ -11,13 +11,23 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/ckexec/ckhttp"
 	"github.com/ecospec/go-ckom/cksql"
 )
 
+func execDDL(ctx context.Context, exec ckexec.Executor, frag cksql.Fragment) error {
+	plan, err := frag.ToSQL()
+	if err != nil {
+		return err
+	}
+	_, err = ckexec.Run(ctx, exec, plan)
+	return err
+}
+
 func TestLiveReadings(t *testing.T) {
 	cfg := liveDatabase(t)
-	ctx, export, err := setupTracing(t.Context(), &cfg)
+	ctx, exp, err := setupTracing(t.Context(), &cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,10 +44,10 @@ func TestLiveReadings(t *testing.T) {
 	if want := []readingAverage{{"alpha", 2}, {"beta", 4}}; !slices.Equal(rows, want) {
 		t.Errorf("average readings = %+v, want %+v", rows, want)
 	}
-	assertTracing(t, export, headers, false)
+	assertTracing(t, exp, headers, false)
 }
 
-func liveDatabase(t *testing.T) ckom.Config {
+func liveDatabase(t *testing.T) ckhttp.Config {
 	t.Helper()
 	if os.Getenv("CKOM_E2E") != "1" {
 		t.Skip("set CKOM_E2E=1 to run against ClickHouse")
@@ -47,21 +57,20 @@ func liveDatabase(t *testing.T) ckom.Config {
 	if host == "" || user == "" || !hasPassword {
 		t.Fatal("CKOM_E2E_HTTP_URL, CKOM_E2E_USER and CKOM_E2E_PASSWORD are required")
 	}
-	cfg := ckom.Config{
-		Protocol: ckom.ProtocolHTTP, Host: host, Database: "default",
-		Auth: ckom.Auth{Username: user, Password: password}, RequestTimeout: 30 * time.Second,
+	cfg := ckhttp.Config{
+		Endpoints: []string{host}, Database: "default", DisableProxy: true,
+		Auth: ckhttp.Auth{Username: user, Password: password}, RequestTimeout: 30 * time.Second,
 	}
 	admin := openClient(t, cfg)
 	dbName := fmt.Sprintf("ckom_ex_otel_tracing_%d", time.Now().UnixNano())
-	database := cksql.Identifier(dbName)
-	if err := admin.ExecFragment(t.Context(), cksql.Build("CREATE DATABASE ", database)); err != nil {
+	if err := execDDL(t.Context(), admin, cksql.SQL("CREATE DATABASE ?", cksql.Ident(dbName))); err != nil {
 		t.Fatal(err)
 	}
 	// Registered after admin.Close so the database is dropped first.
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if err := admin.ExecFragment(ctx, cksql.Build("DROP DATABASE IF EXISTS ", database, " SYNC")); err != nil {
+		if err := execDDL(ctx, admin, cksql.SQL("DROP DATABASE IF EXISTS ? SYNC", cksql.Ident(dbName))); err != nil {
 			t.Error(err)
 		}
 	})

@@ -83,20 +83,23 @@ func checkRunOutput(t *testing.T, want string) {
 func TestCapture(t *testing.T) {
 	statements := checkCapture(t, 4).Statements
 	requireSQL(t, statements[0], "CREATE TEMPORARY TABLE `probes`", "`seen_at` DateTime64(3, 'UTC')", "ENGINE = Memory")
-	requireSQL(t, statements[1], "INSERT INTO `probes`", "FORMAT Values\n",
-		`('Needle%_\\tail', 1767225600000)`, `('old-Needle%_\\tail', 1767225599999)`)
-	query := statements[2]
-	requireSQL(t, query, "`probes`.`probe_id` LIKE {orm_param1:String}",
-		"`probes`.`seen_at` >= {orm_param2:DateTime64(3, 'UTC')}", "ORDER BY `probes`.`probe_id` ASC", "LIMIT 5")
-	if strings.Contains(query.SQL, "Needle") || strings.Contains(query.SQL, "2026-01-01") {
-		t.Errorf("search text or cutoff interpolated into SQL: %s", query.SQL)
+	requireSQL(t, statements[1], "INSERT INTO `probes`", "VALUES ",
+		`('Needle%_\\tail', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'))`, `('old-Needle%_\\tail', toDateTime64('2025-12-31 23:59:59.999', 3, 'UTC'))`)
+	q := statements[2]
+	requireSQL(t, q,
+		"position(`probes`.`probe_id`, {ckp_1:String}) > 0",
+		"`probes`.`seen_at` >= {ckp_2:DateTime64(3, 'UTC')}",
+		"ORDER BY `probes`.`probe_id` ASC",
+		"LIMIT 5")
+	if strings.Contains(q.SQL, "Needle") || strings.Contains(q.SQL, "2026-01-01") {
+		t.Errorf("search text or cutoff interpolated into SQL: %s", q.SQL)
 	}
 	wantParams := map[string]string{
-		"orm_param1": `%Needle\\%\\_\\\\tail%`,
-		"orm_param2": "2026-01-01 00:00:00.000",
+		"ckp_1": `Needle%_\\tail`,
+		"ckp_2": "2026-01-01 00:00:00.000",
 	}
-	if query.Format != "JSON" || !maps.Equal(query.Params, wantParams) {
-		t.Errorf("SELECT format = %q, params = %q, want %q", query.Format, query.Params, wantParams)
+	if q.Format != "JSON" || !maps.Equal(q.Params, wantParams) {
+		t.Errorf("SELECT format = %q, params = %q, want %q", q.Format, q.Params, wantParams)
 	}
 	requireSQL(t, statements[3], "DROP TEMPORARY TABLE IF EXISTS `probes`")
 }

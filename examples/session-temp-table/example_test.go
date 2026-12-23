@@ -11,12 +11,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
 )
 
 func TestSessionID(t *testing.T) {
 	format := regexp.MustCompile(`^ckom_[0-9a-f]{8}_[0-9a-f]{4}_4[0-9a-f]{3}_[89ab][0-9a-f]{3}_[0-9a-f]{12}$`)
-	first, second := ckom.CreateSessionID(), ckom.CreateSessionID()
+	first, second := ckexec.CreateSessionID(), ckexec.CreateSessionID()
 	if !format.MatchString(first) || !format.MatchString(second) || first == second {
 		t.Fatalf("invalid session IDs: %q / %q", first, second)
 	}
@@ -24,34 +24,42 @@ func TestSessionID(t *testing.T) {
 
 func TestSessionLifecycle(t *testing.T) {
 	// runSession also checks that the closed handle rejects execution before sending.
-	recorded, err := recordSession(t.Context())
+	reqs, err := recordSession(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	reqs := recorded.Requests()
-	if len(reqs) != 9 {
-		t.Fatalf("got %d requests, want 9", len(reqs))
+	if len(reqs) != 12 {
+		t.Fatalf("got %d requests, want 12", len(reqs))
 	}
-	sql := []string{
+	prefixes := []string{
 		"CREATE TABLE `ckom_example_session_products`",
 		"INSERT INTO `ckom_example_session_products`",
 		"CREATE TEMPORARY TABLE `ckom_example_session_staging`",
+		"CREATE TEMPORARY TABLE `ckom_example_session_adjustments`",
 		"INSERT INTO `ckom_example_session_staging`",
+		"INSERT INTO `ckom_example_session_adjustments`",
 		"EXISTS TEMPORARY TABLE `ckom_example_session_staging`",
-		"SELECT `p`.`product_name`, `s`.`units` FROM `ckom_example_session_staging` AS `s` INNER JOIN `ckom_example_session_products` AS `p` ON (`s`.`product_id` = `p`.`product_id`) ORDER BY `s`.`product_id` ASC",
+		"WITH `staged_orders` AS (",
+		"DROP TEMPORARY TABLE IF EXISTS `ckom_example_session_adjustments`",
 		"DROP TEMPORARY TABLE IF EXISTS `ckom_example_session_staging`",
 		"EXISTS TEMPORARY TABLE `ckom_example_session_staging`",
-		"DROP TABLE `ckom_example_session_products` SYNC",
+		"DROP TABLE IF EXISTS `ckom_example_session_products` SYNC",
 	}
-	sessions := []string{"", "", captureSessionID, captureSessionID, "", captureSessionID, captureSessionID, captureSessionID, ""}
+	sessions := []string{
+		"", "",
+		captureSessionID, captureSessionID, captureSessionID, captureSessionID,
+		"",
+		captureSessionID, captureSessionID, captureSessionID, captureSessionID,
+		"",
+	}
 	for i, req := range reqs {
-		if !strings.HasPrefix(req.SQL, sql[i]) || req.SessionID != sessions[i] {
-			t.Errorf("request %d = (%q, %q), want prefix %q and session %q", i, req.SQL, req.SessionID, sql[i], sessions[i])
+		if !strings.HasPrefix(req.stmt.SQL, prefixes[i]) || req.sessionID != sessions[i] {
+			t.Errorf("request %d = (%q, %q), want prefix %q and session %q", i, req.stmt.SQL, req.sessionID, prefixes[i], sessions[i])
 		}
 	}
-	if !reqs[7].SessionCheck || reqs[4].SessionCheck || reqs[3].Settings["async_insert"] != "0" ||
-		!strings.Contains(reqs[3].Body, "(99, 5)") {
-		t.Fatalf("unexpected isolation requests or staging body: %+v / %+v / %+v", reqs[3], reqs[4], reqs[7])
+	if !reqs[10].sessionCheck || reqs[6].sessionCheck || reqs[4].stmt.Settings["async_insert"] != "0" ||
+		!strings.Contains(reqs[4].stmt.SQL, "(99, 5)") || !strings.Contains(reqs[7].stmt.SQL, "INNER JOIN `ckom_example_session_products` AS `p`") {
+		t.Fatalf("unexpected isolation requests or CTE join: %+v / %+v / %+v / %+v", reqs[4], reqs[6], reqs[7], reqs[10])
 	}
 }
 
@@ -60,9 +68,11 @@ func TestSessionCapture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if payload.Transport != "http" || len(payload.Statements) != 9 || payload.Statements[5].Format != "JSON" ||
-		payload.Statements[3].Format != "Values" {
+	if payload.Transport != "http" || len(payload.Statements) != 12 || payload.Statements[7].Format != "JSON" {
 		t.Fatalf("unexpected capture: %+v", payload)
+	}
+	if payload.Statements[7].Settings["join_use_nulls"] != "1" {
+		t.Fatalf("expected outer-join CTE to force join_use_nulls=1: %+v", payload.Statements[7])
 	}
 }
 

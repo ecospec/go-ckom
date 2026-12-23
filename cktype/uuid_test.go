@@ -59,7 +59,7 @@ func TestUUID(t *testing.T) {
 		requireError(t, v.UnmarshalJSON([]byte(bad)))
 		equalTo(t, v, u)
 	}
-	val, err := u.Value()
+	val, err := u.SQLValue()
 	requireOK(t, err)
 	equalTo(t, val, any(text))
 	rfc = u.Bytes()

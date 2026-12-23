@@ -1,12 +1,14 @@
 # 模式与引擎
 
-每张 ClickHouse 表只定义一次，就能在 DDL、查询和插入中复用带类型的列句柄。表引擎的类型决定 Go 允许调用哪些查询方法，列的角色决定这列能用在哪里。
+Layer 2b（`schema`）用普通 Go 结构体以零反射方式定义 ClickHouse 表，提供编译期列读写角色门控、统一的 ClickHouse 类型描述符、3 档开放引擎能力以及确定性 `CREATE` / `DROP` DDL 编译器。`schema` 不导入 `query`、`ckexec`、网络包或 `database/sql`。
 
-<!-- src:docs/src/en/04-schemas-and-engines.md:c5a9c817 -->
+<!-- src:docs/src/en/04-schemas-and-engines.md:bac2becb -->
 
 ## 定义表
 
-用 `NewTableBuilder(name, engine)` 或 `NewTableBuilderIn(database, name, engine)` 创建表构建器。对每一列调用 `AddColumn(builder, column)`，并保留返回的已绑定列句柄。向 `builder.Build` 最多传入 1 个 `TableOptions` 值。返回的 `Table[E]` 带有引擎类型 `E`，可以传给 `From`、`Insert` 或 DDL 辅助函数。
+在 Go 结构体中内嵌 `schema.Table[Self, C]` 并声明类型化列字段，再调用 `schema.Define`、`schema.DefineIn` 或 `schema.DefineTemporary` 完成初始化。指针方法提升会自动绑定内嵌的 `Table`——无需手写 `d.Build()`，若遗漏内嵌 `schema.Table` 将在编译期直接报错。
+
+初始化回调中的 `*schema.Def[C]` 提供 Go 1.27 具体类型泛型方法（`Col[T any]`、`Materialized[T any]`、`Alias[T any]`、`Ephemeral[T any]`），直接从 `schema` 类型描述符推导 `T`。
 
 ```go id="ch04-schema-ddl" kind="program"
 package main
@@ -15,107 +17,91 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/ecospec/go-ckom"
-	"github.com/ecospec/go-ckom/fn"
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-func main() {
-	builder := ckom.NewTableBuilderIn("telemetry", "probes",
-		ckom.NewReplacingMergeTree("version", ""))
-	id := ckom.AddColumn(builder, ckom.Column("probe_id", ckom.String()))
-	ckom.AddColumn(builder, ckom.Column("version", ckom.UInt64()))
-	source := ckom.AddColumn(builder, ckom.Column("source", ckom.String()).Ephemeral())
-	ckom.AddColumn(builder, ckom.Column("normalized_source", ckom.String()).
-		Materialized(fn.Lower(source.Ref())))
+type probesTable struct {
+	schema.Table[probesTable, schema.CapFinalizable]
+	ProbeID          schema.Col[string]
+	Version          schema.Col[uint64]
+	Source           schema.EphemeralCol[string]
+	NormalizedSource schema.ComputedCol[string]
+}
 
-	probes := builder.Build(ckom.TableOptions{OrderBy: []ckom.AnyExpr{id}})
-	schema := ckom.NewSchema()
-	if err := schema.RegisterTable(probes); err != nil {
-		log.Fatal(err)
-	}
-	ddl, err := ckom.ExportDDL(schema, ckom.ExportOptions{})
+var probes = schema.DefineIn("telemetry", "probes", func(t *probesTable, d *schema.Def[schema.CapFinalizable]) {
+	t.ProbeID = d.Col("probe_id", schema.LowCardinality(schema.String()))
+	t.Version = d.Col("version", schema.UInt64())
+	t.Source = d.Ephemeral("source", schema.String())
+	t.NormalizedSource = d.Materialized("normalized_source", schema.String(), expr.Lower(t.ProbeID))
+	d.Engine(schema.ReplacingMergeTree(t.Version))
+	d.OrderBy(t.ProbeID)
+})
+
+func main() {
+	ddl, err := probes.CreateDDL(true)
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Print(string(ddl))
+	fmt.Println(ddl)
 }
 ```
 
-`NewTable(name, engine, opts ...TableOptions)` 和 `NewTableIn(database, name, engine, opts ...TableOptions)` 可以直接构造表。用 `TableOptions.Columns` 提供列声明。如果列句柄不是从 `AddColumn` 取得的，用 `ColFrom(table, col)` 绑定它。`BindWritable`、`BindComputed` 和 `BindEphemeral` 分别对应 `ColFrom` 在不同列角色下的用法。
+同一张表在查询中出现多次（例如自连接）时，调用 `t.As("alias")`。它会以零反射方式返回全新 `Self`，自动将所有列字段重绑到 `"alias"` 并分配独立 `SourceID`。[连接与可空性](08-joins-and-nullability.md)
 
-`table.WithOptions(opts)` 返回一个表标识相同、选项已替换的表。`opts.Columns` 为 nil 时保留现有列。编译 DDL、注册模式等使用表定义的操作会报告验证错误。创建或导出定义都不会改动现有表。[DDL 与迁移](12-ddl-and-migrations.md)
+## 列角色与修饰符
 
-同一张表在查询中出现多次时，用 `Alias(table, name)` 或 `table.As(name)` 设置别名。要引用带别名的表，先用 `ColFrom(alias, col)` 将原来的列绑定到它。绑定到一张表的列不能重新绑定到无关的表。[连接与 NULL 处理](08-joins-and-nullability.md)
-
-## 列的角色与修饰符
-
-| Go 类型 | 声明方式 | 用途 |
+| Go 类型 | 声明方式（`*schema.Def[C]`） | 编译期权限 |
 | --- | --- | --- |
-| `WritableCol[T]` | 先用 `Column(name, DataType[T])` 声明列。用 `.Default(v T)` 指定字面量默认值，或用 `.DefaultExpr(e Expr[T])` 指定默认值表达式。 | 可以查询，也可以传给插入辅助函数。 |
-| `ComputedCol[T]` | 在可写列声明上调用 `.Materialized(e Expr[T])` 或 `.Alias(e Expr[T])`。 | 可以查询。插入列接口在编译时就会拒绝这类列。 |
-| `EphemeralCol[T]` | 调用 `.Ephemeral()`，或用 `.Ephemeral(e Expr[T])` 传入 1 个默认值表达式。 | 插入时可以提供这类列的值。其他列的 DDL 表达式可用 `.Ref()` 引用它，但不能把它用作查询投影来读取。 |
+| `schema.Col[T]` | `d.Col[T any](name, typ, opts...)` | 可读（内嵌 `expr.Expr[T]`：`.Eq`、`.Gt`、`.As`、`.Asc`、`.Cast[U]`）且可写（实现 `schema.InsertCol[T]`，提供 `.Set`、`.SetDefault`、`.SetOptional`）。 |
+| `schema.ComputedCol[T]` | `d.Materialized[T any](name, typ, ex, opts...)` · `d.Alias[T any](name, typ, ex, opts...)` | 只读（内嵌 `expr.Expr[T]`）。不实现 `schema.InsertColumn` 且无 `.Set`——编译期拦截 `InsertInto` 与 `InsertBlock.Col` 写入。 |
+| `schema.EphemeralCol[T]` | `d.Ephemeral[T any](name, typ)` | 只写（实现 `schema.InsertCol[T]`，提供 `.Set`、`.SetDefault`、`.SetOptional`）。不内嵌 `expr.Expr[T]` 也不实现 `expr.AnyExpr`——编译期拦截 `Select`、`Where` 与 `OrderBy` 读取。 |
 
-`Insert(...).Values` 和 `InsertFromSelect` 要求提供所有未声明默认值的普通列。`DEFAULT` 值或表达式让列变为可选，并定义省略这列时 ClickHouse 会填入什么值。`.RequiredOnInsert()` 把有默认值的列、`Nested` 列或临时输入列也设为必填，拒绝显式的 `DEFAULT`，并要求批次投影必须包含这列。[插入与批处理](09-inserts-and-batches.md)
+列级 DDL 修饰符通过 `schema.ColOption` 附加：
 
-`.Key(key string)` 设置投影的逻辑键，保留 ClickHouse 的物理列名。`.TTL(expr AnyExpr)` 和 `.Comment(text string)` 为列附加 DDL 元数据。`.Codec(codecs ...CodecSpec)` 按使用顺序声明存储用的编解码器链。用 `CodecDelta`、`CodecDoubleDelta` 或 `CodecGorilla` 时，可以指定整数宽度。用 `CodecLZ4HC` 或 `CodecZSTD` 时，可以指定压缩级别。`CodecLZ4()`、`CodecNone()` 和 `CodecT64()` 不接收参数。要显式指定编解码器名称和 DDL 参数，用 `NewCodec(name string, args ...AnyExpr)`。ClickHouse 决定哪些编解码器与列的组合受支持。
+- `schema.Default(expr.AnyExpr)`：声明列 `DEFAULT` 表达式（DDL 常量使用 `expr.Lit`）。
+- `schema.Codec(codecs...)`：声明压缩编解码链，支持 `schema.DoubleDelta`、`Delta`、`Gorilla`、`FPC`、`T64`、`LZ4`、`LZ4HC`、`ZSTD(level...)` 与 `CustomCodec(name, args...)`。
 
-## 引擎支持的操作
+## 引擎与 3 档开放能力模型
 
-在 `Table[E]` 和 `Query[E]` 中保留具体的引擎类型，让 Go 检查哪些方法可用。
+`schema` 不再把几十种具体引擎硬编码进 `Query` 泛型参数，而是收敛为 3 个实现 `schema.Cap` 的开放能力标记：
 
-| 接口 | 支持的操作或含义 |
+| 能力标记 | 约束接口 | 允许的查询修饰符 | 代表引擎 |
+| --- | --- | --- | --- |
+| `schema.CapPlain` | `Cap` | 仅标准 SQL（编译期拒绝 `PREWHERE`、`SAMPLE`、`FINAL`） | `Memory()`、`View()`、`LogEngine()`、`TinyLog()`、`StripeLog()`、`NullEngine()` |
+| `schema.CapMergeTree` | `MergeTreeCap` | `Pipe(query.Prewhere, ...)` 与 `Pipe(query.Sample, ...)`（编译期拒绝 `FINAL`） | `MergeTree()`、`ReplicatedMergeTree(zkPath, replica)`、`SharedMergeTree()`、`Distributed(MergeTree(), cfg)` |
+| `schema.CapFinalizable` | `MergeTreeCap` 与 `FinalizableCap` | `Pipe(query.Prewhere, ...)`、`Pipe(query.Sample, ...)` 以及 `Pipe(query.Final)` | `ReplacingMergeTree`、`SummingMergeTree`、`AggregatingMergeTree`、`CollapsingMergeTree`、`VersionedCollapsingMergeTree`、`CoalescingMergeTree`（含 `Replicated*`、`Shared*` 与 `Distributed[CapFinalizable]`） |
+
+### 能力透传的 `Distributed` 与开放 `CustomEngine`
+
+- **`schema.Distributed[C Cap](local Engine[C], cfg DistConfig) Engine[C]`**：精确透传底层本地引擎的能力标记 `C`。本地开发使用的 `ReplacingMergeTree()` 与生产集群使用的 `Distributed(SharedReplacingMergeTree(), cfg)` 拥有完全一致的 Go 类型 `schema.Table[MyTable, schema.CapFinalizable]`。
+- **`schema.CustomEngine[C Cap](engineSQL string, colRefs ...EngineColRef) Engine[C]`**：向任意定制或未来新增的 ClickHouse 引擎开放能力模型，同时保留 `C` 能力门控与引擎列引用校验。
+
+按源修饰符 `schema.Final(tbl)`（要求 `FinalizableCap`）与 `schema.Sample(tbl, ratio, offset...)`（要求 `MergeTreeCap`）返回 `schema.ModifiedTable[C]`，在 `JOIN` 和 `cksql` 模板中零反射保留 `FINAL`/`SAMPLE`。
+
+## 表子句、索引、投影与 TTL
+
+在 `schema.Define` 回调中通过 `*schema.Def[C]` 配置表级子句：
+
+| `*schema.Def[C]` 方法 | ClickHouse DDL 子句 |
 | --- | --- |
-| `Engine` | 表示受支持的表引擎。 |
-| `MergeTreeFamily` | 支持 `Prewhere`，也支持 `Sample` 或 `SampleExpr`。采样仍需要在服务器端定义采样键。 |
-| `FinalizableEngine` | 为受支持的 Replacing、Summing、Aggregating、Collapsing 和 VersionedCollapsing 引擎及其复制版本提供 `Final` 方法。 |
-| `AlterableEngine` | 标记支持修改列的 MergeTree 系列引擎。 |
-| `ReplicatedEngine` | 标记 MergeTree 系列的复制引擎。 |
+| `d.Engine(e Engine[C])` | `ENGINE = ...`（校验引擎引用的列归属与类型） |
+| `d.OrderBy(cols...)` | `ORDER BY ...` |
+| `d.PartitionBy(ex)` | `PARTITION BY ...` |
+| `d.PrimaryKey(cols...)` | `PRIMARY KEY ...` |
+| `d.SampleBy(ex)` | `SAMPLE BY ...` |
+| `d.Index(idx IndexDef)` | `INDEX ...`，支持 `schema.SkipIndex(...)`、`schema.TextIndex(name, col, TextIndexConfig{...})`（ClickHouse 26.x 原生 `TYPE text`）与 `schema.VectorIndex(name, col, VectorIndexConfig{...})`（`TYPE vector_similarity`） |
+| `d.Projection(p ProjectionDef)` | `PROJECTION name (SELECT ... [GROUP BY ...] [ORDER BY ...])`，由 `schema.Projection(name, exprs...)` 构造（支持虚拟列 `schema.PartOffset()` `_part_offset`） |
+| `d.TTL(rules...)` | `TTL ...`，支持 `schema.TTLDelete`、`TTLToDisk`、`TTLToVolume`、`TTLRecompress` |
+| `d.Settings(kvs...)` | `SETTINGS ...`，由 `schema.Setting(key, val)` 构造 |
 
-### MergeTree 系列
+## `Table` 上的 DDL 方法
 
-| 引擎 | 构造函数与用途 |
-| --- | --- |
-| `MergeTree` | `NewMergeTree()` 存储已排序的数据片段。 |
-| `ReplacingMergeTree` | `NewReplacingMergeTree(versionColumn, isDeletedColumn)` 支持按排序键替换行。两个参数都传空字符串即可省略。使用删除标记时，必须指定版本列。参数使用物理列名。如果删除标记列名为 `is_deleted`，就传入这个名字。 |
-| `SummingMergeTree` | `NewSummingMergeTree(columns ...string)` 可指定合并时要对哪些列求和。 |
-| `AggregatingMergeTree` | `NewAggregatingMergeTree()` 合并聚合状态列。 |
-| `CollapsingMergeTree` | `NewCollapsingMergeTree(signColumn)` 用符号列折叠行。 |
-| `VersionedCollapsingMergeTree` | `NewVersionedCollapsingMergeTree(signColumn, versionColumn)` 在折叠规则中加入版本列。 |
-| `CoalescingMergeTree` | `NewCoalescingMergeTree(columns ...string)` 可指定合并数据片段时要归并哪些列的值。先确认服务器是否支持。 |
-| `GraphiteMergeTree` | `NewGraphiteMergeTree(configName)` 指定服务器端的 Graphite 汇总配置名称。 |
+每张内嵌 `schema.Table[Self, C]` 的表结构体均继承以下方法：
 
-每个复制引擎的构造函数都先接收 `zooKeeperPath, replicaName string`，之后再接收对应引擎的参数。复制引擎的类型包括 `ReplicatedMergeTree`、`ReplicatedReplacingMergeTree`、`ReplicatedSummingMergeTree`、`ReplicatedAggregatingMergeTree`、`ReplicatedCollapsingMergeTree`、`ReplicatedVersionedCollapsingMergeTree`、`ReplicatedCoalescingMergeTree` 和 `ReplicatedGraphiteMergeTree`。DDL 编译器要求协调服务路径和副本名均非空。
+- `CreateDDL(ifNotExists ...bool) (string, error)`
+- `CreateTemporaryDDL(ifNotExists ...bool) (string, error)`（拒绝带数据库前缀的表，因 ClickHouse 临时表属于会话作用域）
+- `DropDDL(ifExists ...bool) (string, error)`
+- `Validate() error`、`Columns() []ColumnMeta`、`TableName()`、`Database()`、`AliasName()`、`Temporary()`、`SourceID()`
 
-### 其他引擎
-
-| 引擎 | 构造函数与用途 |
-| --- | --- |
-| `Memory` | `NewMemory()` 将数据行保存在内存中。[快速上手](02-quickstart.md)中的临时表用的就是这个引擎。 |
-| `Log`、`TinyLog`、`StripeLog` | `NewLog()`、`NewTinyLog()` 和 `NewStripeLog()` 分别选择对应的日志系列存储引擎。 |
-| `Buffer` | `NewBuffer(database, table, numLayers, minTime, maxTime, minRows, maxRows, minBytes, maxBytes)` 为写往目标表的数据提供缓冲。缓冲层数和所有阈值的类型都是 `uint64`。 |
-| `Distributed` | `NewDistributed(cluster, database, table, shardingKey, policy)` 指向集群中的表。分片键的类型是 `AnyExpr`。传入 `nil` 和空策略即可同时省略两项。指定策略时必须提供分片键。 |
-| `NullEngine` | `NewNullEngine()` 生成 ClickHouse 的 `Null` 引擎定义。这个引擎会丢弃写入的行。 |
-
-## 表选项
-
-| 字段 | 类型与用途 |
-| --- | --- |
-| `Columns` | `[]AnyColumn` 提供列声明。`Build` 会把用 `AddColumn` 注册的列排在前面。 |
-| `OrderBy`、`PartitionBy`、`PrimaryKey` | 用 `[]AnyExpr` 指定 MergeTree 的排序键、分区键和主键表达式。`OrderBy` 是非 nil 的空切片时，生成 `ORDER BY tuple()`。排序键和主键都未指定时，编译器也会生成这个子句。 |
-| `SampleBy` | 用 `AnyExpr` 定义 MergeTree 的采样键。 |
-| `TTL` | 用 `[]AnyExpr` 指定 MergeTree 的表级 TTL 规则。 |
-| `Settings` | 用 `[]Setting` 提供引擎设置。用 `SettingKV` 或 `SettingExpr` 构造设置项。 |
-| `OnCluster` | 用 `string` 指定执行表 DDL 的集群。 |
-| `Indices` | 用 `[]IndexDef` 声明数据跳过索引。调用 `Index(name, expr, kind, granularity, args...)`。粒度的类型是 `uint64`，额外参数的类型是 `AnyExpr`。 |
-| `Projections` | 用 `[]ProjectionDef` 声明持久化投影。每个投影都有一个 `Name string` 和一个查询本表列的 `Select AnyQuery`。 |
-| `Comment` | 用 `string` 给表添加注释。 |
-| `Temporary` | 用 `bool` 标记表只在当前会话中可用。表名不带数据库前缀，并选用支持临时表的引擎。 |
-| `DependsOn` | 用 `[]TableRef` 记录显式依赖，供导出模式时排序。 |
-
-## 模式注册与视图
-
-用 `NewSchema()` 创建注册表。`RegisterTable(AnyTable) error` 和 `RegisterMaterializedView(MaterializedView) error` 注册定义。同一个数据库名与对象名的组合不能重复注册。注册失败时，`MustRegisterTable` 和 `MustRegisterMaterializedView` 会触发 panic。用 `ExportDDL` 或 `ExportSchemaSQL` 导出注册的定义。[DDL 与迁移](12-ddl-and-migrations.md)
-
-用 `NewMaterializedView(name, opts)` 或 `NewMaterializedViewIn(database, name, opts)` 定义物化视图。提供 `Select AnyQuery`，再选一种存储方式。设置 `To MaterializedViewTarget`（表或 `TableRef`）可写入目标表，设置 `Engine Engine` 则由视图自行存储。只有视图自行存储时才能设置 `Populate`。`MaterializedViewOptions` 还接受 `IfNotExists bool`、`OnCluster string`、`Settings []Setting` 和 `Comment string`。使用 `To` 时，为 SELECT 中每个计算表达式设置别名，别名须与目标表的物理列名一致。
-
-创建普通 ClickHouse 视图时，用命令执行 `CREATE VIEW`。要在 SELECT 查询中读取视图，用 `NewTable` 或 `NewTableIn` 描述它的可读列。视图的 DDL 仍用命令执行。类型化视图构造函数和注册入口适用于 `MaterializedView`。[用 cksql 编写原始 SQL](13-raw-sql-cksql.md)
+通过 `ckexec.Run(ctx, drv, query.CompiledPlan{Statement: ddl})` 执行编译后的 DDL，或直接将临时表交给 `session.CreateTemporaryTable(ctx, tbl)` 实现自动 LIFO 清理。[DDL、迁移与 `ckadmin`](12-ddl-and-migrations.md)

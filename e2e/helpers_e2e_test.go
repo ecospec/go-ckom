@@ -5,45 +5,73 @@ package e2e_test
 import (
 	"cmp"
 	"context"
-	"encoding/json/v2"
-	"errors"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
-	"io"
 	"log"
-	"net/http"
-	"net/url"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
-	"uuid"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/ckexec/ckhttp"
+	"github.com/ecospec/go-ckom/ckexec/native"
 	"github.com/ecospec/go-ckom/cksql"
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
+)
+
+type transportKind string
+
+const (
+	transportHTTP   transportKind = "http"
+	transportNative transportKind = "native"
+)
+
+// e2eExec is satisfied by both *ckhttp.Client and *native.Client.
+type e2eExec interface {
+	ckexec.Executor
+	ckexec.BatchExecutor
+	ckexec.SessionExecutor
+	Ping(context.Context) error
+	Close() error
+}
+
+var (
+	_ e2eExec = (*ckhttp.Client)(nil)
+	_ e2eExec = (*native.Client)(nil)
 )
 
 var e2eCapabilities struct {
-	Version                   string
-	DefaultSettings           map[string]string
-	QBit                      bool
-	ArrayExcept               bool
-	ArrayRemove               bool
-	KQLArraySort              bool
-	DateTimeINAllowsSubsecond bool
-	BareTime64JSON            bool
+	Version              string
+	Major                int
+	Minor                int
+	DefaultSettings      map[string]string
+	CoalescingMergeTree  bool
+	JSON                 bool
+	QBit                 bool
+	TextIndex            bool
+	VectorIndex          bool
+	PartOffsetProjection bool
+	Transactions         bool
+	TxProbeErr           string
+	QueryLog             bool
+	QueryLogColumns      map[string]bool
+	SupportsRoleFixture  bool
 }
 
-var datasetCounts = struct {
-	Users, Pets, WebEvents, RewardEventsPhysicalRows, RewardEventsLogicalRows, TradeFills, QuoteSnapshots int
-}{5_000, 8_000, 100_000, 24_000, 19_000, 20_000, 40_000}
-
-var experimentalSettings ckom.Settings
+var defaultExecSettings []query.SettingKV
 
 func TestMain(m *testing.M) {
 	if !e2eEnabled() {
-		log.Print("ClickHouse E2E disabled. Set CKOM_E2E=1 with the endpoint manifest or run make e2e.")
+		log.Print("ClickHouse E2E disabled. Set CKOM_E2E=1 or CKOM_E2E_HTTP_URL with endpoints to run live E2E tests.")
 	} else if err := prepareE2E(); err != nil {
-		log.Fatalf("ClickHouse E2E setup: %v", err)
+		log.Fatalf("ClickHouse E2E setup failed: %v", err)
 	}
 	os.Exit(m.Run())
 }
@@ -52,711 +80,641 @@ func e2eEnabled() bool {
 	return os.Getenv("CKOM_E2E") == "1" || os.Getenv("CKOM_E2E_HTTP_URL") != ""
 }
 
+func requireE2E(t testing.TB) {
+	t.Helper()
+	if !e2eEnabled() {
+		t.Skip("ClickHouse E2E disabled. Set CKOM_E2E=1 or run e2e/run.sh.")
+	}
+}
+
+func isSimpleIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (i > 0 && c >= '0' && c <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 func prepareE2E() error {
-	for _, key := range []string{"HTTP_URL", "NATIVE_ADDR", "DATABASE", "USER", "PASSWORD"} {
+	for _, key := range []string{"HTTP_URL", "NATIVE_ADDR", "DATABASE", "USER"} {
 		if os.Getenv("CKOM_E2E_"+key) == "" {
 			return fmt.Errorf("required environment variable CKOM_E2E_%s is missing", key)
 		}
 	}
 	database := os.Getenv("CKOM_E2E_DATABASE")
-	if err := ckom.ValidateIdentifier(database); err != nil {
-		return fmt.Errorf("invalid E2E database: %w", err)
+	if !isSimpleIdent(database) {
+		return fmt.Errorf("invalid E2E database identifier %q", database)
 	}
 	switch database {
 	case "default", "system", "information_schema", "INFORMATION_SCHEMA":
-		return errors.New("CKOM_E2E_DATABASE must name a disposable fixture database")
+		return fmt.Errorf("CKOM_E2E_DATABASE=%q must name a disposable fixture database", database)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	httpClient, err := ckom.Open(baseConfig(ckom.ProtocolHTTP, "default"))
+
+	httpClient, err := ckhttp.Open(baseHTTPConfig("default"))
 	if err != nil {
-		return err
+		return fmt.Errorf("open default http client: %w", err)
 	}
-	defer httpClient.Close()
-	nativeClient, err := ckom.Open(baseConfig(ckom.ProtocolNative, "default"))
+	defer func() { _ = httpClient.Close() }()
+
+	nativeClient, err := native.Open(ctx, baseNativeConfig("default"))
 	if err != nil {
-		return err
+		return fmt.Errorf("open default native client: %w", err)
 	}
-	defer nativeClient.Close()
-	for _, client := range []*ckom.Client{httpClient, nativeClient} {
-		if err := checkConnection(ctx, client); err != nil {
-			return err
+	defer func() { _ = nativeClient.Close() }()
+
+	for _, drv := range []e2eExec{httpClient, nativeClient} {
+		if err := drv.Ping(ctx); err != nil {
+			return fmt.Errorf("ping default db: %w", err)
+		}
+		got, err := ckexec.ScalarPlan[uint8](ctx, drv, query.CompiledPlan{Statement: "SELECT 1"})
+		if err != nil || got != 1 {
+			return fmt.Errorf("SELECT 1 failed: got=%d err=%w", got, err)
 		}
 	}
 
-	if err := probeCapabilities(ctx, nativeClient); err != nil {
-		return err
-	}
-	log.Printf("ClickHouse %s (QBit=%t, arrayExcept=%t, arrayRemove=%t, bare Time64 JSON=%t)",
-		e2eCapabilities.Version, e2eCapabilities.QBit, e2eCapabilities.ArrayExcept,
-		e2eCapabilities.ArrayRemove, e2eCapabilities.BareTime64JSON)
-
-	cfg := baseConfig(ckom.ProtocolNative, database)
-	cfg.Settings, err = ckom.MergeSettings(experimentalSettings, ckom.Settings{"async_insert": 0})
+	createDBPlan, err := cksql.SQL("CREATE DATABASE IF NOT EXISTS ?", cksql.Ident(database)).ToSQL()
 	if err != nil {
 		return err
 	}
-	if os.Getenv("CKOM_E2E_SKIP_SEED") == "1" {
-		var exists uint8
-		existsSQL := cksql.Build("EXISTS TABLE ", cksql.QualifiedIdentifier(database, usersTable.Table.Name()))
-		if err := scanOne(ctx, nativeClient, existsSQL, &exists); err != nil {
-			return err
+	if _, createErr := ckexec.Run(ctx, nativeClient, createDBPlan); createErr != nil {
+		// External servers with pre-provisioned databases might restrict CREATE DATABASE.
+		dbProbe, probeErr := native.Open(ctx, baseNativeConfig(database))
+		if probeErr != nil {
+			return fmt.Errorf("create database %s (%v) and probe open failed (%w)", database, createErr, probeErr)
 		}
-		if exists == 1 {
-			var count uint64
-			countSQL := cksql.Build("SELECT count() FROM ", cksql.QualifiedIdentifier(database, usersTable.Table.Name()))
-			if err := scanOne(ctx, nativeClient, countSQL, &count); err != nil {
-				return err
-			}
-			if count == uint64(datasetCounts.Users) {
-				return nil
-			}
-		}
+		_ = dbProbe.Close()
 	}
-	return seedDataset(ctx, nativeClient, cfg)
+
+	if err := probeCapabilities(ctx, nativeClient, database); err != nil {
+		return err
+	}
+	log.Printf(
+		"ClickHouse %s (Coalescing=%t JSON=%t QBit=%t TextIdx=%t VecIdx=%t PartOffsetProj=%t Tx=%t QueryLog=%t RBAC=%t)",
+		e2eCapabilities.Version,
+		e2eCapabilities.CoalescingMergeTree,
+		e2eCapabilities.JSON,
+		e2eCapabilities.QBit,
+		e2eCapabilities.TextIndex,
+		e2eCapabilities.VectorIndex,
+		e2eCapabilities.PartOffsetProjection,
+		e2eCapabilities.Transactions,
+		e2eCapabilities.QueryLog,
+		e2eCapabilities.SupportsRoleFixture,
+	)
+	return nil
 }
 
-func probeCapabilities(ctx context.Context, client *ckom.Client) error {
+func probeCapabilities(ctx context.Context, client *native.Client, database string) error {
 	caps := &e2eCapabilities
-	if err := scanOne(ctx, client, cksql.Raw("SELECT version()"), &caps.Version); err != nil {
-		return err
-	}
-	rows, err := client.QueryRaw(ctx, "SELECT name, value FROM system.settings")
+	ver, err := ckexec.ScalarPlan[string](ctx, client, query.CompiledPlan{Statement: "SELECT version()"})
 	if err != nil {
-		return err
+		return fmt.Errorf("probe version(): %w", err)
 	}
-	defer rows.Close()
-	caps.DefaultSettings = make(map[string]string)
-	for rows.Next() {
-		var name, value string
-		if err := rows.ScanRow(&name, &value); err != nil {
-			return err
-		}
-		caps.DefaultSettings[name] = value
+	caps.Version = ver
+	parts := strings.Split(ver, ".")
+	if len(parts) >= 1 {
+		caps.Major, _ = strconv.Atoi(parts[0])
 	}
-	if err := rows.Err(); err != nil {
-		return err
+	if len(parts) >= 2 {
+		caps.Minor, _ = strconv.Atoi(parts[1])
 	}
-	experimentalSettings = make(ckom.Settings)
-	for _, name := range []string{"allow_experimental_json_type", "allow_experimental_dynamic_type", "enable_time_time64_type"} {
+
+	type settingRow struct {
+		Name  string `ch:"name"`
+		Value string `ch:"value"`
+	}
+	sRes, err := ckexec.ScanPlanStructs[settingRow](ctx, client, query.CompiledPlan{Statement: "SELECT name, value FROM system.settings"})
+	if err != nil {
+		return fmt.Errorf("probe system.settings: %w", err)
+	}
+	caps.DefaultSettings = make(map[string]string, len(sRes.Rows))
+	for _, r := range sRes.Rows {
+		caps.DefaultSettings[r.Name] = r.Value
+	}
+
+	defaultExecSettings = []query.SettingKV{query.Setting("async_insert", 0)}
+	for _, name := range []string{
+		"allow_experimental_json_type",
+		"enable_json_type",
+		"allow_experimental_dynamic_type",
+		"enable_dynamic_type",
+		"enable_full_text_index",
+		"allow_experimental_full_text_index",
+		"enable_vector_similarity_index",
+		"allow_experimental_vector_similarity_index",
+	} {
 		if _, ok := caps.DefaultSettings[name]; ok {
-			experimentalSettings[name] = 1
+			defaultExecSettings = append(defaultExecSettings, query.Setting(name, 1))
 		}
 	}
-	for _, probe := range []struct {
+
+	for _, p := range []struct {
 		sql string
 		dst *bool
 	}{
+		{"SELECT count() FROM system.table_engines WHERE name = 'CoalescingMergeTree'", &caps.CoalescingMergeTree},
+		{"SELECT count() FROM system.data_type_families WHERE name = 'JSON'", &caps.JSON},
 		{"SELECT count() FROM system.data_type_families WHERE name = 'QBit'", &caps.QBit},
-		{"SELECT count() FROM system.functions WHERE name = 'arrayExcept'", &caps.ArrayExcept},
-		{"SELECT count() FROM system.functions WHERE name = 'arrayRemove'", &caps.ArrayRemove},
-		{"SELECT count() FROM system.functions WHERE name = 'kql_array_sort_asc'", &caps.KQLArraySort},
 	} {
-		var count uint64
-		if err := scanOne(ctx, client, cksql.Raw(probe.sql), &count); err != nil {
-			return err
-		}
-		*probe.dst = count != 0
-	}
-	var dtInCount uint64
-	if err := scanOne(ctx, client, cksql.Raw("SELECT count() FROM (SELECT toDateTime('2026-06-15 00:00:00', 'UTC') AS ts) WHERE ts IN (toDateTime64('2026-06-15 00:00:01.999', 3, 'UTC'))"), &dtInCount); err == nil {
-		caps.DateTimeINAllowsSubsecond = true
-	}
-	// Read the wire JSON so temporal decoding cannot normalize the suffix.
-	if _, ok := caps.DefaultSettings["enable_time_time64_type"]; ok {
-		endpoint, err := url.Parse(os.Getenv("CKOM_E2E_HTTP_URL"))
+		cnt, err := ckexec.ScalarPlan[uint64](ctx, client, query.CompiledPlan{Statement: p.sql})
 		if err != nil {
-			return err
+			return fmt.Errorf("probe %q: %w", p.sql, err)
 		}
-		params := endpoint.Query()
-		params.Set("query", "SELECT toTime64('12:34:56.789123', 6) AS t FORMAT JSONEachRow")
-		params.Set("date_time_output_format", "iso")
-		params.Set("enable_time_time64_type", "1")
-		endpoint.RawQuery = params.Encode()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
-		if err != nil {
-			return err
-		}
-		auth := baseConfig(ckom.ProtocolHTTP, "default").Auth
-		req.SetBasicAuth(auth.Username, auth.Password)
-		transport := http.DefaultTransport.(*http.Transport).Clone()
-		transport.Proxy = nil
-		defer transport.CloseIdleConnections()
-		resp, err := (&http.Client{Transport: transport, Timeout: 10 * time.Second}).Do(req)
-		if err != nil {
-			return err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-			return fmt.Errorf("Time64 JSON probe: %s: %s", resp.Status, body)
-		}
-		var result struct {
-			Time string `json:"t"`
-		}
-		if err := json.UnmarshalRead(io.LimitReader(resp.Body, 4096), &result); err != nil {
-			return err
-		}
-		caps.BareTime64JSON = result.Time == "12:34:56.789123"
+		*p.dst = cnt > 0
 	}
-	return nil
-}
 
-func checkConnection(ctx context.Context, client *ckom.Client) error {
-	if err := client.Ping(ctx); err != nil {
-		return fmt.Errorf("ping: %w", err)
+	// Materialize system.query_log when enabled before probing its schema.
+	_, _ = ckexec.ScalarPlan[uint8](ctx, client, query.CompiledPlan{Statement: "SELECT 1"},
+		ckexec.WithSettings(query.Setting("log_queries", 1), query.Setting("log_queries_probability", 1)))
+	_, _ = ckexec.Run(ctx, client, query.CompiledPlan{Statement: "SYSTEM FLUSH LOGS"})
+	if qlExists, err := ckexec.ScalarPlan[uint64](ctx, client, query.CompiledPlan{
+		Statement: "EXISTS TABLE system.query_log",
+	}); err == nil && qlExists == 1 {
+		caps.QueryLog = true
+		type colNameRow struct {
+			Name string `ch:"name"`
+		}
+		if cRes, err := ckexec.ScanPlanStructs[colNameRow](ctx, client, query.CompiledPlan{
+			Statement: "SELECT name FROM system.columns WHERE database = 'system' AND table = 'query_log'",
+		}); err == nil {
+			caps.QueryLogColumns = make(map[string]bool, len(cRes.Rows))
+			for _, r := range cRes.Rows {
+				caps.QueryLogColumns[r.Name] = true
+			}
+		}
 	}
-	var got uint8
-	if err := scanOne(ctx, client, cksql.Raw("SELECT 1"), &got); err != nil {
-		return fmt.Errorf("authenticated SELECT 1: %w", err)
-	}
-	if got != 1 {
-		return fmt.Errorf("SELECT 1 returned %d", got)
-	}
-	return nil
-}
 
-func scanOne(ctx context.Context, client *ckom.Client, query ckom.Fragment, destinations ...any) error {
-	rows, err := client.RawQueryFragment(ctx, query)
+	// Probe TextIndex DDL, VectorIndex DDL, and _part_offset projection against real ClickHouse.
+	dbClient, err := native.Open(ctx, native.Config{
+		Addrs:          []string{os.Getenv("CKOM_E2E_NATIVE_ADDR")},
+		Database:       database,
+		Username:       os.Getenv("CKOM_E2E_USER"),
+		Password:       os.Getenv("CKOM_E2E_PASSWORD"),
+		RequestTimeout: 30 * time.Second,
+		Settings:       slices.Clone(defaultExecSettings),
+	})
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	if !rows.Next() {
-		return cmp.Or(rows.Err(), ckom.ErrNoRows)
-	}
-	if err := rows.ScanRow(destinations...); err != nil {
-		return err
-	}
-	if rows.Next() {
-		return ckom.ErrMultipleRows
-	}
-	return rows.Err()
-}
+	defer func() { _ = dbClient.Close() }()
 
-func requireE2E(t testing.TB) {
-	t.Helper()
-	if !e2eEnabled() {
-		t.Skip("ClickHouse E2E disabled. Run make e2e.")
-	}
-}
+	caps.TextIndex = probeDDL(ctx, dbClient, "probe_text_idx", func(name string) (string, string) {
+		type probeText struct {
+			schema.Table[probeText, schema.CapMergeTree]
+			ID   schema.Col[uint64]
+			Body schema.Col[string]
+		}
+		tbl := schema.Define(name, func(t *probeText, d *schema.Def[schema.CapMergeTree]) {
+			t.ID = d.Col("id", schema.UInt64())
+			t.Body = d.Col("body", schema.String())
+			d.Engine(schema.MergeTree())
+			d.OrderBy(t.ID)
+			d.Index(schema.TextIndex("idx_body", t.Body, schema.TextIndexConfig{
+				Tokenizer: "splitByNonAlpha",
+			}))
+		})
+		c, _ := tbl.CreateDDL()
+		dr, _ := tbl.DropDDL(true)
+		return c, dr
+	}) && hasFunction(ctx, dbClient, "hasAnyTokens")
 
-func skipIfNoProxy(t testing.TB) {
-	t.Helper()
-	requireE2E(t)
-	if os.Getenv("CKOM_E2E_PROXY_URL") == "" {
-		t.Skip("ClickHouse proxy and TLS endpoints are unavailable. Run make e2e-proxy.")
-	}
-}
+	caps.VectorIndex = probeDDL(ctx, dbClient, "probe_vec_idx", func(name string) (string, string) {
+		type probeVec struct {
+			schema.Table[probeVec, schema.CapMergeTree]
+			ID  schema.Col[uint64]
+			Vec schema.Col[[]float32]
+		}
+		tbl := schema.Define(name, func(t *probeVec, d *schema.Def[schema.CapMergeTree]) {
+			t.ID = d.Col("id", schema.UInt64())
+			t.Vec = d.Col("vec", schema.Array(schema.Float32()))
+			d.Engine(schema.MergeTree())
+			d.OrderBy(t.ID)
+			d.Index(schema.VectorIndex("idx_vec", t.Vec, schema.VectorIndexConfig{
+				Method:       "hnsw",
+				Metric:       "cosineDistance",
+				Dim:          4,
+				Quantization: "f32",
+			}))
+		})
+		c, _ := tbl.CreateDDL()
+		dr, _ := tbl.DropDDL(true)
+		return c, dr
+	})
 
-func baseConfig(protocol ckom.Protocol, database string) ckom.Config {
-	cfg := ckom.Config{
-		Protocol: protocol, Database: database,
-		Auth:         ckom.Auth{Username: os.Getenv("CKOM_E2E_USER"), Password: os.Getenv("CKOM_E2E_PASSWORD")},
-		DisableProxy: true, RequestTimeout: 30 * time.Second,
-	}
-	if protocol == ckom.ProtocolNative {
-		cfg.Addrs = []string{os.Getenv("CKOM_E2E_NATIVE_ADDR")}
+	caps.PartOffsetProjection = probeDDL(ctx, dbClient, "probe_part_off", func(name string) (string, string) {
+		type probeProj struct {
+			schema.Table[probeProj, schema.CapMergeTree]
+			ID       schema.Col[uint64]
+			DeviceID schema.Col[string]
+		}
+		tbl := schema.Define(name, func(t *probeProj, d *schema.Def[schema.CapMergeTree]) {
+			t.ID = d.Col("id", schema.UInt64())
+			t.DeviceID = d.Col("device_id", schema.String())
+			d.Engine(schema.MergeTree())
+			d.OrderBy(t.ID)
+			d.Projection(schema.Projection("p_off", t.DeviceID, schema.PartOffset()).OrderBy(t.DeviceID))
+		})
+		c, _ := tbl.CreateDDL()
+		dr, _ := tbl.DropDDL(true)
+		return c, dr
+	})
+
+	// Probe experimental transactions inside a pinned session.
+	_, txErr := ckexec.RunInSession(ctx, dbClient, func(ctx context.Context, s *ckexec.Session) (struct{}, error) {
+		return struct{}{}, s.RunInTx(ctx, func(ctx context.Context, tx *ckexec.Tx) error {
+			_, err := ckexec.ScalarPlan[uint8](ctx, tx, query.CompiledPlan{Statement: "SELECT 1"})
+			return err
+		})
+	})
+	if txErr == nil {
+		caps.Transactions = true
 	} else {
-		cfg.Host = os.Getenv("CKOM_E2E_HTTP_URL")
+		caps.TxProbeErr = txErr.Error()
 	}
-	return cfg
-}
 
-func openClient(t testing.TB, cfg ckom.Config, opts ...ckom.Option) *ckom.Client {
-	t.Helper()
-	requireE2E(t)
-	cfg.Settings = experimentalSettings.Clone()
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
+	// Probe optional RBAC fixture user.
+	if os.Getenv("CKOM_E2E_ROLE_USER") != "" && os.Getenv("CKOM_E2E_ROLE_ANALYST") != "" {
+		rc, err := native.Open(ctx, native.Config{
+			Addrs:          []string{os.Getenv("CKOM_E2E_NATIVE_ADDR")},
+			Database:       database,
+			Username:       os.Getenv("CKOM_E2E_ROLE_USER"),
+			Password:       os.Getenv("CKOM_E2E_ROLE_PASSWORD"),
+			Roles:          []string{os.Getenv("CKOM_E2E_ROLE_ANALYST")},
+			RequestTimeout: 10 * time.Second,
+		})
+		if err == nil {
+			if pingErr := rc.Ping(ctx); pingErr == nil {
+				caps.SupportsRoleFixture = true
+			}
+			_ = rc.Close()
 		}
 	}
-	client, err := ckom.Open(cfg)
+
+	return nil
+}
+
+func hasFunction(ctx context.Context, drv ckexec.Executor, name string) bool {
+	plan, err := cksql.SQL("SELECT count() FROM system.functions WHERE name = ?", name).ToSQL(query.WithTarget(drv.CompileTarget()))
 	if err != nil {
-		t.Fatal(err)
+		return false
+	}
+	cnt, err := ckexec.ScalarPlan[uint64](ctx, drv, plan)
+	return err == nil && cnt > 0
+}
+
+func probeDDL(ctx context.Context, drv ckexec.Executor, prefix string, build func(name string) (createDDL, dropDDL string)) bool {
+	name := uniqueIdent(prefix)
+	c, dr := build(name)
+	if c == "" {
+		return false
+	}
+	if _, err := ckexec.Run(ctx, drv, query.CompiledPlan{Statement: c}); err != nil {
+		return false
+	}
+	if dr != "" {
+		_, _ = ckexec.Run(ctx, drv, query.CompiledPlan{Statement: dr + " SYNC"})
+	}
+	return true
+}
+
+func baseHTTPConfig(database string) ckhttp.Config {
+	return ckhttp.Config{
+		Endpoints: []string{os.Getenv("CKOM_E2E_HTTP_URL")},
+		Database:  database,
+		Auth: ckhttp.Auth{
+			Mode:     ckhttp.AuthBasic,
+			Username: os.Getenv("CKOM_E2E_USER"),
+			Password: os.Getenv("CKOM_E2E_PASSWORD"),
+		},
+		DisableProxy:   true,
+		RequestTimeout: 30 * time.Second,
+		Settings:       slices.Clone(defaultExecSettings),
+	}
+}
+
+func baseNativeConfig(database string) native.Config {
+	return native.Config{
+		Addrs:          []string{os.Getenv("CKOM_E2E_NATIVE_ADDR")},
+		Database:       database,
+		Username:       os.Getenv("CKOM_E2E_USER"),
+		Password:       os.Getenv("CKOM_E2E_PASSWORD"),
+		RequestTimeout: 30 * time.Second,
+		Settings:       slices.Clone(defaultExecSettings),
+	}
+}
+
+func openHTTPClient(t testing.TB, custom ...func(*ckhttp.Config)) *ckhttp.Client {
+	t.Helper()
+	requireE2E(t)
+	cfg := baseHTTPConfig(os.Getenv("CKOM_E2E_DATABASE"))
+	for _, fn := range custom {
+		if fn != nil {
+			fn(&cfg)
+		}
+	}
+	c, err := ckhttp.Open(cfg)
+	if err != nil {
+		t.Fatalf("ckhttp.Open: %v", err)
 	}
 	t.Cleanup(func() {
-		if err := client.Close(); err != nil {
-			t.Error(err)
+		if err := c.Close(); err != nil {
+			t.Errorf("close ckhttp client: %v", err)
 		}
 	})
-	return client
+	return c
 }
 
-func forEachTransport(t *testing.T, fn func(t *testing.T, protocol ckom.Protocol, client *ckom.Client)) {
+func openNativeClient(t testing.TB, custom ...func(*native.Config)) *native.Client {
 	t.Helper()
 	requireE2E(t)
-	t.Run("http", func(t *testing.T) { fn(t, ckom.ProtocolHTTP, newHTTPClient(t)) })
-	t.Run("native", func(t *testing.T) { fn(t, ckom.ProtocolNative, newNativeClient(t)) })
-}
-
-func newHTTPClient(t testing.TB, opts ...ckom.Option) *ckom.Client {
-	t.Helper()
-	return openClient(t, baseConfig(ckom.ProtocolHTTP, os.Getenv("CKOM_E2E_DATABASE")), opts...)
-}
-
-func newNativeClient(t testing.TB, opts ...ckom.Option) *ckom.Client {
-	t.Helper()
-	return openClient(t, baseConfig(ckom.ProtocolNative, os.Getenv("CKOM_E2E_DATABASE")), opts...)
-}
-
-func newAdminClient(t testing.TB, protocol ckom.Protocol, opts ...ckom.Option) *ckom.Client {
-	t.Helper()
-	return openClient(t, baseConfig(protocol, "default"), opts...)
-}
-
-func newRoleClient(t testing.TB, protocol ckom.Protocol, roles []string, opts ...ckom.Option) *ckom.Client {
-	t.Helper()
-	cfg := baseConfig(protocol, os.Getenv("CKOM_E2E_DATABASE"))
-	cfg.Auth = ckom.Auth{Username: os.Getenv("CKOM_E2E_ROLE_USER"), Password: os.Getenv("CKOM_E2E_ROLE_PASSWORD")}
-	cfg.Roles = roles
-	return openClient(t, cfg, opts...)
-}
-
-func tlsConfig() ckom.TLSConfig {
-	return ckom.TLSConfig{
-		Enabled: true, CAFile: os.Getenv("CKOM_E2E_TLS_CA_FILE"),
-		ServerName: os.Getenv("CKOM_E2E_TLS_SERVER_NAME"),
+	cfg := baseNativeConfig(os.Getenv("CKOM_E2E_DATABASE"))
+	for _, fn := range custom {
+		if fn != nil {
+			fn(&cfg)
+		}
 	}
-}
-
-func httpsConfig() ckom.Config {
-	cfg := baseConfig(ckom.ProtocolHTTP, os.Getenv("CKOM_E2E_DATABASE"))
-	cfg.Host = os.Getenv("CKOM_E2E_HTTPS_URL")
-	cfg.TLS = tlsConfig()
-	return cfg
-}
-
-func newHTTPSClient(t testing.TB, opts ...ckom.Option) *ckom.Client {
-	t.Helper()
-	skipIfNoProxy(t)
-	return openClient(t, httpsConfig(), opts...)
-}
-
-func newNativeTLSClient(t testing.TB, opts ...ckom.Option) *ckom.Client {
-	t.Helper()
-	skipIfNoProxy(t)
-	cfg := baseConfig(ckom.ProtocolNative, os.Getenv("CKOM_E2E_DATABASE"))
-	cfg.Addrs = []string{os.Getenv("CKOM_E2E_NATIVE_TLS_ADDR")}
-	cfg.TLS = tlsConfig()
-	return openClient(t, cfg, opts...)
-}
-
-func newMTLSHTTPClient(t testing.TB, opts ...ckom.Option) *ckom.Client {
-	t.Helper()
-	skipIfNoProxy(t)
-	cfg := httpsConfig()
-	cfg.Auth = ckom.Auth{Mode: ckom.AuthMTLS, Username: os.Getenv("CKOM_E2E_MTLS_USER")}
-	cfg.TLS.CertFile = os.Getenv("CKOM_E2E_TLS_CERT_FILE")
-	cfg.TLS.KeyFile = os.Getenv("CKOM_E2E_TLS_KEY_FILE")
-	return openClient(t, cfg, opts...)
-}
-
-func newProxyConnectClient(t testing.TB, opts ...ckom.Option) *ckom.Client {
-	t.Helper()
-	skipIfNoProxy(t)
-	cfg := httpsConfig()
-	var err error
-	cfg.ProxyURL, err = url.Parse(os.Getenv("CKOM_E2E_PROXY_URL"))
+	c, err := native.Open(t.Context(), cfg)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("native.Open: %v", err)
 	}
-	cfg.DisableProxy = false
-	return openClient(t, cfg, opts...)
+	t.Cleanup(func() {
+		if err := c.Close(); err != nil {
+			t.Errorf("close native client: %v", err)
+		}
+	})
+	return c
 }
 
-func newReverseProxyClient(t testing.TB, opts ...ckom.Option) *ckom.Client {
+func openTransport(t testing.TB, kind transportKind, plugins ...ckexec.QueryPlugin) e2eExec {
 	t.Helper()
-	skipIfNoProxy(t)
-	cfg := baseConfig(ckom.ProtocolHTTP, os.Getenv("CKOM_E2E_DATABASE"))
-	cfg.Host, cfg.Pathname = os.Getenv("CKOM_E2E_PROXY_URL"), os.Getenv("CKOM_E2E_PROXY_PREFIX")
-	return openClient(t, cfg, opts...)
+	if kind == transportNative {
+		return openNativeClient(t, func(cfg *native.Config) {
+			cfg.Plugins = append(cfg.Plugins, plugins...)
+		})
+	}
+	return openHTTPClient(t, func(cfg *ckhttp.Config) {
+		cfg.Plugins = append(cfg.Plugins, plugins...)
+	})
 }
 
-func uniqueTempName(prefix string) string {
-	return prefix + "_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+func openAdminClient(t testing.TB, kind transportKind) e2eExec {
+	t.Helper()
+	requireE2E(t)
+	if kind == transportNative {
+		c, err := native.Open(t.Context(), baseNativeConfig("default"))
+		if err != nil {
+			t.Fatalf("native admin open: %v", err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		return c
+	}
+	c, err := ckhttp.Open(baseHTTPConfig("default"))
+	if err != nil {
+		t.Fatalf("http admin open: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return c
 }
 
-type QueryLogRow struct {
-	Type, QueryID, Query, Exception        string
-	ExceptionCode                          int32
-	HTTPMethod, Interface                  uint8
-	QueryDurationMS, ReadRows, WrittenRows uint64
+func forEachTransport(t *testing.T, fn func(t *testing.T, kind transportKind, drv e2eExec)) {
+	t.Helper()
+	requireE2E(t)
+	t.Run(string(transportHTTP), func(t *testing.T) {
+		fn(t, transportHTTP, openHTTPClient(t))
+	})
+	t.Run(string(transportNative), func(t *testing.T) {
+		fn(t, transportNative, openNativeClient(t))
+	})
 }
 
-func waitQueryLog(ctx context.Context, client *ckom.Client, queryID string, timeout time.Duration) (QueryLogRow, error) {
+var identSeq atomic.Uint64
+
+func uniqueIdent(prefix string) string {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("%s_%d_%s", prefix, identSeq.Add(1), hex.EncodeToString(b[:]))
+}
+
+type managedTable interface {
+	TableName() string
+	Validate() error
+	CreateDDL(ifNotExists ...bool) (string, error)
+	DropDDL(ifExists ...bool) (string, error)
+}
+
+func runExec(t testing.TB, ctx context.Context, drv ckexec.Executor, stmt string, opts ...ckexec.ExecOption) {
+	t.Helper()
+	if _, err := ckexec.Run(ctx, drv, query.CompiledPlan{Statement: stmt}, opts...); err != nil {
+		t.Fatalf("exec %q: %v", stmt, err)
+	}
+}
+
+func createManagedTable(t testing.TB, ctx context.Context, drv ckexec.Executor, tbl managedTable, opts ...ckexec.ExecOption) {
+	t.Helper()
+	if err := tbl.Validate(); err != nil {
+		t.Fatalf("table %s validate: %v", tbl.TableName(), err)
+	}
+	ddl, err := tbl.CreateDDL()
+	if err != nil {
+		t.Fatalf("table %s CreateDDL: %v", tbl.TableName(), err)
+	}
+	dropSQL, err := tbl.DropDDL(true)
+	if err != nil {
+		t.Fatalf("table %s DropDDL: %v", tbl.TableName(), err)
+	}
+	t.Cleanup(func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if _, derr := ckexec.Run(cctx, drv, query.CompiledPlan{Statement: dropSQL + " SYNC"}); derr != nil {
+			t.Errorf("cleanup drop %s: %v", tbl.TableName(), derr)
+		}
+	})
+	runExec(t, ctx, drv, ddl, opts...)
+}
+
+func mustCheckConn(t testing.TB, ctx context.Context, drv e2eExec) {
+	t.Helper()
+	if err := drv.Ping(ctx); err != nil {
+		t.Fatalf("Ping: %v", err)
+	}
+	got, err := ckexec.ScalarPlan[uint8](ctx, drv, query.CompiledPlan{Statement: "SELECT 1"})
+	if err != nil || got != 1 {
+		t.Fatalf("SELECT 1 = (%d, %v), want (1, nil)", got, err)
+	}
+}
+
+type queryLogRow struct {
+	Type            string `ch:"type"`
+	QueryID         string `ch:"query_id"`
+	Query           string `ch:"query"`
+	Exception       string `ch:"exception"`
+	ExceptionCode   int32  `ch:"exception_code"`
+	HTTPMethod      uint8  `ch:"http_method"`
+	Interface       uint8  `ch:"iface"`
+	QueryDurationMS uint64 `ch:"query_duration_ms"`
+	ReadRows        uint64 `ch:"read_rows"`
+	WrittenRows     uint64 `ch:"written_rows"`
+}
+
+func waitQueryLog(ctx context.Context, drv ckexec.Executor, queryID string, timeout time.Duration) (queryLogRow, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	query := cksql.Format(`SELECT toString(type), query_id, query, exception, exception_code,
-		toUInt8(http_method), toUInt8(interface), query_duration_ms, read_rows, written_rows
-		FROM system.query_log WHERE query_id = ? AND type != 'QueryStart'
-		ORDER BY event_time_microseconds DESC LIMIT 1`, queryID)
+
+	frag := cksql.SQL(`
+SELECT
+	toString(type) AS type,
+	query_id,
+	query,
+	exception,
+	exception_code,
+	toUInt8(http_method) AS http_method,
+	toUInt8(interface) AS iface,
+	query_duration_ms,
+	read_rows,
+	written_rows
+FROM system.query_log
+WHERE query_id = ? AND type != 'QueryStart'
+ORDER BY event_time_microseconds DESC
+LIMIT 1`, queryID)
+	plan, err := frag.ToSQL(query.WithTarget(drv.CompileTarget()))
+	if err != nil {
+		return queryLogRow{}, err
+	}
+	rp, err := ckexec.ScanPlan[queryLogRow]()
+	if err != nil {
+		return queryLogRow{}, err
+	}
+
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
+
 	for {
-		var row QueryLogRow
-		if err := client.Exec(ctx, "SYSTEM FLUSH LOGS"); err != nil {
-			return row, err
+		if _, flushErr := ckexec.Run(ctx, drv, query.CompiledPlan{Statement: "SYSTEM FLUSH LOGS"}); flushErr != nil {
+			// Continue polling if SYSTEM FLUSH LOGS lacks permission on external clusters.
+			if ce, ok := ckexec.AsClickHouseError(flushErr); !ok || ce.ClickHouseCode != 497 {
+				if ctx.Err() != nil {
+					return queryLogRow{}, fmt.Errorf("flush query_log for %q: %w", queryID, flushErr)
+				}
+			}
 		}
-		err := scanOne(ctx, client, query, &row.Type, &row.QueryID, &row.Query, &row.Exception, &row.ExceptionCode,
-			&row.HTTPMethod, &row.Interface, &row.QueryDurationMS, &row.ReadRows, &row.WrittenRows)
-		if !errors.Is(err, ckom.ErrNoRows) {
-			return row, err
+		res, err := ckexec.QueryPlanMapped(ctx, drv, plan, rp)
+		if err != nil {
+			return queryLogRow{}, err
+		}
+		if len(res.Rows) > 0 {
+			return res.Rows[0], nil
 		}
 		select {
 		case <-ctx.Done():
-			return row, fmt.Errorf("query log for %q: %w", queryID, ctx.Err())
+			return queryLogRow{}, fmt.Errorf("query_log entry for %q: %w", queryID, ctx.Err())
 		case <-ticker.C:
 		}
 	}
 }
 
-func assertProtectedCanary(t testing.TB, client *ckom.Client) {
-	t.Helper()
-	q := ckom.From(usersTable.Table)
-	count, err := q.CountRows().One(t.Context(), client)
-	if err != nil || count != uint64(datasetCounts.Users) {
-		t.Fatalf("users count = %d, want %d (error: %v)", count, datasetCounts.Users, err)
+func TestDatasetSmoke(t *testing.T) {
+	type smokeUsersTable struct {
+		schema.Table[smokeUsersTable, schema.CapMergeTree]
+		ID   schema.Col[uint32]
+		Name schema.Col[string]
+		Tier schema.Col[string]
 	}
-	name, err := q.Where(ckom.Eq(usersTable.ID, 1)).Select1(usersTable.Name).One(t.Context(), client)
-	if err != nil || name != "alice" {
-		t.Fatalf("user 1 = %q, want alice (error: %v)", name, err)
+	type smokeUserRow struct {
+		ID   uint32 `ch:"id"`
+		Name string `ch:"name"`
+		Tier string `ch:"tier"`
 	}
-}
 
-func withClientSettings(settings ckom.Settings) ckom.Option {
-	return func(cfg *ckom.Config) {
-		if len(settings) == 0 {
-			return
-		}
-		merged, err := ckom.MergeSettings(cfg.Settings, settings)
+	forEachTransport(t, func(t *testing.T, kind transportKind, drv e2eExec) {
+		ctx := t.Context()
+		mustCheckConn(t, ctx, drv)
+
+		users := schema.Define(uniqueIdent("smoke_users"), func(t *smokeUsersTable, d *schema.Def[schema.CapMergeTree]) {
+			t.ID = d.Col("id", schema.UInt32())
+			t.Name = d.Col("name", schema.String())
+			t.Tier = d.Col("tier", schema.LowCardinality(schema.String()))
+			d.Engine(schema.MergeTree())
+			d.OrderBy(t.ID)
+		})
+		createManagedTable(t, ctx, drv, users)
+
+		insPlan, err := query.InsertInto(users).
+			Row(users.ID.Set(1), users.Name.Set("alice"), users.Tier.Set("pro")).
+			Row(users.ID.Set(2), users.Name.Set("bob"), users.Tier.Set("free")).
+			Row(users.ID.Set(3), users.Name.Set("carol"), users.Tier.Set("enterprise")).
+			ToSQL(query.WithTarget(drv.CompileTarget()))
 		if err != nil {
-			panic(err)
+			t.Fatalf("compile insert: %v", err)
 		}
-		cfg.Settings = merged
-	}
-}
-
-func openClientWithSettings(t testing.TB, protocol ckom.Protocol, settings ckom.Settings, opts ...ckom.Option) *ckom.Client {
-	t.Helper()
-	allOpts := make([]ckom.Option, 0, len(opts)+1)
-	allOpts = append(allOpts, withClientSettings(settings))
-	allOpts = append(allOpts, opts...)
-	return openClient(t, baseConfig(protocol, os.Getenv("CKOM_E2E_DATABASE")), allOpts...)
-}
-
-func scanOneWithSettings(ctx context.Context, client *ckom.Client, query ckom.Fragment, settings ckom.Settings, destinations ...any) error {
-	var opts []ckom.ExecOption
-	if len(settings) > 0 {
-		opts = append(opts, ckom.WithExecSettings(settings))
-	}
-	rows, err := client.RawQueryFragment(ctx, query, opts...)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	if !rows.Next() {
-		return cmp.Or(rows.Err(), ckom.ErrNoRows)
-	}
-	if err := rows.ScanRow(destinations...); err != nil {
-		return err
-	}
-	if rows.Next() {
-		return ckom.ErrMultipleRows
-	}
-	return rows.Err()
-}
-
-func execWithSettings(ctx context.Context, client *ckom.Client, sql string, settings ckom.Settings) error {
-	if len(settings) == 0 {
-		return client.Exec(ctx, sql)
-	}
-	return client.Exec(ctx, sql, ckom.WithExecSettings(settings))
-}
-
-func execCleanup(t testing.TB, client *ckom.Client, sql string) {
-	t.Helper()
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		if err := client.Exec(ctx, sql); err != nil {
-			t.Errorf("cleanup %q: %v", sql, err)
+		if _, err := ckexec.Run(ctx, drv, insPlan); err != nil {
+			t.Fatalf("insert smoke rows: %v", err)
 		}
+
+		cnt, err := ckexec.Scalar[uint64](ctx, drv, query.From(users).Select(expr.Count()))
+		if err != nil || cnt != 3 {
+			t.Fatalf("smoke users count = (%d, %v), want (3, nil)", cnt, err)
+		}
+
+		res, err := ckexec.ScanStructs[smokeUserRow](ctx, drv,
+			query.From(users).
+				Select(users.ID, users.Name, users.Tier).
+				Where(users.ID.Eq(1)),
+		)
+		if err != nil || len(res.Rows) != 1 || res.Rows[0] != (smokeUserRow{ID: 1, Name: "alice", Tier: "pro"}) {
+			t.Fatalf("alice row = (%+v, %v)", res.Rows, err)
+		}
+
+		if e2eCapabilities.QueryLog {
+			admin := openAdminClient(t, kind)
+			qid := uniqueIdent("smoke_log")
+			runExec(t, ctx, drv, "SELECT 1",
+				ckexec.WithQueryID(qid),
+				ckexec.WithSettings(query.Setting("log_queries", 1), query.Setting("log_queries_probability", 1)),
+			)
+			row, err := waitQueryLog(ctx, admin, qid, 10*time.Second)
+			if err != nil || row.Type != "QueryFinish" || row.QueryID != qid {
+				t.Fatalf("query_log entry = (%+v, %v), want QueryFinish for %s", row, err, qid)
+			}
+		}
+
+		if e2eCapabilities.SupportsRoleFixture {
+			analyst := os.Getenv("CKOM_E2E_ROLE_ANALYST")
+			var roleDrv e2eExec
+			if kind == transportNative {
+				roleDrv = openNativeClient(t, func(cfg *native.Config) {
+					cfg.Username = os.Getenv("CKOM_E2E_ROLE_USER")
+					cfg.Password = os.Getenv("CKOM_E2E_ROLE_PASSWORD")
+					cfg.Roles = []string{analyst}
+				})
+			} else {
+				roleDrv = openHTTPClient(t, func(cfg *ckhttp.Config) {
+					cfg.Auth = ckhttp.Auth{
+						Mode:     ckhttp.AuthBasic,
+						Username: os.Getenv("CKOM_E2E_ROLE_USER"),
+						Password: os.Getenv("CKOM_E2E_ROLE_PASSWORD"),
+					}
+					cfg.Roles = []string{analyst}
+				})
+			}
+			type rolesRow struct {
+				Roles []any `ch:"roles"`
+			}
+			rRes, err := ckexec.ScanPlanStructs[rolesRow](ctx, roleDrv, query.CompiledPlan{
+				Statement: "SELECT currentRoles() AS roles",
+			})
+			if err != nil || len(rRes.Rows) != 1 || len(rRes.Rows[0].Roles) != 1 || rRes.Rows[0].Roles[0] != analyst {
+				t.Fatalf("currentRoles() = (%+v, %v), want [%s]", rRes.Rows, err, analyst)
+			}
+		}
+		_ = cmp.Or(kind, transportHTTP)
 	})
-}
-
-func execCleanupFragment(t testing.TB, client *ckom.Client, query ckom.Fragment) {
-	t.Helper()
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		if err := client.ExecFragment(ctx, query); err != nil {
-			t.Errorf("cleanup fragment: %v", err)
-		}
-	})
-}
-
-func createTempTableWithCleanup(t testing.TB, client *ckom.Client, prefix, ddlSuffix string) string {
-	t.Helper()
-	name := uniqueTempName(prefix)
-	if err := ckom.ValidateIdentifier(name); err != nil {
-		t.Fatal(err)
-	}
-	execCleanupFragment(t, client, cksql.Build("DROP TABLE IF EXISTS ", cksql.Identifier(name), " SYNC"))
-	if err := client.ExecFragment(t.Context(), cksql.Build("CREATE TABLE ", cksql.Identifier(name), " ", ddlSuffix)); err != nil {
-		t.Fatal(err)
-	}
-	return name
-}
-
-type dictFixtures struct {
-	SourceTable      string
-	FlatDict         string
-	HierarchicalDict string
-	RegexpDict       string
-	NaiveBayesDict   string
-}
-
-func setupDictFixtures(t testing.TB, client *ckom.Client) dictFixtures {
-	t.Helper()
-	srcName := createTempTableWithCleanup(t, client, "dict_src",
-		`(id UInt64, parent_id UInt64, label String, score Float64,
-		  i8 Int8, i16 Int16, i32 Int32, i64 Int64,
-		  u8 UInt8, u16 UInt16, u32 UInt32, u64 UInt64,
-		  f32 Float32, d Date, dt DateTime('UTC'),
-		  uid UUID, ip4 IPv4, ip6 IPv6) ENGINE = Memory`)
-	if err := client.ExecFragment(t.Context(), cksql.Build(
-		"INSERT INTO ", cksql.Identifier(srcName),
-		` VALUES
-		(1, 0, 'root', 10.5, 1, 2, 3, 4, 1, 2, 3, 4, 1.5, '2026-01-01', '2026-01-01 00:00:00', '11111111-1111-1111-1111-111111111111', '127.0.0.1', '::1'),
-		(2, 1, 'child', 20.25, 2, 3, 4, 5, 2, 3, 4, 5, 2.5, '2026-01-02', '2026-01-02 00:00:00', '22222222-2222-2222-2222-222222222222', '127.0.0.2', '::2'),
-		(3, 2, 'leaf', 30.75, 3, 4, 5, 6, 3, 4, 5, 6, 3.5, '2026-01-03', '2026-01-03 00:00:00', '33333333-3333-3333-3333-333333333333', '127.0.0.3', '::3')`,
-	)); err != nil {
-		t.Fatal(err)
-	}
-
-	db := os.Getenv("CKOM_E2E_DATABASE")
-	user := os.Getenv("CKOM_E2E_USER")
-	password := os.Getenv("CKOM_E2E_PASSWORD")
-
-	flatName := uniqueTempName("flat_dict")
-	if err := ckom.ValidateIdentifier(flatName); err != nil {
-		t.Fatal(err)
-	}
-	execCleanupFragment(t, client, cksql.Build("DROP DICTIONARY IF EXISTS ", cksql.Identifier(flatName)))
-	flatDDL := cksql.Build(
-		"CREATE DICTIONARY ", cksql.Identifier(flatName), ` (
-		id UInt64,
-		parent_id UInt64,
-		label String DEFAULT 'missing',
-		score Float64 DEFAULT 0,
-		i8 Int8 DEFAULT 0,
-		i16 Int16 DEFAULT 0,
-		i32 Int32 DEFAULT 0,
-		i64 Int64 DEFAULT 0,
-		u8 UInt8 DEFAULT 0,
-		u16 UInt16 DEFAULT 0,
-		u32 UInt32 DEFAULT 0,
-		u64 UInt64 DEFAULT 0,
-		f32 Float32 DEFAULT 0,
-		d Date DEFAULT '1970-01-01',
-		dt DateTime('UTC') DEFAULT '1970-01-01 00:00:00',
-		uid UUID DEFAULT '00000000-0000-0000-0000-000000000000',
-		ip4 IPv4 DEFAULT '0.0.0.0',
-		ip6 IPv6 DEFAULT '::'
-	) PRIMARY KEY id
-	SOURCE(CLICKHOUSE(HOST '127.0.0.1' PORT 9000 USER `, cksql.Literal(user), ` PASSWORD `, cksql.Literal(password),
-		` DB `, cksql.Literal(db), ` TABLE `, cksql.Literal(srcName), `))
-	LAYOUT(FLAT())
-	LIFETIME(MIN 0 MAX 0)`,
-	)
-	if err := client.ExecFragment(t.Context(), flatDDL); err != nil {
-		t.Fatal(err)
-	}
-
-	hierName := uniqueTempName("hier_dict")
-	if err := ckom.ValidateIdentifier(hierName); err != nil {
-		t.Fatal(err)
-	}
-	execCleanupFragment(t, client, cksql.Build("DROP DICTIONARY IF EXISTS ", cksql.Identifier(hierName)))
-	hierDDL := cksql.Build(
-		"CREATE DICTIONARY ", cksql.Identifier(hierName), ` (
-		id UInt64,
-		parent_id UInt64 HIERARCHICAL,
-		label String DEFAULT 'missing',
-		score Float64 DEFAULT 0
-	) PRIMARY KEY id
-	SOURCE(CLICKHOUSE(HOST '127.0.0.1' PORT 9000 USER `, cksql.Literal(user), ` PASSWORD `, cksql.Literal(password),
-		` DB `, cksql.Literal(db), ` TABLE `, cksql.Literal(srcName), `))
-	LAYOUT(HASHED())
-	LIFETIME(MIN 0 MAX 0)`,
-	)
-	if err := client.ExecFragment(t.Context(), hierDDL); err != nil {
-		t.Fatal(err)
-	}
-
-	rtSrc := createTempTableWithCleanup(t, client, "rt_src",
-		"(id UInt64, parent_id UInt64, regexp String, keys Array(String), values Array(String)) ENGINE = Memory")
-	if err := client.ExecFragment(t.Context(), cksql.Build(
-		"INSERT INTO ", cksql.Identifier(rtSrc),
-		" VALUES (1, 0, 'foo', ['label'], ['matched_foo'])",
-	)); err != nil {
-		t.Fatal(err)
-	}
-	rtName := uniqueTempName("rt_dict")
-	if err := ckom.ValidateIdentifier(rtName); err != nil {
-		t.Fatal(err)
-	}
-	execCleanupFragment(t, client, cksql.Build("DROP DICTIONARY IF EXISTS ", cksql.Identifier(rtName)))
-	rtDDL := cksql.Build(
-		"CREATE DICTIONARY ", cksql.Identifier(rtName), ` (
-		regexp String,
-		label String
-	) PRIMARY KEY regexp
-	SOURCE(CLICKHOUSE(HOST '127.0.0.1' PORT 9000 USER `, cksql.Literal(user), ` PASSWORD `, cksql.Literal(password),
-		` DB `, cksql.Literal(db), ` TABLE `, cksql.Literal(rtSrc), `))
-	LAYOUT(REGEXP_TREE())
-	LIFETIME(MIN 0 MAX 0)`,
-	)
-	if err := client.ExecFragment(t.Context(), rtDDL); err != nil {
-		t.Fatal(err)
-	}
-
-	nbSrc := createTempTableWithCleanup(t, client, "nb_src",
-		"(word String, class UInt32, cnt UInt64) ENGINE = Memory")
-	if err := client.ExecFragment(t.Context(), cksql.Build(
-		"INSERT INTO ", cksql.Identifier(nbSrc),
-		" VALUES ('hello', 1, 5), ('bye', 2, 5)",
-	)); err != nil {
-		t.Fatal(err)
-	}
-	nbName := uniqueTempName("nb_dict")
-	if err := ckom.ValidateIdentifier(nbName); err != nil {
-		t.Fatal(err)
-	}
-	execCleanupFragment(t, client, cksql.Build("DROP DICTIONARY IF EXISTS ", cksql.Identifier(nbName)))
-	nbDDL := cksql.Build(
-		"CREATE DICTIONARY ", cksql.Identifier(nbName), ` (
-		word String,
-		class UInt32,
-		cnt UInt64
-	) PRIMARY KEY word
-	SOURCE(CLICKHOUSE(HOST '127.0.0.1' PORT 9000 USER `, cksql.Literal(user), ` PASSWORD `, cksql.Literal(password),
-		` DB `, cksql.Literal(db), ` TABLE `, cksql.Literal(nbSrc), `))
-	LAYOUT(NAIVE_BAYES(n 1 mode 'token' class_attribute 'class'))
-	LIFETIME(MIN 0 MAX 0)`,
-	)
-	if err := client.ExecFragment(t.Context(), nbDDL); err != nil {
-		t.Fatal(err)
-	}
-
-	return dictFixtures{
-		SourceTable:      srcName,
-		FlatDict:         flatName,
-		HierarchicalDict: hierName,
-		RegexpDict:       rtName,
-		NaiveBayesDict:   nbName,
-	}
-}
-
-type systemFunctionInfo struct {
-	Name            string
-	IsAggregate     uint8
-	CaseInsensitive uint8
-	AliasTo         string
-	Categories      string
-}
-
-type systemDataTypeInfo struct {
-	Name            string
-	CaseInsensitive uint8
-	AliasTo         string
-}
-
-type systemFormatInfo struct {
-	Name     string
-	IsInput  uint8
-	IsOutput uint8
-}
-
-func fetchSystemFunctions(ctx context.Context, client *ckom.Client) ([]systemFunctionInfo, error) {
-	rows, err := client.QueryRaw(ctx, "SELECT name, is_aggregate, case_insensitive, alias_to, categories FROM system.functions ORDER BY name")
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []systemFunctionInfo
-	for rows.Next() {
-		var item systemFunctionInfo
-		if err := rows.ScanRow(&item.Name, &item.IsAggregate, &item.CaseInsensitive, &item.AliasTo, &item.Categories); err != nil {
-			return nil, err
-		}
-		out = append(out, item)
-	}
-	return out, rows.Err()
-}
-
-func fetchSystemNames(ctx context.Context, client *ckom.Client, query string) ([]string, error) {
-	rows, err := client.QueryRaw(ctx, query)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var name string
-		if err := rows.ScanRow(&name); err != nil {
-			return nil, err
-		}
-		out = append(out, name)
-	}
-	return out, rows.Err()
-}
-
-func fetchSystemKeywords(ctx context.Context, client *ckom.Client) ([]string, error) {
-	return fetchSystemNames(ctx, client, "SELECT keyword FROM system.keywords ORDER BY keyword")
-}
-
-func fetchSystemTableFunctions(ctx context.Context, client *ckom.Client) ([]string, error) {
-	return fetchSystemNames(ctx, client, "SELECT name FROM system.table_functions ORDER BY name")
-}
-
-func fetchSystemTableEngines(ctx context.Context, client *ckom.Client) ([]string, error) {
-	return fetchSystemNames(ctx, client, "SELECT name FROM system.table_engines ORDER BY name")
-}
-
-func fetchSystemDataTypeFamilies(ctx context.Context, client *ckom.Client) ([]systemDataTypeInfo, error) {
-	rows, err := client.QueryRaw(ctx, "SELECT name, case_insensitive, alias_to FROM system.data_type_families ORDER BY name")
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []systemDataTypeInfo
-	for rows.Next() {
-		var item systemDataTypeInfo
-		if err := rows.ScanRow(&item.Name, &item.CaseInsensitive, &item.AliasTo); err != nil {
-			return nil, err
-		}
-		out = append(out, item)
-	}
-	return out, rows.Err()
-}
-
-func fetchSystemFormats(ctx context.Context, client *ckom.Client) ([]systemFormatInfo, error) {
-	rows, err := client.QueryRaw(ctx, "SELECT name, is_input, is_output FROM system.formats ORDER BY name")
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []systemFormatInfo
-	for rows.Next() {
-		var item systemFormatInfo
-		if err := rows.ScanRow(&item.Name, &item.IsInput, &item.IsOutput); err != nil {
-			return nil, err
-		}
-		out = append(out, item)
-	}
-	return out, rows.Err()
 }

@@ -10,11 +10,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/ckexec/ckhttp"
 	"github.com/ecospec/go-ckom/cksql"
 )
 
-func openE2E(t *testing.T) *ckom.Client {
+func openE2E(t *testing.T) *ckhttp.Client {
 	t.Helper()
 	if os.Getenv("CKOM_E2E") != "1" {
 		t.Skip("set CKOM_E2E=1 to run against ClickHouse")
@@ -23,11 +24,14 @@ func openE2E(t *testing.T) *ckom.Client {
 	if host == "" {
 		t.Fatal("CKOM_E2E_HTTP_URL is required when CKOM_E2E=1")
 	}
-	cfg := ckom.Config{
-		Host: host, Database: "default", DisableProxy: true, RequestTimeout: 30 * time.Second,
-		Auth: ckom.Auth{Username: os.Getenv("CKOM_E2E_USER"), Password: os.Getenv("CKOM_E2E_PASSWORD")},
+	cfg := ckhttp.Config{
+		Endpoints:      []string{host},
+		Database:       "default",
+		DisableProxy:   true,
+		RequestTimeout: 30 * time.Second,
+		Auth:           ckhttp.Auth{Username: os.Getenv("CKOM_E2E_USER"), Password: os.Getenv("CKOM_E2E_PASSWORD")},
 	}
-	admin, err := ckom.Open(cfg)
+	admin, err := ckhttp.Open(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,8 +42,12 @@ func openE2E(t *testing.T) *ckom.Client {
 	})
 
 	dbName := fmt.Sprintf("ckom_ex_website_analytics_%d", time.Now().UnixNano())
-	var client *ckom.Client
-	if err := admin.ExecFragment(t.Context(), cksql.Build("CREATE DATABASE ", cksql.Identifier(dbName))); err != nil {
+	var client *ckhttp.Client
+	createPlan, err := cksql.SQL("CREATE DATABASE ?", cksql.Ident(dbName)).ToSQL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ckexec.Run(t.Context(), admin, createPlan); err != nil {
 		t.Fatalf("create database: %v", err)
 	}
 	t.Cleanup(func() {
@@ -50,13 +58,18 @@ func openE2E(t *testing.T) *ckom.Client {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if err := admin.ExecFragment(ctx, cksql.Build("DROP DATABASE IF EXISTS ", cksql.Identifier(dbName), " SYNC")); err != nil {
+		dropPlan, err := cksql.SQL("DROP DATABASE IF EXISTS ? SYNC", cksql.Ident(dbName)).ToSQL()
+		if err != nil {
+			t.Errorf("compile drop database: %v", err)
+			return
+		}
+		if _, err := ckexec.Run(ctx, admin, dropPlan); err != nil {
 			t.Errorf("drop database: %v", err)
 		}
 	})
 
 	cfg.Database, cfg.Settings = dbName, exampleSettings()
-	client, err = ckom.Open(cfg)
+	client, err = ckhttp.Open(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +82,7 @@ func TestWebsiteAnalyticsE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 	from, to := analyticsWindow()
-	err := withEvents(t.Context(), client, func(ctx context.Context, session *ckom.Session) error {
+	err := withEvents(t.Context(), client, func(ctx context.Context, session *ckexec.Session) error {
 		for _, tc := range []struct {
 			site     string
 			from, to time.Time

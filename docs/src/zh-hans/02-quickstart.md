@@ -1,17 +1,17 @@
 # 快速上手
 
-创建一张 ClickHouse 临时表，插入两条测量记录，再读取精确的十进制合计值。程序会先打印编译出的 SQL，再发送查询。建表、插入和查询都在同一个会话里完成。
+用 Go 结构体定义一张 ClickHouse 临时表，在同一个固定会话中写入两条十进制测量记录并查询精确 `Decimal` 合计值。程序会在访问 ClickHouse 前打印参数化 SQL，并在会话退出时自动按逆序清理临时表。
 
-<!-- src:docs/src/en/02-quickstart.md:6b0e13fb -->
+<!-- src:docs/src/en/02-quickstart.md:11199b9a -->
 
 ## 运行示例
 
-把程序保存为[安装](01-installation.md)时创建的模块中的 `main.go`，再运行 `go run .`。默认 URL 是 `http://127.0.0.1:8123`。如果要换 ClickHouse 连接地址或凭据，设置 `CKOM_DSN`。所用账号需要有创建和删除临时表、读写表中数据的权限。
+将程序保存为[安装](01-installation.md)一节所建模块中的 `main.go` 并执行 `go run .`。默认地址为 `http://127.0.0.1:8123`，可设置 `CKOM_DSN` 切换 ClickHouse HTTP(S) 端点或凭据。所用账号需具备创建和删除临时表的权限。
 
-1. 定义一张 `Memory` 表，用 `NewTableBuilder` 创建构建器，再用 `AddColumn` 添加列。用绑定到表的列句柄构建插入语句和查询。表中的测量值用 `Decimal(20, 5)` 存储，时间戳用 `DateTime64(3, 'UTC')` 存储。
-2. 用 `OpenDSN` 创建客户端。如果想用结构化字段配置本地连接，等价的写法是 `ckom.Open(ckom.Config{Host: "http://127.0.0.1:8123"})`。两种写法都返回客户端和错误。[客户端与传输](03-clients-and-transports.md)
-3. 用 `RunInSession` 创建临时表，在同一会话中执行 `Insert(...).Values(...).Exec(...)`。`Value` 把可写列与类型匹配的 Go 值配对。
-4. 筛选行并分组，用 `fn.SumDecimal` 求和，再用 `Select2` 选出一对带类型的值。先离线查看 `ToSQL` 的输出，再在表所属的会话里执行 `All`。
+1. 声明内嵌 `schema.Table[measurementsTable, schema.CapPlain]` 的结构体并通过 `schema.DefineTemporary` 完成绑定。列类型描述符（`schema.String()`、`schema.Decimal(20, 5)`、`schema.DateTime64(3, "UTC")`）统一收归 `schema`；`DateTime64` 直接绑定 Go `time.Time`。
+2. 用 `ckhttp.OpenDSN` 打开内置 HTTP(S) 客户端（结构化配置可用 `ckhttp.Open(ckhttp.Config{...})`，Native TCP 可用 `native.OpenDSN`）。[客户端与传输](03-clients-and-transports.md)
+3. 使用 `query.From(measurements)` 和 `expr.Sum(measurements.Signal).As("total")` 构建不可变查询。语境感知别名渲染会自动在 `ORDER BY` 中输出 `` `total` ``，无需 `.Ref()` 样板。调用 `ToSQL()` 可离线检查 `plan.Statement`。
+4. 在 `ckexec.RunInSession` 内执行临时表流程：用 `session.CreateTemporaryTable` 建表，用 `ckexec.Run` 执行 `query.InsertInto(...).Row(...).ToSQL(...)`，再用 `ckexec.ScanStructs` 解码结果。
 
 ```go id="ch02-temporary-decimal-sum" kind="program"
 package main
@@ -25,61 +25,82 @@ import (
 	"os"
 	"time"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/ckexec/ckhttp"
 	"github.com/ecospec/go-ckom/cktype"
-	"github.com/ecospec/go-ckom/fn"
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
+
+type measurementsTable struct {
+	schema.Table[measurementsTable, schema.CapPlain]
+	ProbeID    schema.Col[string]
+	Signal     schema.Col[cktype.Decimal]
+	RecordedAt schema.Col[time.Time]
+}
+
+var measurements = schema.DefineTemporary("quickstart_measurements", func(t *measurementsTable, d *schema.Def[schema.CapPlain]) {
+	t.ProbeID = d.Col("probe_id", schema.String())
+	t.Signal = d.Col("signal", schema.Decimal(20, 5))
+	t.RecordedAt = d.Col("recorded_at", schema.DateTime64(3, "UTC"))
+	d.Engine(schema.Memory())
+})
+
+type probeTotal struct {
+	ProbeID string         `db:"probe_id"`
+	Total   cktype.Decimal `db:"total"`
+}
 
 func run() (err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	builder := ckom.NewTableBuilder("quickstart_measurements", ckom.NewMemory())
-	probe := ckom.AddColumn(builder, ckom.Column("probe_id", ckom.String()))
-	signal := ckom.AddColumn(builder, ckom.Column("signal", ckom.Decimal(20, 5)))
-	recordedAt := ckom.AddColumn(builder, ckom.Column("recorded_at", ckom.DateTime64(3, "UTC")))
-	measurements := builder.Build(ckom.TableOptions{Temporary: true})
-
-	client, err := ckom.OpenDSN(cmp.Or(os.Getenv("CKOM_DSN"), "http://127.0.0.1:8123"))
+	client, err := ckhttp.OpenDSN(cmp.Or(os.Getenv("CKOM_DSN"), "http://127.0.0.1:8123"))
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, client.Close()) }()
 
-	start := cktype.MustParseDateTime64("2026-01-01T00:00:00.000Z", 3)
-	total := ckom.As(fn.SumDecimal(signal), "total")
-	query := ckom.From(measurements).
-		Where(ckom.Gte(recordedAt, start)).
-		GroupBy(probe).
-		OrderBy(ckom.Asc(probe)).
-		Select2(probe, total)
-	compiled, err := query.ToSQL()
+	start := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	total := expr.Sum(measurements.Signal).As("total")
+	q := query.From(measurements).
+		Select(measurements.ProbeID, total).
+		Where(measurements.RecordedAt.Gte(start)).
+		GroupBy(measurements.ProbeID).
+		OrderBy(total.Desc(), measurements.ProbeID.Asc())
+
+	plan, err := q.ToSQL()
 	if err != nil {
 		return err
 	}
-	fmt.Println(compiled.Statement)
+	fmt.Println(plan.Statement)
 
-	type result = ckom.Row2[string, cktype.Decimal]
 	var cleanupErr error
-	rows, err := ckom.RunInSession(ctx, client, func(ctx context.Context, session *ckom.Session) ([]result, error) {
+	rows, err := ckexec.RunInSession(ctx, client, func(ctx context.Context, session *ckexec.Session) ([]probeTotal, error) {
 		if err := session.CreateTemporaryTable(ctx, measurements); err != nil {
 			return nil, err
 		}
-		insert := ckom.Insert(measurements).
-			Values(ckom.Value(probe, "alpha"), ckom.Value(signal, cktype.MustParseDecimal("1.10001")), ckom.Value(recordedAt, start)).
-			Values(ckom.Value(probe, "alpha"), ckom.Value(signal, cktype.MustParseDecimal("2.20002")), ckom.Value(recordedAt, start))
-		if err := insert.Exec(ctx, session); err != nil {
+		insPlan, err := query.InsertInto(measurements).
+			Row(measurements.ProbeID.Set("alpha"), measurements.Signal.Set(cktype.MustParseDecimal("1.10001")), measurements.RecordedAt.Set(start)).
+			Row(measurements.ProbeID.Set("alpha"), measurements.Signal.Set(cktype.MustParseDecimal("2.20002")), measurements.RecordedAt.Set(start)).
+			ToSQL(query.WithParamDialect(query.ParamInlineLiteral))
+		if err != nil {
 			return nil, err
 		}
-		return query.All(ctx, session)
-	}, ckom.WithSessionOnCleanupError(func(errs []error, _ string) {
+		if _, err := ckexec.Run(ctx, session, insPlan); err != nil {
+			return nil, err
+		}
+		res, err := ckexec.ScanStructs[probeTotal](ctx, session, q)
+		return res.Rows, err
+	}, ckexec.WithSessionOnCleanupError(func(errs []error, _ string) {
 		cleanupErr = errors.Join(errs...)
 	}))
 	if err := errors.Join(err, cleanupErr); err != nil {
 		return err
 	}
 	for _, row := range rows {
-		fmt.Println(row.V1, row.V2.String())
+		fmt.Println(row.ProbeID, row.Total.String())
 	}
 	return nil
 }
@@ -91,20 +112,21 @@ func main() {
 }
 ```
 
-程序先打印 SQL，绑定的时间戳在语句中用占位符表示。接着，程序打印下面的结果。
+打印出携带 `{ckp_1:DateTime64(3, 'UTC')}` 占位符的参数化语句后，程序会输出：
 
 ```text
 alpha 3.30003
 ```
 
-仓库中的示例还会查询聚合结果的 ClickHouse 类型。示例的捕获记录列出了建表、插入、查询和清理请求。[Decimal 求和示例](../../../examples/decimal-sum/README.md)
+仓库示例还会额外投影 `toTypeName(total)`，下面捕获记录了建表、插入、查询和清理四条语句。[Decimal 合计示例](../../../examples/decimal-sum/README.md)
 
 <!-- docgen:example name="decimal-sum" -->
 
-## 心智模型
+## 核心心智模型
 
-- 模式定义描述表和列，独立于客户端。表名没有数据库前缀时，使用当前数据库。查询需要访问指定数据库时，在定义中带上数据库名。
-- 用构建器构建类型化投影、条件和插入语句。需要构建器未覆盖的语法时，用 `cksql` 组合 SQL 片段并绑定值。[用 cksql 编写原始 SQL](13-raw-sql-cksql.md)
-- `RunInSession` 让操作都在同一个 ClickHouse 会话里执行，并跟踪临时表以便清理。SQL 事务的回滚等语义不适用于回调。[会话与临时表](11-sessions-and-temp-tables.md)
-- 左连接的右侧可能没有匹配值。类型化连接辅助函数默认使用 SQL 风格的 NULL 语义。用 `JoinedNullable` 将右侧的值投影为 `cktype.Option[T]`，也可以用 `JoinedPtr` 扫描到指针中。[连接与 NULL 处理](08-joins-and-nullability.md)
-- 有些值转成浮点数会丢失精度，解码时会保留这些值的精度。Decimal 结果用 `cktype.Decimal` 表示，宽位整数有专用值类型，类型化扫描遇到不兼容的转换会报错。[类型与值](05-types-and-values.md)
+- **构建层与执行层严格分离**：`schema`、`expr` 和 `query` 不持有任何客户端、连接池或上下文。离线编译为 `query.CompiledPlan`，执行时再传入 `ctx` 与任意 Layer 4 `ckexec.Executor`（`*native.Client`、`*ckhttp.Client`、`*ckexec.Session`、`*ckexec.Tx`、`*stdsql.Wrapper` 或 `contrib/` 驱动）。
+- **零代码生成的编译期安全**：表结构体内嵌 `schema.Table[Self, C]`，能力标记 `C`（`CapPlain`、`CapMergeTree`、`CapFinalizable`）在编译期门控 `Pipe(query.Final)`、`Pipe(query.Prewhere, ...)` 与 `Pipe(query.Sample, ...)`；列角色（`Col`、`ComputedCol`、`EphemeralCol`）在编译期阻止写入计算列或读取临时写入列。
+- **原始 SQL 仍受静态约束**：超出构建器范围的 ClickHouse 语法使用 `cksql.SQL`（编译期字符串常量）或 `cksql.Embed(embed.FS, ...)`（编译器密封嵌入文件）。[用 `cksql` 编写原始 SQL](13-raw-sql-cksql.md)
+- **会话与事务边界显式可控**：`ckexec.RunInSession` 固定传输亲和性并按 LIFO 逆序清理临时表；ClickHouse 显式事务（`s.RunInTx` / `s.BeginTx`）严格挂在 `*ckexec.Session` 之下，忠实遵循 ClickHouse 实验性事务约束而非伪装通用 OLTP ACID。[会话、临时表与事务](11-sessions-and-temp-tables.md)
+- **外连接可空性显式审计**：`LeftJoin`、`RightJoin`、`FullJoin` 和 `AsofLeftJoin` 默认强制 `join_use_nulls = 1` 并全树审计未处理的可空投影。使用 `expr.Nullable(col)`（2 态 `cktype.Nullable[T]`）或一次调用屏障 `expr.IfNull(col, fallback)` 处理，也可调用 `.JoinUseDefaults()` 显式切回 ClickHouse 默认值模式。[连接与可空性](08-joins-and-nullability.md)
+- **默认保留精确精度**：`cktype.Decimal`、`Int128/256`、`UInt128/256`、`Date`/`Date32`、`Ticks64` 与 `UUID` 避免浮点精度丢失。[类型与值](05-types-and-values.md)

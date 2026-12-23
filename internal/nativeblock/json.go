@@ -280,6 +280,36 @@ func (c *ColJSON) appendObject(d cktype.JSONDoc) (err error) {
 	return nil
 }
 
+// AppendJSON decodes a single JSON value (including ClickHouse stringified
+// 64-bit integers and ISO/ClickHouse temporals) and appends it to col.
+func AppendJSON(col Column, raw jsontext.Value) error {
+	if isNilColumn(col) {
+		return fmt.Errorf("nativeblock: nil column")
+	}
+	trimmed := jsontext.Value(bytes.TrimSpace(raw))
+	if len(trimmed) == 0 {
+		switch c := col.(type) {
+		case *ColNullable, *ColVariant, *ColDynamic, *ColNothing:
+			return col.AppendAny(nil)
+		case *ColLowCardinality:
+			if c.Nullable {
+				return col.AppendAny(nil)
+			}
+		}
+		return fmt.Errorf("nativeblock: empty JSON value for %s", col.Type())
+	}
+	return appendJSON(col, trimmed)
+}
+
+// AppendZero appends a valid ClickHouse zero/default cell to col (NULL for
+// Nullable, Variant, Dynamic, or Nothing; zero value or empty container otherwise).
+func AppendZero(col Column) error {
+	if isNilColumn(col) {
+		return fmt.Errorf("nativeblock: nil column")
+	}
+	return appendDefault(col)
+}
+
 func appendJSON(c Column, raw jsontext.Value) error {
 	v, err := jsonValue(c, raw)
 	if err != nil {
@@ -299,13 +329,79 @@ func decodeJSONAs[T any](raw jsontext.Value) (any, error) {
 	return v, err
 }
 func (c *enumColumn[T]) jsonValue(raw jsontext.Value) (any, error) {
-	return decodeJSONAs[string](raw)
+	if raw.Kind() == '"' {
+		return decodeJSONAs[string](raw)
+	}
+	if raw.Kind() == '0' {
+		bits := 8
+		var zero T
+		if _, ok := any(zero).(int16); ok {
+			bits = 16
+		}
+		n, err := strconv.ParseInt(string(raw), 10, bits)
+		if err != nil {
+			return nil, err
+		}
+		return T(n), nil
+	}
+	return nil, badValue(c.Type(), raw)
 }
 func (c *decimalColumn[T]) jsonValue(raw jsontext.Value) (any, error) {
 	return decodeJSONAs[cktype.Decimal](raw)
 }
 
+func decodeJSONInt[T int8 | int16 | int32 | int64](raw jsontext.Value, bits int) (T, error) {
+	if raw.Kind() != '0' && raw.Kind() != '"' {
+		return 0, fmt.Errorf("nativeblock: expected JSON integer, got %q", string(raw))
+	}
+	s, err := jsonScalarText(raw)
+	if err != nil {
+		return 0, err
+	}
+	n, err := strconv.ParseInt(s, 10, bits)
+	if err != nil {
+		return 0, err
+	}
+	return T(n), nil
+}
+
+func decodeJSONUint[T uint8 | uint16 | uint32 | uint64](raw jsontext.Value, bits int) (T, error) {
+	if raw.Kind() != '0' && raw.Kind() != '"' {
+		return 0, fmt.Errorf("nativeblock: expected JSON unsigned integer, got %q", string(raw))
+	}
+	s, err := jsonScalarText(raw)
+	if err != nil {
+		return 0, err
+	}
+	n, err := strconv.ParseUint(s, 10, bits)
+	if err != nil {
+		return 0, err
+	}
+	return T(n), nil
+}
+
+func decodeJSONFloat[T float32 | float64](raw jsontext.Value, bits int) (T, error) {
+	if raw.Kind() == '"' {
+		s, err := jsonScalarText(raw)
+		if err != nil {
+			return 0, err
+		}
+		if f, ok := chtype.ParseSpecialFloat(s); ok {
+			return T(f), nil
+		}
+		f, err := strconv.ParseFloat(s, bits)
+		return T(f), err
+	}
+	var v T
+	err := json.Unmarshal(raw, &v)
+	return v, err
+}
+
 func jsonValue(c Column, raw jsontext.Value) (any, error) {
+	raw = jsontext.Value(bytes.TrimSpace(raw))
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("nativeblock: missing JSON value for %s", c.Type())
+	}
 	if raw.Kind() == 'n' {
 		return nil, nil
 	}
@@ -316,6 +412,37 @@ func jsonValue(c Column, raw jsontext.Value) (any, error) {
 		return jsonValue(x.Dictionary, raw)
 	case *ColSimpleAggregate:
 		return jsonValue(x.Column, raw)
+	case *ColInt8:
+		return decodeJSONInt[int8](raw, 8)
+	case *ColInt16:
+		return decodeJSONInt[int16](raw, 16)
+	case *ColInt32:
+		return decodeJSONInt[int32](raw, 32)
+	case *ColInt64:
+		return decodeJSONInt[int64](raw, 64)
+	case *ColUInt8:
+		return decodeJSONUint[uint8](raw, 8)
+	case *ColUInt16:
+		return decodeJSONUint[uint16](raw, 16)
+	case *ColUInt32:
+		return decodeJSONUint[uint32](raw, 32)
+	case *ColUInt64:
+		return decodeJSONUint[uint64](raw, 64)
+	case *ColFloat32:
+		return decodeJSONFloat[float32](raw, 32)
+	case *ColFloat64:
+		return decodeJSONFloat[float64](raw, 64)
+	case *ColBFloat16:
+		if raw.Kind() == '"' {
+			s, err := jsonScalarText(raw)
+			if err != nil {
+				return nil, err
+			}
+			var bf cktype.BFloat16
+			err = bf.UnmarshalText([]byte(s))
+			return bf, err
+		}
+		return decodeJSONAs[cktype.BFloat16](raw)
 	case *ColDynamic:
 		return dynamicJSON(raw)
 	case *ColJSON:
@@ -346,10 +473,37 @@ func jsonValue(c Column, raw jsontext.Value) (any, error) {
 	case *ColMap:
 		return jsonMap(x, raw)
 	case *ColVariant:
+		if raw.Kind() == '"' {
+			for _, col := range x.columns {
+				switch col.(type) {
+				case *ColString, *ColFixedString:
+					if v, err := jsonValue(col, raw); err == nil {
+						return cktype.NewVariant(col.Type(), v)
+					}
+				}
+			}
+		}
 		for _, col := range x.columns {
 			v, err := jsonValue(col, raw)
 			if err == nil {
 				return cktype.NewVariant(col.Type(), v)
+			}
+		}
+		if raw.Kind() == '{' {
+			var tv cktype.Variant
+			if err := tv.UnmarshalJSON(raw); err == nil {
+				if tv.IsNull() {
+					return tv, nil
+				}
+				if desc, err := parseType(tv.Type()); err == nil {
+					for i, kind := range x.types {
+						if kind.Equal(desc) {
+							if v, err := jsonValue(x.columns[i], tv.Value().(jsontext.Value)); err == nil {
+								return cktype.NewVariant(x.columns[i].Type(), v)
+							}
+						}
+					}
+				}
 			}
 		}
 		return nil, badValue(c.Type(), raw)
@@ -359,8 +513,6 @@ func jsonValue(c Column, raw jsontext.Value) (any, error) {
 		return g, err
 	case *ColQBit:
 		switch x.Element {
-		case chtype.Int8:
-			return decodeJSONAs[[]int8](raw)
 		case chtype.BFloat16:
 			return decodeJSONAs[[]cktype.BFloat16](raw)
 		case chtype.Float32:
@@ -702,12 +854,18 @@ func (c *ColJSON) encode(w output) error {
 	}
 }
 func (c *ColJSON) DecodeColumn(r *wire.Reader, rows int) error {
+	return c.decodeColumnMasked(r, rows, nil)
+}
+func (c *ColJSON) decodeColumnMasked(r *wire.Reader, rows int, nulls []byte) error {
 	if err := checkCount(rows, maxItems/max(1, len(c.typed)+len(c.dynamic))); err != nil {
 		return err
 	}
 	switch c.Mode {
 	case JSONString:
+		idx := 0
 		err := decodeValues(&c.strings, r, rows, func(r *wire.Reader) (jsonRow, error) {
+			i := idx
+			idx++
 			size, err := readCount(r, cktype.DefaultMaxJSONDocBytes, false)
 			if err != nil {
 				return jsonRow{}, err
@@ -715,6 +873,9 @@ func (c *ColJSON) DecodeColumn(r *wire.Reader, rows int) error {
 			b, err := r.ReadRaw(size)
 			if err != nil {
 				return jsonRow{}, err
+			}
+			if nulls != nil && nulls[i] != 0 {
+				return jsonRow{null: true}, nil
 			}
 			return newJSONRow(b)
 		})

@@ -1,8 +1,8 @@
 # Trace list
 
-Page through one project's traces in a session-scoped Memory table. The schema stores trace and user IDs, latency, `Array(String)` tags, cost as `Decimal(18, 6)`, and timestamps as `DateTime64(3, 'UTC')`.
+Page through one project's traces in a session-scoped Memory table defined with `schema.DefineTemporary`. The schema stores trace and user IDs, latency, `Array(String)` tags, cost as `Decimal(18, 6)`, and timestamps as `DateTime64(3, 'UTC')`.
 
-On ClickHouse 26.3, `has(tags, …)` filters array membership and the UTC time window includes its start and excludes its end. Optional filters preserve explicit empty strings and zero. `ORDER BY timestamp DESC, trace_id ASC` breaks timestamp ties. A separate `CountRows()` query reuses the filters and ignores `LIMIT` and `OFFSET`.
+On ClickHouse 26.3, `expr.Has(traces.Tags, ...)` filters array membership and the UTC time window includes its start and excludes its end. Optional filters built with `expr.Opt` preserve explicit empty strings and zero. `ORDER BY timestamp DESC, trace_id ASC` breaks timestamp ties. A separate `ckexec.Scalar[uint64]` count query derives from the same immutable base query without `ORDER BY`, `LIMIT`, or `OFFSET`.
 
 From the repository root, run the offline tests and capture the SQL without ClickHouse.
 

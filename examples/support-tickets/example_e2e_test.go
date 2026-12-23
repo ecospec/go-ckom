@@ -10,11 +10,23 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/ckexec/ckhttp"
 	"github.com/ecospec/go-ckom/cksql"
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/query"
 )
 
-func openE2E(t *testing.T) *ckom.Client {
+func execDDL(ctx context.Context, exec ckexec.Executor, frag cksql.Fragment) error {
+	plan, err := frag.ToSQL()
+	if err != nil {
+		return err
+	}
+	_, err = ckexec.Run(ctx, exec, plan)
+	return err
+}
+
+func openE2E(t *testing.T) *ckhttp.Client {
 	t.Helper()
 	if os.Getenv("CKOM_E2E") != "1" {
 		t.Skip("set CKOM_E2E=1 to run against ClickHouse")
@@ -23,11 +35,11 @@ func openE2E(t *testing.T) *ckom.Client {
 	if host == "" {
 		t.Fatal("CKOM_E2E_HTTP_URL is required when CKOM_E2E=1")
 	}
-	cfg := ckom.Config{
-		Host: host, Database: "default", DisableProxy: true, RequestTimeout: 30 * time.Second,
-		Auth: ckom.Auth{Username: os.Getenv("CKOM_E2E_USER"), Password: os.Getenv("CKOM_E2E_PASSWORD")},
+	cfg := ckhttp.Config{
+		Endpoints: []string{host}, Database: "default", DisableProxy: true, RequestTimeout: 30 * time.Second,
+		Auth: ckhttp.Auth{Username: os.Getenv("CKOM_E2E_USER"), Password: os.Getenv("CKOM_E2E_PASSWORD")},
 	}
-	admin, err := ckom.Open(cfg)
+	admin, err := ckhttp.Open(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,8 +50,8 @@ func openE2E(t *testing.T) *ckom.Client {
 	})
 
 	dbName := fmt.Sprintf("ckom_ex_support_tickets_%d", time.Now().UnixNano())
-	var client *ckom.Client
-	if err := admin.ExecFragment(t.Context(), cksql.Build("CREATE DATABASE ", cksql.Identifier(dbName))); err != nil {
+	var client *ckhttp.Client
+	if err := execDDL(t.Context(), admin, cksql.SQL("CREATE DATABASE ?", cksql.Ident(dbName))); err != nil {
 		t.Fatalf("create database: %v", err)
 	}
 	t.Cleanup(func() {
@@ -50,13 +62,13 @@ func openE2E(t *testing.T) *ckom.Client {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if err := admin.ExecFragment(ctx, cksql.Build("DROP DATABASE IF EXISTS ", cksql.Identifier(dbName), " SYNC")); err != nil {
+		if err := execDDL(ctx, admin, cksql.SQL("DROP DATABASE IF EXISTS ? SYNC", cksql.Ident(dbName))); err != nil {
 			t.Errorf("drop database: %v", err)
 		}
 	})
 
 	cfg.Database, cfg.Settings = dbName, exampleSettings()
-	client, err = ckom.Open(cfg)
+	client, err = ckhttp.Open(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +80,7 @@ func TestSupportTicketsE2E(t *testing.T) {
 	if err := run(t.Context(), client); err != nil {
 		t.Fatal(err)
 	}
-	err := withTickets(t.Context(), client, func(ctx context.Context, session *ckom.Session) error {
+	err := withTickets(t.Context(), client, func(ctx context.Context, session *ckexec.Session) error {
 		statuses := []string{"new", "open"}
 		want := []queueRow{
 			{102, "new", "urgent", "ben@example.com", "enterprise"},
@@ -83,17 +95,24 @@ func TestSupportTicketsE2E(t *testing.T) {
 			t.Errorf("queue = %+v, want %+v", got, want)
 		}
 
-		count, err := ckom.From(tickets).CountRows().One(ctx, session)
+		count, err := ckexec.Scalar[uint64](ctx, session, query.From(tickets).Select(expr.Count().As("count")))
 		if err != nil {
 			return err
 		}
 		if count != 5 {
 			t.Errorf("seeded ticket count = %d, want 5", count)
 		}
-		orderedStatuses, err := ckom.From(tickets).OrderBy(ckom.Asc(status), ckom.Asc(ticketID)).
-			Select1(status).All(ctx, session)
+		type statusRow struct {
+			Status string `db:"status"`
+		}
+		statusRes, err := ckexec.ScanStructs[statusRow](ctx, session,
+			query.From(tickets).Select(tickets.Status).OrderBy(tickets.Status.Asc(), tickets.TicketID.Asc()))
 		if err != nil {
 			return err
+		}
+		orderedStatuses := make([]string, len(statusRes.Rows))
+		for i, row := range statusRes.Rows {
+			orderedStatuses[i] = row.Status
 		}
 		if want := []string{"new", "open", "open", "pending", "solved"}; !slices.Equal(orderedStatuses, want) {
 			t.Errorf("status order = %v, want %v", orderedStatuses, want)

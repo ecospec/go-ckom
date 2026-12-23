@@ -1,15 +1,15 @@
 # Quickstart
 
-Create a temporary ClickHouse table, insert two measurements, and read an exact decimal total. The program prints the compiled SQL before it sends the query and uses a single session for the three database operations.
+Define a temporary ClickHouse table as a Go struct, insert two decimal measurements, and query an exact `Decimal` total inside a single pinned session. The program prints the parameterized SQL before contacting ClickHouse and drops the temporary table automatically on session exit.
 
 ## Run the example
 
-Save the program as `main.go` in the module from [Installation](01-installation.md) and run `go run .`. The default URL is `http://127.0.0.1:8123`. Set `CKOM_DSN` to use another ClickHouse endpoint or credentials. Use an account with permission to create and drop temporary tables and read and write their rows.
+Save this as `main.go` in the module from [Installation](01-installation.md) and run `go run .`. The default URL is `http://127.0.0.1:8123`. Set `CKOM_DSN` to use another ClickHouse HTTP(S) endpoint or credentials. Use an account permitted to create and drop temporary tables.
 
-1. Define a `Memory` table with `NewTableBuilder` and `AddColumn`. Use the bound column handles to build inserts and queries. This table stores the measurement as `Decimal(20, 5)` and the timestamp as `DateTime64(3, 'UTC')`.
-2. Set up the client with `OpenDSN`. For structured connection fields, the equivalent local setup is `ckom.Open(ckom.Config{Host: "http://127.0.0.1:8123"})`. Both return a client and an error. [Clients and transports](03-clients-and-transports.md)
-3. Use `RunInSession` to create the temporary table and execute `Insert(...).Values(...).Exec(...)` on the session. `Value` pairs a writable column with a Go value of the matching type.
-4. Filter and group the rows, calculate `fn.SumDecimal`, and use `Select2` to get a typed pair. Inspect `ToSQL` offline, then execute `All` with the session that owns the table.
+1. Declare `measurementsTable` embedding `schema.Table[measurementsTable, schema.CapPlain]` and construct it with `schema.DefineTemporary`. Column descriptors (`schema.String()`, `schema.Decimal(20, 5)`, `schema.DateTime64(3, "UTC")`) live in `schema`; `DateTime64` binds directly to Go `time.Time`.
+2. Open a built-in HTTP(S) client with `ckhttp.OpenDSN` (or `ckhttp.Open(ckhttp.Config{...})` for structured configuration, or `native.OpenDSN` for Native TCP). [Clients and transports](03-clients-and-transports.md)
+3. Build an immutable `query.From(measurements)` query using `expr.Sum(measurements.Signal).As("total")`. Context-aware alias rendering emits `` `total` `` automatically in `ORDER BY` with zero `.Ref()` boilerplate. Inspect `plan.Statement` offline with `ToSQL()`.
+4. Run the temporary-table workflow inside `ckexec.RunInSession`. Create the temporary table with `session.CreateTemporaryTable`, execute `query.InsertInto(...).Row(...).ToSQL(...)` via `ckexec.Run`, and hydrate results with `ckexec.ScanStructs`.
 
 ```go id="ch02-temporary-decimal-sum" kind="program"
 package main
@@ -23,61 +23,82 @@ import (
 	"os"
 	"time"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/ckexec/ckhttp"
 	"github.com/ecospec/go-ckom/cktype"
-	"github.com/ecospec/go-ckom/fn"
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
+
+type measurementsTable struct {
+	schema.Table[measurementsTable, schema.CapPlain]
+	ProbeID    schema.Col[string]
+	Signal     schema.Col[cktype.Decimal]
+	RecordedAt schema.Col[time.Time]
+}
+
+var measurements = schema.DefineTemporary("quickstart_measurements", func(t *measurementsTable, d *schema.Def[schema.CapPlain]) {
+	t.ProbeID = d.Col("probe_id", schema.String())
+	t.Signal = d.Col("signal", schema.Decimal(20, 5))
+	t.RecordedAt = d.Col("recorded_at", schema.DateTime64(3, "UTC"))
+	d.Engine(schema.Memory())
+})
+
+type probeTotal struct {
+	ProbeID string         `db:"probe_id"`
+	Total   cktype.Decimal `db:"total"`
+}
 
 func run() (err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	builder := ckom.NewTableBuilder("quickstart_measurements", ckom.NewMemory())
-	probe := ckom.AddColumn(builder, ckom.Column("probe_id", ckom.String()))
-	signal := ckom.AddColumn(builder, ckom.Column("signal", ckom.Decimal(20, 5)))
-	recordedAt := ckom.AddColumn(builder, ckom.Column("recorded_at", ckom.DateTime64(3, "UTC")))
-	measurements := builder.Build(ckom.TableOptions{Temporary: true})
-
-	client, err := ckom.OpenDSN(cmp.Or(os.Getenv("CKOM_DSN"), "http://127.0.0.1:8123"))
+	client, err := ckhttp.OpenDSN(cmp.Or(os.Getenv("CKOM_DSN"), "http://127.0.0.1:8123"))
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, client.Close()) }()
 
-	start := cktype.MustParseDateTime64("2026-01-01T00:00:00.000Z", 3)
-	total := ckom.As(fn.SumDecimal(signal), "total")
-	query := ckom.From(measurements).
-		Where(ckom.Gte(recordedAt, start)).
-		GroupBy(probe).
-		OrderBy(ckom.Asc(probe)).
-		Select2(probe, total)
-	compiled, err := query.ToSQL()
+	start := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	total := expr.Sum(measurements.Signal).As("total")
+	q := query.From(measurements).
+		Select(measurements.ProbeID, total).
+		Where(measurements.RecordedAt.Gte(start)).
+		GroupBy(measurements.ProbeID).
+		OrderBy(total.Desc(), measurements.ProbeID.Asc())
+
+	plan, err := q.ToSQL()
 	if err != nil {
 		return err
 	}
-	fmt.Println(compiled.Statement)
+	fmt.Println(plan.Statement)
 
-	type result = ckom.Row2[string, cktype.Decimal]
 	var cleanupErr error
-	rows, err := ckom.RunInSession(ctx, client, func(ctx context.Context, session *ckom.Session) ([]result, error) {
+	rows, err := ckexec.RunInSession(ctx, client, func(ctx context.Context, session *ckexec.Session) ([]probeTotal, error) {
 		if err := session.CreateTemporaryTable(ctx, measurements); err != nil {
 			return nil, err
 		}
-		insert := ckom.Insert(measurements).
-			Values(ckom.Value(probe, "alpha"), ckom.Value(signal, cktype.MustParseDecimal("1.10001")), ckom.Value(recordedAt, start)).
-			Values(ckom.Value(probe, "alpha"), ckom.Value(signal, cktype.MustParseDecimal("2.20002")), ckom.Value(recordedAt, start))
-		if err := insert.Exec(ctx, session); err != nil {
+		insPlan, err := query.InsertInto(measurements).
+			Row(measurements.ProbeID.Set("alpha"), measurements.Signal.Set(cktype.MustParseDecimal("1.10001")), measurements.RecordedAt.Set(start)).
+			Row(measurements.ProbeID.Set("alpha"), measurements.Signal.Set(cktype.MustParseDecimal("2.20002")), measurements.RecordedAt.Set(start)).
+			ToSQL(query.WithParamDialect(query.ParamInlineLiteral))
+		if err != nil {
 			return nil, err
 		}
-		return query.All(ctx, session)
-	}, ckom.WithSessionOnCleanupError(func(errs []error, _ string) {
+		if _, err := ckexec.Run(ctx, session, insPlan); err != nil {
+			return nil, err
+		}
+		res, err := ckexec.ScanStructs[probeTotal](ctx, session, q)
+		return res.Rows, err
+	}, ckexec.WithSessionOnCleanupError(func(errs []error, _ string) {
 		cleanupErr = errors.Join(errs...)
 	}))
 	if err := errors.Join(err, cleanupErr); err != nil {
 		return err
 	}
 	for _, row := range rows {
-		fmt.Println(row.V1, row.V2.String())
+		fmt.Println(row.ProbeID, row.Total.String())
 	}
 	return nil
 }
@@ -89,20 +110,21 @@ func main() {
 }
 ```
 
-After printing the statement with its bound timestamp placeholder, the program prints the following result.
+After printing the parameterized statement with its `{ckp_1:DateTime64(3, 'UTC')}` placeholder, the program prints:
 
 ```text
 alpha 3.30003
 ```
 
-The repository example also selects the aggregate's ClickHouse type. Its capture shows the create, insert, select, and cleanup requests. [Decimal sum example](../../../examples/decimal-sum/README.md)
+The repository example also projects `toTypeName(total)` and captures the create, insert, select, and drop statements. [Decimal sum example](../../../examples/decimal-sum/README.md)
 
 <!-- docgen:example name="decimal-sum" -->
 
 ## Mental model
 
-- Schema definitions describe tables and columns independently of the client. An unqualified table uses the current database. Use a database-qualified definition when a query needs a specific database.
-- Use the builder for typed projections, conditions, and inserts. Use `cksql` to compose SQL fragments and bind values when you need syntax outside the builder. [Raw SQL with cksql](13-raw-sql-cksql.md)
-- `RunInSession` keeps operations in the same ClickHouse session and tracks temporary tables for cleanup. SQL transaction semantics such as rollback do not apply to the callback. [Sessions and temporary tables](11-sessions-and-temp-tables.md)
-- A left join can produce missing values on its right side. The typed join helpers use SQL-style null semantics by default. Use `JoinedNullable` to project right-side values as `cktype.Option[T]`, or `JoinedPtr` to scan into a pointer. [Joins and nullability](08-joins-and-nullability.md)
-- Decoding preserves values that could lose precision through a floating-point conversion. Decimal results use `cktype.Decimal`, wide integers have dedicated value types, and typed scans report incompatible conversions. [Types and values](05-types-and-values.md)
+- **Builder and execution are strictly separated**: `schema`, `expr`, and `query` hold no client, pool, or context. Compile to a `query.CompiledPlan` offline, then pass `ctx` and any Layer 4 `ckexec.Executor` (`*native.Client`, `*ckhttp.Client`, `*ckexec.Session`, `*ckexec.Tx`, `*stdsql.Wrapper`, or `contrib/` drivers) when executing.
+- **Compile-time safety without codegen**: Table structs embed `schema.Table[Self, C]` where `C` (`CapPlain`, `CapMergeTree`, or `CapFinalizable`) gates `Pipe(query.Final)`, `Pipe(query.Prewhere, ...)`, and `Pipe(query.Sample, ...)`. Column roles (`Col`, `ComputedCol`, `EphemeralCol`) prevent writes to computed columns and reads from ephemeral columns at compile time.
+- **Raw SQL stays statically bounded**: Use `cksql.SQL` (compile-time string constants) or `cksql.Embed(embed.FS, ...)` (compiler-sealed embedded files) whenever ClickHouse syntax falls outside the builder. [Raw SQL with cksql](13-raw-sql-cksql.md)
+- **Sessions and transactions are explicit**: `ckexec.RunInSession` pins transport affinity and cleans up temporary tables in LIFO order. Explicit ClickHouse transactions (`s.RunInTx` / `s.BeginTx`) are scoped strictly to `*ckexec.Session` and follow ClickHouse's experimental transaction rules rather than pretending to be general OLTP ACID. [Sessions and temporary tables](11-sessions-and-temp-tables.md)
+- **Outer-join nullability is explicit**: `LeftJoin`, `RightJoin`, `FullJoin`, and `AsofLeftJoin` force `join_use_nulls = 1` by default and audit projections for unhandled nullable columns. Lift right-side columns with `expr.Nullable(col)` (2-state `cktype.Nullable[T]`), apply a 1-call barrier such as `expr.IfNull(col, fallback)`, or opt into ClickHouse default values with `.JoinUseDefaults()`. [Joins and nullability](08-joins-and-nullability.md)
+- **Exact precision by default**: `cktype.Decimal`, `Int128/256`, `UInt128/256`, `Date`/`Date32`, `Ticks64`, and `UUID` avoid lossy float conversions. [Types and values](05-types-and-values.md)

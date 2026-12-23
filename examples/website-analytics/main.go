@@ -14,11 +14,15 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/ckexec/ckhttp"
 	"github.com/ecospec/go-ckom/cktype"
-	"github.com/ecospec/go-ckom/fn"
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
 const (
@@ -26,20 +30,28 @@ const (
 	exampleTitle = "Website pageviews and distinct visitors"
 )
 
-var (
-	eventSchema = ckom.NewTableBuilder("website_events", ckom.NewMemory())
-	siteID      = ckom.AddColumn(eventSchema, ckom.Column("site_id", ckom.String()))
-	userID      = ckom.AddColumn(eventSchema, ckom.Column("user_id", ckom.String()))
-	eventKind   = ckom.AddColumn(eventSchema, ckom.Column("name", ckom.String()))
-	pathname    = ckom.AddColumn(eventSchema, ckom.Column("pathname", ckom.String()))
-	timestamp   = ckom.AddColumn(eventSchema, ckom.Column("timestamp", ckom.DateTime64(3, "UTC")))
-	events      = eventSchema.Build()
-)
+type websiteEventsTable struct {
+	schema.Table[websiteEventsTable, schema.CapPlain]
+	SiteID    schema.Col[string]
+	UserID    schema.Col[string]
+	Name      schema.Col[string]
+	Pathname  schema.Col[string]
+	Timestamp schema.Col[time.Time]
+}
+
+var events = schema.DefineTemporary("website_events", func(t *websiteEventsTable, d *schema.Def[schema.CapPlain]) {
+	t.SiteID = d.Col("site_id", schema.String())
+	t.UserID = d.Col("user_id", schema.String())
+	t.Name = d.Col("name", schema.String())
+	t.Pathname = d.Col("pathname", schema.String())
+	t.Timestamp = d.Col("timestamp", schema.DateTime64(3, "UTC"))
+	d.Engine(schema.Memory())
+})
 
 type pageStats struct {
-	Pathname  string `db:"pathname" json:"pathname"`
-	Pageviews uint64 `db:"pageviews" json:"pageviews"`
-	Visitors  uint64 `db:"visitors" json:"visitors"`
+	Pathname  string `ch:"pathname" json:"pathname"`
+	Pageviews uint64 `ch:"pageviews" json:"pageviews"`
+	Visitors  uint64 `ch:"visitors" json:"visitors"`
 }
 
 func analyticsWindow() (time.Time, time.Time) {
@@ -47,10 +59,10 @@ func analyticsWindow() (time.Time, time.Time) {
 	return from, from.AddDate(0, 0, 1)
 }
 
-func seedEvents(ctx context.Context, runner ckom.Runner) error {
+func seedEvents(ctx context.Context, drv ckexec.Executor) error {
 	from, to := analyticsWindow()
 	noon := from.Add(12 * time.Hour)
-	insert := ckom.Insert(events)
+	insert := query.InsertInto(events)
 	for _, event := range []struct {
 		site, user, kind, path string
 		at                     time.Time
@@ -64,35 +76,46 @@ func seedEvents(ctx context.Context, runner ckom.Runner) error {
 		{"other.example", "other", "pageview", "/", noon},
 		{"example.com", "custom", "signup", "/", noon},
 	} {
-		at, err := cktype.NewDateTime64(event.at, 3)
-		if err != nil {
-			return err
-		}
-		insert = insert.Values(ckom.Value(siteID, event.site), ckom.Value(userID, event.user),
-			ckom.Value(eventKind, event.kind), ckom.Value(pathname, event.path), ckom.Value(timestamp, at))
+		insert = insert.Row(
+			events.SiteID.Set(event.site),
+			events.UserID.Set(event.user),
+			events.Name.Set(event.kind),
+			events.Pathname.Set(event.path),
+			events.Timestamp.Set(event.at),
+		)
 	}
-	return insert.Exec(ctx, runner)
+	plan, err := insert.ToSQL(query.WithParamDialect(query.ParamInlineLiteral))
+	if err != nil {
+		return err
+	}
+	_, err = ckexec.Run(ctx, drv, plan)
+	return err
 }
 
-func queryAnalytics(ctx context.Context, runner ckom.Runner, site string, from, to time.Time) ([]pageStats, error) {
-	start, err := cktype.NewDateTime64(from, 3, cktype.WithExactSubseconds())
-	if err != nil {
+func queryAnalytics(ctx context.Context, drv ckexec.Executor, site string, from, to time.Time) ([]pageStats, error) {
+	if _, err := cktype.NewDateTime64(from, 3, cktype.WithExactSubseconds()); err != nil {
 		return nil, err
 	}
-	end, err := cktype.NewDateTime64(to, 3, cktype.WithExactSubseconds())
-	if err != nil {
+	if _, err := cktype.NewDateTime64(to, 3, cktype.WithExactSubseconds()); err != nil {
 		return nil, err
 	}
-	return ckom.From(events).
-		Where(ckom.Eq(siteID, site), ckom.Eq(eventKind, "pageview"), ckom.Gte(timestamp, start), ckom.Lt(timestamp, end)).
-		GroupBy(pathname).OrderBy(ckom.Asc(pathname)).
-		ScanStructs[pageStats](pathname, ckom.As(fn.Count(), "pageviews"), ckom.As(fn.UniqExact(userID), "visitors")).
-		All(ctx, runner)
+	q := query.From(events).
+		Select(events.Pathname, expr.Count().As("pageviews"), expr.UniqExact(events.UserID).As("visitors")).
+		Where(
+			events.SiteID.Eq(site),
+			events.Name.Eq("pageview"),
+			events.Timestamp.Gte(from),
+			events.Timestamp.Lt(to),
+		).
+		GroupBy(events.Pathname).
+		OrderBy(events.Pathname.Asc())
+	res, err := ckexec.ScanStructs[pageStats](ctx, drv, q)
+	return res.Rows, err
 }
 
-func withEvents(ctx context.Context, client *ckom.Client, use func(context.Context, *ckom.Session) error) error {
+func withEvents(ctx context.Context, drv ckexec.Executor, use func(context.Context, *ckexec.Session) error) error {
 	var cleanupErr error
-	_, err := ckom.RunInSession(ctx, client, func(ctx context.Context, session *ckom.Session) (struct{}, error) {
+	_, err := ckexec.RunInSession(ctx, drv, func(ctx context.Context, session *ckexec.Session) (struct{}, error) {
 		if err := session.CreateTemporaryTable(ctx, events); err != nil {
 			return struct{}{}, err
 		}
@@ -100,13 +123,13 @@ func withEvents(ctx context.Context, client *ckom.Client, use func(context.Conte
 			return struct{}{}, err
 		}
 		return struct{}{}, use(ctx, session)
-	}, ckom.WithSessionOnCleanupError(func(errs []error, _ string) { cleanupErr = errors.Join(errs...) }))
+	}, ckexec.WithSessionOnCleanupError(func(errs []error, _ string) { cleanupErr = errors.Join(errs...) }))
 	return errors.Join(err, cleanupErr)
 }
 
-func run(ctx context.Context, client *ckom.Client) error {
+func run(ctx context.Context, drv ckexec.Executor) error {
 	var result []pageStats
-	err := withEvents(ctx, client, func(ctx context.Context, session *ckom.Session) (err error) {
+	err := withEvents(ctx, drv, func(ctx context.Context, session *ckexec.Session) (err error) {
 		from, to := analyticsWindow()
 		result, err = queryAnalytics(ctx, session, "example.com", from, to)
 		return err
@@ -120,15 +143,8 @@ func run(ctx context.Context, client *ckom.Client) error {
 	return nil
 }
 
-func exampleSettings() ckom.Settings {
-	return ckom.Settings{"async_insert": 0}
-}
-
-func statementLabel(req ckom.RecordedRequest) string {
-	if req.Operation == "SELECT" {
-		return "query_pageviews"
-	}
-	return strings.ToLower(req.Operation) + "_website_events"
+func exampleSettings() []query.SettingKV {
+	return []query.SettingKV{query.Setting("async_insert", 0)}
 }
 
 const capturedRows = `{
@@ -152,6 +168,80 @@ type captureStatement struct {
 	Format   string            `json:"format"`
 }
 
+type recordedOp struct {
+	plan     query.CompiledPlan
+	settings map[string]string
+	format   string
+}
+
+type recordingDriver struct {
+	client   *ckhttp.Client
+	base     map[string]string
+	mu       sync.Mutex
+	recorded []recordedOp
+}
+
+func (r *recordingDriver) Capabilities() ckexec.DriverCap   { return r.client.Capabilities() }
+func (r *recordingDriver) CompileTarget() query.CompileTarget { return r.client.CompileTarget() }
+
+func (r *recordingDriver) record(plan query.CompiledPlan, sessionSettings []query.SettingKV, format string, opts []ckexec.ExecOption) {
+	cfg := ckexec.ResolveExecOptions(opts...)
+	settings := make(map[string]string, len(r.base)+len(sessionSettings)+len(plan.ForcedSettings)+len(plan.UserSettings)+len(cfg.Settings))
+	maps.Copy(settings, r.base)
+	for _, kv := range sessionSettings {
+		settings[kv.Key] = fmt.Sprint(kv.Value)
+	}
+	for k, v := range plan.EffectiveSettings() {
+		settings[k] = fmt.Sprint(v)
+	}
+	for k, v := range cfg.Settings {
+		settings[k] = fmt.Sprint(v)
+	}
+	r.mu.Lock()
+	r.recorded = append(r.recorded, recordedOp{plan: plan, settings: settings, format: format})
+	r.mu.Unlock()
+}
+
+func (r *recordingDriver) QueryBlocks(ctx context.Context, plan query.CompiledPlan, opts ...ckexec.ExecOption) (ckexec.BlockStream, error) {
+	r.record(plan, nil, "JSON", opts)
+	return r.client.QueryBlocks(ctx, plan, opts...)
+}
+
+func (r *recordingDriver) ExecPlan(ctx context.Context, plan query.CompiledPlan, opts ...ckexec.ExecOption) (ckexec.ExecSummary, error) {
+	r.record(plan, nil, "", opts)
+	return r.client.ExecPlan(ctx, plan, opts...)
+}
+
+func (r *recordingDriver) OpenSession(ctx context.Context, cfg ckexec.SessionConfig) (ckexec.SessionHandle, error) {
+	h, err := r.client.OpenSession(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &recordingSession{parent: r, handle: h, settings: cfg.Settings}, nil
+}
+
+type recordingSession struct {
+	parent   *recordingDriver
+	handle   ckexec.SessionHandle
+	settings []query.SettingKV
+}
+
+func (s *recordingSession) SessionID() string                  { return s.handle.SessionID() }
+func (s *recordingSession) Capabilities() ckexec.DriverCap     { return s.handle.Capabilities() }
+func (s *recordingSession) CompileTarget() query.CompileTarget { return s.handle.CompileTarget() }
+func (s *recordingSession) Retire() error                      { return s.handle.Retire() }
+func (s *recordingSession) Close() error                       { return s.handle.Close() }
+
+func (s *recordingSession) QueryBlocks(ctx context.Context, plan query.CompiledPlan, opts ...ckexec.ExecOption) (ckexec.BlockStream, error) {
+	s.parent.record(plan, s.settings, "JSON", opts)
+	return s.handle.QueryBlocks(ctx, plan, opts...)
+}
+
+func (s *recordingSession) ExecPlan(ctx context.Context, plan query.CompiledPlan, opts ...ckexec.ExecOption) (ckexec.ExecSummary, error) {
+	s.parent.record(plan, s.settings, "", opts)
+	return s.handle.ExecPlan(ctx, plan, opts...)
+}
+
 type outputKey struct{}
 
 func printJSON(w io.Writer, value any) error {
@@ -167,36 +257,40 @@ func capture(ctx context.Context) (payload capturePayload, err error) {
 	server := httptest.NewServer(http.HandlerFunc(captureResponse))
 	defer server.Close()
 
-	cfg := ckom.Config{Host: server.URL, DisableProxy: true, RequestTimeout: 30 * time.Second, Settings: exampleSettings()}
-	transport, err := ckom.NewHTTPTransport(cfg)
+	client, err := ckhttp.Open(ckhttp.Config{
+		Endpoints:      []string{server.URL},
+		DisableProxy:   true,
+		DefaultFormat:  "JSON",
+		RequestTimeout: 30 * time.Second,
+		Settings:       exampleSettings(),
+	})
 	if err != nil {
 		return payload, err
-	}
-	recorder := ckom.NewRecordingTransport(transport)
-	cfg.Transport = recorder
-	client, err := ckom.Open(cfg)
-	if err != nil {
-		return payload, errors.Join(err, recorder.Close())
 	}
 	defer func() { err = errors.Join(err, client.Close()) }()
 
-	if err := run(ctx, client); err != nil {
+	recorder := &recordingDriver{client: client, base: map[string]string{"async_insert": "0"}}
+	if err := run(ctx, recorder); err != nil {
 		return payload, err
 	}
+
+	labels := []string{"create_website_events", "insert_website_events", "query_pageviews", "drop_website_events"}
+	if len(recorder.recorded) != len(labels) {
+		return payload, fmt.Errorf("captured %d statements, want %d", len(recorder.recorded), len(labels))
+	}
 	payload = capturePayload{Name: exampleName, Title: exampleTitle, Transport: "http"}
-	for _, req := range recorder.Requests() {
-		statement := captureStatement{
-			Label: statementLabel(req), SQL: req.SQL, Format: req.Format,
-			Params: map[string]string{}, Settings: map[string]string{},
+	for i, op := range recorder.recorded {
+		params := make(map[string]string, len(op.plan.OrderedParams))
+		for _, p := range op.plan.OrderedParams {
+			params[p.Name] = p.HTTPText
 		}
-		maps.Copy(statement.Params, req.HTTPParams)
-		for key, value := range req.Settings {
-			statement.Settings[key] = fmt.Sprint(value)
-		}
-		if req.Body != "" {
-			statement.SQL += "\n" + req.Body
-		}
-		payload.Statements = append(payload.Statements, statement)
+		payload.Statements = append(payload.Statements, captureStatement{
+			Label:    labels[i],
+			SQL:      op.plan.Statement,
+			Params:   params,
+			Settings: op.settings,
+			Format:   op.format,
+		})
 	}
 	return payload, nil
 }
@@ -224,7 +318,8 @@ func captureResponse(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(sql, "SELECT ") && strings.HasSuffix(sql, "FORMAT JSON"):
 		response = capturedRows
 		w.Header().Set("Content-Type", "application/json")
-	case strings.HasPrefix(sql, "CREATE TEMPORARY TABLE "), strings.HasPrefix(sql, "INSERT INTO "),
+	case strings.HasPrefix(sql, "CREATE TEMPORARY TABLE "),
+		strings.HasPrefix(sql, "INSERT INTO "),
 		strings.HasPrefix(sql, "DROP TEMPORARY TABLE "):
 	default:
 		http.Error(w, "unexpected ClickHouse statement", http.StatusBadRequest)
@@ -236,9 +331,9 @@ func captureResponse(w http.ResponseWriter, r *http.Request) {
 }
 
 func connectAndRun(ctx context.Context) (err error) {
-	client, err := ckom.Open(ckom.Config{
-		Host: cmp.Or(os.Getenv("CKOM_URL"), "http://127.0.0.1:8123"),
-		Auth: ckom.Auth{
+	client, err := ckhttp.Open(ckhttp.Config{
+		Endpoints: []string{cmp.Or(os.Getenv("CKOM_URL"), "http://127.0.0.1:8123")},
+		Auth: ckhttp.Auth{
 			Username: cmp.Or(os.Getenv("CKOM_USER"), "default"),
 			Password: os.Getenv("CKOM_PASSWORD"),
 		},
@@ -253,23 +348,23 @@ func connectAndRun(ctx context.Context) (err error) {
 	return run(context.WithValue(ctx, outputKey{}, os.Stdout), client)
 }
 
+func execute(captureJSON bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if captureJSON {
+		payload, err := capture(ctx)
+		if err != nil {
+			return err
+		}
+		return printJSON(os.Stdout, payload)
+	}
+	return connectAndRun(ctx)
+}
+
 func main() {
 	captureJSON := flag.Bool("capture-json", false, "print recorded ClickHouse requests without a database")
 	flag.Parse()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	var err error
-	if *captureJSON {
-		var payload capturePayload
-		payload, err = capture(ctx)
-		if err == nil {
-			err = printJSON(os.Stdout, payload)
-		}
-	} else {
-		err = connectAndRun(ctx)
-	}
-	if err != nil {
+	if err := execute(*captureJSON); err != nil {
 		log.Print(err)
 		os.Exit(1)
 	}

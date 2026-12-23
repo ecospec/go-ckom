@@ -152,7 +152,7 @@ func TestAllColumns(t *testing.T) {
 		}{4, "x"}, []any{uint32(4), "x"}},
 		{"Map(String,Int32)", entries, nil}, {"Nested(a UInt32,b String)", []any{[]any{uint32(1), "z"}}, []any{[]any{uint32(1), "z"}}},
 		{"SimpleAggregateFunction(sum, UInt64)", uint64(42), nil}, {"Variant(String, UInt64)", v, nil}, {"Dynamic", d, nil},
-		{"JSON", j, nil}, {"QBit(Int8,4)", []int8{-3, 0, 5, 127}, nil},
+		{"JSON", j, nil},
 		{"QBit(BFloat16,2)", []cktype.BFloat16{0x8000, 0x7fc2}, nil},
 		{"QBit(Float32,1)", []float32{1.1}, nil}, {"QBit(Float64,2)", []float64{1.0000000000000002, -2.5}, nil},
 		{"Point", point, nil}, {"Ring", ring, nil}, {"LineString", line, nil}, {"Polygon", poly, nil},
@@ -259,7 +259,11 @@ func TestScalarGolden(t *testing.T) {
 	}
 	mustFail(t, col(t, "Decimal(2,0)").AppendAny(cktype.MustParseDecimal("100")))
 	ok(t, col(t, "Decimal(2,0)").AppendAny(int32(99)))
-	mustFail(t, col(t, "Decimal(2,0)").DecodeColumn(reader([]byte{100, 0, 0, 0}), 1))
+	decWire := col(t, "Decimal(2,0)")
+	ok(t, decWire.DecodeColumn(reader([]byte{100, 0, 0, 0}), 1))
+	if got := decWire.RowAny(0).(cktype.Decimal); got.String() != "100" {
+		t.Fatalf("wire Decimal(2,0) = %s, want 100", got)
+	}
 	mustFail(t, col(t, "Bool").DecodeColumn(reader([]byte{2}), 1))
 }
 
@@ -653,22 +657,10 @@ func TestQBitPlanes(t *testing.T) {
 	for _, tc := range []struct {
 		element chtype.Kind
 		dim     int
-	}{{chtype.UInt8, 2}, {chtype.Float32, 0}, {chtype.Float64, maxColumnDim + 1}} {
+	}{{chtype.Int8, 4}, {chtype.UInt8, 2}, {chtype.Float32, 0}, {chtype.Float64, maxColumnDim + 1}} {
 		_, err := NewColQBit(tc.element, tc.dim)
 		mustFail(t, err)
 	}
-
-	// Exact wire bytes from ClickHouse 26.11.15.10 for CAST([-3, 0, 5, 127], 'QBit(Int8, 4)') FORMAT Native.
-	i8Col, err := NewColQBit(chtype.Int8, 4)
-	ok(t, err)
-	appendRows(t, i8Col, cktype.MustNewQBit([]int8{-3, 0, 5, 127}))
-	wantI8 := []byte{0x01, 0x09, 0x09, 0x09, 0x09, 0x0d, 0x08, 0x0d}
-	if got := body(t, i8Col); !bytes.Equal(got, wantI8) {
-		t.Fatalf("QBit(Int8, 4) planes got %x, want %x", got, wantI8)
-	}
-	i8Dec := col(t, "QBit(Int8, 4)")
-	ok(t, i8Dec.DecodeColumn(reader(wantI8), 1))
-	assertRows(t, i8Dec, []int8{-3, 0, 5, 127})
 }
 
 func TestBlockGoldenAndMalformed(t *testing.T) {
@@ -1214,8 +1206,8 @@ func TestLocalDictionaryAndScalarBoundaryErrors(t *testing.T) {
 	mustFail(t, (&ColDecimal32{Scale: 255}).AppendAny(int32(1)))
 	mustFail(t, (&ColDecimal32{Scale: 255}).DecodeColumn(reader(nil), 1))
 	mustFail(t, (&ColDecimal32{}).AppendAny(int32(math.MaxInt32)))
-	if (&ColDecimal32{Data: []int32{math.MaxInt32}}).RowAny(0) != nil {
-		t.Fatal("invalid coefficient projected")
+	if got := (&ColDecimal32{Data: []int32{math.MaxInt32}}).RowAny(0); got.(cktype.Decimal).String() != "2147483647" {
+		t.Fatalf("unexpected Decimal32 wire projection: %v", got)
 	}
 	mustFail(t, appendDefault(&ColEnum8{}))
 	mustFail(t, (&ColNullable{Inner: &ColFixedString{}}).AppendAny(nil))

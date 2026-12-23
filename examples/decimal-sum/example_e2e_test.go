@@ -10,11 +10,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/ckexec/ckhttp"
 	"github.com/ecospec/go-ckom/cksql"
+	"github.com/ecospec/go-ckom/query"
 )
 
-func openExampleClient(t *testing.T) *ckom.Client {
+func openExampleClient(t *testing.T) *ckhttp.Client {
 	t.Helper()
 	if os.Getenv("CKOM_E2E") != "1" {
 		t.Skip("set CKOM_E2E=1 to run against ClickHouse")
@@ -24,13 +26,14 @@ func openExampleClient(t *testing.T) *ckom.Client {
 		t.Fatal("CKOM_E2E_HTTP_URL is required when CKOM_E2E=1")
 	}
 
-	cfg := ckom.Config{
-		Protocol: ckom.ProtocolHTTP, Host: host, Database: "default",
-		Auth:           ckom.Auth{Username: os.Getenv("CKOM_E2E_USER"), Password: os.Getenv("CKOM_E2E_PASSWORD")},
+	cfg := ckhttp.Config{
+		Endpoints:      []string{host},
+		Database:       "default",
+		Auth:           ckhttp.Auth{Username: os.Getenv("CKOM_E2E_USER"), Password: os.Getenv("CKOM_E2E_PASSWORD")},
 		DisableProxy:   true,
 		RequestTimeout: 30 * time.Second,
 	}
-	admin, err := ckom.Open(cfg)
+	admin, err := ckhttp.Open(cfg)
 	if err != nil {
 		t.Fatalf("open admin client: %v", err)
 	}
@@ -41,20 +44,29 @@ func openExampleClient(t *testing.T) *ckom.Client {
 	})
 
 	dbName := fmt.Sprintf("ckom_ex_%s_%d", strings.ReplaceAll(name, "-", "_"), time.Now().UnixNano())
-	if err := admin.ExecFragment(t.Context(), cksql.Build("CREATE DATABASE ", cksql.Identifier(dbName))); err != nil {
+	createPlan, err := cksql.SQL("CREATE DATABASE ?", cksql.Ident(dbName)).ToSQL()
+	if err != nil {
+		t.Fatalf("compile create database %s: %v", dbName, err)
+	}
+	if _, err := ckexec.Run(t.Context(), admin, createPlan); err != nil {
 		t.Fatalf("create database %s: %v", dbName, err)
 	}
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if err := admin.ExecFragment(ctx, cksql.Build("DROP DATABASE IF EXISTS ", cksql.Identifier(dbName), " SYNC")); err != nil {
+		dropPlan, err := cksql.SQL("DROP DATABASE IF EXISTS ? SYNC", cksql.Ident(dbName)).ToSQL()
+		if err != nil {
+			t.Errorf("compile drop database %s: %v", dbName, err)
+			return
+		}
+		if _, err := ckexec.Run(ctx, admin, dropPlan); err != nil {
 			t.Errorf("drop database %s: %v", dbName, err)
 		}
 	})
 
 	cfg.Database = dbName
-	cfg.Settings = ckom.Settings{"async_insert": 0}
-	client, err := ckom.Open(cfg)
+	cfg.Settings = []query.SettingKV{query.Setting("async_insert", 0)}
+	client, err := ckhttp.Open(cfg)
 	if err != nil {
 		t.Fatalf("open example client: %v", err)
 	}

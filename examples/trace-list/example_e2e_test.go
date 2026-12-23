@@ -9,12 +9,22 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/ckexec/ckhttp"
 	"github.com/ecospec/go-ckom/cksql"
 	"github.com/ecospec/go-ckom/cktype"
 )
 
-func openE2E(t *testing.T) *ckom.Client {
+func execDDL(ctx context.Context, exec ckexec.Executor, frag cksql.Fragment) error {
+	plan, err := frag.ToSQL()
+	if err != nil {
+		return err
+	}
+	_, err = ckexec.Run(ctx, exec, plan)
+	return err
+}
+
+func openE2E(t *testing.T) *ckhttp.Client {
 	t.Helper()
 	if os.Getenv("CKOM_E2E") != "1" {
 		t.Skip("set CKOM_E2E=1 to run against ClickHouse")
@@ -23,11 +33,11 @@ func openE2E(t *testing.T) *ckom.Client {
 	if host == "" {
 		t.Fatal("CKOM_E2E_HTTP_URL is required when CKOM_E2E=1")
 	}
-	cfg := ckom.Config{
-		Host: host, Database: "default", DisableProxy: true, RequestTimeout: 30 * time.Second,
-		Auth: ckom.Auth{Username: os.Getenv("CKOM_E2E_USER"), Password: os.Getenv("CKOM_E2E_PASSWORD")},
+	cfg := ckhttp.Config{
+		Endpoints: []string{host}, Database: "default", DisableProxy: true, RequestTimeout: 30 * time.Second,
+		Auth: ckhttp.Auth{Username: os.Getenv("CKOM_E2E_USER"), Password: os.Getenv("CKOM_E2E_PASSWORD")},
 	}
-	admin, err := ckom.Open(cfg)
+	admin, err := ckhttp.Open(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,8 +48,8 @@ func openE2E(t *testing.T) *ckom.Client {
 	})
 
 	dbName := fmt.Sprintf("ckom_ex_trace_list_%d", time.Now().UnixNano())
-	var client *ckom.Client
-	if err := admin.ExecFragment(t.Context(), cksql.Build("CREATE DATABASE ", cksql.Identifier(dbName))); err != nil {
+	var client *ckhttp.Client
+	if err := execDDL(t.Context(), admin, cksql.SQL("CREATE DATABASE ?", cksql.Ident(dbName))); err != nil {
 		t.Fatalf("create database: %v", err)
 	}
 	t.Cleanup(func() {
@@ -50,13 +60,13 @@ func openE2E(t *testing.T) *ckom.Client {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if err := admin.ExecFragment(ctx, cksql.Build("DROP DATABASE IF EXISTS ", cksql.Identifier(dbName), " SYNC")); err != nil {
+		if err := execDDL(ctx, admin, cksql.SQL("DROP DATABASE IF EXISTS ? SYNC", cksql.Ident(dbName))); err != nil {
 			t.Errorf("drop database: %v", err)
 		}
 	})
 
 	cfg.Database, cfg.Settings = dbName, exampleSettings()
-	client, err = ckom.Open(cfg)
+	client, err = ckhttp.Open(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,14 +78,8 @@ func TestTraceListE2E(t *testing.T) {
 	if err := run(t.Context(), client); err != nil {
 		t.Fatal(err)
 	}
-	from, err := traceTime(5)
-	if err != nil {
-		t.Fatal(err)
-	}
-	to, err := traceTime(15)
-	if err != nil {
-		t.Fatal(err)
-	}
+	from := traceTime(5)
+	to := traceTime(15)
 
 	type expectedTrace struct {
 		id, name, user, cost string
@@ -88,7 +92,7 @@ func TestTraceListE2E(t *testing.T) {
 	t4 := expectedTrace{"t4", "chat", "alice", "0.006100", 3100, 15}
 	t5 := expectedTrace{"t5", "chat", "carol", "0.000700", 450, 15}
 
-	err = withTraces(t.Context(), client, func(_ context.Context, session *ckom.Session) error {
+	err := withTraces(t.Context(), client, func(_ context.Context, session *ckexec.Session) error {
 		for _, tc := range []struct {
 			name    string
 			filters traceFilters
@@ -115,10 +119,7 @@ func TestTraceListE2E(t *testing.T) {
 				}
 				for i, want := range tc.rows {
 					row := got.Rows[i]
-					at, err := traceTime(want.minute)
-					if err != nil {
-						t.Fatal(err)
-					}
+					at := traceTime(want.minute)
 					cost, err := cktype.ParseDecimal(want.cost)
 					if err != nil {
 						t.Fatal(err)

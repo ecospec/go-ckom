@@ -38,20 +38,22 @@ func TestCapture(t *testing.T) {
 		"`trade_id` UInt32", "`trade_time` DateTime64(3, 'UTC')", "ENGINE = Memory")
 	requireClauses(t, payload.Statements[1].SQL, "CREATE TEMPORARY TABLE `quotes`",
 		"`quote_time` DateTime64(3, 'UTC')", "`price` Decimal(20, 5)")
-	requireClauses(t, payload.Statements[2].SQL, "INSERT INTO `trades`", "FORMAT Values\n", "'DOGEUSD'", "(6, 'BTCUSD', 1767261599000)")
-	requireClauses(t, payload.Statements[3].SQL, "INSERT INTO `quotes`", "FORMAT Values\n", "65000.00001", "99999.99999")
+	requireClauses(t, payload.Statements[2].SQL, "INSERT INTO `trades`", "VALUES ", "'DOGEUSD'", "2026-01-01 09:59:59.000")
+	requireClauses(t, payload.Statements[3].SQL, "INSERT INTO `quotes`", "VALUES ", "65000.00001", "99999.99999")
 
-	query := payload.Statements[4]
-	requireClauses(t, query.SQL,
-		"`quotes`.`price`", "(`quotes`.`quote_present` IS NOT NULL) AS `matched`",
-		"LEFT ASOF JOIN (SELECT *, toUInt8(1) AS `quote_present` FROM `quotes`) AS `quotes`",
-		"(`trades`.`symbol` = `quotes`.`symbol`)", "(`trades`.`trade_time` >= `quotes`.`quote_time`)",
+	q := payload.Statements[4]
+	requireClauses(t, q.SQL,
+		"`quotes`.`price` AS `price`",
+		"`quotes`.`symbol` IS NOT NULL AS `matched`",
+		"ASOF LEFT JOIN `quotes` ON",
+		"`trades`.`symbol` = `quotes`.`symbol`",
+		"`trades`.`trade_time` >= `quotes`.`quote_time`",
 		"ORDER BY `trades`.`trade_id` ASC")
-	if query.Settings["join_use_nulls"] != "1" || query.Format != "JSON" || len(query.Params) != 0 {
-		t.Fatalf("unexpected ASOF query metadata: %+v", query)
+	if q.Settings["join_use_nulls"] != "1" || q.Format != "JSON" || len(q.Params) != 0 {
+		t.Fatalf("unexpected ASOF query metadata: %+v", q)
 	}
-	if strings.Contains(query.SQL, "BTCUSD") || strings.Contains(query.SQL, "DOGEUSD") {
-		t.Fatalf("seed symbols leaked into join SQL: %s", query.SQL)
+	if strings.Contains(q.SQL, "BTCUSD") || strings.Contains(q.SQL, "DOGEUSD") {
+		t.Fatalf("seed symbols leaked into join SQL: %s", q.SQL)
 	}
 
 	requireClauses(t, payload.Statements[5].SQL, "DROP TEMPORARY TABLE IF EXISTS `quotes`")

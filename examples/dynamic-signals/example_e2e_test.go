@@ -10,7 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/ckexec/ckhttp"
 	"github.com/ecospec/go-ckom/cksql"
 )
 
@@ -22,18 +23,17 @@ func TestClickHouse(t *testing.T) {
 	if endpoint == "" {
 		t.Fatal("CKOM_E2E_HTTP_URL is required when CKOM_E2E=1")
 	}
-	cfg := ckom.Config{
-		Protocol: ckom.ProtocolHTTP,
-		Host:     endpoint,
-		Database: "default",
-		Auth: ckom.Auth{
+	cfg := ckhttp.Config{
+		Endpoints: []string{endpoint},
+		Database:  "default",
+		Auth: ckhttp.Auth{
 			Username: os.Getenv("CKOM_E2E_USER"),
 			Password: os.Getenv("CKOM_E2E_PASSWORD"),
 		},
 		DisableProxy:   true,
 		RequestTimeout: 30 * time.Second,
 	}
-	admin, err := ckom.Open(cfg)
+	admin, err := ckhttp.Open(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,20 +44,29 @@ func TestClickHouse(t *testing.T) {
 	})
 
 	dbName := fmt.Sprintf("ckom_ex_dynamic_signals_%d", time.Now().UnixNano())
-	if err := admin.ExecFragment(t.Context(), cksql.Build("CREATE DATABASE ", cksql.Identifier(dbName))); err != nil {
+	createPlan, err := cksql.SQL("CREATE DATABASE ?", cksql.Ident(dbName)).ToSQL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ckexec.Run(t.Context(), admin, createPlan); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if err := admin.ExecFragment(ctx, cksql.Build("DROP DATABASE IF EXISTS ", cksql.Identifier(dbName), " SYNC")); err != nil {
+		dropPlan, err := cksql.SQL("DROP DATABASE IF EXISTS ? SYNC", cksql.Ident(dbName)).ToSQL()
+		if err != nil {
+			t.Errorf("compile drop database %s: %v", dbName, err)
+			return
+		}
+		if _, err := ckexec.Run(ctx, admin, dropPlan); err != nil {
 			t.Errorf("drop database %s: %v", dbName, err)
 		}
 	})
 
 	cfg.Database = dbName
 	cfg.Settings = exampleSettings()
-	client, err := ckom.Open(cfg)
+	client, err := ckhttp.Open(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

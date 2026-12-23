@@ -59,14 +59,14 @@ func unmarshalNumber[T int64 | uint64 | float64](dec *jsontext.Decoder, out *T) 
 }
 
 func (t *Transport) QueryJSON(ctx context.Context, req QueryRequest) (*JSONResult, error) {
-	return queryJSON[[]map[string]jsontext.Value](t, ctx, req)
+	return queryJSON[[]map[string]jsontext.Value](ctx, t, req)
 }
 
 func (t *Transport) QueryJSONRaw(ctx context.Context, req QueryRequest) (*JSONRawResult, error) {
-	return queryJSON[jsontext.Value](t, ctx, req)
+	return queryJSON[jsontext.Value](ctx, t, req)
 }
 
-func queryJSON[Data any](t *Transport, ctx context.Context, req QueryRequest) (*jsonResult[Data], error) {
+func queryJSON[Data any](ctx context.Context, t *Transport, req QueryRequest) (*jsonResult[Data], error) {
 	p, err := t.statement(ctx, req, "JSON", false, true, false)
 	if err != nil {
 		return nil, err

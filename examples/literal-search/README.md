@@ -1,8 +1,8 @@
 # Safe literal search
 
-A session-scoped Memory table stores a String probe ID and a `DateTime64(3, 'UTC')` observation time. The query returns probe IDs containing `Needle%_\tail` at or after midnight UTC on 2026-01-01. The fixture includes wildcard lookalikes and a literal match one millisecond before the cutoff.
+A session-scoped Memory table declared with `schema.DefineTemporary` stores a String probe ID and a `DateTime64(3, 'UTC')` observation time. The query returns probe IDs containing `Needle%_\tail` at or after midnight UTC on 2026-01-01. The fixture includes wildcard lookalikes and a literal match one millisecond before the cutoff.
 
-ClickHouse 26.3 interprets `%` and `_` as LIKE wildcards and backslash as the escape character. `ckom.Contains` escapes all three in the search text, adds the two outer wildcards, and binds the pattern as a String parameter. The HTTP parameter encoding escapes the backslashes again before transmission. The UTC cutoff is a separate typed parameter.
+Instead of wildcard-prone `LIKE` patterns, `expr.Contains` compiles to `position(col, {ckp:String}) > 0` with the needle bound as a typed query parameter, so `%`, `_`, and `\` are always matched literally. The UTC cutoff is bound as a separate `DateTime64(3, 'UTC')` parameter.
 
 ## Run and test offline
 

@@ -2,73 +2,61 @@
 
 # Types and values
 
-Choose a `ckom.DataType[T]` for each column or typed parameter. It describes the ClickHouse declaration and gives Go the value type `T` for writes and typed reads. The `cktype` package supplies representations for values that need exact precision, explicit nullability, or ClickHouse-specific structure.
+ClickHouse column and parameter type descriptors (`cktype.Type[T]`) are constructed in `schema` (`schema.String()`, `schema.Decimal(20, 5)`, `schema.DateTime64(3, "UTC")`) so there is zero `Type` suffix stuttering. Exact Go value representations live in Layer 1 (`cktype`), independent of SQL ASTs, transports, and `database/sql`. Every `cktype` value implements `Scan(any) error` and `SQLValue() (any, error)` via duck typing.
 
 ## Scalar types
 
-| Constructors in `ckom` | Go value |
+| Descriptor in `schema` | Go value type `T` |
 | --- | --- |
 | `Int8()`, `Int16()`, `Int32()`, `Int64()` | `int8`, `int16`, `int32`, `int64` |
 | `UInt8()`, `UInt16()`, `UInt32()`, `UInt64()` | `uint8`, `uint16`, `uint32`, `uint64` |
 | `Int128()`, `Int256()`, `UInt128()`, `UInt256()` | `cktype.Int128`, `cktype.Int256`, `cktype.UInt128`, `cktype.UInt256` |
 | `Float32()`, `Float64()` | `float32`, `float64` |
-| `BFloat16()` | `cktype.BFloat16` stores the 16-bit representation. Construct it with `BFloat16FromBits` or `BFloat16FromFloat32` and read it with `.Bits()` or `.Float32()`. |
+| `BFloat16()` | `cktype.BFloat16` (`BFloat16FromBits`, `BFloat16FromFloat32`, `.Bits()`, `.Float32()`) |
 | `Bool()` | `bool` |
-| `String()`, `FixedString(length int)` | `string`. The fixed width counts bytes. The binary encoder pads shorter values with zero bytes and rejects values that exceed the width. |
-| `UUID()` | `cktype.UUID` |
-| `IPv4()`, `IPv6()` | `netip.Addr`. Match the address to the column family. |
+| `String()`, `FixedString(n int)` | `string` (fixed width counts bytes; shorter binary inputs are zero-padded and wider inputs fail) |
+| `UUID()` | `cktype.UUID` (`NewUUID`, `NewUUIDv7`, `ParseUUID`, `MustParseUUID`; RFC byte order in Go, 64-bit lane-swapped on ClickHouse wire) |
+| `IPv4()`, `IPv6()` | `netip.Addr` |
 
-Wide integers hold two or four `uint64` limbs in least-significant-first order. Signed values use two's complement. The binary forms encode each limb little-endian. Convert with `BigInt()` or use the checked `*FromBigInt` constructors and `ParseInt128`, `ParseInt256`, `ParseUInt128`, or `ParseUInt256`. JSON marshaling emits the exact integer as a string. Unmarshaling accepts a quoted integer or a bare JSON integer, with range checks.
-
-`cktype.NewUUID()` generates a v4 UUID, `NewUUIDv7()` generates v7, and `ParseUUID` parses text. `Bytes()` and `UUIDFromBytes` use RFC byte order. `AppendClickHouseBinary` and `ReadUUIDClickHouseBinary` use ClickHouse wire order, which reverses the bytes within each 64-bit lane.
+Wide integers store two or four `uint64` limbs in least-significant-first order (two's complement for signed values) with checked `*FromBigInt`, `*FromInt64`/`*FromUint64`, and `Parse*` constructors.
 
 ## Exact decimals
 
-`Decimal(precision, scale uint8)` and `Decimal32(scale uint8)`, `Decimal64(scale uint8)`, `Decimal128(scale uint8)`, and `Decimal256(scale uint8)` all use `cktype.Decimal`. Precision must be from 1 to 76, and scale must be between zero and precision. The width-specific constructors have precision 9, 18, 38, and 76 respectively. Build a value from text with `cktype.ParseDecimal`, from a coefficient with `NewDecimal` or `DecimalFromBigInt`, or through exact arithmetic on Decimal values. JSON encodes the value as decimal text in a string and accepts either a string or a JSON number on input.
+`schema.Decimal(p, s)`, `Decimal32(s)`, `Decimal64(s)`, `Decimal128(s)`, and `Decimal256(s)` all bind to `cktype.Decimal`. Precision must be in `1..76` and scale in `0..p`.
 
-`cktype.NewDecimalSpec(precision, scale uint8)` validates a binary decimal declaration. `DecimalSpec` exposes `Validate`, `ByteWidth`, `AppendBinary`, and `ReadBinary`. Its encoder requires exact conversion to the column scale and rejects coefficients outside the declared precision. Apply `Quantize` or `Quo` with an explicit `RoundingMode` when the application needs rounding.
+Internally, `cktype.Decimal` uses a 3-tier representation — inline `int64`, inline 2-limb `Int128`, and owned `*big.Int` — keeping `Decimal(20, 5)` and `Decimal128` heap-allocation-free in columnar slices. Construct values cleanly with:
 
-| `cktype.RoundingMode` | Rule |
-| --- | --- |
-| `RoundHalfAwayFromZero` | Round to nearest, with ties away from zero. |
-| `RoundHalfEven` | Round to nearest, with ties to an even coefficient. |
-| `RoundTowardZero` | Truncate toward zero. |
-| `RoundFloor` | Round toward negative infinity. |
-| `RoundCeil` | Round toward positive infinity. |
-| `RoundExact` | Return an error if reducing the scale would discard a nonzero digit. |
+- `cktype.ParseDecimal(s)` / `MustParseDecimal(s)`
+- `cktype.ParseDecimalStrict(text, prec, scale)` / `MustDecimalStrict(text, prec, scale)` (checks declared precision and scale)
+- `cktype.DecimalFromUnscaledInt64(unscaled, prec, scale)`, `DecimalFromUnscaledInt128`, `DecimalFromUnscaledBigInt` (explicit unscaled integer naming prevents scale-magnitude ambiguity and checks overflow strictly)
+- `cktype.NewDecimal(coef, scale)` / `DecimalFromBigInt(coef, scale)`
 
-`fn.SumDecimal` uses the input's Decimal metadata and casts the SQL result to a Decimal with the original scale and precision widened to at least 38, up to 76. For example, summing `Decimal(20, 5)` produces `Decimal(38, 5)` and decodes as `cktype.Decimal`. Provide type metadata when the input is a custom expression. [Quickstart](02-quickstart.md)
+`cktype.NewDecimalSpec(precision, scale)` validates binary storage bounds and requires exact rescaling unless you explicitly call `Quantize` or `Quo` with a `cktype.RoundingMode` (`RoundHalfAwayFromZero`, `RoundHalfEven`, `RoundTowardZero`, `RoundFloor`, `RoundCeil`, `RoundExact`).
 
 ## Dates, instants, and clock values
 
-| Constructor in `ckom` | Go value and interpretation |
-| --- | --- |
-| `Date()` | `cktype.Date` counts unsigned 16-bit days since 1970-01-01. Use `NewDate`, `ParseDate`, or `DateFromTime`. |
-| `Date32()` | `cktype.Date32` counts signed 32-bit days. The default constructors and readers use the portable 1900–2299 range. Pass `WithWideDateRange()` to the value constructors or `ReadDate32Binary` for the full signed day count. Check server support separately. |
-| `DateTime(tz ...string)` | `time.Time` with second precision. Supply up to one timezone name in the column declaration. |
-| `DateTime64(precision uint8, tz ...string)` | `cktype.DateTime64` stores signed epoch ticks, precision from 0 to 9, and a display location. Supply up to one timezone name in the column declaration. |
-| `Time()` | `cktype.Time` stores a signed clock value or duration in seconds up to ±999:59:59. Use `NewTime` or `ParseTime`. |
-| `Time64(precision uint8)` | `cktype.Time64` stores signed ticks at precision 0 to 9. Use `NewTime64` or `ParseTime64`. `Time64Spec{Precision: p}` reads and writes binary values with exact rescaling. |
-
-Use `cktype.NewDateTime64` with a `time.Time`, `ParseDateTime64` with text, or `DateTime64FromTicks` with ticks. `WithLocation(loc)` sets the display location and interprets input without an offset in that location. The default is UTC. Sub-tick precision is normally dropped toward the earlier instant. `WithExactSubseconds()` rejects a value that needs that truncation. `WithWideRange()` allows the full signed tick range at the given precision. `DateTime64Spec` carries `Precision`, `Location`, and `WideRange` for binary reads and writes. Its encoder requires exact rescaling.
-
-The `Time` and `Time64` values carry no timezone. Confirm server support and settings before using their ClickHouse column types. [Compatibility and benchmarks](20-compatibility-and-benchmarks.md)
-
-## Nullable values and enums
-
-`Nullable(inner)` returns `DataType[cktype.Option[T]]`. Use `State()` to distinguish omission from an explicit SQL NULL. `Get()` returns the value and whether it is present. The type parser rejects `Nullable` around Array, Map, Tuple, Nested, Variant, Dynamic, or another Nullable. To store an array of nullable elements, apply `Nullable` to the element type.
-
-| State | Constructor | Meaning |
+| Descriptor in `schema` | Go value type `T` | Notes |
 | --- | --- | --- |
-| `Unset` | `cktype.None[T]()` or the zero Go value | Omitted input. An insert path that supports defaults can use it to request the column's default. |
-| `NullState` | `cktype.Null[T]()` | Explicit NULL. |
-| `Present` | `cktype.Some(v)` | A value, including a zero value such as `0` or `""`. |
+| `Date()` | `cktype.Date` | Unsigned 16-bit days since `1970-01-01` (`NewDate`, `ParseDate`, `DateFromTime`). |
+| `Date32()` | `cktype.Date32` | Signed 32-bit days (`1900–2299` portable default; pass `cktype.WithWideDateRange()` for full range). |
+| `DateTime(tz ...string)` | `time.Time` | Second precision with optional IANA timezone. |
+| `DateTime64(p uint8, tz ...string)` | `time.Time` | Sub-second precision `0..9`. Wire formatting (`cktype.FormatTime64Param`) avoids `time.Time.UnixNano()` overflow and validates `[1900-01-01, 2299-12-31]`. |
+| `DateTime64Ticks(p uint8, tz ...string)` | `cktype.Ticks64` | GC-free raw int64 ticks (`cktype.Ticks64FromTime`), ideal for zero-copy `ColTicks` / `AppendTicks`. |
 
-`OptFromPtr(p)` maps a nil pointer to explicit null and copies the value of a non-nil pointer. For JSON struct fields, use a tag such as `json:"assignee,omitzero"`. It omits unset options and keeps explicit null and present values. Marshaling an unset option directly returns an error. [Inserts and batches](09-inserts-and-batches.md)
+`cktype` also provides standalone `cktype.DateTime64` (ticks + precision + location), `cktype.Time`, and `cktype.Time64` value types with binary codecs and specs (`DateTime64Spec`, `Time64Spec`) for low-level wire processing.
 
-`LowCardinality(inner)` keeps the Go value type of the inner declaration. Use `Enum8` or `Enum16` for string labels, and `Enum8As[S]` or `Enum16As[S]` for a named string type. Declare members with `EnumMember{Label: "open", Value: 2}`. Labels must be nonempty and unique, and values must be unique and fit the signed width, from −128 to 127 for `Enum8` or −32768 to 32767 for `Enum16`. Pass the label as the Go value and use one of the declared labels when writing it.
+## Nullable vs Optional and enums
 
-The support queue example models status and priority as `Enum8`, validates the email at its input boundary, and projects a typed JSON plan field. [Support tickets example](../../examples/support-tickets/README.md)
+go-ckom v2 separates SQL nullability from 3-state insert omission:
+
+| Type | States | Constructors | Use |
+| --- | --- | --- | --- |
+| `cktype.Nullable[T]` (2-state) | `Valid == false` (NULL) · `Valid == true` (`Val`) | `cktype.SomeNullable(v)`, `cktype.NullValue[T]()`, `cktype.NullableFromPtr(p)` | Returned by `schema.Nullable(inner)`, `expr.Nullable(col)`, `expr.JSONPath`, `expr.NullIf`, `expr.SafeDivideDecimal`, `expr.TryCast[U]`. Zero ambiguity between unset and NULL. |
+| `cktype.Optional[T]` / `cktype.Option[T]` (3-state) | `Unset` · `NullState` · `Present` | `cktype.None[T]()`, `cktype.Null[T]()`, `cktype.Some(v)`, `cktype.OptFromPtr(p)` | Used with `col.SetOptional(opt)` and JSON/generated insert rows (`json:"qty,omitzero"`) to distinguish omitting a column (`DEFAULT`) from explicit SQL `NULL` or a zero value. |
+
+`schema.LowCardinality(inner)` preserves the inner Go type `T`. `schema.Enum8(members...)` and `schema.Enum16(members...)` bind to `string` using `schema.EnumMember{Name: "open", Value: 2}`, validating signed width (`-128..127` / `-32768..32767`) and escaping labels independently.
+
+The support-tickets example uses `Enum8` columns and typed `JSONPath` extraction. [Support tickets example](../../examples/support-tickets/README.md)
 
 
 [Example source: support-tickets](../../examples/support-tickets/)
@@ -77,13 +65,12 @@ The support queue example models status and priority as `Enum8`, validates the e
 
 ```sql
 CREATE TEMPORARY TABLE `tickets` (
-  `ticket_id` UInt32,
-  `status` Enum8('new' = 1, 'open' = 2, 'pending' = 3, 'hold' = 4, 'solved' = 5, 'closed' = 6),
-  `priority` Enum8('low' = 1, 'normal' = 2, 'high' = 3, 'urgent' = 4),
-  `requester_email` String,
-  `account` JSON(plan String)
-)
-ENGINE = Memory
+    `ticket_id` UInt32,
+    `status` Enum8('new' = 1, 'open' = 2, 'pending' = 3, 'hold' = 4, 'solved' = 5, 'closed' = 6),
+    `priority` Enum8('low' = 1, 'normal' = 2, 'high' = 3, 'urgent' = 4),
+    `requester_email` String,
+    `account` JSON(plan String)
+) ENGINE = Memory
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
@@ -96,25 +83,21 @@ ENGINE = Memory
 **insert_tickets**
 
 ```sql
-INSERT INTO `tickets` (`ticket_id`, `status`, `priority`, `requester_email`, `account`) FORMAT Values
-(101, 'open', 'normal', 'ana@example.com', '{"plan":"team","seats":12}'), (102, 'new', 'urgent', 'ben@example.com', '{"plan":"enterprise","seats":400}'), (103, 'pending', 'high', 'cy@example.com', '{"plan":"free","seats":1}'), (104, 'solved', 'urgent', 'dee@example.com', '{"plan":"team","seats":5}'), (105, 'open', 'urgent', 'eve@example.com', '{"plan":"free","seats":2}')
+INSERT INTO `tickets` (`ticket_id`, `status`, `priority`, `requester_email`, `account`) VALUES (101, 'open', 'normal', 'ana@example.com', '{"plan":"team","seats":12}'), (102, 'new', 'urgent', 'ben@example.com', '{"plan":"enterprise","seats":400}'), (103, 'pending', 'high', 'cy@example.com', '{"plan":"free","seats":1}'), (104, 'solved', 'urgent', 'dee@example.com', '{"plan":"team","seats":5}'), (105, 'open', 'urgent', 'eve@example.com', '{"plan":"free","seats":2}')
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **query_ticket_queue**
 
 ```sql
-SELECT `tickets`.`ticket_id`, `tickets`.`status`, `tickets`.`priority`, `tickets`.`requester_email`, `tickets`.`account`.plan AS `plan` FROM `tickets` WHERE (`tickets`.`status` IN {orm_param1:Array(Enum8('new' = 1, 'open' = 2, 'pending' = 3, 'hold' = 4, 'solved' = 5, 'closed' = 6))}) ORDER BY `tickets`.`priority` DESC, `tickets`.`ticket_id` ASC
--- param orm_param1 = ['new','open']
+SELECT `tickets`.`ticket_id`, `tickets`.`status`, `tickets`.`priority`, `tickets`.`requester_email`, `tickets`.`account`.plan AS `plan` FROM `tickets` WHERE `tickets`.`status` IN {ckp_1:Array(Enum8('new' = 1, 'open' = 2, 'pending' = 3, 'hold' = 4, 'solved' = 5, 'closed' = 6))} ORDER BY `tickets`.`priority` DESC, `tickets`.`ticket_id` ASC
+-- param ckp_1 = ['new','open']
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
@@ -141,26 +124,18 @@ DROP TEMPORARY TABLE IF EXISTS `tickets`
 
 ## JSON columns and paths
 
-`JSON(opts ...JSONOption)` maps ClickHouse's JSON type to `cktype.JSONDoc`. Construct a document with `cktype.ParseJSONDoc(raw)`. It validates and copies one top-level object, rejects duplicate keys and invalid UTF-8, and retains the original bytes and number spellings. The zero value represents `{}`. The default limits are 16 MiB and 128 levels, configurable with `WithMaxJSONBytes` and `WithMaxJSONDepth`. Use `doc.Path("commit", "collection")` for local access to raw JSON values, or `cktype.JSONAs[T](doc)` to decode to a Go type with the standard JSON v2 decoder.
+`schema.JSON(opts...)` maps ClickHouse's native `JSON` type to `cktype.JSONDoc`. Construct values with `cktype.ParseJSONDoc(raw, opts...)` (`WithMaxJSONBytes`, `WithMaxJSONDepth`; defaults 16 MiB and 128 levels) and decode locally with `cktype.JSONAs[T](doc)`.
 
-| Declaration option | Use |
-| --- | --- |
-| `JSONHintPath(path, typ)` | Declare a typed path such as `JSONHintPath("commit.collection", LowCardinality(String()))`. |
-| `MaxDynamicPaths(n int)`, `MaxDynamicTypes(n int)` | Set the ClickHouse dynamic path and per-path type limits. |
-| `SkipPath(path string)`, `SkipRegexp(pattern string)` | Declare a path or pattern to skip. |
+For SQL projections, `expr.JSONPath[U](doc, targetType, segments...)` takes variadic path segments and returns `Expr[cktype.Nullable[U]]`. Variadic segments cleanly disambiguate nested objects from flat dotted keys (such as OpenTelemetry attributes):
 
-Use the following expression builders for static paths. Path segments are checked as identifiers. Alias the resulting expression if you use it as a named output field.
+```text
+expr.JSONPath(payload, schema.Int64(), "attributes", "http.response.status_code")
+  => `payload`.`attributes`.`http.response.status_code`.:Int64
+```
 
-| Expression | SQL operation |
-| --- | --- |
-| `JSONPathExpr[T](col, path, typ ...DataType[T])` | Select a native path. An exact hint on the column supplies type metadata when no explicit type is passed. |
-| `JSONDynamicCastExpr(col, path, target)` | Select a Dynamic subtype with ClickHouse's `.:Type` syntax. Use a result type appropriate for missing or mismatched values. |
-| `JSONHintCastExpr(col, path, target)` | Apply SQL `CAST` to a native path. |
-| `JSONSubobjectExpr(col, path)` | Select a JSON subobject with the `^` prefix. The result is `Expr[cktype.JSONDoc]`. |
-| `JSONMergedExpr[T](col, path, typ ...DataType[T])` | Select a merged path with the `@` prefix. |
-| `JSONArrayExpr[T](col, path, elemTyp ...DataType[T])` | Add the `[]` array traversal suffix and return `Expr[[]T]`. |
+Use `expr.JSONSubobject(doc, segments...)` to extract a nested subobject (`doc.^`seg``) as `Expr[cktype.JSONDoc]`.
 
-The Bluesky example uses typed hints for event metadata, selects a Dynamic string subtype from a post record, and reads the complete commit subobject alongside the scalar fields. [Bluesky events example](../../examples/bluesky-events/README.md)
+The Bluesky example projects hinted paths, dynamic string subtypes via `expr.JSONPath`, and full commit subobjects via `expr.JSONSubobject`. [Bluesky events example](../../examples/bluesky-events/README.md)
 
 
 [Example source: bluesky-events](../../examples/bluesky-events/)
@@ -169,69 +144,44 @@ The Bluesky example uses typed hints for event metadata, selects a Dynamic strin
 
 ```sql
 CREATE TEMPORARY TABLE `bluesky` (
-  `data` JSON(commit.collection LowCardinality(String), commit.operation LowCardinality(String), did String, kind LowCardinality(String), time_us UInt64)
-)
-ENGINE = Memory
+    `data` JSON(commit.collection LowCardinality(String), commit.operation LowCardinality(String), did String, kind LowCardinality(String), time_us UInt64)
+) ENGINE = Memory
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert events**
 
 ```sql
-INSERT INTO `bluesky` (`data`) FORMAT Values
-('{"commit":{"collection":"app.bsky.feed.post","operation":"create","record":{"langs":["en"],"text":"hello"},"rev":"rev-1732206349000167"},"did":"did:plc:alice","kind":"commit","time_us":1732206349000167}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"create","record":{"subject":"at://did:plc:alice/app.bsky.feed.post/1"},"rev":"rev-1732206350000000"},"did":"did:plc:bob","kind":"commit","time_us":1732206350000000}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"create","record":{"subject":"at://did:plc:carol/app.bsky.feed.post/2"},"rev":"rev-1732206351000000"},"did":"did:plc:alice","kind":"commit","time_us":1732206351000000}'), ('{"commit":{"collection":"app.bsky.feed.post","operation":"create","record":{"langs":["fr"],"text":"bonjour"},"rev":"rev-1732206352000000"},"did":"did:plc:carol","kind":"commit","time_us":1732206352000000}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"delete","record":{},"rev":"rev-1732206353000000"},"did":"did:plc:bob","kind":"commit","time_us":1732206353000000}'), ('{"commit":{"collection":"app.bsky.graph.follow","operation":"create","record":{"subject":"did:plc:carol"},"rev":"rev-1732206354000000"},"did":"did:plc:alice","kind":"commit","time_us":1732206354000000}')
+INSERT INTO `bluesky` (`data`) VALUES ('{"commit":{"collection":"app.bsky.feed.post","operation":"create","record":{"langs":["en"],"text":"hello"},"rev":"rev-1732206349000167"},"did":"did:plc:alice","kind":"commit","time_us":1732206349000167}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"create","record":{"subject":"at://did:plc:alice/app.bsky.feed.post/1"},"rev":"rev-1732206350000000"},"did":"did:plc:bob","kind":"commit","time_us":1732206350000000}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"create","record":{"subject":"at://did:plc:carol/app.bsky.feed.post/2"},"rev":"rev-1732206351000000"},"did":"did:plc:alice","kind":"commit","time_us":1732206351000000}'), ('{"commit":{"collection":"app.bsky.feed.post","operation":"create","record":{"langs":["fr"],"text":"bonjour"},"rev":"rev-1732206352000000"},"did":"did:plc:carol","kind":"commit","time_us":1732206352000000}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"delete","record":{},"rev":"rev-1732206353000000"},"did":"did:plc:bob","kind":"commit","time_us":1732206353000000}'), ('{"commit":{"collection":"app.bsky.graph.follow","operation":"create","record":{"subject":"did:plc:carol"},"rev":"rev-1732206354000000"},"did":"did:plc:alice","kind":"commit","time_us":1732206354000000}')
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **count created events by collection**
 
 ```sql
-SELECT `bluesky`.`data`.commit.collection AS `collection`, count() AS `events`, uniqExact(`bluesky`.`data`.did) AS `users` FROM `bluesky` WHERE ((`bluesky`.`data`.kind = {orm_param1:String}) AND (`bluesky`.`data`.commit.operation = {orm_param2:String})) GROUP BY `bluesky`.`data`.commit.collection ORDER BY count() DESC, `bluesky`.`data`.commit.collection ASC
--- param orm_param1 = commit
--- param orm_param2 = create
+SELECT `bluesky`.`data`.commit.collection AS `collection`, count() AS `events`, uniqExact(`bluesky`.`data`.did) AS `users` FROM `bluesky` WHERE (`bluesky`.`data`.kind = {ckp_1:String}) AND (`bluesky`.`data`.commit.operation = {ckp_2:String}) GROUP BY `bluesky`.`data`.commit.collection ORDER BY count() DESC, `bluesky`.`data`.commit.collection ASC
+-- param ckp_1 = commit
+-- param ckp_2 = create
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
 **read posts**
 
 ```sql
-SELECT `bluesky`.`data`.did AS `did`, `bluesky`.`data`.time_us AS `time_us`, `bluesky`.`data`.commit.record.text.:String AS `text`, `bluesky`.`data`.^commit AS `commit` FROM `bluesky` WHERE ((`bluesky`.`data`.kind = {orm_param1:String}) AND (`bluesky`.`data`.commit.operation = {orm_param2:String}) AND (`bluesky`.`data`.commit.collection = {orm_param3:String})) ORDER BY `bluesky`.`data`.time_us ASC
--- param orm_param1 = commit
--- param orm_param2 = create
--- param orm_param3 = app.bsky.feed.post
+SELECT `bluesky`.`data`.did AS `did`, `bluesky`.`data`.time_us AS `time_us`, `bluesky`.`data`.`commit`.`record`.`text`.:String AS `text`, `bluesky`.`data`.^`commit` AS `commit` FROM `bluesky` WHERE (`bluesky`.`data`.kind = {ckp_1:String}) AND (`bluesky`.`data`.commit.operation = {ckp_2:String}) AND (`bluesky`.`data`.commit.collection = {ckp_3:String}) ORDER BY `bluesky`.`data`.time_us ASC
+-- param ckp_1 = commit
+-- param ckp_2 = create
+-- param ckp_3 = app.bsky.feed.post
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -241,27 +191,18 @@ SELECT `bluesky`.`data`.did AS `did`, `bluesky`.`data`.time_us AS `time_us`, `bl
 DROP TEMPORARY TABLE IF EXISTS `bluesky`
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
-## Arrays, maps, tuples, and nested rows
+## Arrays and maps
 
-| Constructor in `ckom` | Go value |
-| --- | --- |
-| `Array(elem)` | `[]T`. For nullable elements, use `Array(Nullable(elem))`. |
-| `Map(key, value)` | `[]cktype.MapEntry[K, V]`. Entries have `Key` and `Value` fields. `K` must be comparable in Go and supported as a map key by ClickHouse. |
-| `Tuple2(a, b)`, `Tuple3(a, b, c)`, `Tuple4(a, b, c, d)`, `Tuple5(a, b, c, d, e)` | `ckom.Pair`, `ckom.Triple`, `ckom.Quad`, and `ckom.Quint`, with fields `V1` through the final position. |
-| `Nested(fields ...NestedField)` | `[]map[string]any`. Declare each named field with `Field(name, typ)` and supply values of the corresponding types. The insert builder can expand the nested rows to physical field arrays. A read returns each field as the Go type of its constructor, such as `uint64` or `[]string`. NULL is `nil`, a tuple is `[]any`, a map is `[]cktype.MapEntry[any, any]`, and an array whose elements are nullable, tuples, or maps is `[]any`. Over HTTP JSON, `Dynamic` and `Variant` fields return the plain value because the response has no type tag, and `NaN` or `Inf` arrives as null unless the query sets `output_format_json_quote_denormals = 1`. With `flatten_nested = 1`, the server reports a geometry field as its tuple form, so it returns `[]any`. |
+| Descriptor in `schema` | Go value type `T` | Helpers |
+| --- | --- | --- |
+| `schema.Array(elem)` | `[]T` | `expr.Has`, `expr.ArrayConcat`, `expr.ArraySort`, `expr.ArrayFold`, `query.ArrayElem` |
+| `schema.Map(k, v)` | `map[K]V` | `expr.MapAt`, `expr.MapContains`; `cktype.MapEntry[K, V]`, `EntriesToMap`, `MapToEntries` when preserving wire entry order or duplicates |
 
-Keep the entry slice when you need wire order or duplicate keys. `cktype.EntriesToMap(entries, policy)` converts to a Go map with a `MapCollisionPolicy` of `MapCollisionError`, `MapCollisionKeepFirst`, or `MapCollisionKeepLast`. `cktype.MapToEntries(m)` takes ordered key types and emits entries sorted by key.
-
-The dynamic-signals example uses `Map(String(), Float64())`. It checks `fn.MapContains` before comparing the score, because ClickHouse's map lookup returns the value type's default for an absent key. [Dynamic signals example](../../examples/dynamic-signals/README.md)
+The dynamic-signals example pairs `expr.MapContains` with `expr.MapAt` to distinguish absent map keys from explicit zero scores. [Dynamic signals example](../../examples/dynamic-signals/README.md)
 
 
 [Example source: dynamic-signals](../../examples/dynamic-signals/)
@@ -270,48 +211,28 @@ The dynamic-signals example uses `Map(String(), Float64())`. It checks `fn.MapCo
 
 ```sql
 CREATE TEMPORARY TABLE `interactions` (
-  `interaction_id` String,
-  `signals` Map(String, Float64)
-)
-ENGINE = Memory
+    `interaction_id` String,
+    `signals` Map(String, Float64)
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert interactions**
 
 ```sql
-INSERT INTO `interactions` (`interaction_id`, `signals`) FORMAT Values
-('above', {'new_model':0.9,'legacy_model':0.2}), ('boundary', {'new_model':0.8}), ('below', {'new_model':0.79}), ('zero', {'new_model':0.0}), ('missing', {'legacy_model':0.99}), ('empty', {})
+INSERT INTO `interactions` (`interaction_id`, `signals`) VALUES ('above', {'legacy_model':0.2,'new_model':0.9}), ('boundary', {'new_model':0.8}), ('below', {'new_model':0.79}), ('zero', {'new_model':0.0}), ('missing', {'legacy_model':0.99}), ('empty', {})
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **filter model signals**
 
 ```sql
-SELECT `interactions`.`interaction_id`, arrayElement(`interactions`.`signals`, {orm_param1:String}) AS `score` FROM `interactions` WHERE (mapContains(`interactions`.`signals`, {orm_param2:String}) AND (arrayElement(`interactions`.`signals`, {orm_param3:String}) >= {orm_param4:Float64})) ORDER BY `interactions`.`interaction_id` ASC
--- param orm_param1 = new_model
--- param orm_param2 = new_model
--- param orm_param3 = new_model
--- param orm_param4 = 0.8
+SELECT `interactions`.`interaction_id`, `interactions`.`signals`[{ckp_1:String}] AS `score` FROM `interactions` WHERE (mapContains(`interactions`.`signals`, {ckp_2:String})) AND (`interactions`.`signals`[{ckp_3:String}] >= {ckp_4:Float64}) ORDER BY `interactions`.`interaction_id` ASC
+-- param ckp_1 = new_model
+-- param ckp_2 = new_model
+-- param ckp_3 = new_model
+-- param ckp_4 = 0.8
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -320,37 +241,23 @@ SELECT `interactions`.`interaction_id`, arrayElement(`interactions`.`signals`, {
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `interactions`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
 ## Tagged, aggregate, spatial, and vector values
 
-| Constructor in `ckom` | Go representation and use |
-| --- | --- |
-| `Variant(members ...AnyDataType)` | `cktype.Variant` stores a tagged value from the declared alternatives or NULL. Construct it with `cktype.NewVariant(typeName, value)` or `NullVariant()`. Use `cktype.VariantAs[T](v, typeName)` to test the tag and extract the value. |
-| `Dynamic(maxTypes ...int)` | `cktype.Dynamic` stores a tagged value or NULL and takes up to one `max_types` declaration argument. Use `cktype.NewDynamic`, `NullDynamic`, and `cktype.DynamicAs[T](v, typeName)`. |
-| `SimpleAggregateFunction(fnName, val)` | Stores the Go type of `val`. Use it for a compatible aggregate that stores a value of the underlying type. |
-| `AggregateFunction[T](signature, args ...AnyDataType)` | Stores `cktype.AggState[T]`. The state contains a function signature and an opaque payload. `T` denotes the result type after merging or finalizing. Match the function, parameters, and input types across creation and merge. If the wire codec cannot read the state, finalize it in SQL and select the resulting value. |
-| `Point()`, `Ring()`, `LineString()`, `MultiLineString()`, `Polygon()`, `MultiPolygon()` | Use the corresponding `cktype` type. A point is a pair of finite `float64` coordinates. Rings and lines are slices of points, polygons are slices of rings, and multi-geometries are slices of their component geometry. |
-| `QBit[T](elem DataType[T], dim int)` | The result uses `cktype.QBit[T]`. `QBitElement` allows `cktype.BFloat16`, `float32`, and `float64`. Use `cktype.NewQBit(values)` and match the vector length to the column dimension. |
+| Descriptor in `schema` | Go value type `T` | Notes |
+| --- | --- | --- |
+| `schema.Variant(types...)` | `cktype.Variant` | Tagged union (`NewVariant`, `NullVariant`, `VariantAs[T]`); extract in SQL with `expr.ExtractType(col, typ)`. |
+| `schema.Dynamic(maxTypes...)` | `cktype.Dynamic` | Dynamic tagged column (`NewDynamic`, `NullDynamic`, `DynamicAs[T]`); extract in SQL with `expr.ExtractType(col, typ)`. |
+| `schema.SimpleAggregateFunction(fn, arg)` | `T` | Stores the finalized Go type `T`. |
+| `schema.AggregateFunction[T](fn, params, argTypes...)` | `cktype.AggState[T]` | Stores an opaque aggregate state tied to its signature. `expr.Merge(col)` derives `<fn>Merge` and fails fast in `ToSQL()` on ClickHouse Code 43 mismatches. |
+| `schema.QBit[E](elem, dim, stride...)` | `cktype.QBit[E]` | Quantized vector column (`int8`, `cktype.BFloat16`, `float32`, `float64`); query with `expr.CosineDistanceTransposed`. |
+| Custom / Geometry | `cktype.NewType[T](sql)` | `cktype.Point`, `Ring`, `LineString`, `MultiLineString`, `Polygon`, `MultiPolygon`, `Geometry`, `GeometryAs[T]`. |
 
-For `Variant` and `Dynamic`, the tagged value exposes `Type()`, `Value()`, and `IsNull()`. The type tag matters when the same JSON shape could represent several alternatives. Native serialization support depends on the server release and format. [Compatibility and benchmarks](20-compatibility-and-benchmarks.md) · [Expressions and functions](07-expressions-and-functions.md)
+## Inspect a type descriptor
 
-## Inspect a type declaration
-
-`DataType[T].String()` returns the ClickHouse spelling, and `.TypeInfo()` returns public metadata. Use `ParseTypeInfo(decl string) (TypeInfo, error)` to inspect a declaration from server metadata. `DataTypeFromInfo[T](info)` associates it with the Go type you choose. The caller must select a Go type that the decoder can populate. Constructor errors surface when an invalid type is used to build a query or DDL statement.
-
-| Inspection | Methods |
-| --- | --- |
-| Identity and classification | `String`, `Valid`, `Kind`, `Equal`, `IsNullable`, `IsNumeric` |
-| Scalar attributes | `Precision`, `Scale`, `Timezone`, `FixedLen`, `QBitDim` |
-| Child types | `Elem`, `Key`, `Value`, `TupleFields`, `Variants`, `AggFunc`, `AggArgs` |
-| Wrapper handling | `UnwrapStorage` removes storage wrappers. `UnwrapValue` also unwraps nullability. |
+Every `cktype.Type[T]` implements `cktype.AnyType` exposing `.SQL() string` and `.Valid() bool`. Use `cktype.NewType[T](canonicalSQL)` when targeting a specialized ClickHouse type not covered by a dedicated constructor in `schema`.
 
 ```go
 package main
@@ -359,20 +266,28 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-func main() {
-	builder := ckom.NewTableBuilder("events", ckom.NewMemory())
-	payload := ckom.AddColumn(builder, ckom.Column("data",
-		ckom.JSON(ckom.JSONHintPath("commit.collection", ckom.String()))))
-	events := builder.Build()
+type eventsTable struct {
+	schema.Table[eventsTable, schema.CapPlain]
+	Payload schema.Col[cktype.JSONDoc]
+}
 
-	collection := ckom.As(ckom.JSONPathExpr[string](payload, "commit.collection"), "collection")
-	query, err := ckom.From(events).Select1(collection).ToSQL()
+var events = schema.Define("events", func(t *eventsTable, d *schema.Def[schema.CapPlain]) {
+	t.Payload = d.Col("payload", schema.JSON("max_dynamic_paths=64"))
+	d.Engine(schema.Memory())
+})
+
+func main() {
+	statusCode := expr.JSONPath(events.Payload, schema.Int64(), "attributes", "http.response.status_code").As("http_status")
+	plan, err := query.From(events).Select(statusCode).ToSQL()
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Println(query.Statement)
+	fmt.Println(plan.Statement)
 }
 ```

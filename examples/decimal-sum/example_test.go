@@ -83,14 +83,17 @@ func checkRunOutput(t *testing.T, want string) {
 func TestCapture(t *testing.T) {
 	statements := checkCapture(t, 4).Statements
 	requireSQL(t, statements[0], "CREATE TEMPORARY TABLE `probes`", "`signal` Decimal(20, 5)", "ENGINE = Memory")
-	requireSQL(t, statements[1], "INSERT INTO `probes`", "FORMAT Values\n", "1.10001", "2.20002", "9.99999")
-	query := statements[2]
-	requireSQL(t, query, "CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) AS `total`",
+	requireSQL(t, statements[1], "INSERT INTO `probes`", "VALUES ", "1.10001", "2.20002", "9.99999")
+	q := statements[2]
+	requireSQL(t, q,
+		"CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) AS `total`",
 		"toTypeName(CAST(sum(`probes`.`signal`) AS Decimal(38, 5))) AS `total_type`",
-		"WHERE (`probes`.`status` = {orm_param1:Int16})", "GROUP BY `probes`.`probe_id`",
-		"ORDER BY CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) DESC", "LIMIT 20")
-	if query.Format != "JSON" || !maps.Equal(query.Params, map[string]string{"orm_param1": "1"}) {
-		t.Errorf("SELECT format = %q, params = %v", query.Format, query.Params)
+		"WHERE `probes`.`status` = {ckp_1:Int16}",
+		"GROUP BY `probes`.`probe_id`",
+		"ORDER BY CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) DESC",
+		"LIMIT 20")
+	if q.Format != "JSON" || !maps.Equal(q.Params, map[string]string{"ckp_1": "1"}) {
+		t.Errorf("SELECT format = %q, params = %v", q.Format, q.Params)
 	}
 	requireSQL(t, statements[3], "DROP TEMPORARY TABLE IF EXISTS `probes`")
 }

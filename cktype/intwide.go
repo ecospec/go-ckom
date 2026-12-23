@@ -2,7 +2,6 @@ package cktype
 
 import (
 	"cmp"
-	"database/sql/driver"
 	"encoding"
 	"encoding/binary"
 	"encoding/json/jsontext"
@@ -299,8 +298,8 @@ func (v Int128) MarshalJSON() ([]byte, error) { return marshalString(v.String())
 // UnmarshalJSON accepts a JSON string or a bare JSON integer.
 func (v *Int128) UnmarshalJSON(data []byte) error { return unmarshalWide(v, data, ParseInt128) }
 
-// Value supplies the exact integer text to database/sql.
-func (v Int128) Value() (driver.Value, error) { return v.String(), nil }
+// SQLValue supplies the exact integer text for SQL adapters.
+func (v Int128) SQLValue() (any, error) { return v.String(), nil }
 
 // Scan accepts exact integer and textual values.
 func (v *Int128) Scan(src any) error { return scanInteger(v, src, ParseInt128, nil) }
@@ -326,7 +325,7 @@ type UInt128 [2]uint64
 var _ encoding.BinaryAppender = UInt128{}
 
 // UInt128FromUint64 extends v to 128 bits.
-func UInt128FromUint64(v uint64) UInt128 { return UInt128{uint64(v)} }
+func UInt128FromUint64(v uint64) UInt128 { return UInt128{v} }
 
 // UInt128FromBigInt copies v if it is within range.
 func UInt128FromBigInt(v *big.Int) (UInt128, error) {
@@ -369,8 +368,8 @@ func (v UInt128) MarshalJSON() ([]byte, error) { return marshalString(v.String()
 // UnmarshalJSON accepts a JSON string or a bare JSON integer.
 func (v *UInt128) UnmarshalJSON(data []byte) error { return unmarshalWide(v, data, ParseUInt128) }
 
-// Value supplies the exact integer text to database/sql.
-func (v UInt128) Value() (driver.Value, error) { return v.String(), nil }
+// SQLValue supplies the exact integer text for SQL adapters.
+func (v UInt128) SQLValue() (any, error) { return v.String(), nil }
 
 // Scan accepts exact integer and textual values.
 func (v *UInt128) Scan(src any) error { return scanInteger(v, src, ParseUInt128, nil) }
@@ -446,8 +445,8 @@ func (v Int256) MarshalJSON() ([]byte, error) { return marshalString(v.String())
 // UnmarshalJSON accepts a JSON string or a bare JSON integer.
 func (v *Int256) UnmarshalJSON(data []byte) error { return unmarshalWide(v, data, ParseInt256) }
 
-// Value supplies the exact integer text to database/sql.
-func (v Int256) Value() (driver.Value, error) { return v.String(), nil }
+// SQLValue supplies the exact integer text for SQL adapters.
+func (v Int256) SQLValue() (any, error) { return v.String(), nil }
 
 // Scan accepts exact integer and textual values.
 func (v *Int256) Scan(src any) error { return scanInteger(v, src, ParseInt256, nil) }
@@ -473,7 +472,7 @@ type UInt256 [4]uint64
 var _ encoding.BinaryAppender = UInt256{}
 
 // UInt256FromUint64 extends v to 256 bits.
-func UInt256FromUint64(v uint64) UInt256 { return UInt256{uint64(v)} }
+func UInt256FromUint64(v uint64) UInt256 { return UInt256{v} }
 
 // UInt256FromBigInt copies v if it is within range.
 func UInt256FromBigInt(v *big.Int) (UInt256, error) {
@@ -516,8 +515,8 @@ func (v UInt256) MarshalJSON() ([]byte, error) { return marshalString(v.String()
 // UnmarshalJSON accepts a JSON string or a bare JSON integer.
 func (v *UInt256) UnmarshalJSON(data []byte) error { return unmarshalWide(v, data, ParseUInt256) }
 
-// Value supplies the exact integer text to database/sql.
-func (v UInt256) Value() (driver.Value, error) { return v.String(), nil }
+// SQLValue supplies the exact integer text for SQL adapters.
+func (v UInt256) SQLValue() (any, error) { return v.String(), nil }
 
 // Scan accepts exact integer and textual values.
 func (v *UInt256) Scan(src any) error { return scanInteger(v, src, ParseUInt256, nil) }

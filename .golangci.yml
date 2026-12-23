@@ -1,0 +1,157 @@
+version: "2"
+
+run:
+  go: "1.27"
+  tests: true
+
+linters:
+  default: none
+  enable:
+    - bodyclose
+    - depguard
+    - errcheck
+    - errorlint
+    - gocritic
+    - govet
+    - ineffassign
+    - noctx
+    - revive
+    - sqlclosecheck
+    - staticcheck
+    - unconvert
+    - unused
+
+  settings:
+    depguard:
+      rules:
+        layer1_cktype:
+          files:
+            - "**/cktype/*.go"
+          deny:
+            - pkg: "net"
+              desc: "Layer 1 cktype must remain transport-free"
+            - pkg: "net/http"
+              desc: "Layer 1 cktype must remain transport-free"
+            - pkg: "crypto/tls"
+              desc: "Layer 1 cktype must remain transport-free"
+            - pkg: "database/sql"
+              desc: "Layer 1 cktype must not import database/sql (only ckexec/stdsql may)"
+            - pkg: "database/sql/driver"
+              desc: "Layer 1 cktype must not import database/sql/driver (only ckexec/stdsql may)"
+            - pkg: "log/slog"
+              desc: "Layer 1 cktype must remain free of logging side effects"
+            - pkg: "unsafe"
+              desc: "Layer 1 cktype forbids unsafe"
+
+        internal_pure_compiler:
+          files:
+            - "**/internal/sqllex/*.go"
+            - "**/internal/ast/*.go"
+            - "**/internal/ir/*.go"
+          deny:
+            - pkg: "net"
+              desc: "Pure SQL compiler internals must not import net"
+            - pkg: "net/http"
+              desc: "Pure SQL compiler internals must not import net/http"
+            - pkg: "crypto/tls"
+              desc: "Pure SQL compiler internals must not import crypto/tls"
+            - pkg: "database/sql"
+              desc: "Pure SQL compiler internals must not import database/sql"
+            - pkg: "log/slog"
+              desc: "Pure SQL compiler internals must not import log/slog"
+            - pkg: "unsafe"
+              desc: "Pure SQL compiler internals forbid unsafe"
+            - pkg: "github.com/ecospec/go-ckom/internal/pool"
+              desc: "Pure SQL compiler internals must use internal/bufpool, never internal/pool"
+
+        layer2_3_sql_builder:
+          files:
+            - "**/expr/*.go"
+            - "**/schema/*.go"
+            - "**/query/*.go"
+            - "**/cksql/*.go"
+            - "**/ckadmin/*.go"
+          deny:
+            - pkg: "net"
+              desc: "SQL Builder Layers 2-3 must remain strictly transport-free"
+            - pkg: "net/http"
+              desc: "SQL Builder Layers 2-3 must remain strictly transport-free"
+            - pkg: "crypto/tls"
+              desc: "SQL Builder Layers 2-3 must remain strictly transport-free"
+            - pkg: "database/sql"
+              desc: "SQL Builder Layers 2-3 must not import database/sql"
+            - pkg: "database/sql/driver"
+              desc: "SQL Builder Layers 2-3 must not import database/sql/driver"
+            - pkg: "log/slog"
+              desc: "SQL Builder Layers 2-3 must remain pure without logging side effects"
+            - pkg: "unsafe"
+              desc: "SQL Builder Layers 2-3 forbid unsafe"
+            - pkg: "github.com/ecospec/go-ckom/ckexec"
+              desc: "SQL Builder Layers 2-3 must never depend upward on Layer 4 ckexec"
+
+        cksql_no_reflect:
+          files:
+            - "**/cksql/*.go"
+            - "!**/cksql/*_test.go"
+          deny:
+            - pkg: "reflect"
+              desc: "Layer 3b cksql must use typed AST interfaces, never reflect unwrapping"
+
+    govet:
+      enable-all: false
+      enable:
+        - assign
+        - atomic
+        - bools
+        - copylocks
+        - errorsas
+        - httpresponse
+        - lostcancel
+        - nilfunc
+        - printf
+        - stdmethods
+        - structtag
+        - unreachable
+        - unsafeptr
+        - unusedresult
+
+    revive:
+      rules:
+        - name: blank-imports
+        - name: context-as-argument
+        - name: context-keys-type
+        - name: dot-imports
+        - name: error-return
+        - name: error-strings
+        - name: increment-decrement
+        - name: var-declaration
+
+    gocritic:
+      disabled-checks:
+        - ifElseChain
+        - singleCaseSwitch
+
+  exclusions:
+    rules:
+      - path: "_test\\.go$"
+        linters:
+          - errcheck
+          - errorlint
+          - noctx
+          - bodyclose
+          - gocritic
+          - revive
+          - staticcheck
+      - path: "e2e/"
+        linters:
+          - noctx
+          - errcheck
+      - path: "examples/"
+        linters:
+          - noctx
+          - errcheck
+      - path: "cmd/"
+        linters:
+          - noctx
+          - errcheck
+          - depguard

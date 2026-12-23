@@ -1,8 +1,8 @@
 # Support tickets
 
-Build a queue of new and open tickets in a session-scoped Memory table. The schema uses a `UInt32` ticket ID, `Enum8` status and priority, a normalized email, and a native `JSON` account object with a typed `plan` path and a `seats` field.
+Build a queue of new and open tickets in a session-scoped Memory table defined with `schema.DefineTemporary`. The schema uses a `UInt32` ticket ID, `Enum8` status and priority, a normalized email, and a native `JSON` account object with a typed `plan` path and a `seats` field.
 
-ClickHouse 26.3 sorts `Enum8` by its numeric values. The queue sorts urgent, high, normal, then low, breaking ties by ticket ID. The insert validates email, enum labels, and JSON before sending the batch, and trims and lowercases email. The query reads `account.plan` directly from the JSON column.
+ClickHouse 26.3 sorts `Enum8` by its numeric values. The queue sorts urgent, high, normal, then low, breaking ties by ticket ID. The insert validates email, enum labels, and JSON before sending the batch, and trims and lowercases email. The query reads `account.plan` directly from the JSON column via a typed `cksql.Expr`.
 
 From the repository root, run the offline tests and capture the SQL without ClickHouse.
 

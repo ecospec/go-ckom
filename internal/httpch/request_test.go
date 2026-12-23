@@ -1,11 +1,13 @@
 package httpch
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -489,5 +491,232 @@ func TestDSNErrorsAreSafe(t *testing.T) {
 		if e.Unwrap() != nil || strings.Contains(fmt.Sprintf("%v %+v %#v", e, e, e), secret) {
 			t.Errorf("unsafe configuration error: %#v", e)
 		}
+	}
+}
+
+func TestExternalTablesMultipartAndValidation(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("ext_ids_structure") != "id UInt64, tag String" || q.Get("ext_ids_format") != "TabSeparated" {
+			t.Errorf("external table query params = %v", q)
+		}
+		if r.Header.Get("Content-Encoding") != "" || q.Has("decompress") {
+			t.Errorf("unexpected body compression on external table multipart: hdr=%v q=%v", r.Header, q)
+		}
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if got := r.FormValue("query"); got != "SELECT id FROM ext_ids WHERE id > {min_id:UInt64}\nFORMAT JSON" {
+			t.Errorf("query = %q", got)
+		}
+		if got := r.FormValue("param_min_id"); got != "10" {
+			t.Errorf("param_min_id = %q", got)
+		}
+		f, hdr, err := r.FormFile("ext_ids")
+		if err != nil {
+			t.Errorf("missing file part ext_ids: %v", err)
+			return
+		}
+		defer f.Close()
+		if hdr.Filename != "ext_ids" {
+			t.Errorf("filename = %q", hdr.Filename)
+		}
+		data := readBody(t, f)
+		if string(data) != "11\talpha\n22\tbeta\n" {
+			t.Errorf("file data = %q", string(data))
+		}
+		fmt.Fprint(w, `{"meta":[{"name":"id","type":"UInt64"}],"data":[{"id":"11"}],"rows":1}`)
+	}))
+	defer s.Close()
+
+	tr := testTransport(t, Config{Host: s.URL, RequestCompression: CompressionLZ4})
+	got, err := tr.QueryJSON(t.Context(), QueryRequest{
+		SQL:    "SELECT id FROM ext_ids WHERE id > {min_id:UInt64}",
+		Params: map[string]Param{"min_id": {Type: chtype.MustParse("UInt64"), Value: uint64(10)}},
+		ExternalTables: []ExternalTable{{
+			Name:      "ext_ids",
+			Structure: "id UInt64, tag String",
+			Format:    "TabSeparated",
+			Data:      []byte("11\talpha\n22\tbeta\n"),
+		}},
+	})
+	if err != nil || got.Rows != 1 {
+		t.Fatalf("external table query = %+v, %v", got, err)
+	}
+
+	// Validation errors fail before hitting HTTP.
+	for _, bad := range [][]ExternalTable{
+		{{Name: "bad name", Structure: "id UInt64"}},
+		{{Name: "dup", Structure: "id UInt64"}, {Name: "dup", Structure: "id UInt64"}},
+		{{Name: "t", Structure: ""}},
+		{{Name: "t", Structure: "id\nUInt64"}},
+		{{Name: "t", Structure: "id UInt64", Format: "bad format"}},
+	} {
+		_, err := tr.QueryJSON(t.Context(), QueryRequest{SQL: "SELECT 1", ExternalTables: bad})
+		mustError(t, err, KindClientValidation, StateNotSent)
+	}
+	err = tr.InsertJSONEachRow(t.Context(), InsertRequest{
+		Table: "events",
+		QueryRequest: QueryRequest{
+			ExternalTables: []ExternalTable{{Name: "t", Structure: "id UInt64", Data: []byte("1\n")}},
+		},
+	}, [][]byte{[]byte(`{"id":1}`)})
+	mustError(t, err, KindClientValidation, StateNotSent)
+}
+
+func TestParameterizedMultipartSkipsRequestCompression(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		mode           Compression
+		wantAcceptEnc  string
+		wantCompressQ  bool
+	}{
+		{"gzip", CompressionGzip, "gzip", false},
+		{"deflate", CompressionDeflate, "deflate", false},
+		{"lz4", CompressionLZ4, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Content-Encoding") != "" {
+					t.Errorf("Content-Encoding set on multipart body: %q", r.Header.Get("Content-Encoding"))
+				}
+				if r.URL.Query().Has("decompress") {
+					t.Errorf("decompress query param set on multipart body: %v", r.URL.Query())
+				}
+				if r.Header.Get("Accept-Encoding") != tc.wantAcceptEnc {
+					t.Errorf("Accept-Encoding = %q, want %q", r.Header.Get("Accept-Encoding"), tc.wantAcceptEnc)
+				}
+				if r.URL.Query().Has("compress") != tc.wantCompressQ {
+					t.Errorf("compress param = %v, want %v", r.URL.Query().Has("compress"), tc.wantCompressQ)
+				}
+				if err := r.ParseMultipartForm(1 << 20); err != nil {
+					t.Errorf("multipart parse failed (body compressed?): %v", err)
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				if r.FormValue("param_n") != "42" {
+					t.Errorf("param_n = %q", r.FormValue("param_n"))
+				}
+				if tc.wantAcceptEnc != "" {
+					w.Header().Set("Content-Encoding", tc.wantAcceptEnc)
+				}
+				enc := compressionWriter(w, tc.mode)
+				_, _ = io.WriteString(enc, `{"meta":[{"name":"n","type":"Int32"}],"data":[{"n":42}],"rows":1}`)
+				if err := enc.Close(); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer s.Close()
+
+			tr := testTransport(t, Config{Host: s.URL, Compression: tc.mode, RequestCompression: tc.mode})
+			res, err := tr.QueryJSON(t.Context(), QueryRequest{
+				SQL:    "SELECT {n:Int32}",
+				Params: map[string]Param{"n": {Type: chtype.MustParse("Int32"), Value: int32(42)}},
+			})
+			if err != nil || res.Rows != 1 {
+				t.Fatalf("query with %s = %+v, %v", tc.name, res, err)
+			}
+		})
+	}
+}
+
+func TestAbortedUploadNeverEmitsEOFOrZeroChunk(t *testing.T) {
+	t.Run("upload.Read never converts closed pipe to EOF", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		started := make(chan struct{})
+		release := make(chan struct{})
+		defer close(release)
+		up := newUpload(ctx, CompressionNone, func(_ context.Context, w io.Writer) error {
+			_, _ = w.Write([]byte(`{"id":1}` + "\n"))
+			close(started)
+			<-release
+			return nil
+		}, nil)
+		buf := make([]byte, 64)
+		n, err := up.Read(buf)
+		if err != nil || n == 0 {
+			t.Fatalf("first Read = %d, %v", n, err)
+		}
+		<-started
+		cancel()
+		up.abort()
+		_, err = up.Read(buf)
+		if err == nil || errors.Is(err, io.EOF) {
+			t.Fatalf("aborted upload.Read returned %v, must never return nil or io.EOF", err)
+		}
+	})
+
+	for _, mode := range []string{"context_cancel", "producer_error", "producer_eof"} {
+		t.Run("raw_tcp_"+mode, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+
+			receivedChunk := make(chan struct{})
+			serverRaw := make(chan []byte, 1)
+			go func() {
+				conn, err := ln.Accept()
+				if err != nil {
+					serverRaw <- nil
+					return
+				}
+				defer conn.Close()
+				_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+				var raw bytes.Buffer
+				buf := make([]byte, 4096)
+				signaled := false
+				for {
+					n, err := conn.Read(buf)
+					if n > 0 {
+						raw.Write(buf[:n])
+						if !signaled && bytes.Contains(raw.Bytes(), []byte(`{"id":1}`)) {
+							signaled = true
+							close(receivedChunk)
+						}
+					}
+					if err != nil {
+						break
+					}
+				}
+				serverRaw <- raw.Bytes()
+			}()
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			tr := testTransport(t, Config{Host: "http://" + ln.Addr().String(), DisableProxy: true})
+			err = tr.InsertJSONEachRowStream(ctx, InsertRequest{Table: "events"}, func(ctx context.Context, emit func([]byte) error) error {
+				if err := emit([]byte(`{"id":1}`)); err != nil {
+					return err
+				}
+				// Wait until the first chunk is flushed onto the TCP wire.
+				select {
+				case <-receivedChunk:
+				case <-time.After(2 * time.Second):
+					return errors.New("timed out waiting for first chunk")
+				}
+				switch mode {
+				case "context_cancel":
+					cancel()
+					<-ctx.Done()
+					return ctx.Err()
+				case "producer_eof":
+					return io.EOF
+				default:
+					return errors.New("producer boom")
+				}
+			})
+			if err == nil {
+				t.Fatalf("expected upload error for %s", mode)
+			}
+			raw := <-serverRaw
+			if bytes.Contains(raw, []byte("\r\n0\r\n\r\n")) || bytes.HasSuffix(raw, []byte("0\r\n\r\n")) {
+				t.Fatalf("aborted upload (%s) emitted HTTP/1.1 final chunk terminator 0\\r\\n\\r\\n! raw=%q", mode, raw)
+			}
+		})
 	}
 }

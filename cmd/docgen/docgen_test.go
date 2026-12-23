@@ -214,7 +214,10 @@ func TestRenderAll(t *testing.T) {
 		t.Errorf("examples out of order:\n%s", index)
 	}
 	llms := string(files["docs/llms.txt"])
-	requireText(t, llms, "go get github.com/ecospec/go-ckom", "## Packages", "(../cktype/)", "(../contrib/otel/)",
+	requireText(t, llms, "go get github.com/ecospec/go-ckom", "## Packages",
+		"(../cktype/)", "(../expr/)", "(../schema/)", "(../query/)", "(../cksql/)", "(../ckadmin/)",
+		"(../ckexec/)", "(../ckexec/ckotel/)", "(../ckexec/native/)", "(../ckexec/ckhttp/)", "(../ckexec/stdsql/)",
+		"(../contrib/otel/)", "(../contrib/clickhousev2/)", "(../contrib/chgo/)",
 		"(reference/01-setup.md): First sentence. Covers Quick Start.",
 		"(reference/02-queries.md): A query has a predicate.",
 		"(architecture.md)", "(reference.md)", "(zh-hans/reference.md)",
@@ -414,4 +417,81 @@ func TestCaptureRealExamples(t *testing.T) {
 			t.Errorf("%s: capture payload changed between runs", example.Name)
 		}
 	}
+}
+
+func TestExtractGenericMethods(t *testing.T) {
+	root := fixture(t)
+	fixtureFile(t, root, "expr/expr.go", `// Package expr provides typed expressions.
+package expr
+
+type Expr[T any] struct{}
+
+// Cast casts Expr[T] into Expr[U].
+func (e Expr[T]) Cast[U any](target string) Expr[U] { return Expr[U]{} }
+`)
+	fixtureFile(t, root, "query/query.go", `// Package query provides immutable queries.
+package query
+
+type Query[C any] struct{}
+
+// Pipe applies a capability-checked modifier.
+func (q Query[C]) Pipe[A any](fn func(Query[C], ...A) Query[C], args ...A) Query[C] { return q }
+`)
+	fixtureFile(t, root, "ckexec/block.go", `// Package ckexec executes compiled plans.
+package ckexec
+
+type InsertBlock struct{}
+type ColWriter[T any] struct{}
+
+// Col binds a typed column writer.
+func (b *InsertBlock) Col[T any](name string) (*ColWriter[T], error) { return nil, nil }
+`)
+
+	files, err := RenderAll(t.Context(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := string(files["docs/api.md"])
+	requireText(t, api,
+		"## Go 1.27 Generic Methods",
+		"func (e Expr[T]) Cast[U any](target string) Expr[U]",
+		"func (q Query[C]) Pipe[A any](fn func(Query[C], ...A) Query[C], args ...A) Query[C]",
+		"func (b *InsertBlock) Col[T any](name string) (*ColWriter[T], error)",
+	)
+	requireText(t, string(files["docs/llms.txt"]), "(api.md)")
+}
+
+func TestExtractRealRepoAPI(t *testing.T) {
+	root := filepath.Join("..", "..")
+	pkgs, err := extractAPI(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pkgs) != len(v2PackageSpecs) {
+		t.Fatalf("extracted %d packages, want %d", len(pkgs), len(v2PackageSpecs))
+	}
+	rendered := renderAPI(pkgs)
+	requireText(t, rendered,
+		"github.com/ecospec/go-ckom/cktype",
+		"github.com/ecospec/go-ckom/expr",
+		"github.com/ecospec/go-ckom/schema",
+		"github.com/ecospec/go-ckom/query",
+		"github.com/ecospec/go-ckom/cksql",
+		"github.com/ecospec/go-ckom/ckadmin",
+		"github.com/ecospec/go-ckom/ckexec",
+		"github.com/ecospec/go-ckom/ckexec/ckotel",
+		"github.com/ecospec/go-ckom/ckexec/native",
+		"github.com/ecospec/go-ckom/ckexec/ckhttp",
+		"github.com/ecospec/go-ckom/ckexec/stdsql",
+		"github.com/ecospec/go-ckom/contrib/otel",
+		"github.com/ecospec/go-ckom/contrib/clickhousev2",
+		"github.com/ecospec/go-ckom/contrib/chgo",
+		"func (e Expr[T]) Cast[U any](typ cktype.Type[U]) Expr[U]",
+		"func (e Expr[T]) TryCast[U any](typ cktype.Type[U]) Expr[cktype.Nullable[U]]",
+		"func (d *Def[C]) Col[T any](name string, typ cktype.Type[T], opts ...ColOption) Col[T]",
+		"func (q Query[C]) Pipe[A any](fn func(Query[C], ...A) Query[C], args ...A) Query[C]",
+		"func (c TableCTE) Col[T any](col expr.TypedExpr[T]) expr.Expr[T]",
+		"func (b *InsertBlock) Col[T any](col schema.InsertCol[T]) (*ColWriter[T], error)",
+		"func (b *Binder[R]) Bind[T any](col expr.TypedExpr[T], dst *T)",
+	)
 }

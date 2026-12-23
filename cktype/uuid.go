@@ -1,7 +1,6 @@
 package cktype
 
 import (
-	"database/sql/driver"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -65,8 +64,8 @@ func (u UUID) MarshalJSON() ([]byte, error) { return marshalString(u.String()) }
 // UnmarshalJSON parses a UUID in a JSON string.
 func (u *UUID) UnmarshalJSON(data []byte) error { return unmarshalString(data, u.parse) }
 
-// Value supplies UUID text to database/sql.
-func (u UUID) Value() (driver.Value, error) { return u.String(), nil }
+// SQLValue supplies UUID text for SQL adapters.
+func (u UUID) SQLValue() (any, error) { return u.String(), nil }
 
 // Scan accepts UUID values or UUID text. A []byte of length 16 carries RFC
 // big-endian bytes. All other []byte inputs are parsed as UUID text.

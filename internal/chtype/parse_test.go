@@ -52,7 +52,6 @@ func TestParseCanonical(t *testing.T) {
 		{"SimpleAggregateFunction(sum, UInt64)", ""},
 		{"SimpleAggregateFunction(sum, UInt8, UInt64)", ""},
 		{"Object('json')", ""},
-		{"QBit(Int8, 4)", ""},
 		{"QBit(Float32, 128)", ""},
 		{"QBit(Float64, 9)", ""},
 		{"QBit(BFloat16, 1)", ""},
@@ -141,7 +140,7 @@ func TestParseRejects(t *testing.T) {
 		"AggregateFunction(quantile(0.5 + 0.1), Float64)", "SimpleAggregateFunction(quantile(0.5), Float64)",
 		"SimpleAggregateFunction(0bad, Float64)", "AggregateFunction(a-b, Float64)", "AggregateFunction(sum, Unknown)",
 		"Object('json', 'extra')", "Object('xml')", "Object(json)", "QBit(Float32)", "QBit(Float32, nope)",
-		"QBit(Float32, 0)", "QBit(Float32, -1)", "QBit(UInt8, 8)", "QBit(BFloat16, 1, 2)", "concat(String)",
+		"QBit(Float32, 0)", "QBit(Float32, -1)", "QBit(Int8, 4)", "QBit(UInt8, 8)", "QBit(Float32, 8, 4)", "QBit(BFloat16, 1, 0)", "QBit(BFloat16, 1, 2, 3)", "concat(String)",
 	} {
 		t.Run(fmt.Sprintf("%q", input), func(t *testing.T) {
 			if d, err := Parse(input); err == nil || d.Kind() != Invalid {

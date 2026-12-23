@@ -1,84 +1,100 @@
-# 连接与 NULL 处理
+# 连接与可空性
 
-用带类型的谓词连接表、子查询和 CTE。使用外连接时，可能没有匹配行的一侧如果要返回标量，就选能接收 NULL 的 Go 类型。要区分没有匹配行和匹配行的值为 NULL 或空值，加一个匹配标记。
+使用强类型谓词连接表、自连接别名、子查询与 CTE。外连接（`LeftJoin`、`RightJoin`、`FullJoin`、`AsofLeftJoin`）默认强制 `join_use_nulls = 1` 并对整棵投影 AST 执行空值审计，避免未匹配的可空列被静默解码进非空 Go 类型。
 
-<!-- src:docs/src/en/08-joins-and-nullability.md:9d813ec2 -->
+<!-- src:docs/src/en/08-joins-and-nullability.md:dcae8c64 -->
 
-## 选择连接方式
+## 选择连接类型
 
-| 方法 | 返回作用域的变体 | 返回的行 |
+| `Query[C]` 方法 | 语义 |
+| --- | --- |
+| `InnerJoin(rel, on, opts...)` | 两侧匹配的行。 |
+| `LeftJoin(rel, on, opts...)` | 保留全部左表行与可选右表匹配。 |
+| `RightJoin(rel, on, opts...)` | 保留全部右表行与可选左表匹配。 |
+| `FullJoin(rel, on, opts...)` | 保留两侧全部行。 |
+| `CrossJoin(rel, opts...)` | 笛卡尔积（无 `ON` 谓词）。 |
+| `AsofJoin(rel, on, opts...)` | 内最近邻连接（等值键 + 一个不等式）。 |
+| `AsofLeftJoin(rel, on, opts...)` | 外最近邻连接，保留未匹配的左表行。 |
+| `LeftSemiJoin(rel, on, opts...)` / `LeftAntiJoin(rel, on, opts...)` | 半连接与反连接（从构造上杜绝非法的 `INNER SEMI`/`ANTI`）。 |
+| `PasteJoin(rel)` | ClickHouse 按位置对齐的 `PASTE JOIN`。 |
+
+使用 `query.JoinOption` 定制连接：`query.All()`、`query.Any()`、`query.Semi()`、`query.Anti()`、`query.Global()`、`query.Local()` 以及 `query.Using(cols...)`。通过 `schema.Final(tbl)` 与 `schema.Sample(tbl, ratio)` 可直接为被连接表附加表级 `FINAL` 或 `SAMPLE`。同时使用 `ArrayJoin`/`LeftArrayJoin` 与 `JOIN` 时，编译器始终按 ClickHouse 合法顺序将 `ARRAY JOIN` 渲染在 `JOIN` 之前。
+
+## 外连接空值审计与一次调用屏障
+
+执行 `LeftJoin`、`RightJoin`、`FullJoin` 或 `AsofLeftJoin` 时，编译器默认强制 `join_use_nulls = 1`（记录在 `CompiledPlan.ForcedSettings` 中，面向 `database/sql` 时通过 `SettingsInlineForced` 自动内联）。随后全树遍历投影 AST，若可空侧列未经空值处理直接投影，`ToSQL()` 会立即报错：
+
+| 处理方式 | API | Go 结果类型 |
 | --- | --- | --- |
-| `InnerJoin(rel, on, opts...)` | `InnerJoinScoped` | 两侧相匹配的行。 |
-| `LeftJoin(rel, on, opts...)` | `LeftJoinScoped` | 左侧所有行，右侧有匹配时带上匹配行。 |
-| `RightJoin(rel, on, opts...)` | `RightJoinScoped` | 右侧所有行，左侧有匹配时带上匹配行。 |
-| `FullJoin(rel, on, opts...)` | `FullJoinScoped` | 两侧所有行，包括没有匹配的行。 |
-| `CrossJoin(rel, opts...)` | `CrossJoinScoped` | 两侧的笛卡尔积。无需 `ON` 参数。 |
-| `AsofJoin(rel, on, opts...)` | `AsofJoinScoped` | 右侧有最近匹配项的左侧行，带上该匹配行。 |
-| `AsofLeftJoin(rel, on, opts...)` | `AsofLeftJoinScoped` | 左侧所有行，右侧有最近匹配项时带上该匹配行。 |
+| 保留 SQL NULL（2 态） | `expr.Nullable(rightTbl.Col)` | `cktype.Nullable[T]`（`Valid bool`、`Val T`） |
+| 一次调用非空回退屏障 | `expr.IfNull(rightTbl.Col, fallback)` 或 `expr.IfNullExpr(col, fbExpr)` | 具体类型 `T`（消除多层空值抬升样板） |
+| 多分支回退屏障 | `expr.Coalesce(first, more...)` | 具体类型 `T` |
+| 行匹配标记谓词 | `rightTbl.KeyCol.IsNotNull()` / `.IsNull()` | `bool`（识别为空值屏障） |
+| 显式切回 ClickHouse 默认值模式 | `q.JoinUseDefaults()` | 显式设置 `join_use_nulls = 0`，未匹配行返回 ClickHouse 类型零值且无需空值屏障 |
 
-每个方法都有对应的包级辅助函数，第一个参数是查询。每种 `Scoped` 变体都接收与对应连接方法相同的参数，并返回 `(Query[E], JoinScope)`。返回的作用域指向刚连接进来的关系。用 `Scope(rel)` 引用已有关系，例如右连接中 `FROM` 一侧的关系。
-
-| `JoinOption` | 效果 |
-| --- | --- |
-| `All()` | 保留所有匹配。左侧一行如果匹配右侧 3 行，就会产生 3 行结果。 |
-| `Any()` | 使用 ClickHouse 的 `ANY` 严格度，避免多个匹配让结果行数成倍增加。如果必须按排序规则选行，用 ASOF 或提前选出具体的行。 |
-| `Global()` | 生成 `GLOBAL JOIN`，让 ClickHouse 在发起查询的服务器上构建要连接的输入，再发给参与查询的服务器。 |
-| `WithMatchMarker(name)` | 在要连接的输入外包一层查询，将 `toUInt8(1)` 投影为 `name`。名称必须是合法的标识符，并且不能与输入列重名。 |
-
-普通连接如果省略严格度，由 ClickHouse 决定。严格度选项相互冲突、全连接使用 `ANY`，或交叉连接和 ASOF 连接显式指定 `ALL` 或 `ANY`，编译器都会拒绝。[ClickHouse JOIN 参考](https://clickhouse.com/docs/reference/statements/select/join)
-
-## 保留缺失值
-
-左连接、右连接、全连接和 ASOF 左连接都会强制使用 `join_use_nulls = 1`。即使只选择保留所有行的那一侧，这条规则也适用。查询用在子查询、CTE 或表达式中的子查询里时，仍会带上这个要求。如果查询、编译器或运行时的设置写了冲突的 `join_use_nulls = 0`，执行前的验证就会失败。嵌套查询中的冲突也会导致验证失败。如果要让 ClickHouse 用类型默认值填充未匹配的列，改用 [原始 SQL](13-raw-sql-cksql.md)，并在其中设置 `join_use_nulls = 0`。
-
-左连接或 ASOF 左连接要把右侧的标量投影转为可接收 NULL 的类型。右连接要转换前面的左侧输入投影，全连接要转换两侧。编译器会检查直接选择的列，包括带别名的列。选择计算表达式时，结果类型要反映函数如何处理 NULL 输入。
-
-| 辅助函数 | 用途 |
-| --- | --- |
-| `JoinedNullable(scope, x)` | 将 `Expr[T]` 转为 `NullableExpr[T]`，读取时得到 `cktype.Option[T]`。表达式必须引用作用域对应的来源。 |
-| `JoinedNullablePass(scope, x)` | 保留已有的 `NullableExpr[T]`，并检查它的来源。 |
-| `JoinedPtr(scope, x)` | 将标量转为 `Expr[*T]`。SQL NULL 会扫描为 nil 指针。 |
-| `LiftNullable(x)` | 在连接作用域之外将标量转为可为 NULL 的类型，例如让表达式各分支使用兼容的 Go 类型。 |
-| `PassNullable(x)` | 原样保留已有的 `NullableExpr[T]`。 |
-| `NullLiteral[T]()` | 将 SQL `NULL` 表示为 `NullableExpr[T]`，SQL 类型元数据为 `Nullable(Nothing)`。 |
-
-Go 区分 `Expr[T]` 和 `Expr[cktype.Option[T]]`。如果表达式已经允许为 NULL，用直接传递表达式的辅助函数就能只保留一层 `Option[T]`，避免再次转换产生 `Option[Option[T]]`。`JoinedNullable` 检查关系标识，`LiftNullable` 只需要表达式本身。两者都为绑定指定可为 NULL 的结果类型，并保留底层 SQL 表达式。
-
-在带 `WithMatchMarker` 的连接所返回的作用域上，`MatchMarker()` 返回 `NullableExpr[uint8]`。有匹配行时值为 `1`，带标记的一侧没有匹配行时值为 NULL。`IsMatched()` 用 `IS NOT NULL` 检查标记，可作为谓词，也可以选为布尔结果。用连接返回的作用域访问标记。`Scope(rel)` 只携带关系标识。
-
-```go id="ch08-left-join-scope" kind="package"
+```go id="ch08-left-join-barrier" kind="package"
 package joins
 
-import "github.com/ecospec/go-ckom"
+import (
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
+)
 
-func missionQuery() (ckom.CompiledQuery, error) {
-	probes := ckom.NewTableBuilder("probes", ckom.NewMemory())
-	probeID := ckom.AddColumn(probes, ckom.Column("id", ckom.UInt64()))
-	missions := ckom.NewTableBuilder("missions", ckom.NewMemory())
-	missionProbeID := ckom.AddColumn(missions, ckom.Column("probe_id", ckom.UInt64()))
-	missionName := ckom.AddColumn(missions, ckom.Column("name", ckom.Nullable(ckom.String())))
+type probesTable struct {
+	schema.Table[probesTable, schema.CapPlain]
+	ID schema.Col[uint64]
+}
 
-	q, mission := ckom.From(probes.Build()).LeftJoinScoped(missions.Build(),
-		ckom.EqExpr(probeID, missionProbeID), ckom.WithMatchMarker("mission_present"))
-	return q.Select3(probeID, ckom.JoinedNullablePass(mission, missionName),
-		ckom.As(mission.IsMatched(), "matched")).ToSQL()
+type missionsTable struct {
+	schema.Table[missionsTable, schema.CapPlain]
+	ProbeID schema.Col[uint64]
+	Name    schema.Col[string]
+}
+
+var probes = schema.Define("probes", func(t *probesTable, d *schema.Def[schema.CapPlain]) {
+	t.ID = d.Col("id", schema.UInt64())
+	d.Engine(schema.Memory())
+})
+
+var missions = schema.Define("missions", func(t *missionsTable, d *schema.Def[schema.CapPlain]) {
+	t.ProbeID = d.Col("probe_id", schema.UInt64())
+	t.Name = d.Col("name", schema.String())
+	d.Engine(schema.Memory())
+})
+
+func MissionQuery() (query.CompiledPlan, error) {
+	return query.From(probes).
+		LeftJoin(missions, probes.ID.EqExpr(missions.ProbeID)).
+		Select(
+			probes.ID,
+			expr.Nullable(missions.Name).As("mission_name"),
+			expr.Upper(expr.IfNull(missions.Name, "UNASSIGNED")).As("mission_label"),
+			missions.ProbeID.IsNotNull().As("matched"),
+		).
+		ToSQL()
 }
 ```
 
-用 `matched` 区分缺少任务行和任务行的名称为 NULL。空字符串仍是一个有值的 `cktype.Option[string]`。[扫描与流式读取](10-scanning-and-streaming.md)
+利用 `matched`（`missions.ProbeID.IsNotNull()`）可清晰区分缺失的 mission 行与名字为空字符串的已匹配行。[扫描与流式读取](10-scanning-and-streaming.md)
 
 <!-- docgen:example name="left-join" -->
 
-## 区分同一关系的各次引用
+## 零反射自连接与别名
 
-用 `Alias(table, name)` 或 `table.As(name)` 创建拥有独立来源标识的 `AliasedTable[E]`。自连接时给每次引用指定不同的别名，再用 `ColFrom(alias, column)` 把原列绑定到那次引用。在 `ON` 子句、投影和接收作用域的 NULL 辅助函数中，使用重新绑定后的列。
+在任意 `schema.Table[Self, C]` 结构体上调用 `t.As("alias")`，即可零反射获得全新别名句柄，所有列字段自动重绑至 `"alias"` 并分配独立 `SourceID`：
 
-对于子查询或 CTE，用 `DerivedCol(rel, expr)` 查找原表达式在投影中的别名或列键。已经知道输出名、又需要提供兜底类型元数据时，用 `DerivedColByName(rel, name, typ)`。如果构建器知道内层投影列表，就会检查名称，并使用已有的投影元数据。编译后的查询中，`Metadata.Joins` 是 `JoinInfo` 切片，每项包含 `SourceID`、`SourceAlias` 和 `MatchMarker` 字段。[查询构建器](06-query-builder.md)
+```text
+parent, child := Spans.As("parent"), Spans.As("child")
+query.From(parent).
+    LeftJoin(child, child.ParentID.EqExpr(parent.SpanID)).
+    Select(parent.SpanID.As("parent_id"), expr.Nullable(child.SpanID).As("child_id"))
+```
 
-## 用 ASOF 匹配最近的行
+对于 CTE 与子查询，使用 Go 1.27 泛型方法 `cte.Col[T any](col)`、`cte.ColByName[T any](name, typ)` 或 `sub.Col[T any](col)` 派生绑定列句柄。[查询构建器](06-query-builder.md)
 
-要给成交匹配成交时或之前的最新报价，在 `And(...)` 中先放交易品种相等的条件，最后放 `GteExpr(tradeTime, quoteTime)`。生成的谓词是 `trades.symbol = quotes.symbol AND trades.trade_time >= quotes.quote_time`。只接受严格早于成交时间的报价时，用 `GtExpr`。`LteExpr` 选择成交时或之后的最早报价，`LtExpr` 选择严格晚于成交时间的最早报价。左右两侧的列之间必须恰好有一个用于匹配最近行的不等式。ClickHouse 会检查谓词、键类型和连接算法是否受支持。构建器生成 `ON` 形式。[ClickHouse ASOF 语法](https://clickhouse.com/docs/reference/statements/select/join#asof-join-usage)
+## 用 `ASOF` 匹配最近记录
 
-`AsofLeftJoin` 保留找不到合格报价的成交。外连接使用 `join_use_nulls = 1` 时，未匹配行中可转为可为 NULL 类型的标量（如 Decimal 价格）会返回 NULL。未匹配的 `Array(T)` 返回 `[]`，因为 ClickHouse 不允许用 `Nullable` 包裹数组。需要区分没有匹配行和匹配行带空数组时，直接投影数组，同时选择 `IsMatched()`。
+在 `.And(...)` 中先写等值键、最后放单个最近邻不等式（例如 `Trades.Symbol.EqExpr(Quotes.Symbol).And(Trades.TradeTs.GteExpr(Quotes.QuoteTs))`）。`AsofLeftJoin` 在 `join_use_nulls = 1` 下保留未匹配成交，`expr.Nullable(Quotes.Price)` 返回 `cktype.Nullable[cktype.Decimal]`。
 
 <!-- docgen:example name="asof-price" -->

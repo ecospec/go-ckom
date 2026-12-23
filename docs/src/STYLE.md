@@ -6,12 +6,13 @@ English is the source for the README and reference. Keep the Simplified Chinese 
 
 | Path from the repository root | Role |
 | --- | --- |
-| `README.md`, `README.zh-CN.md` | English and Simplified Chinese entry points with installation, a runnable quickstart, and navigation |
-| `docs/architecture.md` | Engineering decisions, implementation boundaries, and verification evidence |
+| `README.md`, `README.zh-CN.md` | English and Simplified Chinese entry points with installation, runnable v2 quickstarts, and navigation |
+| `docs/architecture.md` | v2 layered architecture decisions, dependency boundaries, and verification evidence |
 | `docs/src/en/01-*.md` through `20-*.md` | Canonical English chapters in numeric order |
 | `docs/src/zh-hans/01-*.md` through `20-*.md` | Simplified Chinese chapters with matching filenames and order |
 | `docs/reference.md`, `docs/zh-hans/reference.md` | Generated full English and Simplified Chinese references |
 | `docs/reference/01-*.md` through `20-*.md` | Generated English chapter pages |
+| `docs/api.md` | Generated v2 public API reference across all layers and `contrib/` submodules (preserving Go 1.27 generic method type parameters) |
 | `docs/examples/index.md` | Generated catalog and captured SQL from `examples/<dir>/` |
 | `docs/llms.txt`, `docs/llms-full.txt` | Generated English index and full bundle for coding agents |
 
@@ -22,13 +23,14 @@ Edit the source README, architecture record, chapter, or runnable example that o
 - Write as one developer talking to another. Start with the operation or decision. Use short sentences, concrete verbs, and realistic examples. Omit promotional copy, filler, and emoji.
 - State caveats where they affect the operation. Name the transport, server release, settings, or format when support depends on them. Distinguish the compatibility contract, the versions exercised by live tests, and the conditions of a benchmark.
 - Check API names, signatures, option types, and errors with `go doc -all` and the current source. Compile examples against the local checkout. Verify CLI flags in the command source or `--help`.
+- Explicitly spell out method type parameters when documenting Go 1.27 concrete generic methods (for example, `Query[C].Pipe[A any]`, `Expr[T].Cast[U any]`, `(*Def[C]).Col[T any]`, `(*InsertBlock).Col[T any]`, and `(*Binder[R]).Bind[T any]`) so readers see that they are compile-time type-checked with zero `any` boxing.
 - Use exact identifiers and paths in backticks. Prefer captured statements from runnable examples when documenting SQL, parameter values, or settings.
 
 ## Go fences
 
 Every top-level `go` fence in authored documentation carries a double-quoted `id` and `kind`. Use `kind="program"` for a complete `package main` with `func main()` and `kind="package"` for a self-contained package with a name other than `main`.
 
-Use stable, unique IDs in canonical English content. Prefix chapter IDs with `chNN-`, such as `ch01-hello`, README IDs with `readme-`, and architecture IDs with `arch-`. The corresponding translation uses the same IDs.
+Use stable, unique IDs in canonical English content. Prefix chapter IDs with `chNN-`, such as `ch01-verify`, README IDs with `readme-`, and architecture IDs with `arch-`. The corresponding translation uses the same IDs.
 
 ````markdown
 ```go id="ch01-hello" kind="program"
@@ -42,7 +44,7 @@ func main() {
 ```
 ````
 
-Each fence builds on its own in a temporary module with `GOWORK=off`, using a `replace` for the go-ckom root module. Import only the Go standard library and public packages in that module. Keep `internal/` imports, `contrib/otel`, and all other external module imports out of `go` fences. Use `text` for pseudocode, diagrams, or code that uses a separate dependency-bearing module, `sh` for commands, and `sql` for ClickHouse SQL. Show fence syntax inside an outer fence of four backticks with the `markdown` language tag.
+Each fence builds on its own in a temporary module with `GOWORK=off`, using a `replace` for the go-ckom root module. Import only the Go standard library and public packages in the root module (`cktype`, `expr`, `schema`, `query`, `cksql`, `ckadmin`, `ckexec`, `ckexec/native`, `ckexec/ckhttp`, `ckexec/stdsql`, `ckexec/ckotel`). Keep `internal/` imports, `contrib/*` submodules, and all other external module imports out of `go` fences. Use `text` for pseudocode, diagrams, or code that uses a separate dependency-bearing submodule (`contrib/otel`, `contrib/clickhousev2`, `contrib/chgo`), `sh` for commands, and `sql` for ClickHouse SQL. Show fence syntax inside an outer fence of four backticks with the `markdown` language tag.
 
 ## Captured examples
 
@@ -68,25 +70,34 @@ Place one `<!-- src:<en-relpath>:<sha8> -->` marker before the first H2 in each 
 
 | Keep this spelling | Use this term when explaining it in Chinese |
 | --- | --- |
-| `go-ckom` | Go 的 ClickHouse 查询与建模库 |
-| `cktype` | ClickHouse 值类型 |
-| `fn` | 类型化 ClickHouse 函数 |
-| `cksql` | SQL 片段与参数绑定 |
-| `sqlcompat` | `database/sql` 兼容适配器 |
-| `ckadmin` | 管理类语句编译器 |
-| `ckgen` | Go 模式代码生成器 |
-| `docgen` | 文档生成工具 |
+| `go-ckom` | Go 的 ClickHouse SQL 构建器与模块化执行工具库 |
+| `cktype` | ClickHouse 精确 Go 值类型 |
+| `expr` | 类型化表达式、函数与聚合 |
+| `schema` | 表模式、引擎能力与类型描述符 |
+| `query` | 不可变查询构建器与编译计划 |
+| `cksql` | 常量与嵌入 SQL 模板 |
+| `ckadmin` | 纯编译运维与变更语句 |
+| `ckexec` | 开放执行契约与读写栈 |
+| `ckexec/native` | 内置零依赖 Native TCP 驱动 |
+| `ckexec/ckhttp` | 内置零依赖 HTTP(S) 驱动 |
+| `ckexec/stdsql` | `database/sql` 双向适配层 |
+| `ckexec/ckotel` | 零依赖 W3C 追踪与 OTel 语义契约 |
+| `contrib/otel` | OpenTelemetry Go SDK 独立桥接模块 |
+| `contrib/clickhousev2` | `clickhouse-go/v2` 独立驱动桥接模块 |
+| `contrib/chgo` | `ch-go` 独立驱动桥接模块 |
+| `ckgen` | 可选模式代码生成器 |
+| `docgen` | 文档与 API 参考生成工具 |
 
-Keep ClickHouse type names, Go API identifiers, settings, errors, and file names in their original spelling. Translate ordinary terms consistently, for example query as 查询, session as 会话, and temporary table as 临时表.
+Keep ClickHouse type names, Go API identifiers, settings, errors, and file names in their original spelling. Translate ordinary terms consistently, for example query as 查询, session as 会话, transaction as 事务, and temporary table as 临时表.
 
 ## Verify changes
 
-Run these commands from the repository root. `--write` regenerates the artifacts. `--check` detects generated output drift, `--check-i18n` checks translation parity, and `go test ./docs/...` runs the documentation tests. `make docs-check` runs all three read-only checks.
+Run these commands from the repository root with `GOWORK=off`. `--write` regenerates the artifacts. `--check` detects generated output drift, `--check-i18n` checks translation parity, and `go test ./docs/...` runs the documentation tests. `make docs-check` runs all three read-only checks.
 
 ```sh
-go run ./cmd/docgen --write
-go run ./cmd/docgen --check
-go run ./cmd/docgen --check-i18n
-go test ./docs/...
+GOWORK=off go run ./cmd/docgen --write
+GOWORK=off go run ./cmd/docgen --check
+GOWORK=off go run ./cmd/docgen --check-i18n
+GOWORK=off go test -count=1 -race ./cmd/docgen/... ./docs/...
 make docs-check
 ```

@@ -72,22 +72,22 @@ func TestWebsiteAnalyticsSQL(t *testing.T) {
 	if len(payload.Statements) != 4 {
 		t.Fatalf("requests = %+v, want 4", payload.Statements)
 	}
-	create, insert, query := payload.Statements[0], payload.Statements[1], payload.Statements[2]
+	create, ins, q := payload.Statements[0], payload.Statements[1], payload.Statements[2]
 	requireClauses(t, create.SQL, "CREATE TEMPORARY TABLE `website_events`", "`timestamp` DateTime64(3, 'UTC')")
-	requireClauses(t, insert.SQL, "FORMAT Values\n(", "'at-end', 'pageview', '/', 1767312000000",
-		"'before', 'pageview', '/', 1767225599999", "'other.example'", "'signup'", "'bob', 'pageview', '/', 1767311999999")
+	requireClauses(t, ins.SQL, "VALUES ", "'at-end', 'pageview', '/', toDateTime64('2026-01-02 00:00:00.000', 3, 'UTC')",
+		"'before', 'pageview', '/', toDateTime64('2025-12-31 23:59:59.999', 3, 'UTC')", "'other.example'", "'signup'", "'bob', 'pageview', '/', toDateTime64('2026-01-01 23:59:59.999', 3, 'UTC')")
 	const want = "SELECT `website_events`.`pathname`, count() AS `pageviews`, uniqExact(`website_events`.`user_id`) AS `visitors` " +
-		"FROM `website_events` WHERE ((`website_events`.`site_id` = {orm_param1:String}) AND (`website_events`.`name` = {orm_param2:String}) AND " +
-		"(`website_events`.`timestamp` >= {orm_param3:DateTime64(3, 'UTC')}) AND (`website_events`.`timestamp` < {orm_param4:DateTime64(3, 'UTC')})) " +
+		"FROM `website_events` WHERE (`website_events`.`site_id` = {ckp_1:String}) AND (`website_events`.`name` = {ckp_2:String}) AND " +
+		"(`website_events`.`timestamp` >= {ckp_3:DateTime64(3, 'UTC')}) AND (`website_events`.`timestamp` < {ckp_4:DateTime64(3, 'UTC')}) " +
 		"GROUP BY `website_events`.`pathname` ORDER BY `website_events`.`pathname` ASC"
-	if query.SQL != want {
-		t.Errorf("analytics SQL = %s\nwant %s", query.SQL, want)
+	if q.SQL != want {
+		t.Errorf("analytics SQL = %s\nwant %s", q.SQL, want)
 	}
 	params := map[string]string{
-		"orm_param1": "example.com", "orm_param2": "pageview",
-		"orm_param3": "2026-01-01 00:00:00.000", "orm_param4": "2026-01-02 00:00:00.000",
+		"ckp_1": "example.com", "ckp_2": "pageview",
+		"ckp_3": "2026-01-01 00:00:00.000", "ckp_4": "2026-01-02 00:00:00.000",
 	}
-	if query.Format != "JSON" || !maps.Equal(query.Params, params) {
-		t.Errorf("analytics format = %q, parameters = %v, want JSON and %v", query.Format, query.Params, params)
+	if q.Format != "JSON" || !maps.Equal(q.Params, params) {
+		t.Errorf("analytics format = %q, parameters = %v, want JSON and %v", q.Format, q.Params, params)
 	}
 }

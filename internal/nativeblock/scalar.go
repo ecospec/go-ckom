@@ -32,8 +32,11 @@ func (c *fieldColumn[T, C]) encode(w output) error {
 	return encodeBinaryValues(w, c.Data, codec.width(), codec.appendField)
 }
 func (c *fieldColumn[T, C]) DecodeColumn(r *wire.Reader, rows int) error {
+	return c.decodeColumnMasked(r, rows, nil)
+}
+func (c *fieldColumn[T, C]) decodeColumnMasked(r *wire.Reader, rows int, nulls []byte) error {
 	var codec C
-	return decodeFixedFields(&c.values, r, rows, codec.width(), codec.readField)
+	return decodeFixedFieldsMasked(&c.values, r, rows, codec.width(), nulls, codec.readField)
 }
 
 type fixedValue interface {
@@ -270,6 +273,8 @@ func (c *ColUUID) AppendSlice(src []cktype.UUID) { c.Data = append(c.Data, src..
 
 type uuidCodec struct{}
 
+var _ fieldCodec[cktype.UUID] = uuidCodec{}
+
 func (uuidCodec) name() string { return "UUID" }
 func (uuidCodec) width() int   { return 16 }
 func (uuidCodec) appendField(b []byte, v cktype.UUID) ([]byte, error) {
@@ -279,10 +284,13 @@ func (uuidCodec) readField(b []byte) (cktype.UUID, int, error) {
 	return cktype.ReadUUIDClickHouseBinary(b)
 }
 func (c *ColUUID) DecodeColumn(r *wire.Reader, rows int) error {
+	return c.decodeColumnMasked(r, rows, nil)
+}
+func (c *ColUUID) decodeColumnMasked(r *wire.Reader, rows int, nulls []byte) error {
 	if rows > 0 && !r.AllowsAllocation(16) {
 		return wire.ErrSizeLimitExceeded
 	}
-	return c.fieldColumn.DecodeColumn(r, rows)
+	return c.fieldColumn.decodeColumnMasked(r, rows, nulls)
 }
 
 type ColIPv4 struct {
@@ -293,6 +301,11 @@ type ColIPv6 struct {
 }
 type ipv4Codec struct{}
 type ipv6Codec struct{}
+
+var (
+	_ fieldCodec[netip.Addr] = ipv4Codec{}
+	_ fieldCodec[netip.Addr] = ipv6Codec{}
+)
 
 func (ipv4Codec) name() string { return "IPv4" }
 func (ipv6Codec) name() string { return "IPv6" }
@@ -460,7 +473,13 @@ func (c *ColDateTime64) encode(w output) error {
 	return encodeBinaryValues(w, c.Data, 8, c.spec().AppendBinary)
 }
 func (c *ColDateTime64) DecodeColumn(r *wire.Reader, rows int) error {
-	return decodeBinaryValues(&c.values, r, rows, 8, c.spec().ReadBinary)
+	return c.decodeColumnMasked(r, rows, nil)
+}
+func (c *ColDateTime64) decodeColumnMasked(r *wire.Reader, rows int, nulls []byte) error {
+	if c.Precision > 9 {
+		return fmt.Errorf("nativeblock: invalid DateTime64 precision %d", c.Precision)
+	}
+	return decodeBinaryValuesMasked(&c.values, r, rows, 8, nulls, c.spec().ReadBinary)
 }
 
 type ColTime64 struct {
@@ -482,7 +501,13 @@ func (c *ColTime64) encode(w output) error {
 	return encodeBinaryValues(w, c.Data, 8, c.spec().AppendBinary)
 }
 func (c *ColTime64) DecodeColumn(r *wire.Reader, rows int) error {
-	return decodeBinaryValues(&c.values, r, rows, 8, c.spec().ReadBinary)
+	return c.decodeColumnMasked(r, rows, nil)
+}
+func (c *ColTime64) decodeColumnMasked(r *wire.Reader, rows int, nulls []byte) error {
+	if c.Precision > 9 {
+		return fmt.Errorf("nativeblock: invalid Time64 precision %d", c.Precision)
+	}
+	return decodeBinaryValuesMasked(&c.values, r, rows, 8, nulls, c.spec().ReadBinary)
 }
 
 func appendConverted[T any](dst *values[T], v T, encode func([]byte, T) ([]byte, error), decode func([]byte) (T, int, error)) error {
@@ -516,19 +541,20 @@ func encodeBinaryValues[T any](w output, data []T, size int, encode func([]byte,
 	return w.raw(raw)
 }
 
-func decodeBinaryValues[T any](v *values[T], r *wire.Reader, rows, size int, decode func([]byte) (T, int, error)) error {
+func decodeBinaryValuesMasked[T any](v *values[T], r *wire.Reader, rows, size int, nulls []byte, decode func([]byte) (T, int, error)) error {
 	if rows > 0 && !r.AllowsAllocation(size) {
 		return wire.ErrSizeLimitExceeded
 	}
-	return decodeFixedFields(v, r, rows, size, decode)
+	return decodeFixedFieldsMasked(v, r, rows, size, nulls, decode)
 }
 
-func decodeFixedFields[T any](v *values[T], r *wire.Reader, rows, size int, decode func([]byte) (T, int, error)) error {
+func decodeFixedFieldsMasked[T any](v *values[T], r *wire.Reader, rows, size int, nulls []byte, decode func([]byte) (T, int, error)) error {
 	if err := checkCount(rows, maxItems); err != nil {
 		return err
 	}
 	v.Reset()
 	var buf [4096]byte
+	idx := 0
 	for left := rows; left > 0; {
 		n := min(left, len(buf)/size)
 		raw := buf[:n*size]
@@ -537,11 +563,17 @@ func decodeFixedFields[T any](v *values[T], r *wire.Reader, rows, size int, deco
 		}
 		v.Data = slices.Grow(v.Data, n)
 		for field := range slices.Chunk(raw, size) {
-			x, _, err := decode(field)
-			if err != nil {
-				return err
+			if nulls != nil && nulls[idx] != 0 {
+				var zero T
+				v.Data = append(v.Data, zero)
+			} else {
+				x, _, err := decode(field)
+				if err != nil {
+					return err
+				}
+				v.Data = append(v.Data, x)
 			}
-			v.Data = append(v.Data, x)
+			idx++
 		}
 		left -= n
 	}

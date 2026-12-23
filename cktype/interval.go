@@ -1,7 +1,6 @@
 package cktype
 
 import (
-	"database/sql/driver"
 	"encoding/binary"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
@@ -251,8 +250,8 @@ func (i *Interval) ReadBinary(src []byte) (int, error) {
 	return n, setDecoded(i, v, err)
 }
 
-// Value supplies "<value> <unit>" to database/sql.
-func (i Interval) Value() (driver.Value, error) {
+// SQLValue supplies "<value> <unit>" for SQL adapters.
+func (i Interval) SQLValue() (any, error) {
 	if err := i.Validate(); err != nil {
 		return nil, err
 	}

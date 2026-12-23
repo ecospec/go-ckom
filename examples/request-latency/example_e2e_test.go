@@ -3,41 +3,93 @@
 package main
 
 import (
-	"cmp"
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/ckexec/ckhttp"
 	"github.com/ecospec/go-ckom/cksql"
-	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/query"
 )
+
+func openClient(t *testing.T, cfg ckhttp.Config) *ckhttp.Client {
+	t.Helper()
+	client, err := ckhttp.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := client.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return client
+}
+
+func execDDL(ctx context.Context, exec ckexec.Executor, frag cksql.Fragment) error {
+	plan, err := frag.ToSQL()
+	if err != nil {
+		return err
+	}
+	_, err = ckexec.Run(ctx, exec, plan)
+	return err
+}
+
+type hookExecutor struct {
+	inner  ckexec.Executor
+	before func(ctx context.Context, op string, opts *[]ckexec.ExecOption) error
+}
+
+func (h *hookExecutor) Capabilities() ckexec.DriverCap     { return h.inner.Capabilities() }
+func (h *hookExecutor) CompileTarget() query.CompileTarget { return h.inner.CompileTarget() }
+func (h *hookExecutor) ExecPlan(ctx context.Context, plan query.CompiledPlan, opts ...ckexec.ExecOption) (ckexec.ExecSummary, error) {
+	op := strings.ToUpper(strings.Fields(plan.Statement)[0])
+	if err := h.before(ctx, op, &opts); err != nil {
+		return ckexec.ExecSummary{}, err
+	}
+	return h.inner.ExecPlan(ctx, plan, opts...)
+}
+func (h *hookExecutor) QueryBlocks(ctx context.Context, plan query.CompiledPlan, opts ...ckexec.ExecOption) (ckexec.BlockStream, error) {
+	if err := h.before(ctx, "SELECT", &opts); err != nil {
+		return nil, err
+	}
+	return h.inner.QueryBlocks(ctx, plan, opts...)
+}
 
 func TestLiveMinuteTotals(t *testing.T) {
 	cfg := liveDatabase(t)
-	cfg.Settings = ckom.Settings{"session_timezone": "America/Los_Angeles"}
+	cfg.Settings = []query.SettingKV{query.Setting("session_timezone", "America/Los_Angeles")}
 	observer := openClient(t, cfg)
 	var parts uint64
 	paused := false
-	client := liveWithHook(t, cfg, func(ctx context.Context, req ckom.TransportRequest) error {
-		switch req.Operation {
-		case "INSERT":
-			if !paused {
-				paused = true
-				return observer.ExecFragment(ctx, cksql.Build("SYSTEM STOP MERGES ", cksql.Identifier(minutesName)))
+	client := &hookExecutor{
+		inner: openClient(t, cfg),
+		before: func(ctx context.Context, op string, _ *[]ckexec.ExecOption) error {
+			switch op {
+			case "INSERT":
+				if !paused {
+					paused = true
+					return execDDL(ctx, observer, cksql.SQL("SYSTEM STOP MERGES ?", cksql.Ident(minutesName)))
+				}
+			case "SELECT":
+				plan, err := cksql.SQL(
+					"SELECT uniqExact(_part) FROM ? WHERE tenant_id = 'alpha' AND operation = 'Search' AND minute = toDateTime64('2026-01-01 00:00:00', 3, 'UTC')",
+					cksql.Ident(minutesName),
+				).ToSQL()
+				if err != nil {
+					return err
+				}
+				parts, err = ckexec.ScalarPlan[uint64](ctx, observer, plan)
+				return err
 			}
-		case "SELECT":
-			return scanOne(ctx, observer, cksql.Build("SELECT uniqExact(_part) FROM ", cksql.Identifier(minutesName),
-				" WHERE ", "tenant_id = 'alpha' AND operation = 'Search'",
-				" AND minute = toDateTime64('2026-01-01 00:00:00', 3, 'UTC')"), &parts)
-		}
-		return nil
-	})
+			return nil
+		},
+	}
 	got, err := fetchRows(t.Context(), client)
 	if err != nil {
 		t.Fatal(err)
@@ -45,8 +97,8 @@ func TestLiveMinuteTotals(t *testing.T) {
 	if parts != 2 {
 		t.Errorf("parts for the shared minute key = %d, want 2", parts)
 	}
-	first := cktype.MustParseDateTime64("2026-01-01T00:00:00Z", 3)
-	second := cktype.MustParseDateTime64("2026-01-01T00:01:00Z", 3)
+	first := mustParseUTC("2026-01-01T00:00:00Z")
+	second := mustParseUTC("2026-01-01T00:01:00Z")
 	want := []latencyTotal{
 		{"alpha", "GetUser", first, 2, 150, 200, 200},
 		{"alpha", "Search", first, 21, 11, 20, 21},
@@ -55,7 +107,7 @@ func TestLiveMinuteTotals(t *testing.T) {
 		{"beta", "Search", second, 1, 40, 40, 40},
 	}
 	if !slices.EqualFunc(got, want, func(a, b latencyTotal) bool {
-		if !a.Minute.Equal(b.Minute) || a.Minute.Time().Location().String() != "UTC" {
+		if !a.Minute.Equal(b.Minute) || a.Minute.Location().String() != "UTC" {
 			return false
 		}
 		return a.Tenant == b.Tenant && a.Operation == b.Operation && a.Requests == b.Requests &&
@@ -68,64 +120,32 @@ func TestLiveMinuteTotals(t *testing.T) {
 
 func TestLiveCleanupAfterSelectFailure(t *testing.T) {
 	cfg := liveDatabase(t)
-	client := liveWithHook(t, cfg, func(_ context.Context, req ckom.TransportRequest) error {
-		if req.Operation == "SELECT" {
-			req.Settings["max_result_rows"] = 1
-			req.Settings["result_overflow_mode"] = "throw"
-		}
-		return nil
-	})
+	client := &hookExecutor{
+		inner: openClient(t, cfg),
+		before: func(_ context.Context, op string, opts *[]ckexec.ExecOption) error {
+			if op == "SELECT" {
+				*opts = append(*opts, ckexec.WithSettings(
+					query.Setting("max_result_rows", 1),
+					query.Setting("result_overflow_mode", "throw"),
+				))
+			}
+			return nil
+		},
+	}
 	_, err := fetchRows(t.Context(), client)
-	if ch, ok := ckom.AsClickHouseError(err); !ok || ch.ClickHouseName != "TOO_MANY_ROWS_OR_BYTES" {
+	if ch, ok := ckexec.AsClickHouseError(err); !ok || ch.ClickHouseName != "TOO_MANY_ROWS_OR_BYTES" {
 		t.Fatalf("SELECT error = %v, want TOO_MANY_ROWS_OR_BYTES", err)
 	}
 	assertObjects(t, openClient(t, cfg))
 }
 
-func liveWithHook(t *testing.T, cfg ckom.Config, before func(context.Context, ckom.TransportRequest) error) *ckom.Client {
+func assertObjects(t *testing.T, client ckexec.Executor, want ...string) {
 	t.Helper()
-	inner, err := ckom.NewHTTPTransport(cfg)
+	plan, err := cksql.SQL("SELECT arraySort(groupArray(name)) FROM system.tables WHERE database = currentDatabase()").ToSQL()
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if closer, ok := inner.(io.Closer); ok {
-			if err := closer.Close(); err != nil {
-				t.Error(err)
-			}
-		}
-	})
-	cfg.Transport = transportFunc(func(ctx context.Context, req ckom.TransportRequest) (ckom.TransportResponse, error) {
-		if err := before(ctx, req); err != nil {
-			return ckom.TransportResponse{}, err
-		}
-		return inner.Execute(ctx, req)
-	})
-	return openClient(t, cfg)
-}
-
-func scanOne(ctx context.Context, client *ckom.Client, query ckom.Fragment, dst any) (err error) {
-	rows, err := client.RawQueryFragment(ctx, query)
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, rows.Close()) }()
-	if !rows.Next() {
-		return cmp.Or(rows.Err(), ckom.ErrNoRows)
-	}
-	if err := rows.ScanRow(dst); err != nil {
-		return err
-	}
-	if rows.Next() {
-		return ckom.ErrMultipleRows
-	}
-	return rows.Err()
-}
-
-func assertObjects(t *testing.T, client *ckom.Client, want ...string) {
-	t.Helper()
-	var names []string
-	err := scanOne(t.Context(), client, cksql.Raw("SELECT arraySort(groupArray(name)) FROM system.tables WHERE database = currentDatabase()"), &names)
+	names, err := ckexec.ScalarPlan[[]string](t.Context(), client, plan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +154,7 @@ func assertObjects(t *testing.T, client *ckom.Client, want ...string) {
 	}
 }
 
-func liveDatabase(t *testing.T) ckom.Config {
+func liveDatabase(t *testing.T) ckhttp.Config {
 	t.Helper()
 	if os.Getenv("CKOM_E2E") != "1" {
 		t.Skip("set CKOM_E2E=1 to run against ClickHouse")
@@ -144,21 +164,20 @@ func liveDatabase(t *testing.T) ckom.Config {
 	if host == "" || user == "" || !hasPassword {
 		t.Fatal("CKOM_E2E_HTTP_URL, CKOM_E2E_USER and CKOM_E2E_PASSWORD are required")
 	}
-	cfg := ckom.Config{
-		Protocol: ckom.ProtocolHTTP, Host: host, Database: "default",
-		Auth: ckom.Auth{Username: user, Password: password}, RequestTimeout: 30 * time.Second,
+	cfg := ckhttp.Config{
+		Endpoints: []string{host}, Database: "default", DisableProxy: true,
+		Auth: ckhttp.Auth{Username: user, Password: password}, RequestTimeout: 30 * time.Second,
 	}
 	admin := openClient(t, cfg)
 	dbName := fmt.Sprintf("ckom_ex_request_latency_%d", time.Now().UnixNano())
-	database := cksql.Identifier(dbName)
-	if err := admin.ExecFragment(t.Context(), cksql.Build("CREATE DATABASE ", database)); err != nil {
+	if err := execDDL(t.Context(), admin, cksql.SQL("CREATE DATABASE ?", cksql.Ident(dbName))); err != nil {
 		t.Fatal(err)
 	}
 	// Registered after admin.Close so the database is dropped first.
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if err := admin.ExecFragment(ctx, cksql.Build("DROP DATABASE IF EXISTS ", database, " SYNC")); err != nil {
+		if err := execDDL(ctx, admin, cksql.SQL("DROP DATABASE IF EXISTS ? SYNC", cksql.Ident(dbName))); err != nil {
 			t.Error(err)
 		}
 	})

@@ -206,7 +206,7 @@ func (b *rowBuffer) encode(d TypeDesc, val any, budget *int) error {
 		return nil
 	}
 	if v == nil {
-		if d.Kind() == Geometry {
+		if d.Kind() == Geometry || d.Kind() == Variant {
 			return b.raw([]byte{0xFF})
 		}
 		return valueError(d, v)
@@ -217,7 +217,7 @@ func (b *rowBuffer) encode(d TypeDesc, val any, budget *int) error {
 		}
 	}
 	switch d.Kind() {
-	case Array, Tuple, QBit:
+	case Array, Tuple, QBit, Nested:
 		items, err := sequence(d, v)
 		if err != nil {
 			return err
@@ -237,11 +237,43 @@ func (b *rowBuffer) encode(d TypeDesc, val any, budget *int) error {
 			}
 		}
 		return nil
+	case Variant:
+		return b.encodeVariant(d, v, budget)
 	case Map:
 		return b.encodeMap(d, v, budget)
 	default:
 		return b.scalar(d, v)
 	}
+}
+
+func (b *rowBuffer) encodeVariant(d TypeDesc, v any, budget *int) error {
+	xv, ok := v.(cktype.Variant)
+	if !ok {
+		return valueError(d, v)
+	}
+	if xv.IsNull() {
+		return b.raw([]byte{0xFF})
+	}
+	if len(d.args) >= 0xFF {
+		return fmt.Errorf("chtype: Variant member count %d exceeds 254", len(d.args))
+	}
+	memberDesc, err := Parse(xv.Type())
+	if err != nil {
+		return fmt.Errorf("chtype: Variant member type %q: %w", xv.Type(), err)
+	}
+	for i, candidate := range d.args {
+		if candidate.Equal(memberDesc) {
+			if err := b.raw([]byte{byte(i)}); err != nil {
+				return err
+			}
+			payload, err := taggedPayload(candidate, xv.Value())
+			if err != nil {
+				return err
+			}
+			return b.encode(candidate, payload, budget)
+		}
+	}
+	return fmt.Errorf("chtype: %q is not a member of %s", xv.Type(), d.Format())
 }
 
 func (b *rowBuffer) encodeMap(d TypeDesc, v any, budget *int) error {
@@ -507,8 +539,9 @@ func (b *rowBuffer) encodeGeometry(g cktype.Geometry) error {
 	return b.encodeGeo(g.Value())
 }
 
-// ReadRowBinaryValue decodes one field. Arrays, tuples and QBit return []any, maps
-// return ordered []cktype.MapEntry[any, any], and enums return their labels.
+// ReadRowBinaryValue decodes one field. Arrays, tuples, and Nested return []any,
+// QBit returns a typed cktype.QBit[T], Variant returns cktype.Variant, maps return
+// ordered []cktype.MapEntry[any, any], and enums return their labels.
 func ReadRowBinaryValue(r *wire.Reader, desc TypeDesc) (any, error) {
 	budget := rowReadBudget{items: maxCollectionItems, bytes: wire.DefaultMaxBufferLen}
 	v, err := readValue(r, desc, &budget)
@@ -541,16 +574,13 @@ func readValue(r *wire.Reader, d TypeDesc, budget *rowReadBudget) (any, error) {
 	switch d.Kind() {
 	case Nothing, Null:
 		return nil, nil
-	case Array, Tuple, QBit:
+	case Array, Tuple, Nested:
 		n := len(d.fields)
 		if d.Kind() != Tuple {
 			var err error
 			n, err = r.ReadLen()
 			if err != nil {
 				return nil, err
-			}
-			if d.Kind() == QBit && n != d.QBitDim() {
-				return nil, fmt.Errorf("chtype: QBit expects %d items, got %d", d.QBitDim(), n)
 			}
 		}
 		if err := spend(&budget.items, n); err != nil {
@@ -566,6 +596,45 @@ func readValue(r *wire.Reader, d TypeDesc, budget *rowReadBudget) (any, error) {
 			out = append(out, v)
 		}
 		return out, nil
+	case QBit:
+		n, err := r.ReadLen()
+		if err != nil {
+			return nil, err
+		}
+		if n != d.QBitDim() {
+			return nil, fmt.Errorf("chtype: QBit expects %d items, got %d", d.QBitDim(), n)
+		}
+		if err := spend(&budget.items, n); err != nil {
+			return nil, err
+		}
+		elem := d.Elem()
+		switch elem.Kind() {
+		case BFloat16:
+			return readQBitSlice[cktype.BFloat16](r, elem, n, budget)
+		case Float32:
+			return readQBitSlice[float32](r, elem, n, budget)
+		case Float64:
+			return readQBitSlice[float64](r, elem, n, budget)
+		default:
+			return nil, fmt.Errorf("chtype: unsupported QBit element %s", elem.Kind())
+		}
+	case Variant:
+		tag, err := r.ReadByte()
+		if err != nil {
+			return nil, err
+		}
+		if tag == 0xFF {
+			return cktype.NullVariant(), nil
+		}
+		if int(tag) >= len(d.args) {
+			return nil, fmt.Errorf("chtype: Variant discriminator %d exceeds member count %d", tag, len(d.args))
+		}
+		member := d.args[tag]
+		val, err := readValue(r, member, budget)
+		if err != nil {
+			return nil, fmt.Errorf("chtype: Variant(%s): %w", member.Format(), err)
+		}
+		return cktype.NewVariant(member.Format(), val)
 	case Map:
 		n, err := r.ReadLen()
 		if err != nil {
@@ -590,6 +659,18 @@ func readValue(r *wire.Reader, d TypeDesc, budget *rowReadBudget) (any, error) {
 	default:
 		return readScalar(r, d, &budget.bytes)
 	}
+}
+
+func readQBitSlice[T cktype.QBitElement](r *wire.Reader, elem TypeDesc, n int, budget *rowReadBudget) (cktype.QBit[T], error) {
+	vals := make([]T, 0, min(n, 64))
+	for i := range n {
+		v, err := readValue(r, elem, budget)
+		if err != nil {
+			return cktype.QBit[T]{}, fmt.Errorf("chtype: QBit item %d: %w", i, err)
+		}
+		vals = append(vals, v.(T))
+	}
+	return cktype.NewQBit(vals)
 }
 
 func readBoundedString(r *wire.Reader, remaining *int) (string, error) {

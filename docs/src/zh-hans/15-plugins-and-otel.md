@@ -1,126 +1,113 @@
-# 插件与 OpenTelemetry
+# 插件、`log/slog` 与 OpenTelemetry
 
-注册查询插件可以测量 ClickHouse 请求的延迟、记录查询结果，并向服务器传递追踪上下文。根模块提供结构化日志记录、零依赖的遥测适配器，以及供离线测试使用的记录传输。使用 OpenTelemetry Go SDK 的应用可以接入独立的桥接模块。
+Layer 4 可观测性与 Layers 1–3 严格隔离（核心 SQL 构建层绝不导入 `log/slog` 或遥测包）。`ckexec` 提供零开销 `QueryPlugin` 生命周期与标准库 `NewSlogPlugin`；`ckexec/ckotel` 提供零依赖的 W3C Trace Context 与 OpenTelemetry Database Semantic Conventions 契约；独立子模块 `contrib/otel` 将其桥接到 OpenTelemetry Go SDK。
 
-<!-- src:docs/src/en/15-plugins-and-otel.md:ca658c99 -->
+<!-- src:docs/src/en/15-plugins-and-otel.md:3b15c3d5 -->
 
-## 查询插件的生命周期
+## 零开销 `QueryPlugin` 生命周期
 
-设置 `Config.Plugins` 后调用 `ckom.Open`，或把 `ckom.WithPlugins` 传给 `ckom.OpenDSN`。`QueryPlugin` 实现 `Start(context.Context, QueryStart) QueryScope`。`QueryStart` 包含操作、模式、协议、SQL 结构指纹和哈希、标识符及请求元数据。`QueryScope` 可以向后续钩子提供上下文值，为出站请求提供追踪上下文，还可以提供 `Finish func(QueryEnd)` 回调。
+通过 `native.Config.Plugins` / `native.WithPlugins` 或 `ckhttp.Config.Plugins` / `ckhttp.WithPlugins`（以及 `contrib/{clickhousev2,chgo}` 的 `WithPlugins`）注册插件。
 
-开始钩子按注册顺序执行，结束钩子按相反顺序执行。操作进入钩子生命周期后，每个返回的结束回调都恰好执行一次。传输层一返回，命令就结束。返回行的查询会等到读完或关闭结果行才结束。提前退出 `Stream` 会关闭迭代器持有的结果行。如果返回部分结果后出错，仍会用最终错误结束同一次观测。直接使用原始结果行时，提前退出要关闭结果行，迭代结束后要检查 `Err()`。[扫描与流式读取](10-scanning-and-streaming.md)
+`ckexec.QueryPlugin` 实现 `Start(ctx context.Context, event ckexec.QueryStartEvent) ckexec.QueryScope`：
 
-`QueryEnd` 包含耗时、行数（可用性由 `HasRows` 标记）、查询统计和取值范围有限的错误分类。原始 SQL 和原始错误需要分别启用。库会捕获钩子和日志记录器的 panic，让查询正常返回结果，其余钩子也能继续执行（`REL-003`）。如果没有配置插件或日志记录器，查询会直接执行，省去为观测分配内存、计算指纹和调度钩子的开销。[错误与安全](18-errors-and-security.md)
+- `Start` 钩子按注册顺序执行；`Finish(ckexec.QueryFinishEvent)` 回调按**逆注册顺序**对每次操作精确执行一次——涵盖 `StreamMapped` 提前 `break`、`DynamicCursor.Close()` 以及前缀行之后发生流中异常的场景。
+- 钩子与日志器 panic 均被隔离，不影响查询结果与其余 finish 回调完成（`REL-003`）。
+- **零分配快路径**：未配置 logger 或 plugin 时，`ckexec.Observe` 立即返回，跳过 `QueryStartEvent` 构造、SQL 指纹计算与钩子分发。
 
-## 用 slog 记录结构化日志
+## 使用标准库 `log/slog` 记录结构化日志
 
-`Logger` 提供 `Enabled(context.Context, slog.Level) bool` 和 `LogAttrs(context.Context, slog.Level, string, ...slog.Attr)`。标准库的 `*slog.Logger` 实现了这个接口。`NewSlogPlugin(logger, opts...)` 用调试级别记录操作开始和成功完成，用错误级别记录失败。
+`ckexec.NewSlogPlugin(logger *slog.Logger, opts ...ckexec.SlogOption)` 仅依赖 Go 标准库 `log/slog`：
 
-| 配置 | 作用 |
-| --- | --- |
-| `WithSlogLevel(level)` | 设置插件的最低日志级别。日志记录器仍会用自己的 `Enabled` 方法判断是否记录。 |
-| `WithSlogUnsafeStatement(true)` | 向这个显式配置的 slog 插件提供原始 SQL 文本。 |
-| `WithSlogUnsafeErrorDiagnostics(true)` | 向这个显式配置的 slog 插件提供原始错误，供日志记录使用。 |
-| `Config.Logger` 和 `Config.LogLevel` | 在 `Config.Plugins` 之前注册内置 slog 插件。用 `LogLevelValue(slog.LevelDebug)` 设置日志级别指针，使用 DSN 时可传入 `WithLogLevel`。内置插件从 `Config` 读取允许暴露原始 SQL 和错误的开关。 |
+- **默认安全低基数**：仅记录 `op`、`transport`、`query_id`、`duration_ms`、`rows`、`bytes`、`execution_state`、`error_kind`、`ch_code`，并在 `ctx` 存在有效 W3C `TraceContext` 时自动附带 `trace_id` 与 `span_id`。默认**绝不记录**原始 SQL、参数值、凭据或响应体。
+- **选项**：
+  - `ckexec.WithSlogLevel(level)`——设置插件最低日志级别。
+  - `ckexec.WithSlogUnsafeStatement(true)`——显式开启有界脱敏 SQL 记录（`RedactDiagnostic`）。
+  - `ckexec.WithSlogUnsafeErrorDiagnostics(true)`——显式开启有界脱敏原始错误记录。
+  - `ckexec.WithSlogMaxDiagnosticBytes(n)`——限制脱敏诊断文本字节上限（默认 `1024`，最大 `4096`）。
 
-查询插件示例记录了报表的建表、插入、查询和清理操作。[查询插件示例](../../../examples/query-plugins/README.md)
+使用 `native.WithLogger(l)` 或 `ckhttp.WithLogger(l)` 会自动安装 `ckexec.NewSlogPlugin(l)`。
+
+`query-plugins` 示例组合了自定义生命周期钩子、`ckexec.NewSlogPlugin` 与 `ckotel.NewMetricsPlugin`。[查询插件示例](../../../examples/query-plugins/README.md)
 
 <!-- docgen:example name="query-plugins" -->
 
-## W3C 追踪上下文
+## W3C Trace Context 传播
 
-用 `ParseTraceContext(traceparent, tracestate)` 验证收到的 W3C 字段，再用 `WithTraceContext(ctx, trace)` 把结果挂到上下文上。`TraceContextFromContext` 从上下文取出有效的值。`Traceparent()` 和 `Tracestate()` 分别序列化对应字段，`IsSampled()` 返回采样标志。
+`ckexec.TraceContext`（在 `ckotel` 中别名为 `ckotel.TraceContext`）在 `ckexec`、`ckotel`、`NewSlogPlugin`、`ckexec/native` 与 `ckexec/ckhttp` 间统一传递 `TraceID`、`SpanID`、`TraceFlags` 与 `TraceState`：
 
-HTTP 传输会发送 `traceparent` 和 `tracestate` 请求头。Native TCP 把追踪 ID、span ID、状态和标志写入 `ClientInfo`。用 `WithExecTrace` 为单次请求显式指定追踪上下文。请求没有追踪上下文时，采用第一个提供有效追踪上下文的插件返回的值。请求已有的追踪上下文优先。
+- 使用 `ckotel.ParseTraceparent(tp, ts...)` 与 `ckotel.FormatTraceparent(tc)` 解析和格式化。
+- 使用 `ckotel.ContextWithTrace(ctx, tc)` 与 `ckotel.TraceFromContext(ctx)` 读写上下文。
+- HTTP(S) 通过 `traceparent` 与 `tracestate` 请求头透传有效追踪上下文。
+- Native TCP 在 `ClientInfo` 中按 ClickHouse 每 64 位字字节序翻转规则编码并传递。
 
-## 零依赖遥测
+## 零依赖 OpenTelemetry 契约（`ckexec/ckotel`）
 
-如果要接入自己的追踪器或指标记录器，用 `github.com/ecospec/go-ckom/otel`。`otel.Plugin(tracer, opts...)` 返回 `ckom.QueryPlugin`。
+`github.com/ecospec/go-ckom/ckexec/ckotel` 在零外部依赖下遵循 OpenTelemetry Database Semantic Conventions（`db.system.name=clickhouse`、`db.operation.name`、`db.namespace`、`db.query.summary`、`db.response.status_code`、`db.response.returned_rows`、`network.peer.address`、`network.peer.port`、`error.type`）：
 
-| API | 作用 |
+| `ckexec/ckotel` API | 职责 |
 | --- | --- |
-| `Tracer.Start(ctx, SpanStart)` | 创建 span 并返回它的上下文。`SpanStart` 包含 span 名称、查询元数据和属性。 |
-| `Span.TraceContext()` 和 `Span.Finish(SpanResult)` | 分别提供追踪传播所需的上下文，以及最终状态、耗时、行数、统计和分类。`SpanStatus` 的取值为 `StatusUnset`、`StatusOK` 或 `StatusError`。 |
-| `Metrics.ObserveQuery(ctx, LatencySample)` | 接收延迟和操作结果数据。只收集指标时，追踪器传 nil。 |
-| `Attribute` | 用 `StringAttr`、`IntAttr`、`Int64Attr`、`Float64Attr` 或 `BoolAttr` 创建标量属性。 |
-| `DiagnosticError` | 启用诊断后，保存脱敏的诊断消息和取值范围有限的错误类型。 |
+| `NewTracingPlugin(tracer, opts...)` | 通过 `ckotel.Tracer`（`Start(ctx, SpanStart) -> (ctx, Span)`）创建客户端 Span，并将 `span.TraceContext()` 注入 `ctx` 供线协议与 `slog` 关联（默认 `WithPropagateTraceContext(true)`）。 |
+| `NewMetricsPlugin(rec, opts...)` | 通过 `ckotel.MetricsRecorder` 上报低基数 `ckotel.MetricObservation` 样本（绝不含原始 SQL 或 ID）。 |
+| `Attribute` 构造器 | `StringAttr`、`IntAttr`、`Int64Attr`、`Float64Attr`、`BoolAttr`。 |
+| 追踪与指标选项 | `WithTracingAttributes`、`WithMetricsAttributes`、`WithIncludeStatement`、`WithIncludeErrorDiagnostics`、`WithPropagateTraceContext`、`WithMaxDiagnosticBytes`。 |
 
-| 选项 | 作用 |
-| --- | --- |
-| `WithAttributes(attrs...)` | 添加标量属性。内置数据库字段和最终错误字段为保留字段。 |
-| `WithMetrics(metrics)` | 设置延迟观测器。 |
-| `WithIncludeStatement(bool)` | 控制是否包含客户端提供的 SQL 文本。未设置时，客户端提供文本即可包含。 |
-| `WithIncludeRowCount(bool)` | 控制 span 是否包含行数属性。查询模式默认在有行数时包含这些属性。`SpanResult` 和 `LatencySample` 仍带有 `Rows` 和 `HasRows`。 |
-| `WithIncludeErrorDiagnostics(bool)` | 允许导出脱敏后的异常消息，默认关闭。 |
-| `WithPropagateTraceContext(bool)` | 请求缺少追踪上下文时，允许有效且已采样的 span 为出站请求提供追踪上下文。 |
-| `WithMaxDiagnosticBytes(n)` | 限制诊断消息的长度。默认 1,024 字节，上限 4,096 字节。 |
-| `WithOptions(opts)` | 在选项列表的当前位置设置完整的 `otel.Options` 值。 |
-
-导出 SQL 语句或错误诊断时，分别检查客户端和插件这两处开关。要显式启用 SQL 导出，将 `Config.UnsafeIncludeStatement` 与 `WithIncludeStatement(true)` 搭配使用。要显式启用错误诊断导出，将 `Config.UnsafeIncludeErrorDiagnostics` 与 `WithIncludeErrorDiagnostics(true)` 搭配使用。客户端开关决定插件能收到哪些数据。设置 `WithIncludeStatement(false)` 后，即使客户端提供了 SQL，插件也不会导出它。追踪会在脱敏后报告长度受限的 `DiagnosticError`。原始语句可能包含字面量。
-
-下面的程序在离线环境下执行一条命令，记录日志并测量命令耗时。
-
-```go id="ch15-slog-and-metrics" kind="program"
+```go id="ch15-slog-and-ckotel" kind="program"
 package main
 
 import (
 	"context"
-	"log"
 	"log/slog"
 	"os"
 
-	ckom "github.com/ecospec/go-ckom"
-	"github.com/ecospec/go-ckom/otel"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/ckexec/ckotel"
 )
 
-type metrics struct{ logger *slog.Logger }
+type logMetrics struct{ logger *slog.Logger }
 
-func (m metrics) ObserveQuery(ctx context.Context, sample otel.LatencySample) {
-	m.logger.InfoContext(ctx, "ClickHouse latency",
-		"operation", sample.Operation, "duration", sample.Duration)
+func (m logMetrics) RecordQuery(ctx context.Context, obs ckotel.MetricObservation) {
+	m.logger.InfoContext(ctx, "clickhouse_metric",
+		"op", obs.Operation,
+		"duration_ms", obs.Duration.Milliseconds(),
+		"status", obs.Status.String(),
+	)
 }
 
 func main() {
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	client, err := ckom.Open(ckom.Config{
-		Protocol:  ckom.ProtocolHTTP,
-		Transport: ckom.NewRecordingTransport(nil),
-		Plugins: []ckom.QueryPlugin{
-			ckom.NewSlogPlugin(logger),
-			otel.Plugin(nil, otel.WithMetrics(metrics{logger: logger})),
-		},
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	plugins := []ckexec.QueryPlugin{
+		ckexec.NewSlogPlugin(logger),
+		ckotel.NewMetricsPlugin(logMetrics{logger: logger}),
+	}
+	ctx, obs := ckexec.Observe(context.Background(), plugins, "SELECT 1", func() ckexec.QueryStartEvent {
+		return ckexec.QueryStartEvent{Operation: "SELECT", Transport: "native", Database: "default"}
 	})
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer client.Close()
-	if err := client.Exec(context.Background(), "SELECT 1"); err != nil {
-		log.Fatal(err)
-	}
+	_ = ctx
+	obs.Finish(1, 8, true, ckexec.QueryStats{Rows: 1}, nil)
 }
 ```
 
-追踪示例为会话报表创建子 span，经 HTTP 传播已采样的追踪上下文，并打印已结束的 span 和延迟样本。[OTel 追踪示例](../../../examples/otel-tracing/README.md)
+`otel-tracing` 示例在临时表会话中同时运行 `ckotel.NewTracingPlugin`、`ckotel.NewMetricsPlugin` 与 `ckexec.NewSlogPlugin`，验证 HTTP `traceparent` 透传以及 `slog` 日志中的 `trace_id`/`span_id` 关联。[OTel 追踪示例](../../../examples/otel-tracing/README.md)
 
 <!-- docgen:example name="otel-tracing" -->
 
-## OpenTelemetry Go SDK 桥接
+## OpenTelemetry Go SDK 独立子模块（`contrib/otel`）
 
-如果使用 SDK 提供的追踪器或计量器，在应用模块中安装 `github.com/ecospec/go-ckom/contrib/otel`。桥接模块有自己的 `go.mod`。
+如需直接对接官方 OpenTelemetry Go SDK（`go.opentelemetry.io/otel v1.47.0`），引入独立子模块：
 
 ```sh
 go get github.com/ecospec/go-ckom/contrib/otel
 ```
 
-| 构造函数 | 作用 |
+| `contrib/otel` 构造器 | 行为 |
 | --- | --- |
-| `NewPlugin(tracer, meter, opts...)` | 返回使用 OTel 追踪器的查询插件。传入计量器时，插件也会使用它。追踪器为 nil 时，使用全局 tracer provider。 |
-| `NewTracingPlugin(tracer, opts...)` | 创建只做追踪的插件。 |
-| `NewTracer(tracer)` | 把 SDK 追踪器适配到根模块的 `otel.Tracer` 接口。 |
-| `NewMetrics(meter)` | 把计量器适配到 `otel.Metrics`。以秒为单位记录 `db.client.operation.duration`，并在适用时递增 `ckom.client.operation.count` 和 `ckom.client.operation.rows` 计数器。 |
+| `otel.NewPlugins(tracer, meter, opts...)` | 同时构造追踪与指标 `ckexec.QueryPlugin`（`meter == nil` 时仅返回追踪插件）。 |
+| `otel.NewTracingPlugin(tracer, opts...)` | 创建 OpenTelemetry Span（`tracer == nil` 时使用全局 `otel.GetTracerProvider()`），并将 W3C 追踪上下文注入 `ctx` 供 Native/HTTP 透传与 `slog` 关联。 |
+| `otel.NewMetricsPlugin(meter, opts...)` | 记录 `db.client.operation.duration`、`ckom.client.operation.count`、`ckom.client.operation.rows`、`ckom.client.operation.bytes` 与 `ckom.client.error.count`。 |
+| `otel.NewTracer(tracer)` / `otel.NewMetrics(meter)` | 底层适配器，分别实现 `ckotel.Tracer` 与 `ckotel.MetricsRecorder`。 |
 
-桥接模块提供 `WithIncludeStatement`、`WithIncludeRowCount`、`WithIncludeErrorDiagnostics`、`WithPropagateTraceContext` 和 `WithMaxDiagnosticBytes`。桥接模块的 `WithAttributes` 接受 OpenTelemetry 的标量 `attribute.KeyValue` 值。把生成的插件传给客户端，调用客户端时传入应用的 span 上下文。SQL 文本和错误诊断仍受相同的客户端开关控制。[OTel 追踪示例](../../../examples/otel-tracing/README.md)
+选项与 `ckotel` 保持一致：`WithAttributes`、`WithTracingAttributes`、`WithMetricsAttributes`、`WithIncludeStatement`、`WithIncludeErrorDiagnostics`、`WithPropagateTraceContext` 与 `WithMaxDiagnosticBytes`。
 
-## 离线记录请求
+## 离线测试
 
-`ckom.NewRecordingTransport(inner)` 记录规范化后的传输请求，也可以把请求转发给 `inner`。测试命令时传 nil，无需服务器。也可以包装按脚本响应的传输，以固定的结果行和错误测试查询。`Requests()` 返回 `[]ckom.RecordedRequest` 快照，每项都嵌入 `TransportRequest`。可以对 SQL、参数、设置和格式做断言。记录里包含请求数据，测试时用预设值。[示例指南](19-examples-guide.md#capture-sql-offline)
+由于 `ckexec.Executor`、`ckexec.BatchExecutor`、`ckexec.ColumnBlock` 与 `ckexec.BlockStream` 都是开放接口（并内置 `ckexec.MemBlock`、`ckexec.MemColumn` 与 `ckexec.NewStringColumn`），单元测试可直接实现轻量内存执行器或本地 `httptest.Server`，无需连接 ClickHouse 即可断言 `query.CompiledPlan`、参数、设置与插件事件。[示例指南](19-examples-guide.md#capture-sql-offline)

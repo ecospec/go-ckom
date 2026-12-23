@@ -71,12 +71,12 @@ type ServerHello struct {
 
 func clientHello(cfg Config) ([]byte, error) {
 	w := wire.NewWriter(nil)
-	w.WriteUVarInt(ClientCodeHello)
-	w.WriteString(cfg.ClientName)
-	w.WriteUVarInt(cfg.Major)
-	w.WriteUVarInt(cfg.Minor)
-	w.WriteUVarInt(ClientRevision)
-	w.WriteString(cfg.Database)
+	_ = w.WriteUVarInt(ClientCodeHello)
+	_ = w.WriteString(cfg.ClientName)
+	_ = w.WriteUVarInt(cfg.Major)
+	_ = w.WriteUVarInt(cfg.Minor)
+	_ = w.WriteUVarInt(ClientRevision)
+	_ = w.WriteString(cfg.Database)
 	return w.Bytes(), w.Err()
 }
 
@@ -102,9 +102,9 @@ func (c *Conn) handshake(ctx context.Context, cfg Config, hello func() ([]byte, 
 	}
 	w := pool.WireWriter(c.raw)
 	defer pool.PutWireWriter(w)
-	w.WriteRaw(prefix)
-	w.WriteString(username)
-	w.WriteString(password)
+	_ = w.WriteRaw(prefix)
+	_ = w.WriteString(username)
+	_ = w.WriteString(password)
 	if err := w.Flush(); err != nil {
 		return fmt.Errorf("tcp: send Hello: %w", err)
 	}
@@ -114,7 +114,7 @@ func (c *Conn) handshake(ctx context.Context, cfg Config, hello func() ([]byte, 
 	}
 	c.server = server
 	if server.EffectiveRevision >= FeatureAddendum {
-		w.WriteString(cfg.QuotaKey)
+		_ = w.WriteString(cfg.QuotaKey)
 		if err := w.Flush(); err != nil {
 			return fmt.Errorf("tcp: send Addendum: %w", err)
 		}

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"fmt"
-	"go/ast"
 	"go/format"
 	"go/token"
 	"go/types"
@@ -94,158 +93,203 @@ func (e *emitter) typeString(t types.Type) string {
 	})
 }
 
-// Render the original expression, qualifying free names and substituting
-// the arguments and locals captured while inspecting a schema helper.
-func (e *emitter) render(expr *expression) (string, error) {
-	file := e.fset.File(expr.node.Pos())
-	src := e.source[file.Name()]
-	last := file.Offset(expr.node.Pos())
-	var out strings.Builder
-	var err error
-	replace := func(node ast.Node, text string) {
-		start := file.Offset(node.Pos())
-		out.Write(src[last:start])
-		out.WriteString(text)
-		last = file.Offset(node.End())
-	}
-	selectorNames := make(map[*ast.Ident]bool)
-	ast.Inspect(expr.node, func(node ast.Node) bool {
-		if err != nil {
-			return false
-		}
-		switch n := node.(type) {
-		case *ast.SelectorExpr:
-			selectorNames[n.Sel] = true
-		case *ast.Ident:
-			if selectorNames[n] {
-				break
-			}
-			obj := e.info.Uses[n]
-			param, specialized := expr.locals[obj].data.(types.Type)
-			switch {
-			case obj == nil || obj.Pkg() == nil:
-			case obj.Parent() == obj.Pkg().Scope():
-				replace(n, e.qualify(obj.Pkg().Path(), obj.Pkg().Name())+n.Name)
-			case specialized:
-				replace(n, e.typeString(param))
-			case expr.locals[obj].code != nil:
-				var sub string
-				sub, err = e.render(expr.locals[obj].code)
-				if err == nil {
-					replace(n, "("+sub+")")
-				}
-			default:
-				switch obj := obj.(type) {
-				case *types.Var:
-					if !obj.IsField() {
-						err = fmt.Errorf("cannot reconstruct local variable %q", n.Name)
-					}
-				case *types.Const:
-					text := obj.Val().ExactString()
-					if basic, ok := obj.Type().(*types.Basic); !ok || basic.Info()&types.IsUntyped == 0 {
-						text = e.typeString(obj.Type()) + "(" + text + ")"
-					}
-					replace(n, "("+text+")")
-				case *types.PkgName:
-					replace(n, strings.TrimSuffix(e.qualify(obj.Imported().Path(), obj.Imported().Name()), "."))
-				case *types.TypeName:
-					err = fmt.Errorf("cannot reconstruct local type %q", n.Name)
-				}
-			}
-		}
-		return true
-	})
-	if err != nil {
-		return "", err
-	}
-	out.Write(src[last:file.Offset(expr.node.End())])
-	return out.String(), nil
-}
-
 type emittedColumn struct {
-	Name, Field, Type, InsertType, Tag, InsertTag, QuotedName, Source, Bind string
-	Readable, Insertable, Default, Option, Required                         bool
+	Name          string
+	Field         string
+	Type          string
+	InsertType    string
+	NullableElem  string
+	Tag           string
+	InsertTag     string
+	QuotedName    string
+	ColRef        string
+	Readable      bool
+	Insertable    bool
+	Default       bool
+	Nullable      bool
+	Option        bool
+	NeedsValidate bool
 }
 
 type emittedTable struct {
-	Prefix, Engine, Ref string
-	Columns, Insertable []emittedColumn
+	Prefix           string
+	SelfType         string
+	Ref              string
+	Name             string
+	QuotedName       string
+	QuotedDB         string
+	QuotedInsertCols string
+	Columns          []emittedColumn
+	Readable         []emittedColumn
+	Insertable       []emittedColumn
+	HasValidation    bool
 }
 
 func emit(p *loadedPackage, tables []table) ([]byte, error) {
-	e := emitter{loadedPackage: p, used: make(map[string]bool), imports: make(map[string]importName)}
+	e := emitter{
+		loadedPackage: p,
+		used:          make(map[string]bool),
+		imports:       make(map[string]importName),
+	}
 	for _, name := range p.pkg.Scope().Names() {
 		e.used[name] = true
 	}
 	for _, t := range tables {
-		for _, name := range []string{t.prefix + "SelectRow", t.prefix + "InsertRow", t.prefix + "BatchInserter", "New" + t.prefix + "BatchInserter", "New" + t.prefix + "BatchInserterFromBatch"} {
+		for _, name := range generatedSymbolNames(t.prefix) {
 			e.used[name] = true
 		}
 	}
 	locals := make(map[string]string)
-	for _, name := range strings.Fields("ctx runner table cols b batch row rows cp err col included allowExcluded detail v ok") {
+	for _, name := range strings.Fields("ctx bx table cols ib spec block ins b row rows err col included v ok") {
 		locals[name] = e.name(name)
 	}
-	context := e.qualify("context", "context")
-	ckom := e.qualify(ckomPath, "ckom")
-	errs := e.qualify("errors", "errors")
-	sync := e.qualify("sync", "sync")
+
+	ctxPkg := e.qualify("context", "context")
+	errPkg := e.qualify("errors", "errors")
+	syncPkg := e.qualify("sync", "sync")
+	ckexecPkg := e.qualify(ckexecPath, "ckexec")
+	queryPkg := e.qualify(queryPath, "query")
+	schemaPkg := e.qualify(schemaPath, "schema")
+
+	needFallbackCol := false
+	for _, t := range tables {
+		for _, c := range t.columns {
+			if !isComputedRole(c.role) && (t.ref == "" || c.structField == "") {
+				needFallbackCol = true
+			}
+		}
+	}
+	var fallbackHolder, fallbackFunc, cktypePkg string
+	if needFallbackCol {
+		fallbackHolder = e.name("ckgenColHolder")
+		fallbackFunc = e.name("ckgenInsertCol")
+		cktypePkg = e.qualify(cktypePath, "cktype")
+	}
+
 	var body bytes.Buffer
 	for _, t := range tables {
-		output := emittedTable{Prefix: t.prefix, Engine: e.typeString(t.engine), Ref: t.ref}
+		output := emittedTable{
+			Prefix:     t.prefix,
+			SelfType:   e.typeString(t.selfType),
+			Ref:        t.ref,
+			Name:       t.name,
+			QuotedName: strconv.Quote(t.name),
+			QuotedDB:   strconv.Quote(t.database),
+		}
+		var insertQuoted []string
 		for _, c := range t.columns {
+			field := columnFieldName(c)
+			colTypeStr := e.typeString(c.typ)
+			nullableNamed := instantiated(c.typ, cktypePath, "Nullable")
+			optionNamed := instantiated(c.typ, cktypePath, "Option")
+
 			col := emittedColumn{
-				Name: c.name, Field: pascal(cmp.Or(c.key, c.name)), Type: e.typeString(c.typ), QuotedName: strconv.Quote(c.name),
-				Readable: c.role != ephemeral, Insertable: c.role != computed, Default: c.role == writable && c.hasDefault,
-				Option: instantiated(c.typ, cktypePath, "Option") != nil, Required: c.required,
+				Name:       c.name,
+				Field:      field,
+				Type:       colTypeStr,
+				InsertType: colTypeStr,
+				QuotedName: strconv.Quote(c.name),
+				Readable:   c.role != roleEphemeral,
+				Insertable: !isComputedRole(c.role),
+				Default:    c.role == roleWritable && c.hasDefault,
+				Nullable:   nullableNamed != nil,
+				Option:     optionNamed != nil,
 			}
-			col.InsertType = col.Type
-			tag := "db:" + strconv.Quote(cmp.Or(c.key, c.name)) + " json:"
-			col.Tag = strconv.Quote(tag + strconv.Quote(c.name))
+			if nullableNamed != nil {
+				col.NullableElem = e.typeString(nullableNamed.TypeArgs().At(0))
+			}
+			if t.ref != "" && c.structField != "" {
+				col.ColRef = t.ref + "." + c.structField
+			}
+
+			baseTag := "ch:" + strconv.Quote(c.name) + " json:"
+			col.Tag = strconv.Quote(baseTag + strconv.Quote(c.name))
 			col.InsertTag = col.Tag
 			if col.Default {
-				col.InsertTag = strconv.Quote(tag + strconv.Quote(c.name+",omitzero"))
+				col.InsertTag = strconv.Quote(baseTag + strconv.Quote(c.name+",omitzero"))
 				if !col.Option {
-					col.InsertType = e.qualify(cktypePath, "cktype") + "Option[" + col.Type + "]"
+					cktypePkg = e.qualify(cktypePath, "cktype")
+					if col.Nullable {
+						col.InsertType = cktypePkg + "Optional[" + col.NullableElem + "]"
+					} else {
+						col.InsertType = cktypePkg + "Optional[" + col.Type + "]"
+					}
 				}
 			}
+			col.NeedsValidate = col.Insertable && (col.Default || col.Option)
+			if col.NeedsValidate {
+				output.HasValidation = true
+			}
+			if col.Readable {
+				output.Readable = append(output.Readable, col)
+			}
 			if col.Insertable {
-				col.Bind = ckom + "BindBatchColumn"
-				col.Source = c.ref
-				if c.role == ephemeral {
-					col.Bind = ckom + "BindBatchEphemeralColumn"
+				if col.ColRef == "" {
+					col.ColRef = fallbackFunc + "[" + col.Type + "](" + col.QuotedName + ")"
 				}
-				if col.Source == "" {
-					typ, err := e.render(c.datatype)
-					if err != nil {
-						return nil, fmt.Errorf("%s.%s: %w", t.prefix, col.Field, err)
-					}
-					col.Source = ckom + "Column(" + col.QuotedName + ", " + typ + ")"
-					if c.role == ephemeral {
-						col.Source += ".Ephemeral()"
-					}
-				}
+				insertQuoted = append(insertQuoted, col.QuotedName)
 				output.Insertable = append(output.Insertable, col)
 			}
 			output.Columns = append(output.Columns, col)
 		}
+		output.QuotedInsertCols = strings.Join(insertQuoted, ", ")
 		if err := tableTemplate.Execute(&body, struct {
 			emittedTable
-			Local                    map[string]string
-			C, Context, Errors, Sync string
-			Operations               []string
-		}{output, locals, ckom, context, errs, sync, []string{"Flush", "Send", "Abort"}}); err != nil {
+			Local                                             map[string]string
+			Context, Errors, Sync, CKExec, Query, Schema, CKT string
+			Operations                                        []string
+		}{
+			emittedTable: output,
+			Local:        locals,
+			Context:      ctxPkg,
+			Errors:       errPkg,
+			Sync:         syncPkg,
+			CKExec:       ckexecPkg,
+			Query:        queryPkg,
+			Schema:       schemaPkg,
+			CKT:          cktypePkg,
+			Operations:   []string{"Flush", "Commit", "Abort"},
+		}); err != nil {
 			return nil, err
 		}
 	}
+
+	if needFallbackCol {
+		if err := fallbackTemplate.Execute(&body, struct {
+			Holder, Func, Schema, CKT string
+		}{
+			Holder: fallbackHolder,
+			Func:   fallbackFunc,
+			Schema: schemaPkg,
+			CKT:    cktypePkg,
+		}); err != nil {
+			return nil, err
+		}
+	}
+
 	var out bytes.Buffer
 	fmt.Fprintf(&out, "%s\n\npackage %s\n\nimport (\n", generatedHeader, p.pkg.Name())
+	var stdImports, extImports []string
 	for _, path := range slices.Sorted(maps.Keys(e.imports)) {
-		if imp := e.imports[path]; imp.name != imp.declared {
-			fmt.Fprintf(&out, "%s ", imp.name)
+		if isStdImport(path) {
+			stdImports = append(stdImports, path)
+		} else {
+			extImports = append(extImports, path)
 		}
-		fmt.Fprintf(&out, "%q\n", path)
 	}
+	writeImportGroup := func(paths []string) {
+		for _, path := range paths {
+			if imp := e.imports[path]; imp.name != imp.declared {
+				fmt.Fprintf(&out, "%s ", imp.name)
+			}
+			fmt.Fprintf(&out, "%q\n", path)
+		}
+	}
+	writeImportGroup(stdImports)
+	if len(stdImports) > 0 && len(extImports) > 0 {
+		out.WriteByte('\n')
+	}
+	writeImportGroup(extImports)
 	out.WriteString(")\n")
 	out.Write(body.Bytes())
 	data, err := format.Source(out.Bytes())
@@ -254,6 +298,24 @@ func emit(p *loadedPackage, tables []table) ([]byte, error) {
 	}
 	return data, nil
 }
+
+func isStdImport(path string) bool {
+	first, _, _ := strings.Cut(path, "/")
+	return !strings.ContainsRune(first, '.')
+}
+
+var fallbackTemplate = template.Must(template.New("fallback").Parse(`
+type {{.Holder}}[T any] struct {
+	{{.Schema}}Table[{{.Holder}}[T], {{.Schema}}CapPlain]
+	col {{.Schema}}Col[T]
+}
+
+func {{.Func}}[T any](name string) {{.Schema}}Col[T] {
+	return {{.Schema}}Define("_", func(t *{{.Holder}}[T], d *{{.Schema}}Def[{{.Schema}}CapPlain]) {
+		t.col = d.Col(name, {{.CKT}}NewType[T]("String"))
+	}).col
+}
+`))
 
 var tableTemplate = template.Must(template.New("table").Funcs(template.FuncMap{
 	"tag": func(s string) string {
@@ -265,14 +327,17 @@ var tableTemplate = template.Must(template.New("table").Funcs(template.FuncMap{
 	},
 }).Parse(`
 {{- $l := .Local -}}
-{{- $c := .C -}}
-{{- $e := .Errors -}}
 {{- $t := .Prefix -}}
 {{- $ctx := .Context -}}
+{{- $e := .Errors -}}
+{{- $x := .CKExec -}}
+{{- $q := .Query -}}
+{{- $s := .Schema -}}
+{{- $ckt := .CKT -}}
 
 type {{$t}}SelectRow struct {
-	{{range .Columns}}{{if .Readable}}{{.Field}} {{.Type}} {{tag .Tag}}
-	{{end}}{{end}}
+	{{range .Readable}}{{.Field}} {{.Type}} {{tag .Tag}}
+	{{end}}
 }
 
 type {{$t}}InsertRow struct {
@@ -280,158 +345,220 @@ type {{$t}}InsertRow struct {
 	{{end}}
 }
 
+func {{$t}}RowPlan() *{{$x}}RowPlan[{{$t}}SelectRow] {
+	{{if .Readable -}}
+	return {{$x}}Bind[{{$t}}SelectRow](func({{$l.b}} *{{$x}}Binder[{{$t}}SelectRow], {{$l.row}} *{{$t}}SelectRow) {
+		{{range .Readable -}}
+		{{if .ColRef -}}
+		{{$l.b}}.Bind({{.ColRef}}, &{{$l.row}}.{{.Field}})
+		{{else -}}
+		{{$l.b}}.BindName({{.QuotedName}}, &{{$l.row}}.{{.Field}})
+		{{end -}}
+		{{end -}}
+	})
+	{{else -}}
+	return {{$x}}Bind[{{$t}}SelectRow](func(*{{$x}}Binder[{{$t}}SelectRow], *{{$t}}SelectRow) {})
+	{{end -}}
+}
+
 type {{$t}}BatchInserter struct {
-	batch *{{$c}}TypedBatch
-	mu {{.Sync}}Mutex
-	{{range .Insertable}}column{{.Field}} {{$c}}BatchColumn[{{.Type}}]
-	has{{.Field}} bool
+	block *{{$x}}InsertBlock
+	mu    {{.Sync}}Mutex
+	{{range .Insertable}}col{{.Field}} *{{$x}}ColWriter[{{.Type}}]
 	{{end}}
 }
 
-func New{{$t}}BatchInserter({{$l.ctx}} {{$ctx}}Context, {{$l.runner}} {{$c}}Runner, {{$l.table}} {{$c}}Table[{{.Engine}}], {{$l.cols}} ...{{$c}}WriteColumn) (*{{$t}}BatchInserter, error) {
-	{{$l.batch}}, {{$l.err}} := {{$c}}NewTypedBatch({{$l.ctx}}, {{$l.runner}}, {{$l.table}}, {{$l.cols}}...)
+{{if .Ref -}}
+func New{{$t}}BatchInserter({{$l.ctx}} {{$ctx}}Context, {{$l.bx}} {{$x}}BatchExecutor, {{$l.cols}} ...{{$s}}InsertColumn) (*{{$t}}BatchInserter, error) {
+	{{$l.ib}} := {{$q}}InsertInto({{.Ref}})
+{{else -}}
+func New{{$t}}BatchInserter({{$l.ctx}} {{$ctx}}Context, {{$l.bx}} {{$x}}BatchExecutor, {{$l.table}} {{.SelfType}}, {{$l.cols}} ...{{$s}}InsertColumn) (*{{$t}}BatchInserter, error) {
+	{{$l.ib}} := {{$q}}InsertInto({{$l.table}})
+{{end -}}
+	if len({{$l.cols}}) > 0 {
+		{{$l.ib}} = {{$l.ib}}.Columns({{$l.cols}}...)
+	}
+	{{$l.spec}}, {{$l.err}} := {{$l.ib}}.BatchSpec()
 	if {{$l.err}} != nil {
 		return nil, {{$l.err}}
 	}
-	{{$l.b}} := &{{$t}}BatchInserter{batch: {{$l.batch}}}
-	if {{$l.err}} := {{$l.b}}.bind({{$l.table}}, {{$l.cols}}, false); {{$l.err}} != nil {
-		_ = {{$l.batch}}.Abort({{$l.ctx}})
+	{{$l.block}}, {{$l.err}} := {{$x}}NewInsertBlock({{$l.ctx}}, {{$l.bx}}, {{$l.spec}})
+	if {{$l.err}} != nil {
 		return nil, {{$l.err}}
 	}
-	return {{$l.b}}, nil
+	{{$l.ins}}, {{$l.err}} := New{{$t}}BatchInserterFromBlock({{$l.block}}, {{$l.spec}})
+	if {{$l.err}} != nil {
+		return nil, {{$e}}Join({{$l.err}}, {{$l.block}}.Close())
+	}
+	return {{$l.ins}}, nil
 }
 
-func New{{$t}}BatchInserterFromBatch({{$l.batch}} *{{$c}}TypedBatch) (*{{$t}}BatchInserter, error) {
-	if {{$l.batch}} == nil {
-		return nil, {{$e}}New("missing typed batch")
+func New{{$t}}BatchInserterFromBlock({{$l.block}} *{{$x}}InsertBlock, {{$l.spec}} {{$q}}InsertSpec) (*{{$t}}BatchInserter, error) {
+	if {{$l.block}} == nil {
+		return nil, {{$e}}New("missing insert block")
 	}
-	{{$l.b}} := &{{$t}}BatchInserter{batch: {{$l.batch}}}
-	{{if .Ref -}}
-	if {{$l.err}} := {{$l.b}}.bind({{.Ref}}, nil, true); {{$l.err}} != nil {
-	{{else -}}
-	// A standalone factory does not publish a table owner to check against.
-	var {{$l.table}} {{$c}}Table[{{.Engine}}]
-	if {{$l.err}} := {{$l.b}}.bind({{$l.table}}, nil, true); {{$l.err}} != nil {
-	{{end -}}
-		return nil, {{$l.err}}
-	}
-	return {{$l.b}}, nil
-}
-
-func ({{$l.b}} *{{$t}}BatchInserter) bind({{$l.table}} {{$c}}Table[{{.Engine}}], {{$l.cols}} []{{$c}}WriteColumn, {{$l.allowExcluded}} bool) error {
 	{{if .Insertable -}}
-	{{$l.included}} := make(map[string]bool, len({{$l.cols}}))
-	for _, {{$l.col}} := range {{$l.cols}} {
-		{{$l.included}}[{{$l.col}}.Name()] = true
+	if {{$l.spec}}.Table != "" && ({{$l.spec}}.Table != {{.QuotedName}} || {{$l.spec}}.Database != {{.QuotedDB}}) {
+		return nil, {{$e}}New({{printf "insert spec does not belong to table %q" .Name | printf "%q"}})
 	}
+	if len({{$l.spec}}.Columns) == 0 {
+		return nil, {{$e}}New("insert spec has no columns")
+	}
+	{{$l.included}} := make(map[string]bool, len({{$l.spec}}.Columns))
+	for _, {{$l.col}} := range {{$l.spec}}.Columns {
+		switch {{$l.col}}.Name {
+		case {{.QuotedInsertCols}}:
+			{{$l.included}}[{{$l.col}}.Name] = true
+		default:
+			return nil, {{$e}}New("unknown writable column: " + {{$l.col}}.Name)
+		}
+	}
+	{{$l.ins}} := &{{$t}}BatchInserter{block: {{$l.block}}}
+	var {{$l.err}} error
 	{{range .Insertable -}}
-	if len({{$l.cols}}) == 0 || {{$l.included}}[{{.QuotedName}}] {
-		{{$l.col}} := {{.Source}}
-		if {{$l.table}}.Name() != "" {
-			{{$l.col}} = {{$c}}ColFrom({{$l.table}}, {{$l.col}})
+	if {{$l.included}}[{{.QuotedName}}] {
+		if {{$l.ins}}.col{{.Field}}, {{$l.err}} = {{$l.block}}.Col({{.ColRef}}); {{$l.err}} != nil {
+			return nil, {{$l.err}}
 		}
-		{{$l.v}}, {{$l.err}} := {{.Bind}}({{$l.b}}.batch, {{$l.col}})
-		{{if .Required -}}
-		if {{$l.err}} != nil {
-			return {{$l.err}}
-		}
-		{{$l.b}}.column{{.Field}}, {{$l.b}}.has{{.Field}} = {{$l.v}}, true
-		{{else -}}
-		if {{$l.err}} == nil {
-			{{$l.b}}.column{{.Field}}, {{$l.b}}.has{{.Field}} = {{$l.v}}, true
-		} else if {{$l.detail}}, {{$l.ok}} := {{$e}}AsType[*{{$c}}Error]({{$l.err}}); !{{$l.allowExcluded}} || !{{$l.ok}} || {{$l.detail}}.Kind != {{$c}}ErrorKindClientValidation || {{$l.detail}}.Message != "column was excluded from the batch" {
-			return {{$l.err}}
+	}
+	{{end -}}
+	return {{$l.ins}}, nil
+	{{else -}}
+	_ = {{$l.spec}}
+	return nil, {{$e}}New("table has no insertable columns")
+	{{end -}}
+}
+
+func ({{$l.b}} *{{$t}}BatchInserter) Block() *{{$x}}InsertBlock {
+	if {{$l.b}} == nil {
+		return nil
+	}
+	return {{$l.b}}.block
+}
+
+{{if .HasValidation -}}
+func ({{$l.b}} *{{$t}}BatchInserter) validateRow({{$l.row}} {{$t}}InsertRow) error {
+	{{range .Insertable -}}
+	{{if .NeedsValidate -}}
+	if {{$l.b}}.col{{.Field}} != nil {
+		{{if and .Default (not .Option) (not .Nullable) -}}
+		if {{$l.row}}.{{.Field}}.IsNull() {
+			return {{$e}}New({{printf "column %q: non-nullable column cannot be null" .Name | printf "%q"}})
 		}
 		{{end -}}
-	}{{if .Required}} else {
-		return {{$e}}New({{printf "required column %q is excluded from the batch" .Name | printf "%q"}})
-	}{{end}}
+		if {{$l.row}}.{{.Field}}.IsUnset() {
+			return {{$e}}New({{printf "column %q is unset; Native blocks require a value for each selected column" .Name | printf "%q"}})
+		}
+	} else if !{{$l.row}}.{{.Field}}.IsUnset() {
+		return {{$e}}New({{printf "column %q is excluded from the batch" .Name | printf "%q"}})
+	}
+	{{end -}}
 	{{end -}}
 	return nil
+}
+
+{{end -}}
+{{if .Insertable -}}
+func ({{$l.b}} *{{$t}}BatchInserter) appendRow({{$l.row}} {{$t}}InsertRow) {
+	{{range .Insertable -}}
+	if {{$l.b}}.col{{.Field}} != nil {
+		{{if and .Default (not .Option) .Nullable -}}
+		if {{$l.v}}, {{$l.ok}} := {{$l.row}}.{{.Field}}.Get(); {{$l.ok}} {
+			{{$l.b}}.col{{.Field}}.Append({{$ckt}}SomeNullable({{$l.v}}))
+		} else {
+			{{$l.b}}.col{{.Field}}.Append({{$ckt}}NullValue[{{.NullableElem}}]())
+		}
+		{{else if and .Default (not .Option) -}}
+		{{$l.v}}, _ := {{$l.row}}.{{.Field}}.Get()
+		{{$l.b}}.col{{.Field}}.Append({{$l.v}})
+		{{else -}}
+		{{$l.b}}.col{{.Field}}.Append({{$l.row}}.{{.Field}})
+		{{end -}}
+	}
+	{{end -}}
+}
+
+{{end -}}
+
+func ({{$l.b}} *{{$t}}BatchInserter) Append({{$l.row}} {{$t}}InsertRow) error {
+	if {{$l.b}} == nil || {{$l.b}}.block == nil {
+		return {{$e}}New("missing insert block")
+	}
+	{{if .Insertable -}}
+	{{$l.b}}.mu.Lock()
+	defer {{$l.b}}.mu.Unlock()
+	{{if .HasValidation -}}
+	if {{$l.err}} := {{$l.b}}.validateRow({{$l.row}}); {{$l.err}} != nil {
+		return {{$l.err}}
+	}
+	{{end -}}
+	{{$l.b}}.appendRow({{$l.row}})
+	return nil
 	{{else -}}
+	_ = {{$l.row}}
 	return {{$e}}New("table has no insertable columns")
 	{{end -}}
 }
 
-func ({{$l.b}} *{{$t}}BatchInserter) Batch() *{{$c}}TypedBatch {
-	if {{$l.b}} == nil {
-		return nil
-	}
-	return {{$l.b}}.batch
-}
-
-func ({{$l.b}} *{{$t}}BatchInserter) Append({{$l.row}} {{$t}}InsertRow) error {
-	if {{$l.b}}.Batch() == nil {
-		return {{$e}}New("missing typed batch")
-	}
-	{{$l.b}}.mu.Lock()
-	defer {{$l.b}}.mu.Unlock()
-	return {{$l.b}}.appendRow({{$l.row}})
-}
-
-func ({{$l.b}} *{{$t}}BatchInserter) appendRow({{$l.row}} {{$t}}InsertRow) ({{$l.err}} error) {
-	{{$l.cp}} := {{$l.b}}.batch.Checkpoint()
-	defer func() {
-		if {{$l.err}} != nil {
-			_ = {{$l.b}}.batch.Rollback({{$l.cp}})
-		}
-	}()
-	{{range .Insertable -}}
-	if {{$l.b}}.has{{.Field}} {
-		{{if and .Default (not .Option) -}}
-		{{$l.v}}, {{$l.ok}} := {{$l.row}}.{{.Field}}.Get()
-		if !{{$l.ok}} {
-			if {{$l.row}}.{{.Field}}.IsNull() {
-				return {{$e}}New({{printf "column %q: non-nullable column cannot be null" .Name | printf "%q"}})
-			}
-			return {{$e}}New({{printf "column %q is unset; Native blocks require a value for each selected column" .Name | printf "%q"}})
-		}
-		if {{$l.err}} := {{$l.b}}.column{{.Field}}.Append({{$l.v}}); {{$l.err}} != nil {
-		{{else -}}
-		if {{$l.err}} := {{$l.b}}.column{{.Field}}.Append({{$l.row}}.{{.Field}}); {{$l.err}} != nil {
-		{{end -}}
-			return {{$l.err}}
-		}
-	}{{if or .Default .Option}} else if !{{$l.row}}.{{.Field}}.IsUnset() {
-		return {{$e}}New({{printf "column %q is excluded from the batch" .Name | printf "%q"}})
-	}{{end}}
-	{{end -}}
-	return {{$l.b}}.batch.CommitRow({{$l.cp}})
-}
-
 func ({{$l.b}} *{{$t}}BatchInserter) AppendRows({{$l.rows}} []{{$t}}InsertRow) error {
-	if {{$l.b}}.Batch() == nil {
-		return {{$e}}New("missing typed batch")
+	if {{$l.b}} == nil || {{$l.b}}.block == nil {
+		return {{$e}}New("missing insert block")
 	}
+	{{if .Insertable -}}
 	{{$l.b}}.mu.Lock()
 	defer {{$l.b}}.mu.Unlock()
-	{{$l.cp}} := {{$l.b}}.batch.Checkpoint()
+	{{if .HasValidation -}}
 	for _, {{$l.row}} := range {{$l.rows}} {
-		if {{$l.err}} := {{$l.b}}.appendRow({{$l.row}}); {{$l.err}} != nil {
-			_ = {{$l.b}}.batch.Rollback({{$l.cp}})
+		if {{$l.err}} := {{$l.b}}.validateRow({{$l.row}}); {{$l.err}} != nil {
 			return {{$l.err}}
 		}
+	}
+	{{end -}}
+	for _, {{$l.row}} := range {{$l.rows}} {
+		{{$l.b}}.appendRow({{$l.row}})
 	}
 	return nil
+	{{else -}}
+	_ = {{$l.rows}}
+	return {{$e}}New("table has no insertable columns")
+	{{end -}}
 }
 
 {{range .Operations -}}
 func ({{$l.b}} *{{$t}}BatchInserter) {{.}}({{$l.ctx}} {{$ctx}}Context) error {
-	if {{$l.b}}.Batch() == nil {
-		return {{$e}}New("missing typed batch")
+	if {{$l.b}} == nil || {{$l.b}}.block == nil {
+		return {{$e}}New("missing insert block")
 	}
 	{{$l.b}}.mu.Lock()
 	defer {{$l.b}}.mu.Unlock()
-	return {{$l.b}}.batch.{{.}}({{$l.ctx}})
+	return {{$l.b}}.block.{{.}}({{$l.ctx}})
 }
 
 {{end -}}
+func ({{$l.b}} *{{$t}}BatchInserter) Reset() {
+	if {{$l.b}} == nil || {{$l.b}}.block == nil {
+		return
+	}
+	{{$l.b}}.mu.Lock()
+	defer {{$l.b}}.mu.Unlock()
+	{{$l.b}}.block.Reset()
+}
+
+func ({{$l.b}} *{{$t}}BatchInserter) Close() error {
+	if {{$l.b}} == nil || {{$l.b}}.block == nil {
+		return nil
+	}
+	{{$l.b}}.mu.Lock()
+	defer {{$l.b}}.mu.Unlock()
+	return {{$l.b}}.block.Close()
+}
+
 func ({{$l.b}} *{{$t}}BatchInserter) Rows() int {
-	if {{$l.b}}.Batch() == nil {
+	if {{$l.b}} == nil || {{$l.b}}.block == nil {
 		return 0
 	}
 	{{$l.b}}.mu.Lock()
 	defer {{$l.b}}.mu.Unlock()
-	return {{$l.b}}.batch.Rows()
+	return {{$l.b}}.block.Rows()
 }
 `))

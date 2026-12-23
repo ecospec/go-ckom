@@ -1,43 +1,60 @@
 # go-ckom
 
-> A zero-dependency Go toolkit for ClickHouse with typed queries, schema and batch builders, and HTTP and Native TCP transports.
+> A zero-dependency, generics-first ClickHouse SQL builder and modular execution toolkit for Go 1.27+.
 
 Install with Go 1.27 or later: `go get github.com/ecospec/go-ckom`.
 
 ## Packages
 
-- [ckom](../): Client, transports, schema, typed queries, batches, and sessions.
-- [cktype](../cktype/): Go representations of ClickHouse types.
-- [fn](../fn/): ClickHouse functions and expressions.
-- [cksql](../cksql/): SQL formatting, identifiers, and raw SQL fragments.
-- [otel](../otel/): Core observability and trace context.
-- [sqlcompat](../sqlcompat/): Compatibility for database/sql callers.
-- [ckadmin](../ckadmin/): Compilers for management statements.
-- [cmd/ckgen](../cmd/ckgen/): Typed batch and row code generation.
-- [contrib/otel](../contrib/otel/): Optional OpenTelemetry integration.
+### Root Anchor & Layer 1
+- [ckom](../): Zero-import root module anchor (`Version`).
+- [cktype](../cktype/): Exact ClickHouse Go value types (Decimal, Int128/256, UInt128/256, Date/Date32, Ticks64, UUID, 2-state Nullable, 3-state Optional, JSONDoc, Variant, Dynamic, QBit, AggState).
+
+### Layer 2 — Expressions & Schema
+- [expr](../expr/): Immutable typed SQL expressions, kind-constrained functions, composable aggregates, window frames, JSONPath, and lazy dynamic filters.
+- [schema](../schema/): Pointer-promoted table definitions, 3-tier open engine capabilities, ClickHouse type descriptors, column roles, and DDL compilers.
+
+### Layer 3 — SQL Builder, Raw Templates & Admin
+- [query](../query/): Immutable Query[C], Go 1.27 generic Pipe/Apply, CTEs, InsertInto/BatchSpec, and driver-agnostic CompiledPlan compilation.
+- [cksql](../cksql/): Compile-time constant SQL templates and compiler-sealed embed.FS queries producing CompiledPlan.
+- [ckadmin](../ckadmin/): Pure-compile mutations, lightweight deletes, partition/optimize maintenance, KILL QUERY, and explicit transaction statements.
+
+### Layer 4 — Execution, Transports & Telemetry
+- [ckexec](../ckexec/): Open Executor/BatchExecutor contracts, 5-tier typed read stack, reusable columnar InsertBlock, pinned sessions with LIFO temp tables and explicit transactions, and QueryPlugin/slog observability.
+- [ckexec/ckotel](../ckexec/ckotel/): Dependency-free W3C Trace Context propagation and OpenTelemetry Database Semantic Conventions contracts.
+- [ckexec/native](../ckexec/native/): Built-in zero-dependency ClickHouse Native TCP client, connection pool, and physical session leases.
+- [ckexec/ckhttp](../ckexec/ckhttp/): Built-in zero-dependency ClickHouse HTTP(S) client with streaming Native/RowBinary/JSONEachRow and named sessions.
+- [ckexec/stdsql](../ckexec/stdsql/): Sole database/sql importer: zero-wrapper Compile, Wrap(*sql.DB), and OpenDB/NewConnector with WITH TOTALS.
+
+### Tooling & Optional Contrib Submodules
+- [cmd/ckgen](../cmd/ckgen/): Optional schema row and typed InsertBlock code generator.
+- [contrib/otel](../contrib/otel/): Independent submodule bridging ckexec/ckotel to the OpenTelemetry Go SDK (tracing and metrics).
+- [contrib/clickhousev2](../contrib/clickhousev2/): Independent submodule adapting clickhouse-go/v2 driver.Conn and BuildWireCall.
+- [contrib/chgo](../contrib/chgo/): Independent submodule adapting ch-go *chpool.Pool and BuildProtoQuery.
 
 ## Docs
 
-- [Installation](reference/01-installation.md): Add go-ckom to a Go module to define ClickHouse schemas, compile typed queries, and run them over HTTP or Native TCP. Covers Requirements, Add the module, Package map, Verify without a server.
-- [Quickstart](reference/02-quickstart.md): Create a temporary ClickHouse table, insert two measurements, and read an exact decimal total. Covers Run the example, Mental model.
-- [Clients and transports](reference/03-clients-and-transports.md): Choose a ClickHouse transport when you open a client. Covers Open a client, Pick a transport and format, Authentication and TLS, Compression, Settings and execution options, Check and close the client.
-- [Schemas and engines](reference/04-schemas-and-engines.md): Define each ClickHouse table once and reuse its typed column handles in DDL, queries, and inserts. Covers Define a table, Column roles and modifiers, Engines and capabilities, Table options, Registry and views.
-- [Types and values](reference/05-types-and-values.md): Choose a `ckom.DataType[T]` for each column or typed parameter. Covers Scalar types, Exact decimals, Dates, instants, and clock values, Nullable values and enums, JSON columns and paths, Arrays, maps, tuples, and nested rows, Tagged, aggregate, spatial, and vector values, Inspect a type declaration.
-- [Query builder](reference/06-query-builder.md): Build a ClickHouse SELECT from typed columns and expressions, then choose how to decode its rows. Covers Source and projection, Filters and source modifiers, Grouping, order, and pagination, Subqueries, CTEs, and set operations, Expand arrays and read table functions, Inspect SQL and parameters.
-- [Expressions and functions](reference/07-expressions-and-functions.md): Compose ClickHouse expressions from typed columns, bound values, predicates, and functions. Covers Build a typed expression, Predicates, Window expressions, Aggregates in fn, Date and interval functions, Scalar and collection functions.
-- [Joins and nullability](reference/08-joins-and-nullability.md): Join tables, subqueries, and CTEs with typed predicates. Covers Choose a join, Preserve missing values, Identify each relation occurrence, Match the closest row with ASOF.
-- [Inserts and batches](reference/09-inserts-and-batches.md): Use `Insert` for a small set of typed rows, `InsertFromSelect` to copy or transform rows inside ClickHouse, and `InsertJSONEachRowStream` for records from an iterator. Covers Insert typed rows, Insert from a SELECT, Send JSONEachRow records, Fill and flush Native-format batches, Wait for async inserts to finish.
-- [Scanning and streaming](reference/10-scanning-and-streaming.md): Choose a typed projection when you know the result shape and raw rows when you need to inspect it at runtime. Covers Execute a typed projection, Bind without generated code, Read raw rows or execute a command, Bound memory and handle terminal errors.
-- [Sessions and temporary tables](reference/11-sessions-and-temp-tables.md): Use `RunInSession` when several operations need the same ClickHouse session, such as loading a temporary staging table and joining it to a permanent table. Covers Run a scoped workflow, Configure a session, Transport pinning and concurrency, Cleanup and errors.
-- [DDL and migrations](reference/12-ddl-and-migrations.md): Compile or execute a single DDL statement from a table or materialized view definition. Covers Compile or run one statement, Create an insert-triggered materialized view, Export a schema in dependency order, Generate and apply migrations, Compile other statements with `ckadmin`.
-- [Raw SQL with cksql](reference/13-raw-sql-cksql.md): Use `cksql` for a ClickHouse statement or expression that is clearer in SQL or needs syntax outside the typed builder. Covers Start with a constant template, Compose SQL with `Build` and `Format`, Choose an interpolation helper, Check the statement boundary, Execute with the format and parameters you need.
-- [Code generation with ckgen](reference/14-codegen-ckgen.md): Use `cmd/ckgen` when you want Go result structs and typed batch writers generated from your schema declarations. Covers Set up generation, Use the generated bindings, Check generated code in CI.
-- [Plugins and OpenTelemetry](reference/15-plugins-and-otel.md): Register query plugins to measure ClickHouse latency, log query outcomes, and pass trace context to the server. Covers Query plugin lifecycle, Structured logging with slog, W3C trace context, Dependency-free telemetry, OpenTelemetry Go SDK bridge, Record requests offline.
-- [Pooling and failover](reference/16-pooling-and-failover.md): Reuse a client to share transport connections across operations. Covers Connection limits and timeouts, Configure multiple endpoints, Fail over before sending, Health probes and custom networking.
-- [sqlcompat and database/sql](reference/17-sqlcompat-database-sql.md): Use `sqlcompat` when a migration tool or application interface needs a standard `*sql.DB`. Covers Why go-ckom has a columnar API, Open a database handle, Bind and scan values, Batch prepared inserts over Native TCP, Run non-transactional migrations.
-- [Errors and security](reference/18-errors-and-security.md): Use the error kind to locate a failure and the execution state to decide whether retrying is safe. Covers Inspect typed errors, Decide whether to retry, Use bounded error labels, Check the end of a response, Build and validate SQL safely, Security and reliability invariants.
-- [Examples guide](reference/19-examples-guide.md): Run the examples to see the public API build, send, and scan ClickHouse queries. Covers Run the examples, Capture SQL offline, Core SQL and types, Joins and semi-structured data, Batches and rollups, Observability and resilience.
-- [Compatibility and benchmarks](reference/20-compatibility-and-benchmarks.md): go-ckom targets ClickHouse 24.x–26.x with a Native TCP client baseline of revision `54460`. Covers Protocol compatibility, Type and engine compatibility, Verified test and coverage snapshot, Comparative 100,000-row benchmarks, Reproduce the benchmarks.
+- [Public API reference (including Go 1.27 generic methods)](api.md)
+- [Installation](reference/01-installation.md): Add go-ckom v2 to a Go 1.27+ module to define ClickHouse schemas, compile parameterized SQL plans with zero transport dependencies, and execute them through Native TCP, HTTP(S), `database/sql`, or external ClickHouse drivers. Covers Requirements, Add the module, Package map, Verify without a server.
+- [Quickstart](reference/02-quickstart.md): Define a temporary ClickHouse table as a Go struct, insert two decimal measurements, and query an exact `Decimal` total inside a single pinned session. Covers Run the example, Mental model.
+- [Clients and transports](reference/03-clients-and-transports.md): Layer 4 decouples execution contracts (`ckexec`) from concrete transports. Covers Open a client, Pick a transport and format, Authentication and TLS, Compression, Settings and execution options, Check and close the client.
+- [Schemas and engines](reference/04-schemas-and-engines.md): Layer 2b (`schema`) defines ClickHouse tables as plain Go structs with zero reflection, compile-time column read/write roles, unified ClickHouse type descriptors, 3-tier open engine capabilities, and deterministic `CREATE` / `DROP` DDL compilers. Covers Define a table, Column roles and modifiers, Engines and 3-tier open capabilities, Table clauses, indexes, projections, and TTL, DDL methods on `Table`.
+- [Types and values](reference/05-types-and-values.md): ClickHouse column and parameter type descriptors (`cktype.Type[T]`) are constructed in `schema` (`schema.String()`, `schema.Decimal(20, 5)`, `schema.DateTime64(3, "UTC")`) so there is zero `Type` suffix stuttering. Covers Scalar types, Exact decimals, Dates, instants, and clock values, Nullable vs Optional and enums, JSON columns and paths, Arrays and maps, Tagged, aggregate, spatial, and vector values, Inspect a type descriptor.
+- [Query builder](reference/06-query-builder.md): Layer 3a (`query`) provides the immutable, stateless ClickHouse `SELECT` and `INSERT` query builder. Covers Source and projection, Capability-gated modifiers (`Pipe`, `PipeWhen`, and `Apply`), Grouping, filtering, ordering, and pagination, Subqueries, CTEs, and set operations, Array expansion and external tables, Compile to `CompiledPlan`.
+- [Expressions and functions](reference/07-expressions-and-functions.md): Layer 2a (`expr`) merges expressions, predicates, kind-constrained scalar functions, composable aggregates, window frames, JSON paths, and lazy dynamic filters into one zero-transport package. Covers `Expr[T]` universal methods and Go 1.27 generic casts, Arithmetic: `Number` vs exact `Decimal`, Lazy dynamic filters, keyset pagination, and search, Window expressions, Composable aggregates and Code 43 state safety, Temporal, collection, JSON, Dynamic, and vector functions.
+- [Joins and nullability](reference/08-joins-and-nullability.md): Join tables, aliased self-joins, subqueries, and CTEs with typed predicates. Covers Choose a join, Outer-join nullability audit and 1-call barriers, Zero-reflection self-joins and aliases, Match the closest row with `ASOF`.
+- [Inserts and batches](reference/09-inserts-and-batches.md): Layer 3 (`query.InsertInto`) compiles typed `VALUES` inserts, `INSERT SELECT` plans, and decoupled `query.InsertSpec` batch metadata while rejecting `schema.ComputedCol[T]` (`MATERIALIZED` / `ALIAS`) at compile time. Covers Insert typed rows (`VALUES`), Insert from a `SELECT`, Ergonomic struct slices (`InsertStructs`), High-throughput reusable columnar `InsertBlock`, Streaming `JSONEachRow` inserts, Wait for async inserts.
+- [Scanning and streaming](reference/10-scanning-and-streaming.md): Layer 4 (`ckexec`) provides a 5-tier read stack over any `ckexec.Executor` (`*native.Client`, `*ckhttp.Client`, `*ckexec.Session`, `*ckexec.Tx`, `*stdsql.Wrapper`, `contrib/clickhousev2`, or `contrib/chgo`). Covers The 5-tier read stack, Pre-compiled `RowPlan[R]` and Go 1.27 `Binder[R]`, Column-block lifetime, `Totals`, `Extremes`, and commands, Bounded memory, `ctx` cancellation, and terminal errors.
+- [Sessions, temporary tables, and transactions](reference/11-sessions-and-temp-tables.md): Use `ckexec.RunInSession` whenever operations must stay on the same ClickHouse session — such as populating session-scoped temporary tables, joining them against permanent tables, or executing explicit ClickHouse transactions with `s.RunInTx`. Covers Run a scoped temporary-table workflow, Configure a session, Transport pinning, FIFO concurrency, and cleanup, Explicit ClickHouse transaction sessions (`RunInTx` and `BeginTx`).
+- [DDL, migrations, and `ckadmin`](reference/12-ddl-and-migrations.md): go-ckom v2 compiles deterministic table DDL in Layer 2b (`schema`) and operational/maintenance statements in Layer 3c (`ckadmin`) with zero network I/O. Covers Compile and execute table DDL, Migrations with Atlas and Goose, Pure-compile operations with `ckadmin`.
+- [Raw SQL with `cksql`](reference/13-raw-sql-cksql.md): Layer 3b (`cksql`) is the compile-time safe escape hatch for ClickHouse SQL statements and expressions that fall outside `query` or `expr`. Covers Compile-time constant templates (`cksql.SQL`), Compiler-sealed `.sql` files (`cksql.Embed`), Interpolation, lifting, and keyword helpers, Statement boundary check and execution.
+- [Code generation with `ckgen`](reference/14-codegen-ckgen.md): Code generation in go-ckom v2 is strictly optional — hand-written `schema.Define` tables, `ckexec.Bind` row plans, and `ckexec.InsertBlock` column writers already provide full compile-time type safety with zero codegen. Covers Set up generation, Use the v2 typed row and batch bindings, Check generated code in CI.
+- [Plugins, `log/slog`, and OpenTelemetry](reference/15-plugins-and-otel.md): Layer 4 observability is strictly isolated from Layers 1–3 (core SQL builders never import `log/slog` or telemetry packages). Covers Zero-overhead `QueryPlugin` lifecycle, Structured logging with `log/slog`, W3C Trace Context propagation, Dependency-free OpenTelemetry contracts (`ckexec/ckotel`), OpenTelemetry Go SDK submodule (`contrib/otel`), Offline testing without a server.
+- [Pooling and failover](reference/16-pooling-and-failover.md): Reuse one `*native.Client` or `*ckhttp.Client` across goroutines to share connection pools. Covers Connection limits and timeouts, Multi-endpoint failover strategies, Fail over before sending, Health probes, custom networking, and session pinning.
+- [`ckexec/stdsql` and external drivers](reference/17-stdsql-and-external-drivers.md): Because Layer 3 (`query`, `cksql`, `ckadmin`) compiles driver-agnostic `query.CompiledPlan` and `query.InsertSpec` values and Layer 4 (`ckexec`) exposes open `Executor`/`BatchExecutor` interfaces, go-ckom interoperates cleanly with Go's standard `database/sql` as well as `clickhouse-go/v2` and `ch-go` — without pulling any third-party driver or `database/sql` into the SQL builder layers. Covers `ckexec/stdsql` (sole `database/sql` importer), External ClickHouse driver submodules (`contrib/`).
+- [Errors and security](reference/18-errors-and-security.md): Inspect `*ckexec.Error` to classify failures by `ErrorKind` and decide whether retry is safe using the 3-state `ExecutionState` model. Covers Inspect typed errors, Decide whether to retry (`ExecutionState`), Use bounded error labels for telemetry, Mid-stream exceptions and termination, Compile-time SQL safety and invariants.
+- [Examples guide](reference/19-examples-guide.md): All 18 runnable examples in `examples/` use the v2 layered public packages (`cktype`, `expr`, `schema`, `query`, `cksql`, `ckexec`, `ckexec/native`, `ckexec/ckhttp`, `ckexec/ckotel`). Covers Run the examples, Capture SQL offline, Core SQL and types, Joins and semi-structured data, Batches and rollups, Observability and resilience.
+- [Compatibility and benchmarks](reference/20-compatibility-and-benchmarks.md): go-ckom v2 requires Go 1.27+ (with zero external module dependencies in the root `go.mod`) and targets ClickHouse 24.x–26.x at Native TCP client revision `54460`. Covers Protocol compatibility, Type, engine, and transaction compatibility, v2 verification gates, Comparative 100,000-row benchmarks, Reproduce the benchmarks.
 - [Architecture](architecture.md)
 - [Complete English reference](reference.md)
 - [Simplified Chinese reference](zh-hans/reference.md)
@@ -48,17 +65,17 @@ Install with Go 1.27 or later: `go get github.com/ecospec/go-ckom`.
 - [Latest quote with ASOF JOIN](../examples/asof-price/) — http.
 - [Querying JSON event payloads](../examples/bluesky-events/) — http.
 - [Roll up change data capture](../examples/cdc-rollup/) — http.
-- [Generated batch inserts and typed reads](../examples/codegen-typed-batch/) — http.
+- [Typed columnar batches and mapped reads](../examples/codegen-typed-batch/) — http.
 - [Exact Decimal totals](../examples/decimal-sum/) — http.
 - [Filtering Map signals](../examples/dynamic-signals/) — http.
 - [Left join with NULLs](../examples/left-join/) — http.
 - [Safe literal search](../examples/literal-search/) — http.
-- [Streaming and row-atomic Native batches](../examples/native-tcp-batch/) — native.
-- [Trace ClickHouse queries](../examples/otel-tracing/) — http.
+- [Streaming and row-aligned Native batches](../examples/native-tcp-batch/) — native.
+- [Trace ClickHouse queries with ckotel and slog](../examples/otel-tracing/) — http.
 - [Pooled HTTP requests and endpoint failover](../examples/pool-failover/) — http.
-- [Log queries and tag HTTP requests](../examples/query-plugins/) — http.
+- [Log queries with slog, custom plugins, metrics, and HTTP headers](../examples/query-plugins/) — http.
 - [Merge exact request latency percentiles](../examples/request-latency/) — http.
-- [Temporary tables in a pinned HTTP session](../examples/session-temp-table/) — http.
+- [Temporary tables, CTEs, and LIFO cleanup in a pinned HTTP session](../examples/session-temp-table/) — http.
 - [Support ticket queue with typed validation](../examples/support-tickets/) — http.
 - [Trace list with filters and a total](../examples/trace-list/) — http.
 - [Merge minute usage totals](../examples/usage-metering/) — http.

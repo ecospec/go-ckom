@@ -264,7 +264,7 @@ func defaultLegacyDynamic(c Column) {
 	if d, ok := c.(*ColDynamic); ok && d.Mode == 0 {
 		d.Mode = DynamicLegacy
 	}
-	columnChildren(c, func(child Column) error { defaultLegacyDynamic(child); return nil })
+	_ = columnChildren(c, func(child Column) error { defaultLegacyDynamic(child); return nil })
 }
 
 type ColDynamic struct {

@@ -1,8 +1,8 @@
 # Left join with NULLs
 
-Two session-scoped Memory tables store String probe IDs and mission names. A left join keeps every probe and attaches its mission when present.
+Two session-scoped Memory tables declared with `schema.DefineTemporary` store String probe IDs and mission names. A left join keeps every probe and attaches its mission when present.
 
-`LeftJoinScoped` sends `join_use_nulls = 1` so ClickHouse 26.3 returns NULL for the unmatched probe's right-side columns. `JoinedNullable` decodes the mission into `cktype.Option[string]`, and `WithMatchMarker` adds a right-side marker. Voyager and the matched empty mission both have marker `1`. The unmatched probe has NULL for both fields.
+`query.From(probes).LeftJoin(...)` enforces `join_use_nulls = 1` automatically so ClickHouse 26.3 returns NULL for the unmatched probe's right-side columns. `expr.Nullable(missions.Name)` lifts the right-side column into 2-state `cktype.Nullable[string]`, and `missions.ProbeID.IsNotNull()` projects whether a mission matched. Voyager and the matched empty mission both report `matched: true`; the unmatched probe reports `mission: null` and `matched: false`.
 
 ## Run and test offline
 

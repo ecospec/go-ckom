@@ -1,6 +1,6 @@
 # HTTP session temporary tables
 
-Seed a permanent MergeTree lookup and create a temporary Memory table inside `RunInSession`. Join staging rows to the lookup through the pinned session. The unmatched row is excluded, leaving three pencils and one eraser. An unscoped query checks that the temp table is private while the session is active. After cleanup, the example checks the original session ID and verifies that the closed Go session rejects queries.
+Seed a permanent MergeTree lookup table and create two temporary Memory tables (`schema.DefineTemporary` + `session.CreateTemporaryTable`) inside `ckexec.RunInSession`. A named CTE (`query.CTE` + `query.FromCTE`) left-joins staging rows with adjustments inside the pinned session before joining the permanent lookup table, excluding unmatched product IDs and yielding four pencils and one eraser. An unscoped client verifies the temporary tables are private while the session is active. On session exit, `RunInSession` drops the temporary tables in LIFO order (`adjustments`, then `staging`), rejects queries on the closed session handle with `ErrorKindSession` / `ExecutionStateNotSent`, and confirms via `WithSessionCheck(true)` that the temporary table is gone on the server.
 
 Run from the repository root.
 

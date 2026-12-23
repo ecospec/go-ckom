@@ -2,7 +2,6 @@ package cktype
 
 import (
 	"cmp"
-	"database/sql/driver"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -244,8 +243,8 @@ func (d Date) MarshalJSON() ([]byte, error) { return marshalString(d.String()) }
 // UnmarshalJSON parses a civil date in a JSON string.
 func (d *Date) UnmarshalJSON(data []byte) error { return unmarshalString(data, d.parse) }
 
-// Value supplies civil date text to database/sql.
-func (d Date) Value() (driver.Value, error) { return d.String(), nil }
+// SQLValue supplies civil date text for SQL adapters.
+func (d Date) SQLValue() (any, error) { return d.String(), nil }
 
 // Scan accepts civil date text, time.Time, or a Date value in the default range.
 func (d *Date) Scan(src any) error { return scanDate(d, src, d.parse, DateFromTime, nil) }
@@ -275,8 +274,8 @@ func (d Date32) MarshalJSON() ([]byte, error) { return marshalString(d.String())
 // UnmarshalJSON parses a civil date in a JSON string.
 func (d *Date32) UnmarshalJSON(data []byte) error { return unmarshalString(data, d.parse) }
 
-// Value supplies civil date text to database/sql.
-func (d Date32) Value() (driver.Value, error) { return d.String(), nil }
+// SQLValue supplies civil date text for SQL adapters.
+func (d Date32) SQLValue() (any, error) { return d.String(), nil }
 
 // Scan accepts civil date text, time.Time, or a Date32 value in the default range.
 func (d *Date32) Scan(src any) error {
@@ -667,8 +666,8 @@ func (d DateTime64) MarshalJSON() ([]byte, error) { return marshalString(d.Strin
 // UnmarshalJSON decodes a timestamp held in a JSON string.
 func (d *DateTime64) UnmarshalJSON(data []byte) error { return unmarshalString(data, d.parse) }
 
-// Value supplies timestamp text to database/sql.
-func (d DateTime64) Value() (driver.Value, error) { return d.String(), nil }
+// SQLValue supplies timestamp text for SQL adapters.
+func (d DateTime64) SQLValue() (any, error) { return d.String(), nil }
 
 // Scan accepts timestamp text, a time.Time, or a DateTime64.
 func (d *DateTime64) Scan(src any) error {
@@ -917,8 +916,8 @@ func (t Time) MarshalJSON() ([]byte, error) {
 // UnmarshalJSON parses a signed clock value in a JSON string.
 func (t *Time) UnmarshalJSON(data []byte) error { return unmarshalString(data, t.parse) }
 
-// Value supplies signed clock text to database/sql.
-func (t Time) Value() (driver.Value, error) {
+// SQLValue supplies signed clock text for SQL adapters.
+func (t Time) SQLValue() (any, error) {
 	text, err := t.AppendText(nil)
 	if err != nil {
 		return nil, err
@@ -943,8 +942,8 @@ func (t Time64) MarshalJSON() ([]byte, error) { return marshalString(t.String())
 // UnmarshalJSON parses a signed clock value in a JSON string.
 func (t *Time64) UnmarshalJSON(data []byte) error { return unmarshalString(data, t.parse) }
 
-// Value supplies signed clock text to database/sql.
-func (t Time64) Value() (driver.Value, error) { return t.String(), nil }
+// SQLValue supplies signed clock text for SQL adapters.
+func (t Time64) SQLValue() (any, error) { return t.String(), nil }
 
 // Time64Spec declares the precision of a binary Time64 column.
 type Time64Spec struct {

@@ -2,8 +2,6 @@ package cktype
 
 import (
 	"bytes"
-	"database/sql"
-	"database/sql/driver"
 	"encoding/binary"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
@@ -119,6 +117,40 @@ func TestTaggedValues(t *testing.T) {
 	if !bytes.Contains(raw, []byte("1.00e+03")) {
 		t.Fatalf("numeric spelling changed: %s", raw)
 	}
+
+	// Variant and Dynamic Scan / SQLValue round-trips.
+	var sv Variant
+	var _ interface{ Scan(any) error } = &sv
+	requireOK(t, sv.Scan(v))
+	svVal, err := sv.SQLValue()
+	requireOK(t, err)
+	requireOK(t, sv.Scan(svVal))
+	equalTo(t, sv.Type(), "Decimal(10, 2)")
+	requireOK(t, sv.Scan(nil))
+	equalTo(t, sv.IsNull(), true)
+	svNull, err := sv.SQLValue()
+	requireOK(t, err)
+	equalTo(t, svNull, nil)
+	requireError(t, sv.Scan(123))
+
+	var sd Dynamic
+	var _ interface{ Scan(any) error } = &sd
+	dStr, err := NewDynamic("String", "hello")
+	requireOK(t, err)
+	requireOK(t, sd.Scan(dStr))
+	sdVal, err := sd.SQLValue()
+	requireOK(t, err)
+	equalTo(t, sdVal, any(`{"type":"String","value":"hello"}`))
+	requireOK(t, sd.Scan(sdVal))
+	sOut, ok := DynamicAs[string](sd, "String")
+	equalTo(t, ok, true)
+	equalTo(t, sOut, "hello")
+	requireOK(t, sd.Scan(nil))
+	equalTo(t, sd.IsNull(), true)
+	sdNull, err := sd.SQLValue()
+	requireOK(t, err)
+	equalTo(t, sdNull, nil)
+	requireError(t, sd.Scan(123))
 }
 
 func TestAggState(t *testing.T) {
@@ -188,12 +220,12 @@ func TestMapEntries(t *testing.T) {
 
 type geoValue interface {
 	Validate() error
-	driver.Valuer
+	SQLValue() (any, error)
 	MarshalJSON() ([]byte, error)
 }
 
 type geoDestination interface {
-	sql.Scanner
+	Scan(any) error
 	UnmarshalJSON([]byte) error
 }
 
@@ -204,11 +236,11 @@ func checkGeometry[T geoValue](t *testing.T, g T, want string, invalid T) {
 	raw, err := g.MarshalJSON()
 	requireOK(t, err)
 	equalTo(t, string(raw), want)
-	sqlValue, err := g.Value()
+	sqlValue, err := g.SQLValue()
 	requireOK(t, err)
 	equalTo(t, sqlValue, any(want))
 	requireError(t, errOnly(invalid.MarshalJSON()))
-	requireError(t, errOnly(invalid.Value()))
+	requireError(t, errOnly(invalid.SQLValue()))
 	var out T
 	ptr := any(&out).(geoDestination)
 	requireOK(t, ptr.UnmarshalJSON(raw))
@@ -295,13 +327,13 @@ func TestQBit(t *testing.T) {
 	equalTo(t, nan.Equal(nan), true)
 	equalTo(t, nan.Equal(MustNewQBit([]float64{math.NaN()})), false)
 	requireError(t, errOnly(nan.MarshalJSON()))
-	requireError(t, errOnly(nan.Value()))
+	requireError(t, errOnly(nan.SQLValue()))
 	requireError(t, errOnly((QBit[float64]{}).MarshalJSON()))
 	requireError(t, errOnly(NewQBit([]float32(nil))))
 	raw, err := q.MarshalJSON()
 	requireOK(t, err)
 	equalTo(t, string(raw), "[1.0000000000000002,0,9]")
-	v, err := q.Value()
+	v, err := q.SQLValue()
 	requireOK(t, err)
 	equalTo(t, v, any(string(raw)))
 	var out QBit[float64]
@@ -332,16 +364,19 @@ func TestQBit(t *testing.T) {
 	requireError(t, b2.UnmarshalJSON([]byte("[3.4e38]")))
 	equalTo(t, b2.Equal(b), true)
 
-	i8 := MustNewQBit([]int8{-3, 0, 5, 127})
-	equalTo(t, i8.ElementBits(), 8)
-	equalTo(t, i8.Equal(i8), true)
-	equalTo(t, i8.Equal(MustNewQBit([]int8{-3, 0, 5, -128})), false)
-	raw, err = i8.MarshalJSON()
-	requireOK(t, err)
-	equalTo(t, string(raw), "[-3,0,5,127]")
-	var i8b QBit[int8]
-	requireOK(t, i8b.Scan(raw))
-	equalTo(t, i8b.Equal(i8), true)
+	// Scan from []any (coercing float64/float32/BFloat16 elements).
+	requireOK(t, out.Scan([]any{float64(1.0000000000000002), float32(0), BFloat16FromFloat32(9)}))
+	equalTo(t, out.Equal(q), true)
+	var f32q QBit[float32]
+	requireOK(t, f32q.Scan([]any{float64(1.5), BFloat16FromFloat32(-2.0)}))
+	equalTo(t, f32q.Equal(MustNewQBit([]float32{1.5, -2.0})), true)
+	var bfq QBit[BFloat16]
+	requireOK(t, bfq.Scan([]any{float64(1.5), float32(-2.0)}))
+	equalTo(t, bfq.Equal(MustNewQBit([]BFloat16{BFloat16FromFloat32(1.5), BFloat16FromFloat32(-2.0)})), true)
+	requireError(t, f32q.Scan([]any{}))
+	requireError(t, f32q.Scan([]any{"bad"}))
+	requireError(t, f32q.Scan([]any{math.MaxFloat64}))
+	requireError(t, bfq.Scan([]any{float64(3.4e38)}))
 }
 
 func TestCompositeConcurrentOwnership(t *testing.T) {

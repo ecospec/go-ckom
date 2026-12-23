@@ -197,6 +197,10 @@ func RenderAll(ctx context.Context, root string) (map[string][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	apiPkgs, err := extractAPI(root)
+	if err != nil {
+		return nil, err
+	}
 	examples := make(map[string]CapturedExample, len(captured))
 	for _, example := range captured {
 		examples[example.Name] = example
@@ -241,7 +245,10 @@ func RenderAll(ctx context.Context, root string) (map[string][]byte, error) {
 	rendered["docs/reference.md"] = referencePage(enBody)
 	rendered["docs/zh-hans/reference.md"] = referencePage(zhBody)
 	rendered["docs/examples/index.md"] = []byte(exampleIndex)
-	rendered["docs/llms.txt"] = []byte(renderLLMS(english, captured))
+	if len(apiPkgs) > 0 {
+		rendered["docs/api.md"] = []byte(renderAPI(apiPkgs))
+	}
+	rendered["docs/llms.txt"] = []byte(renderLLMS(english, captured, apiPkgs))
 	rendered["docs/llms-full.txt"] = []byte(generated + "\n\n" + strings.Join(append(sections, enBody, strings.TrimSpace(exampleBody)), "\n\n---\n\n") + "\n")
 	return rendered, nil
 }
@@ -335,29 +342,48 @@ func headingAnchor(title string) string {
 	}, title)
 }
 
-func renderLLMS(chapters []chapter, examples []CapturedExample) string {
+func renderLLMS(chapters []chapter, examples []CapturedExample, apiPkgs []PackageAPI) string {
 	var out strings.Builder
 	out.WriteString(`# go-ckom
 
-> A zero-dependency Go toolkit for ClickHouse with typed queries, schema and batch builders, and HTTP and Native TCP transports.
+> A zero-dependency, generics-first ClickHouse SQL builder and modular execution toolkit for Go 1.27+.
 
 Install with Go 1.27 or later: ` + "`go get github.com/ecospec/go-ckom`" + `.
 
 ## Packages
 
-- [ckom](../): Client, transports, schema, typed queries, batches, and sessions.
-- [cktype](../cktype/): Go representations of ClickHouse types.
-- [fn](../fn/): ClickHouse functions and expressions.
-- [cksql](../cksql/): SQL formatting, identifiers, and raw SQL fragments.
-- [otel](../otel/): Core observability and trace context.
-- [sqlcompat](../sqlcompat/): Compatibility for database/sql callers.
-- [ckadmin](../ckadmin/): Compilers for management statements.
-- [cmd/ckgen](../cmd/ckgen/): Typed batch and row code generation.
-- [contrib/otel](../contrib/otel/): Optional OpenTelemetry integration.
+### Root Anchor & Layer 1
+- [ckom](../): Zero-import root module anchor (` + "`Version`" + `).
+- [cktype](../cktype/): Exact ClickHouse Go value types (Decimal, Int128/256, UInt128/256, Date/Date32, Ticks64, UUID, 2-state Nullable, 3-state Optional, JSONDoc, Variant, Dynamic, QBit, AggState).
+
+### Layer 2 — Expressions & Schema
+- [expr](../expr/): Immutable typed SQL expressions, kind-constrained functions, composable aggregates, window frames, JSONPath, and lazy dynamic filters.
+- [schema](../schema/): Pointer-promoted table definitions, 3-tier open engine capabilities, ClickHouse type descriptors, column roles, and DDL compilers.
+
+### Layer 3 — SQL Builder, Raw Templates & Admin
+- [query](../query/): Immutable Query[C], Go 1.27 generic Pipe/Apply, CTEs, InsertInto/BatchSpec, and driver-agnostic CompiledPlan compilation.
+- [cksql](../cksql/): Compile-time constant SQL templates and compiler-sealed embed.FS queries producing CompiledPlan.
+- [ckadmin](../ckadmin/): Pure-compile mutations, lightweight deletes, partition/optimize maintenance, KILL QUERY, and explicit transaction statements.
+
+### Layer 4 — Execution, Transports & Telemetry
+- [ckexec](../ckexec/): Open Executor/BatchExecutor contracts, 5-tier typed read stack, reusable columnar InsertBlock, pinned sessions with LIFO temp tables and explicit transactions, and QueryPlugin/slog observability.
+- [ckexec/ckotel](../ckexec/ckotel/): Dependency-free W3C Trace Context propagation and OpenTelemetry Database Semantic Conventions contracts.
+- [ckexec/native](../ckexec/native/): Built-in zero-dependency ClickHouse Native TCP client, connection pool, and physical session leases.
+- [ckexec/ckhttp](../ckexec/ckhttp/): Built-in zero-dependency ClickHouse HTTP(S) client with streaming Native/RowBinary/JSONEachRow and named sessions.
+- [ckexec/stdsql](../ckexec/stdsql/): Sole database/sql importer: zero-wrapper Compile, Wrap(*sql.DB), and OpenDB/NewConnector with WITH TOTALS.
+
+### Tooling & Optional Contrib Submodules
+- [cmd/ckgen](../cmd/ckgen/): Optional schema row and typed InsertBlock code generator.
+- [contrib/otel](../contrib/otel/): Independent submodule bridging ckexec/ckotel to the OpenTelemetry Go SDK (tracing and metrics).
+- [contrib/clickhousev2](../contrib/clickhousev2/): Independent submodule adapting clickhouse-go/v2 driver.Conn and BuildWireCall.
+- [contrib/chgo](../contrib/chgo/): Independent submodule adapting ch-go *chpool.Pool and BuildProtoQuery.
 
 ## Docs
 
 `)
+	if len(apiPkgs) > 0 {
+		out.WriteString("- [Public API reference (including Go 1.27 generic methods)](api.md)\n")
+	}
 	for _, ch := range chapters {
 		paragraph := linkText(firstProse(ch.lines))
 		if end := sentenceEnd.FindStringIndex(paragraph); end != nil {
@@ -449,9 +475,10 @@ func linkDestination(text string, from int) (start, end, next int, ok bool) {
 			if (c == ')' && depth == 0) || strings.ContainsRune(" \t\n", rune(c)) {
 				break
 			}
-			if c == '(' {
+			switch c {
+			case '(':
 				depth++
-			} else if c == ')' {
+			case ')':
 				depth--
 			}
 			end++

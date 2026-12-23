@@ -1,50 +1,65 @@
 # Scanning and streaming
 
-Choose a typed projection when you know the result shape and raw rows when you need to inspect it at runtime. Read a bounded result with `All` or `One`. For a large result, use `Stream` or a streaming raw format and process each row before advancing.
+Layer 4 (`ckexec`) provides a 5-tier read stack over any `ckexec.Executor` (`*native.Client`, `*ckhttp.Client`, `*ckexec.Session`, `*ckexec.Tx`, `*stdsql.Wrapper`, `contrib/clickhousev2`, or `contrib/chgo`). Every read function has both a query variant (`q query.AnyQuery`) and a pre-compiled plan variant (`*Plan*`, accepting a `query.CompiledPlan` from `query`, `cksql`, or `ckadmin`).
 
-## Execute a typed projection
+## The 5-tier read stack
 
-`QueryRows[T]` pairs a SELECT with a Go destination. Its execution methods accept a context, a `Runner` such as `*Client` or `*Session`, and optional `ExecOption` values.
+| Tier | Functions in `ckexec` | Best for | Allocation & safety profile |
+| --- | --- | --- | --- |
+| Tier 1 — Scalar | `Scalar[T]`, `ScalarPlan[T]` | Single-column, single-row results (e.g. `count()`, `EXISTS`) | Returns `ckexec.ErrNoRows` when empty. |
+| Tier 2 — Struct scan | `ScanStructs[R]`, `ScanPlanStructs[R]` | Ergonomic struct hydration using `ch` / `db` tags or snake_case names | Caches compiled `*RowPlan[R]` by struct type; returns `Result[R]` (`Rows`, `Totals`, `Extremes`, `Stats`). |
+| Tier 3a — Mapped result | `Bind[R]` + `QueryMapped`, `QueryPlanMapped` | Compile-time column-to-field type checks with zero per-row callbacks | Validates field offsets once against `reflect.TypeFor[R]()`; rejects embedded pointer fields. |
+| Tier 3b — Reusable buffer | `Bind[R]` + `ReadInto`, `ReadPlanInto` | Repeated batch reads reusing `(*dst)[:0]` | Zero allocations per row on native columnar slices; `-tags=purego` drops `unsafe` completely. |
+| Tier 3c — Pull stream | `Bind[R]` + `StreamMapped`, `StreamPlanMapped` | Constant-memory row streaming via Go 1.27 `iter.Seq2[R, error]` | Lazy pull; breaking out of `for row, err := range ...` cancels the stream immediately. |
+| Tier 4 — Column blocks | `ReadBlocks`, `ReadPlanBlocks` | Maximum throughput, analytics, Arrow/Parquet export | Zero-copy `ColumnBlock` callback (`ColSlice`, `ColTicks`, `ColBytes`); 100% `unsafe`-free. |
+| Tier 5 — Dynamic cursor | `QueryDynamic`, `QueryPlanDynamic` | Runtime-chosen columns and ad-hoc dashboards | `*DynamicCursor` with `Columns()`, `Next(ctx)`, `Get(name)`, `Row()`, `Totals()`, `Extremes()`, `Stats()`, `Err()`, `Close()`. |
 
-| Method | Result |
-| --- | --- |
-| `All(ctx, runner, opts...)` | A slice of decoded `T` values. Check the error even when the slice contains rows. |
-| `One(ctx, runner, opts...)` | A single `T`. `ErrNoRows` means the result was empty, and `ErrMultipleRows` means a second row arrived. Use `errors.Is` to test the sentinels. |
-| `Stream(ctx, runner, opts...)` | A lazy `iter.Seq2[T, error]`. Iteration opens the query and yields each decoded row. |
-| `AllWithTotals(ctx, runner, opts...)` | A `TotalsResult[T]` with `Rows`, `Totals`, `HasTotals`, and `Statistics`. Read `Totals` when `HasTotals` is true. |
-| `ToSQL(opts...)` | A `CompiledQuery` without contacting ClickHouse. Accepts `ToSQLOption` values. |
+## Pre-compiled `RowPlan[R]` and Go 1.27 `Binder[R]`
 
-For grouped queries, request totals with `WithTotals()` and use a format that carries them, such as HTTP `JSON` or the Native TCP result stream. `QueryStatistics` can include elapsed time, result rows, read rows and bytes, and a rows-before-limit estimate. `HasRowsBeforeLimit` indicates whether that estimate is available.
+Compile a `*ckexec.RowPlan[R]` once (typically at package initialization) using `ckexec.Bind[R]`. Inside the callback, `*ckexec.Binder[R]` provides three Go 1.27 concrete generic methods that check `T` against `*T` at compile time:
 
-## Bind without generated code
+- `func (b *Binder[R]) Bind[T any](col expr.TypedExpr[T], dst *T)` — binds by column or aliased expression handle.
+- `func (b *Binder[R]) BindAt[T any](colIdx int, dst *T)` — binds by 0-based projection position.
+- `func (b *Binder[R]) BindName[T any](colName string, dst *T)` — binds by explicit output column name.
 
-Use `Select1(expr)` for a scalar `T`. `Select2`, `Select3`, `Select4`, and `Select5` return `Row2` through `Row5` with typed fields `V1` through `V5` in expression order. The full five-column shape is `Row5[A, B, C, D, F]`.
+`Bind` computes and validates every field offset once against `reflect.TypeFor[R]()` and returns `ckexec.ErrEmbeddedPointerField` via `rp.Err()` if `R` contains an embedded pointer struct. Under `-tags=purego`, the binder switches cleanly to a pure-Go reflection path with zero `unsafe` imports.
 
-Use `SelectRow[R](func(*RowBinder, *R))` when you want named fields with explicit expression-to-field bindings. `RowBinder.Bind(expr, &row.Field)` ties the expression and destination to the same Go type. The builder invokes the callback on two prototype rows to validate a consistent projection and bindings to distinct fields of the supplied row. The callback runs again for each decoded row to bind that row's field addresses. Keep binding order and expressions stable and only bind fields on the supplied row.
-
-```go id="ch10-stream-bound-rows" kind="package"
+```go id="ch10-stream-mapped" kind="package"
 package scans
 
 import (
 	"context"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-type reading struct {
+type readingsTable struct {
+	schema.Table[readingsTable, schema.CapPlain]
+	ID    schema.Col[uint64]
+	Units schema.Col[uint32]
+}
+
+var readings = schema.Define("readings", func(t *readingsTable, d *schema.Def[schema.CapPlain]) {
+	t.ID = d.Col("id", schema.UInt64())
+	t.Units = d.Col("units", schema.UInt32())
+	d.Engine(schema.Memory())
+})
+
+type Reading struct {
 	ID    uint64
 	Units uint32
 }
 
-func visitReadings(ctx context.Context, runner ckom.Runner, visit func(reading) bool) error {
-	b := ckom.NewTableBuilder("readings", ckom.NewMemory())
-	id := ckom.AddColumn(b, ckom.Column("id", ckom.UInt64()))
-	units := ckom.AddColumn(b, ckom.Column("units", ckom.UInt32()))
-	query := ckom.From(b.Build()).OrderBy(ckom.Asc(id)).SelectRow(func(bind *ckom.RowBinder, row *reading) {
-		bind.Bind(id, &row.ID)
-		bind.Bind(units, &row.Units)
-	})
-	for row, err := range query.Stream(ctx, runner) {
+var readingPlan = ckexec.Bind(func(b *ckexec.Binder[Reading], r *Reading) {
+	b.Bind(readings.ID, &r.ID)
+	b.Bind(readings.Units, &r.Units)
+})
+
+func VisitReadings(ctx context.Context, drv ckexec.Executor, visit func(Reading) bool) error {
+	q := query.From(readings).Select(readings.ID, readings.Units).OrderBy(readings.ID.Asc())
+	for row, err := range ckexec.StreamMapped(ctx, drv, q, readingPlan) {
 		if err != nil {
 			return err
 		}
@@ -54,36 +69,32 @@ func visitReadings(ctx context.Context, runner ckom.Runner, visit func(reading) 
 	}
 	return nil
 }
+
+func SumUnitsZeroCopy(ctx context.Context, drv ckexec.Executor) (uint64, error) {
+	q := query.From(readings).Select(readings.Units)
+	var sum uint64
+	_, err := ckexec.ReadBlocks(ctx, drv, q, func(blk ckexec.ColumnBlock) error {
+		units, ok := ckexec.ColSlice(blk, readings.Units)
+		if !ok {
+			return nil
+		}
+		for _, u := range units {
+			sum += uint64(u)
+		}
+		return nil
+	})
+	return sum, err
+}
 ```
 
-Use `ScanStructs[R](cols...)` when matching named projections to an existing struct is simpler. `R` must be a struct. The scanner caches the reflected field layout by type. It uses `db` tags, then `ch` tags, then exported Go field names. Use `db:"-"` to skip a field. A projection must have a unique alias or key that maps to a field. Missing or duplicate projection names, unknown aliases, and ambiguous struct field names are validation errors. Unselected fields keep their zero values. Without explicit columns, a joined query projects only its root table. A struct with a field outside that table fails validation, so list the columns to read from both sides. Use `As(expr, "name")` to name a computed expression or distinguish columns with the same name. `ScanStructs` reduces binding declarations. `SelectRow` makes each mapping explicit and checks the expression and field types at compile time.
+## Column-block lifetime, `Totals`, `Extremes`, and commands
 
-Reading an integer or `Decimal` column into a `float32` or `float64` returns a decode error when the value would be rounded. This also covers pointers, `cktype.Option`, slices, and map values. `12.34` fits a `float64`, and the `UInt64` value `9007199254740993` does not. Decode the exact type, or cast to `Float64` in SQL when rounding is acceptable. The check needs the column's type, so it does not cover `Dynamic` and `Variant` values, structs filled through `json` tags, or `sql.Scanner` destinations such as `sql.NullFloat64`.
+- **Zero-copy slice lifetime in `ReadBlocks`**: Slices returned by `ckexec.ColSlice`, `ckexec.ColSliceAt`, `ckexec.ColTicks`, and `ckexec.ColBytes` (or `ColumnData.RawSlice`/`RawTicks`/`RawBytes`) are valid **only during the current callback invocation**. Explicitly copy any data retained beyond the callback.
+- **`Result[R]` side channels**: `ScanStructs` and `QueryMapped` return `ckexec.Result[R]` containing `Rows []R`, `Totals []R` (when `WithTotals()` is requested), `Extremes []R`, and `Stats ckexec.QueryStats` (`Elapsed`, `Rows`, `ReadRows`, `ReadBytes`, `BlocksRead`, `RowsBeforeLimitAtLeast`, `HasRowsBeforeLimit`).
+- **Non-row commands**: Execute DDL, `INSERT`, `ckadmin` mutations, or `cksql` commands with `summary, err := ckexec.Run(ctx, drv, plan, opts...)`, returning `ckexec.ExecSummary` (`QueryID`, `WrittenRows`, `WrittenBytes`, `Stats`, `HTTPStatus`).
 
-## Read raw rows or execute a command
+## Bounded memory, `ctx` cancellation, and terminal errors
 
-`Client` and `Session` implement `Runner`. `QueryRaw(ctx, sql, opts...)` accepts trusted SQL text. `RawQueryFragment(ctx, fragment, opts...)` accepts a composable `Fragment`. Both return `*RawRows`. `RawQuery` is a deprecated alias for `QueryRaw`. [Raw SQL with cksql](13-raw-sql-cksql.md)
-
-| `RawRows` method | Use |
-| --- | --- |
-| `Columns()` | Read `[]ColumnMeta`, each with `Name` and `Type` (`TypeInfo`). This can read ahead to obtain metadata. `JSONEachRow` supplies column names without server type metadata. |
-| `Next()` | Advance to the next row. When it returns false, check `Err()`. |
-| `Row()` | Read the current row as `[]any` in result column order. |
-| `ScanRow(dst...)` | Decode into destination pointers in result column order. Supply one pointer per column and check the returned error. |
-| `Totals()` | Return the totals row and a presence flag when the response carries totals. |
-| `Extremes()` | Return the extremes rows and a presence flag when the response carries extremes. |
-| `Statistics()` | Read available query statistics. Read after draining for complete server metadata. |
-| `Err()` | Read a terminal iteration or close error. |
-| `Close()` | Release the stream, including when stopping early. Defer it after opening rows successfully. |
-
-`QueryColumnMetadata(ctx, sql, opts...)` returns `[]ColumnMeta`. It runs and drains the supplied query, so use a metadata-only query such as a SELECT with `LIMIT 0` and a format that sends column metadata if you only need the shape.
-
-`Exec` runs a statement and returns an error. `Command` is a deprecated alias for `Exec`. `ExecRaw` returns `ExecResult` with `QueryID`, `Body`, `HTTPStatus`, `Headers`, and `Statistics` as available. For a result set you need to scan, use a query method. For typed DDL and commands, see [DDL and migrations](12-ddl-and-migrations.md).
-
-## Bound memory and handle terminal errors
-
-On HTTP, `QueryRaw` defaults to eager `JSON` unless the client sets another default. For raw streaming, pass `WithExecFormat("JSONEachRow")` to read records or `WithExecFormat("Native")` to read binary blocks. Typed `Stream` chooses `JSONEachRow` with the standard HTTP defaults. Native TCP uses Native blocks. Streaming retains working buffers for a record or block. Application code that collects all the yielded rows still grows with the result size. Choose reasonable block sizes for wide rows or large cell values.
-
-The recorded `TestLoadStreamingMillion` run on ClickHouse `26.3.76.2` measured HTTP at `3.94 s` with `2.76 MB` peak sampled heap growth and Native TCP at `6.68 s` with `2.54 MB`. The test seeds one million `UInt64` values in batches, scans with Native format and `max_block_size = 4096`, and verifies both complete consumption and early close. These are whole-test timings and sampled Go heap measurements for that fixture. [Architecture verification](../../architecture.md#6-verification-and-zero-rot-documentation) · [Load test source](../../../e2e/load_e2e_test.go)
-
-Breaking a range loop makes `yield` return false and closes the typed stream. Context cancellation or a later ClickHouse error can end a query after it has delivered valid rows. `Stream` yields the terminal error with the zero value of `T`. The raw iterator stops and exposes the error through `RawRows.Err()`. For a named session, closing an unfinished stream can trigger recovery before the next request can acquire the session slot. [Sessions and temporary tables](11-sessions-and-temp-tables.md)
+- `StreamMapped`, `ReadBlocks`, and `QueryDynamic` pull one ClickHouse `ColumnBlock` at a time so heap usage remains bounded independently of total result row count.
+- Breaking early from a `StreamMapped` range loop or calling `cursor.Close()` immediately cancels the underlying stream: Native TCP sends `ClientCancel` (or forces a socket deadline and retires the connection if I/O is blocked); HTTP closes the response body and schedules out-of-session `KILL QUERY SYNC` recovery for named sessions.
+- If a ClickHouse server exception arrives mid-stream (Native `Exception` packet or HTTP 25.11+ tagged `__exception__` frame) after valid prefix rows were yielded, `StreamMapped` yields the terminal error once with a zero `R` and `DynamicCursor` stops `Next(ctx)` and surfaces the error via `Err()`. Always check the terminal error. [Errors and security](18-errors-and-security.md)

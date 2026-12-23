@@ -2,13 +2,15 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"maps"
 	"os/exec"
 	"strings"
 	"testing"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/query"
 )
 
 func TestCaptureJSON(t *testing.T) {
@@ -66,17 +68,22 @@ func requireClauses(t *testing.T, sql string, clauses ...string) {
 	}
 }
 
+type recordingExec struct {
+	plans []query.CompiledPlan
+}
+
+func (r *recordingExec) Capabilities() ckexec.DriverCap       { return 0 }
+func (r *recordingExec) CompileTarget() query.CompileTarget   { return query.DefaultTarget() }
+func (r *recordingExec) QueryBlocks(context.Context, query.CompiledPlan, ...ckexec.ExecOption) (ckexec.BlockStream, error) {
+	return nil, nil
+}
+func (r *recordingExec) ExecPlan(_ context.Context, plan query.CompiledPlan, _ ...ckexec.ExecOption) (ckexec.ExecSummary, error) {
+	r.plans = append(r.plans, plan)
+	return ckexec.ExecSummary{}, nil
+}
+
 func TestTicketValidationBeforeSend(t *testing.T) {
-	recorder := ckom.NewRecordingTransport(nil)
-	client, err := ckom.Open(ckom.Config{Transport: recorder})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := client.Close(); err != nil {
-			t.Error(err)
-		}
-	})
+	recorder := &recordingExec{}
 	valid := ticketInput{100, "open", "normal", " Ana@Example.com ", `{"plan":"team","seats":12}`}
 	for _, tc := range []struct {
 		name    string
@@ -93,22 +100,21 @@ func TestTicketValidationBeforeSend(t *testing.T) {
 			invalid := valid
 			invalid.ID = 101
 			tc.change(&invalid)
-			err := insertTickets(t.Context(), client, valid, invalid)
+			err := insertTickets(t.Context(), recorder, valid, invalid)
 			if err == nil || !strings.Contains(err.Error(), tc.message) {
 				t.Errorf("insert error = %v, want %q", err, tc.message)
 			}
-			if requests := recorder.Requests(); len(requests) != 0 {
-				t.Fatalf("invalid batch sent %d requests", len(requests))
+			if len(recorder.plans) != 0 {
+				t.Fatalf("invalid batch sent %d requests", len(recorder.plans))
 			}
 		})
 	}
-	if err := insertTickets(t.Context(), client, valid); err != nil {
+	if err := insertTickets(t.Context(), recorder, valid); err != nil {
 		t.Fatal(err)
 	}
-	requests := recorder.Requests()
-	if len(requests) != 1 || !strings.Contains(requests[0].Body, "'ana@example.com'") ||
-		strings.Contains(requests[0].Body, "Ana@Example.com") {
-		t.Fatalf("expected one normalized INSERT, got %+v", requests)
+	if len(recorder.plans) != 1 || !strings.Contains(recorder.plans[0].Statement, "'ana@example.com'") ||
+		strings.Contains(recorder.plans[0].Statement, "Ana@Example.com") {
+		t.Fatalf("expected one normalized INSERT, got %+v", recorder.plans)
 	}
 }
 
@@ -120,18 +126,18 @@ func TestTicketQueueSQL(t *testing.T) {
 	if len(payload.Statements) != 4 {
 		t.Fatalf("requests = %+v, want 4", payload.Statements)
 	}
-	create, insert, query := payload.Statements[0], payload.Statements[1], payload.Statements[2]
+	create, insert, sel := payload.Statements[0], payload.Statements[1], payload.Statements[2]
 	const statusType = "Enum8('new' = 1, 'open' = 2, 'pending' = 3, 'hold' = 4, 'solved' = 5, 'closed' = 6)"
 	requireClauses(t, create.SQL, "CREATE TEMPORARY TABLE `tickets`", "`ticket_id` UInt32", "`status` "+statusType,
 		"`priority` Enum8('low' = 1, 'normal' = 2, 'high' = 3, 'urgent' = 4)", "`account` JSON(")
-	requireClauses(t, insert.SQL, "FORMAT Values\n(", "'ana@example.com'")
+	requireClauses(t, insert.SQL, "INSERT INTO `tickets`", "VALUES (", "'ana@example.com'")
 	if strings.Contains(insert.SQL, "not-an-email") || strings.Contains(insert.SQL, "Ana@Example.com") {
 		t.Errorf("INSERT includes an unvalidated value: %s", insert.SQL)
 	}
-	requireClauses(t, query.SQL, "`tickets`.`account`.plan AS `plan`",
-		"WHERE (`tickets`.`status` IN {orm_param1:Array("+statusType+")})",
+	requireClauses(t, sel.SQL, "`tickets`.`account`.plan AS `plan`",
+		"`tickets`.`status` IN {ckp_1:Array("+statusType+")}",
 		"ORDER BY `tickets`.`priority` DESC, `tickets`.`ticket_id` ASC")
-	if query.Format != "JSON" || !maps.Equal(query.Params, map[string]string{"orm_param1": "['new','open']"}) {
-		t.Errorf("queue format = %q, parameters = %v", query.Format, query.Params)
+	if sel.Format != "JSON" || !maps.Equal(sel.Params, map[string]string{"ckp_1": "['new','open']"}) {
+		t.Errorf("queue format = %q, parameters = %v", sel.Format, sel.Params)
 	}
 }

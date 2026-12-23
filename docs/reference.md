@@ -14,30 +14,30 @@
 - [Joins and nullability](#joins-and-nullability)
 - [Inserts and batches](#inserts-and-batches)
 - [Scanning and streaming](#scanning-and-streaming)
-- [Sessions and temporary tables](#sessions-and-temporary-tables)
-- [DDL and migrations](#ddl-and-migrations)
-- [Raw SQL with cksql](#raw-sql-with-cksql)
-- [Code generation with ckgen](#code-generation-with-ckgen)
-- [Plugins and OpenTelemetry](#plugins-and-opentelemetry)
+- [Sessions, temporary tables, and transactions](#sessions-temporary-tables-and-transactions)
+- [DDL, migrations, and `ckadmin`](#ddl-migrations-and-ckadmin)
+- [Raw SQL with `cksql`](#raw-sql-with-cksql)
+- [Code generation with `ckgen`](#code-generation-with-ckgen)
+- [Plugins, `log/slog`, and OpenTelemetry](#plugins-logslog-and-opentelemetry)
 - [Pooling and failover](#pooling-and-failover)
-- [sqlcompat and database/sql](#sqlcompat-and-databasesql)
+- [`ckexec/stdsql` and external drivers](#ckexecstdsql-and-external-drivers)
 - [Errors and security](#errors-and-security)
 - [Examples guide](#examples-guide)
 - [Compatibility and benchmarks](#compatibility-and-benchmarks)
 
 ## Installation
 
-Add go-ckom to a Go module to define ClickHouse schemas, compile typed queries, and run them over HTTP or Native TCP. You can verify the installation by compiling a query before you connect to a server.
+Add go-ckom v2 to a Go 1.27+ module to define ClickHouse schemas, compile parameterized SQL plans with zero transport dependencies, and execute them through Native TCP, HTTP(S), `database/sql`, or external ClickHouse drivers. You can verify the installation offline by compiling a query without connecting to ClickHouse.
 
 ### Requirements
 
-Use Go 1.27 or later. The ClickHouse compatibility contract covers 24.x–26.x at Native client revision `54460`. The recorded live verification used ClickHouse `26.3.76.2` at server revision `54583`. Check the server release and settings for the particular engines, types, and formats you use. [Compatibility and benchmarks](reference/20-compatibility-and-benchmarks.md)
+Use Go 1.27 or later. go-ckom v2 relies on Go 1.27 concrete generic methods (`Query[C].Pipe[A any]`, `Expr[T].Cast[U any]`, `(*Def[C]).Col[T any]`, `(*InsertBlock).Col[T any]`, `(*Binder[R]).Bind[T any]`) and `iter.Seq2`. The ClickHouse compatibility contract covers ClickHouse 24.x–26.x at Native TCP client revision `54460`. Check the server release and settings for individual engines, types, transactions, and serialization modes. [Compatibility and benchmarks](reference/20-compatibility-and-benchmarks.md)
 
-The root `go.mod` has zero external dependencies and the library builds with `CGO_ENABLED=0`. In a source checkout, `make check-zerodep` checks the module graph with `GOWORK=off` and builds the root module with CGO disabled. [Architecture](architecture.md) · [Third-party notices](../THIRD_PARTY_NOTICES.md)
+The root `go.mod` has zero external dependencies (`go 1.27`, zero `require` directives) and builds with `CGO_ENABLED=0`. In a checkout, run `make check-zerodep` and `make check-dag` to verify both constraints. [Architecture](architecture.md) · [Third-party notices](../THIRD_PARTY_NOTICES.md)
 
 ### Add the module
 
-Run this from the module that will import go-ckom. If you are starting in an empty directory, create a module first with `go mod init example.com/telemetry`.
+Run this inside the module that imports go-ckom (or create one first with `go mod init example.com/telemetry`):
 
 ```sh
 go get github.com/ecospec/go-ckom
@@ -45,24 +45,30 @@ go get github.com/ecospec/go-ckom
 
 ### Package map
 
-The following paths are relative to `github.com/ecospec/go-ckom`.
+All packages below live under `github.com/ecospec/go-ckom` in a strict 4-layer unidirectional DAG:
 
-| Package or command | Use it for |
-| --- | --- |
-| Root package `ckom` | Clients, schemas, typed expressions, query and insert builders, and execution |
-| `cktype` | Go values for ClickHouse types such as Decimal, wide integers, UUID, and nullable values |
-| `fn` | Typed SQL functions, aggregates, window functions, and table functions |
-| `cksql` | SQL fragments, identifiers, and parameter binding |
-| `otel` | The dependency-free query tracing plugin and its tracer interfaces |
-| `sqlcompat` | The `database/sql` adapter |
-| `ckadmin` | Compilers for management statements such as `ALTER TABLE`, `DELETE`, grants, and backups |
-| `cmd/ckgen` | The schema and batch code generation command |
+| Layer | Package or command | Responsibility |
+| --- | --- | --- |
+| Root Anchor | `.` (`ckom`) | Zero-import root anchor exporting `Version` |
+| Layer 1 | `cktype` | Exact ClickHouse Go value types (`Decimal`, `Int128/256`, `UInt128/256`, `Date`/`Date32`, `Ticks64`, `UUID`, 2-state `Nullable[T]`, 3-state `Optional[T]`, `JSONDoc`, `Variant`, `Dynamic`, `QBit[T]`, `AggState[T]`) |
+| Layer 2a | `expr` | Immutable `Expr[T]`, `Bool`, `Agg[T]`, `Window[T]`, kind-constrained functions, composable aggregates, `JSONPath`, keyset pagination, lazy filters |
+| Layer 2b | `schema` | Pointer-promoted `Define`/`DefineIn`/`DefineTemporary`, 3-tier open `Engine[C]`, column roles (`Col`, `ComputedCol`, `EphemeralCol`), ClickHouse type descriptors, DDL compilers |
+| Layer 3a | `query` | Immutable `Query[C]`, `Pipe[A any]`/`PipeWhen`/`Apply`, CTEs, `InsertInto`/`BatchSpec`, driver-agnostic `CompiledPlan` |
+| Layer 3b | `cksql` | Compile-time constant `SQL` and compiler-sealed `Embed(embed.FS, ...)` templates producing `query.CompiledPlan` |
+| Layer 3c | `ckadmin` | Pure-compile `LightweightDelete`, `AlterDelete`, `AlterUpdate`, `Optimize`, `DropPartition`, `ReplacePartition`, `KillQuery`, and explicit transaction statements |
+| Layer 4 | `ckexec` | Open `Executor`/`BatchExecutor`/`SessionExecutor`, 5-tier read stack, `InsertBlock`, `InsertStructs`, pinned `Session` + `RunInTx`, `QueryPlugin`, `NewSlogPlugin` |
+| Layer 4 | `ckexec/native`, `ckexec/ckhttp`, `ckexec/stdsql`, `ckexec/ckotel` | Built-in zero-dependency Native TCP and HTTP(S) drivers, sole `database/sql` adapter, zero-dependency W3C/OTel telemetry contracts |
+| Tooling | `cmd/ckgen` | Optional schema row and typed `InsertBlock` code generator |
 
-The SDK-backed adapter in `github.com/ecospec/go-ckom/contrib/otel` is a separate Go module. It owns the OpenTelemetry dependencies so applications that import the root module or its `otel` package keep a standard-library-only dependency graph. [Plugins and OpenTelemetry](reference/15-plugins-and-otel.md)
+Third-party adapters live in independent Go modules under `contrib/` so root-module consumers never pull external dependencies:
+
+- `github.com/ecospec/go-ckom/contrib/otel`: OpenTelemetry Go SDK tracing and metrics plugins. [Plugins and OpenTelemetry](reference/15-plugins-and-otel.md)
+- `github.com/ecospec/go-ckom/contrib/clickhousev2`: Adapter for `clickhouse-go/v2` `driver.Conn` and `BuildWireCall`. [stdsql and external drivers](reference/17-stdsql-and-external-drivers.md)
+- `github.com/ecospec/go-ckom/contrib/chgo`: Adapter for `ch-go` `*ch.Client` / `*chpool.Pool` and `BuildProtoQuery`. [stdsql and external drivers](reference/17-stdsql-and-external-drivers.md)
 
 ### Verify without a server
 
-Save this as `main.go` and run `go run .`. `ToSQL` compiles the builder and returns a statement with a typed placeholder for the search value.
+Save this as `main.go` and run `go run .`. Layers 1–3 compile the query offline with zero transport imports and emit a parameterized ClickHouse SQL statement with `{ckp_1:String}`.
 
 ```go
 package main
@@ -71,19 +77,29 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-func main() {
-	builder := ckom.NewTableBuilder("probes", ckom.NewMemory())
-	id := ckom.AddColumn(builder, ckom.Column("probe_id", ckom.String()))
-	probes := builder.Build()
+type probesTable struct {
+	schema.Table[probesTable, schema.CapPlain]
+	ProbeID schema.Col[string]
+}
 
-	query, err := ckom.From(probes).Where(ckom.Eq(id, "alpha")).Select1(id).ToSQL()
+var probes = schema.Define("probes", func(t *probesTable, d *schema.Def[schema.CapPlain]) {
+	t.ProbeID = d.Col("probe_id", schema.String())
+	d.Engine(schema.Memory())
+})
+
+func main() {
+	plan, err := query.From(probes).
+		Select(probes.ProbeID).
+		Where(probes.ProbeID.Eq("alpha")).
+		ToSQL()
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Println(query.Statement)
+	fmt.Println(plan.Statement)
 }
 ```
 
@@ -91,16 +107,16 @@ Connect to ClickHouse and run your first insert and query in the [quickstart](re
 
 ## Quickstart
 
-Create a temporary ClickHouse table, insert two measurements, and read an exact decimal total. The program prints the compiled SQL before it sends the query and uses a single session for the three database operations.
+Define a temporary ClickHouse table as a Go struct, insert two decimal measurements, and query an exact `Decimal` total inside a single pinned session. The program prints the parameterized SQL before contacting ClickHouse and drops the temporary table automatically on session exit.
 
 ### Run the example
 
-Save the program as `main.go` in the module from [Installation](reference/01-installation.md) and run `go run .`. The default URL is `http://127.0.0.1:8123`. Set `CKOM_DSN` to use another ClickHouse endpoint or credentials. Use an account with permission to create and drop temporary tables and read and write their rows.
+Save this as `main.go` in the module from [Installation](reference/01-installation.md) and run `go run .`. The default URL is `http://127.0.0.1:8123`. Set `CKOM_DSN` to use another ClickHouse HTTP(S) endpoint or credentials. Use an account permitted to create and drop temporary tables.
 
-1. Define a `Memory` table with `NewTableBuilder` and `AddColumn`. Use the bound column handles to build inserts and queries. This table stores the measurement as `Decimal(20, 5)` and the timestamp as `DateTime64(3, 'UTC')`.
-2. Set up the client with `OpenDSN`. For structured connection fields, the equivalent local setup is `ckom.Open(ckom.Config{Host: "http://127.0.0.1:8123"})`. Both return a client and an error. [Clients and transports](reference/03-clients-and-transports.md)
-3. Use `RunInSession` to create the temporary table and execute `Insert(...).Values(...).Exec(...)` on the session. `Value` pairs a writable column with a Go value of the matching type.
-4. Filter and group the rows, calculate `fn.SumDecimal`, and use `Select2` to get a typed pair. Inspect `ToSQL` offline, then execute `All` with the session that owns the table.
+1. Declare `measurementsTable` embedding `schema.Table[measurementsTable, schema.CapPlain]` and construct it with `schema.DefineTemporary`. Column descriptors (`schema.String()`, `schema.Decimal(20, 5)`, `schema.DateTime64(3, "UTC")`) live in `schema`; `DateTime64` binds directly to Go `time.Time`.
+2. Open a built-in HTTP(S) client with `ckhttp.OpenDSN` (or `ckhttp.Open(ckhttp.Config{...})` for structured configuration, or `native.OpenDSN` for Native TCP). [Clients and transports](reference/03-clients-and-transports.md)
+3. Build an immutable `query.From(measurements)` query using `expr.Sum(measurements.Signal).As("total")`. Context-aware alias rendering emits `` `total` `` automatically in `ORDER BY` with zero `.Ref()` boilerplate. Inspect `plan.Statement` offline with `ToSQL()`.
+4. Run the temporary-table workflow inside `ckexec.RunInSession`. Create the temporary table with `session.CreateTemporaryTable`, execute `query.InsertInto(...).Row(...).ToSQL(...)` via `ckexec.Run`, and hydrate results with `ckexec.ScanStructs`.
 
 ```go
 package main
@@ -114,61 +130,82 @@ import (
 	"os"
 	"time"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/ckexec/ckhttp"
 	"github.com/ecospec/go-ckom/cktype"
-	"github.com/ecospec/go-ckom/fn"
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
+
+type measurementsTable struct {
+	schema.Table[measurementsTable, schema.CapPlain]
+	ProbeID    schema.Col[string]
+	Signal     schema.Col[cktype.Decimal]
+	RecordedAt schema.Col[time.Time]
+}
+
+var measurements = schema.DefineTemporary("quickstart_measurements", func(t *measurementsTable, d *schema.Def[schema.CapPlain]) {
+	t.ProbeID = d.Col("probe_id", schema.String())
+	t.Signal = d.Col("signal", schema.Decimal(20, 5))
+	t.RecordedAt = d.Col("recorded_at", schema.DateTime64(3, "UTC"))
+	d.Engine(schema.Memory())
+})
+
+type probeTotal struct {
+	ProbeID string         `db:"probe_id"`
+	Total   cktype.Decimal `db:"total"`
+}
 
 func run() (err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	builder := ckom.NewTableBuilder("quickstart_measurements", ckom.NewMemory())
-	probe := ckom.AddColumn(builder, ckom.Column("probe_id", ckom.String()))
-	signal := ckom.AddColumn(builder, ckom.Column("signal", ckom.Decimal(20, 5)))
-	recordedAt := ckom.AddColumn(builder, ckom.Column("recorded_at", ckom.DateTime64(3, "UTC")))
-	measurements := builder.Build(ckom.TableOptions{Temporary: true})
-
-	client, err := ckom.OpenDSN(cmp.Or(os.Getenv("CKOM_DSN"), "http://127.0.0.1:8123"))
+	client, err := ckhttp.OpenDSN(cmp.Or(os.Getenv("CKOM_DSN"), "http://127.0.0.1:8123"))
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, client.Close()) }()
 
-	start := cktype.MustParseDateTime64("2026-01-01T00:00:00.000Z", 3)
-	total := ckom.As(fn.SumDecimal(signal), "total")
-	query := ckom.From(measurements).
-		Where(ckom.Gte(recordedAt, start)).
-		GroupBy(probe).
-		OrderBy(ckom.Asc(probe)).
-		Select2(probe, total)
-	compiled, err := query.ToSQL()
+	start := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	total := expr.Sum(measurements.Signal).As("total")
+	q := query.From(measurements).
+		Select(measurements.ProbeID, total).
+		Where(measurements.RecordedAt.Gte(start)).
+		GroupBy(measurements.ProbeID).
+		OrderBy(total.Desc(), measurements.ProbeID.Asc())
+
+	plan, err := q.ToSQL()
 	if err != nil {
 		return err
 	}
-	fmt.Println(compiled.Statement)
+	fmt.Println(plan.Statement)
 
-	type result = ckom.Row2[string, cktype.Decimal]
 	var cleanupErr error
-	rows, err := ckom.RunInSession(ctx, client, func(ctx context.Context, session *ckom.Session) ([]result, error) {
+	rows, err := ckexec.RunInSession(ctx, client, func(ctx context.Context, session *ckexec.Session) ([]probeTotal, error) {
 		if err := session.CreateTemporaryTable(ctx, measurements); err != nil {
 			return nil, err
 		}
-		insert := ckom.Insert(measurements).
-			Values(ckom.Value(probe, "alpha"), ckom.Value(signal, cktype.MustParseDecimal("1.10001")), ckom.Value(recordedAt, start)).
-			Values(ckom.Value(probe, "alpha"), ckom.Value(signal, cktype.MustParseDecimal("2.20002")), ckom.Value(recordedAt, start))
-		if err := insert.Exec(ctx, session); err != nil {
+		insPlan, err := query.InsertInto(measurements).
+			Row(measurements.ProbeID.Set("alpha"), measurements.Signal.Set(cktype.MustParseDecimal("1.10001")), measurements.RecordedAt.Set(start)).
+			Row(measurements.ProbeID.Set("alpha"), measurements.Signal.Set(cktype.MustParseDecimal("2.20002")), measurements.RecordedAt.Set(start)).
+			ToSQL(query.WithParamDialect(query.ParamInlineLiteral))
+		if err != nil {
 			return nil, err
 		}
-		return query.All(ctx, session)
-	}, ckom.WithSessionOnCleanupError(func(errs []error, _ string) {
+		if _, err := ckexec.Run(ctx, session, insPlan); err != nil {
+			return nil, err
+		}
+		res, err := ckexec.ScanStructs[probeTotal](ctx, session, q)
+		return res.Rows, err
+	}, ckexec.WithSessionOnCleanupError(func(errs []error, _ string) {
 		cleanupErr = errors.Join(errs...)
 	}))
 	if err := errors.Join(err, cleanupErr); err != nil {
 		return err
 	}
 	for _, row := range rows {
-		fmt.Println(row.V1, row.V2.String())
+		fmt.Println(row.ProbeID, row.Total.String())
 	}
 	return nil
 }
@@ -180,13 +217,13 @@ func main() {
 }
 ```
 
-After printing the statement with its bound timestamp placeholder, the program prints the following result.
+After printing the parameterized statement with its `{ckp_1:DateTime64(3, 'UTC')}` placeholder, the program prints:
 
 ```text
 alpha 3.30003
 ```
 
-The repository example also selects the aggregate's ClickHouse type. Its capture shows the create, insert, select, and cleanup requests. [Decimal sum example](../examples/decimal-sum/README.md)
+The repository example also projects `toTypeName(total)` and captures the create, insert, select, and drop statements. [Decimal sum example](../examples/decimal-sum/README.md)
 
 
 [Example source: decimal-sum](../examples/decimal-sum/)
@@ -195,46 +232,26 @@ The repository example also selects the aggregate's ClickHouse type. Its capture
 
 ```sql
 CREATE TEMPORARY TABLE `probes` (
-  `probe_id` String,
-  `signal` Decimal(20, 5),
-  `status` Int16
-)
-ENGINE = Memory
+    `probe_id` String,
+    `signal` Decimal(20, 5),
+    `status` Int16
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert probes**
 
 ```sql
-INSERT INTO `probes` (`probe_id`, `signal`, `status`) FORMAT Values
-('alpha', 1.10001, 1), ('alpha', 2.20002, 1), ('beta', 9.99999, 0)
+INSERT INTO `probes` (`probe_id`, `signal`, `status`) VALUES ('alpha', CAST('1.10001' AS Decimal(20, 5)), 1), ('alpha', CAST('2.20002' AS Decimal(20, 5)), 1), ('beta', CAST('9.99999' AS Decimal(20, 5)), 0)
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select probes**
 
 ```sql
-SELECT `probes`.`probe_id`, CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) AS `total`, toTypeName(CAST(sum(`probes`.`signal`) AS Decimal(38, 5))) AS `total_type` FROM `probes` WHERE (`probes`.`status` = {orm_param1:Int16}) GROUP BY `probes`.`probe_id` ORDER BY CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) DESC, `probes`.`probe_id` ASC LIMIT 20
--- param orm_param1 = 1
+SELECT `probes`.`probe_id`, CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) AS `total`, toTypeName(CAST(sum(`probes`.`signal`) AS Decimal(38, 5))) AS `total_type` FROM `probes` WHERE `probes`.`status` = {ckp_1:Int16} GROUP BY `probes`.`probe_id` ORDER BY CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) DESC, `probes`.`probe_id` ASC LIMIT 20
+-- param ckp_1 = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -243,127 +260,108 @@ SELECT `probes`.`probe_id`, CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) AS `t
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `probes`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
 ### Mental model
 
-- Schema definitions describe tables and columns independently of the client. An unqualified table uses the current database. Use a database-qualified definition when a query needs a specific database.
-- Use the builder for typed projections, conditions, and inserts. Use `cksql` to compose SQL fragments and bind values when you need syntax outside the builder. [Raw SQL with cksql](reference/13-raw-sql-cksql.md)
-- `RunInSession` keeps operations in the same ClickHouse session and tracks temporary tables for cleanup. SQL transaction semantics such as rollback do not apply to the callback. [Sessions and temporary tables](reference/11-sessions-and-temp-tables.md)
-- A left join can produce missing values on its right side. The typed join helpers use SQL-style null semantics by default. Use `JoinedNullable` to project right-side values as `cktype.Option[T]`, or `JoinedPtr` to scan into a pointer. [Joins and nullability](reference/08-joins-and-nullability.md)
-- Decoding preserves values that could lose precision through a floating-point conversion. Decimal results use `cktype.Decimal`, wide integers have dedicated value types, and typed scans report incompatible conversions. [Types and values](reference/05-types-and-values.md)
+- **Builder and execution are strictly separated**: `schema`, `expr`, and `query` hold no client, pool, or context. Compile to a `query.CompiledPlan` offline, then pass `ctx` and any Layer 4 `ckexec.Executor` (`*native.Client`, `*ckhttp.Client`, `*ckexec.Session`, `*ckexec.Tx`, `*stdsql.Wrapper`, or `contrib/` drivers) when executing.
+- **Compile-time safety without codegen**: Table structs embed `schema.Table[Self, C]` where `C` (`CapPlain`, `CapMergeTree`, or `CapFinalizable`) gates `Pipe(query.Final)`, `Pipe(query.Prewhere, ...)`, and `Pipe(query.Sample, ...)`. Column roles (`Col`, `ComputedCol`, `EphemeralCol`) prevent writes to computed columns and reads from ephemeral columns at compile time.
+- **Raw SQL stays statically bounded**: Use `cksql.SQL` (compile-time string constants) or `cksql.Embed(embed.FS, ...)` (compiler-sealed embedded files) whenever ClickHouse syntax falls outside the builder. [Raw SQL with cksql](reference/13-raw-sql-cksql.md)
+- **Sessions and transactions are explicit**: `ckexec.RunInSession` pins transport affinity and cleans up temporary tables in LIFO order. Explicit ClickHouse transactions (`s.RunInTx` / `s.BeginTx`) are scoped strictly to `*ckexec.Session` and follow ClickHouse's experimental transaction rules rather than pretending to be general OLTP ACID. [Sessions and temporary tables](reference/11-sessions-and-temp-tables.md)
+- **Outer-join nullability is explicit**: `LeftJoin`, `RightJoin`, `FullJoin`, and `AsofLeftJoin` force `join_use_nulls = 1` by default and audit projections for unhandled nullable columns. Lift right-side columns with `expr.Nullable(col)` (2-state `cktype.Nullable[T]`), apply a 1-call barrier such as `expr.IfNull(col, fallback)`, or opt into ClickHouse default values with `.JoinUseDefaults()`. [Joins and nullability](reference/08-joins-and-nullability.md)
+- **Exact precision by default**: `cktype.Decimal`, `Int128/256`, `UInt128/256`, `Date`/`Date32`, `Ticks64`, and `UUID` avoid lossy float conversions. [Types and values](reference/05-types-and-values.md)
 
 ## Clients and transports
 
-Choose a ClickHouse transport when you open a client. Put endpoint, authentication, TLS, and connection defaults in `Config`, then use execution options for request-level settings.
+Layer 4 decouples execution contracts (`ckexec`) from concrete transports. Choose `ckexec/native` for Native TCP, `ckexec/ckhttp` for HTTP(S), `ckexec/stdsql` for `database/sql`, or an independent `contrib/` driver module (`contrib/clickhousev2`, `contrib/chgo`). Put endpoint, authentication, TLS, pool, and default settings in the driver `Config`, then pass `ckexec.ExecOption` values on individual calls.
 
 ### Open a client
 
-Use `Open(cfg Config) (*Client, error)` for structured configuration, or `OpenDSN(dsn string, opts ...Option) (*Client, error)` to start with a connection string. Both validate configuration and construct a transport. Call `Ping` to check connectivity.
+Both built-in drivers expose structured `Open` and DSN-based `OpenDSN` constructors and satisfy `ckexec.Executor`, `ckexec.BatchExecutor`, and `ckexec.SessionExecutor`:
 
-| Structured configuration | Behavior |
-| --- | --- |
-| `Protocol: ProtocolHTTP` | Supply `Host` and optional `Pathname`, or a list of `Endpoints` with their own paths. The default host is `http://localhost:8123`. |
-| `Protocol: ProtocolNative` | Supply `Addrs` as a list of `host:port` values. The structured default is `localhost:9000`. |
-| Empty `Protocol` | Defaults to HTTP. A list of `Addrs` with no HTTP endpoint configuration or custom `RoundTripper` selects Native. |
-| `Database` | Defaults to `default`. Database-qualified table definitions can address a specific database. |
-| `DatabaseURL` | Supply a DSN with `Open`. Keep `Host`, `Pathname`, `Endpoints`, `Addrs`, `Database`, and `Auth` empty. An explicit protocol must match the DSN. |
+| Driver package | Constructors | Scheme & default port |
+| --- | --- | --- |
+| `ckexec/native` | `native.Open(ctx, native.Config{...})` · `native.OpenDSN(ctx, dsn, opts...)` | `clickhouse://` (`9000`) · `clickhouses://` (`9440`, TLS) |
+| `ckexec/ckhttp` | `ckhttp.Open(ckhttp.Config{...})` · `ckhttp.OpenDSN(dsn, opts...)` | `http://` (`8123`) · `https://` (`8443` or explicit port) |
 
 #### DSN syntax
 
-| Scheme | Transport |
-| --- | --- |
-| `http://`, `https://` | HTTP and HTTPS. Include the ClickHouse port if it differs from the scheme's standard port. |
-| `clickhouse://`, `clickhouses://` | Native TCP and Native TCP over TLS. The default ports for these DSNs are `9000` and `9440`. |
+List comma-separated hosts with one optional userinfo prefix and a `/database` path, plus query parameters for default ClickHouse settings:
 
-For example, `clickhouses://reader@ch-a:9440,ch-b:9440/telemetry?max_threads=4` sets two addresses, a shared username, the `telemetry` database, and a query setting. List hosts with commas and put a single optional userinfo prefix before the list. URL-encode reserved characters in credentials. The DSN path names the database. To set an HTTP proxy path, use a structured endpoint instead.
+```text
+clickhouses://reader@ch-a:9440,ch-b:9440/telemetry?max_threads=4
+https://reader:secret@ch-a:8443,ch-b:8443/telemetry?max_threads=4
+```
 
-`ParseDSN(dsn string) (Config, error)` extracts URL userinfo into `Auth`, removes it from HTTP `Endpoints`, and returns no original `DatabaseURL`. Treat the returned `Config` as sensitive because it can still hold credentials. Parse failures report a generic validation error. `Open` with `DatabaseURL` merges DSN settings with explicit `Config.Settings`, giving explicit settings priority. `OpenDSN` applies each `Option` to the parsed configuration before opening it. In particular, the constructor option `WithSettings` replaces the parsed settings map.
+`native.ParseDSN(dsn)` and `ckhttp.ParseDSN(dsn)` extract credentials into `Config`, strip URL userinfo from endpoints, and return a fixed `invalid ClickHouse DSN` diagnostic without echoing credentials if parsing fails (`SEC-006`). Treat the returned `Config` as sensitive. `OpenDSN` applies functional `Option`s (`WithSettings`, `WithCompression`, `WithTLS`, `WithRoles`, `WithPlugins`, `WithLogger`, etc.) on top of the parsed `Config`.
 
 ### Pick a transport and format
 
-HTTP works with HTTP endpoints and proxies. Use Native TCP for Native protocol connections and columnar batch writes. HTTP can also carry the `Native` result format. `ProtocolNative` selects the transport, while `Native` as a format describes the result encoding. [Inserts and batches](reference/09-inserts-and-batches.md) · [Scanning and streaming](reference/10-scanning-and-streaming.md)
+- **`ckexec/native`**: Uses ClickHouse Native TCP (client revision `54460`) for all reads and columnar `InsertBlock` writes, plus bounded-chunk `InsertJSONEachRowStream`. Sessions pin a dedicated physical TCP socket lease.
+- **`ckexec/ckhttp`**: Defaults to `DefaultFormat: "Native"` (reading at `client_protocol_version=54460` and writing `FORMAT Native` blocks at revision `0`), and also accepts `"JSON"`, `"JSONEachRow"`, and `"RowBinaryWithNamesAndTypes"`. Works cleanly through HTTP proxies and reverse gateways. Sessions pin one endpoint with a FIFO concurrency queue (`SessionMaxConcurrentRequests`, default `1`).
 
-| Field | Behavior |
-| --- | --- |
-| `DefaultHTTPFormat` | Defaults to `JSON`. Accepted values are `JSON`, `JSONEachRow`, and `Native`. Streaming uses `JSONEachRow` when the default is `JSON` and there is no explicit format override. Native TCP query results use `Native`. |
-| `Application` | Sets the default HTTP `User-Agent` or the Native client name. |
-| `QuotaKey` | Supplies the ClickHouse quota key over HTTP or Native. |
-| `Roles` | Sets default roles for HTTP and Native TCP statements. Use `WithRoles` to set them when opening a DSN. |
-| `Headers` | Supplies default HTTP headers as `http.Header`. Transport-managed headers and authentication have their own configuration. |
-| `RequestTimeout` | Sets a per-request duration. Zero leaves the client request timeout unset. A context deadline can also bound time spent waiting for a session slot. |
-| `Pool`, `Failover` | Set pool limits, transport timeouts, and endpoint selection. [Pooling and failover](reference/16-pooling-and-failover.md) |
+| Shared client setting | `native.Config` / `native.Option` | `ckhttp.Config` / `ckhttp.Option` |
+| --- | --- | --- |
+| Client label | `ClientName` / `WithClientName` | `Application` / `WithApplication` |
+| Quota key | `QuotaKey` / `WithQuotaKey` | `QuotaKey` / `WithQuotaKey` |
+| Default RBAC roles | `Roles` / `WithRoles` | `Roles` / `WithRoles` |
+| Default query settings | `Settings []query.SettingKV` / `WithSettings` | `Settings []query.SettingKV` / `WithSettings` |
+| Per-request timeout | `RequestTimeout` / `WithRequestTimeout` | `RequestTimeout` / `WithRequestTimeout` |
+| Plugins & `slog` | `Plugins`, `Logger` / `WithPlugins`, `WithLogger` | `Plugins`, `Logger` / `WithPlugins`, `WithLogger` |
+| Failover & pooling | `Addrs`, `Failover`, pool limits | `Endpoints`, `Failover`, pool limits, `ProxyURL`, `RoundTripper` |
+
+[Pooling and failover](reference/16-pooling-and-failover.md)
 
 ### Authentication and TLS
 
-Set credentials in `Config.Auth`. Select the mode for the server or gateway you are connecting to.
+In `ckexec/ckhttp`, configure `ckhttp.Config.Auth` with `AuthMode`:
 
-| Mode | HTTP behavior | Native TCP behavior |
-| --- | --- | --- |
-| `AuthAuto` | Selects bearer authentication when a token or provider is supplied, Basic authentication when username or password is supplied, and otherwise leaves authentication headers alone. | The handshake uses username and password, or JWT credentials when supplied. |
-| `AuthBasic` | Sends HTTP Basic credentials. | Sends username and password in the Native handshake. |
-| `AuthHeaders` | Sends `X-ClickHouse-User` and `X-ClickHouse-Key`. | Rejected. |
-| `AuthBearer` | Sends `Authorization: Bearer` with the token. | Uses ClickHouse's JWT handshake. |
-| `AuthMTLS` | Uses HTTPS and sets ClickHouse's certificate-auth header with the username. | Requires TLS. The client certificate comes from the TLS configuration. |
+| `ckhttp.AuthMode` | Behavior |
+| --- | --- |
+| `AuthAuto` | Uses Bearer when `BearerToken`/`GetJWT` is set, Basic when `Username`/`Password` is set, otherwise sends no auth header. |
+| `AuthBasic` | Sends HTTP Basic credentials. |
+| `AuthHeaders` | Sends `X-ClickHouse-User` and `X-ClickHouse-Key`. |
+| `AuthBearer` | Sends `Authorization: Bearer <token>` (calling `GetJWT(ctx)` per request when supplied). |
+| `AuthMTLS` | Uses HTTPS client certificate authentication alongside the username header. |
 
-Set either `BearerToken string` or `GetJWT func(context.Context) (string, error)`. Use `GetJWT` for rotating tokens. HTTP calls it while preparing a request, while Native calls it when opening a connection. A pooled Native connection keeps its authenticated identity for the life of the connection. Use TLS for credentials sent across the network.
+In `ckexec/native`, configure `Username`/`Password`, `JWT` or `GetJWT func(context.Context) (string, error)` (evaluated when dialing each socket), and `TLS` (client certificate authentication uses TLS client certs).
 
-Set `Config.TLS` to a `TLSConfig`. A secure DSN enables TLS automatically. Use `Enabled` for a structured Native TLS address or to promote structured HTTP endpoints to HTTPS.
-
-- `CAFile` or `CAPEM` adds CA roots to the configured root pool or the system roots.
-- `CertFile` or `CertPEM` supplies the client certificate. `KeyFile` or `KeyPEM` supplies its matching private key. For each item, choose one input form.
-- `ServerName` sets the expected TLS server identity. `Config *tls.Config` supplies a base configuration that the client clones. The default configuration constructed by the library uses TLS 1.2 as the minimum.
-- `InsecureSkipVerify` disables server certificate and hostname verification. Leave it false when you rely on TLS to authenticate the server.
+Both drivers share `TLSConfig` (`Enabled`, `CAFile`/`CAPEM`, `CertFile`/`CertPEM`, `KeyFile`/`KeyPEM`, `ServerName`, `Config *tls.Config`, `InsecureSkipVerify`). Secure DSN schemes (`clickhouses://`, `https://`) enable TLS automatically with TLS 1.2 minimum by default.
 
 ### Compression
 
-`Compression` selects response compression and `RequestCompression` selects request compression over HTTP. Both default to `CompressionNone`.
-
-| Value | HTTP | Native TCP |
+| Mode | `ckexec/ckhttp` | `ckexec/native` |
 | --- | --- | --- |
-| `CompressionNone` | No requested compression. | No compressed exchange when both directions are unset. |
-| `CompressionGzip`, `CompressionDeflate` | HTTP content encoding. The client sets `Accept-Encoding` for responses or `Content-Encoding` for request bodies. | Unsupported. |
-| `CompressionLZ4` | ClickHouse framing controlled by the `compress` and `decompress` URL flags. | ClickHouse compressed blocks. |
-| `CompressionZSTD` | ClickHouse framing with ZSTD. | ClickHouse compressed blocks with ZSTD. |
+| `CompressionNone` | No compression (default). | No compression (default). |
+| `CompressionGzip`, `CompressionDeflate` | HTTP `Accept-Encoding` / `Content-Encoding` (stdlib). | Not applicable. |
+| `CompressionLZ4` | ClickHouse checksummed framing (`compress=1` / `decompress=1`). | ClickHouse checksummed Native blocks. |
+| `CompressionZSTD` | ClickHouse framing with ZSTD hooks. | ClickHouse Native blocks with ZSTD hooks. |
 
-For ZSTD, provide both `ZSTDCompress func(dst, src []byte) ([]byte, error)` and `ZSTDDecompress func(dst, src []byte, uncompressedSize int) ([]byte, error)`. ClickHouse frame writers split uncompressed data into chunks of at most 1 MiB by default. This chunk size applies to ClickHouse framing. Native TCP uses one method for the exchange. Set either direction, or set both to the same method. A pinned Native session cannot switch compression or authentication for an operation.
+For ZSTD, supply both `ZSTDCompress` and `ZSTDDecompress` hooks (`WithZSTDCodecs`). ClickHouse frame writers cap each frame at 1 MiB of uncompressed input, and readers verify 16-byte `CH128` checksums and bounded lengths (128 MiB default cap). `ckhttp.Config` separates response `Compression` from `RequestCompression`.
 
 ### Settings and execution options
 
-`Settings` is `map[string]any`. Use a string, boolean, integer, or finite float for a value. `MergeSettings(layers ...Settings) (Settings, error)` normalizes keys to lowercase and values to strings. Later layers win. `ValidateSettings(settings Settings) error` checks a single map.
+Build ClickHouse settings with `query.Setting(key, value)` (`query.SettingKV`). `query.ValidateSettings` rejects invalid or reserved keys (`query`, `query_id`, `database`, `session_id`, `session_timeout`, `session_check`, `role`, `default_format`, `user`, `username`, `password`, and `param_*`). When `async_insert` is enabled, the drivers enforce `wait_for_async_insert = 1` and reject an explicit false value.
 
-Use dedicated APIs for reserved keys `query`, `query_id`, `database`, `session_id`, `session_timeout`, `session_check`, `role`, `default_format`, `user`, `username`, `password`, and names beginning with `param_`. Keys that differ only by case are duplicates within a layer. When `async_insert` is enabled, the library injects `wait_for_async_insert=1` and rejects an explicit false value.
+Customize individual calls with `ckexec.ExecOption`:
 
-`client.WithSettings(settings)` returns a derived client that shares the parent transport. It applies defaults to each new request through that client. If the settings are invalid, the next execution reports the error. Execution combines compiled defaults, connection defaults, session defaults, derived defaults, per-call settings, and required compiler settings in that order.
-
-| Execution option | Use |
+| `ckexec.ExecOption` | Use |
 | --- | --- |
-| `WithExecSettings(Settings)` | Apply settings to one execution. |
-| `WithQueryID(string)` | Assign a ClickHouse query ID for correlation or cancellation. |
-| `WithExecTimeout(time.Duration)` | Override the configured timeout with a positive duration. Zero falls back to the client default. |
-| `WithExecFormat(string)` | Request a result format supported by the transport and execution method. |
-| `WithExecHeaders(http.Header)` | Override or extend HTTP headers for the request. |
-| `WithExecRoles(...string)` | Override the default roles for an HTTP or Native TCP execution. |
-| `WithExecAuth(Auth)` | Override credentials. The client rejects overrides when the DSN supplied credentials. |
-| `WithExecCompression(Compression)`, `WithExecRequestCompression(Compression)` | Override response or request compression. Pass `CompressionNone` to explicitly clear a default. |
-| `WithExecTrace(TraceContext)` | Set trace context explicitly. By default the runtime checks the Go context. |
-| `WithIgnoreErrorResponse(...bool)` | Omit the argument for true. For a rejected HTTP command classified as a request failure, `ExecRaw` returns the response body and status in `ExecResult`. Check the status before treating the command as successful. |
-
-Calling `WithRoles()` or `WithExecRoles()` with zero arguments, or setting `Config.Roles` to `[]string{}`, selects an explicit empty role list. Native TCP enforces it with `SET ROLE NONE`. HTTP sends named roles as query parameters, which cannot express `SET ROLE NONE`, so a statement with an effective empty role list returns a client validation error before sending a request. You can still open the HTTP client, call `Ping`, or override the empty default for an execution with `WithExecRoles("analyst")`.
-
-Native TCP applies the requested roles on the leased socket before a query or batch. If a later execution omits roles, Native clears a cached client-managed selection with `SET ROLE DEFAULT`. Manual `SET ROLE` and `SET DEFAULT ROLE` invalidate the role cache. A pinned `RunInSession` reapplies client-managed roles on the next execution that specifies them. Without such an override, a manual `SET ROLE` remains in effect on the pinned connection. Outside a pinned session, the transport retires the socket after either manual role statement.
+| `WithQueryID(id)` | Bind an explicit ClickHouse `query_id` for correlation or `ckadmin.KillQuery(id)`. |
+| `WithSettings(kvs...)` / `WithSettingsMap(m)` | Merge per-call ClickHouse settings onto the operation. |
+| `WithTimeout(d)` | Set a per-call timeout deadline. |
+| `WithFormat(format)` | Override response format on multi-format drivers such as `ckhttp`. |
+| `WithRoles(roles...)` | Override RBAC roles for the call. Passing zero arguments explicitly selects `SET ROLE NONE` on Native TCP (rejected before send on HTTP because query parameters cannot express `NONE`). |
+| `WithQuotaKey(key)` | Override the ClickHouse quota key. |
+| `WithProgress(fn)` | Receive incremental Native TCP `ckexec.Progress` packets. |
+| `WithProfileInfo(fn)` | Receive Native TCP `ckexec.ProfileInfo` packets. |
+| `WithProfileEvents(fn)` | Receive Native TCP `ProfileEvents` `ColumnBlock`s. |
+| `WithLogs(fn)` | Receive Native TCP server log `ColumnBlock`s. |
 
 ### Check and close the client
 
-`Client.Ping(ctx)` calls the HTTP ping endpoint or exchanges Native ping and pong packets. `Client.HealthCheck(ctx)` is a deprecated alias for `Ping`. A successful check establishes transport reachability. Use a query to verify access to a database or table.
-
-`Client.Close() error` cancels outstanding work, closes the transport when it implements `io.Closer`, and waits for tracked work. It is idempotent. Close the shared client when its owners are done. Closing a derived client also closes its parent and other derived clients.
+Call `client.Ping(ctx)` to verify reachability (`GET /ping` over HTTP or `Ping`/`Pong` over Native TCP). Always `Close()` the client when done; `Close` is idempotent, cancels background work, releases pooled connections, and drains in-flight HTTP session recovery goroutines.
 
 ```go
 package main
@@ -374,21 +372,22 @@ import (
 	"log"
 	"time"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec/ckhttp"
+	"github.com/ecospec/go-ckom/query"
 )
 
 func check() (err error) {
-	client, err := ckom.Open(ckom.Config{
-		Protocol:       ckom.ProtocolHTTP,
-		Host:           "http://127.0.0.1:8123",
+	client, err := ckhttp.Open(ckhttp.Config{
+		Endpoints:      []string{"http://127.0.0.1:8123"},
 		Application:    "telemetry-worker",
 		RequestTimeout: 5 * time.Second,
-		Settings:       ckom.Settings{"max_threads": 4},
+		Settings:       []query.SettingKV{query.Setting("max_threads", 4)},
 	})
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, client.Close()) }()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return client.Ping(ctx)
@@ -403,11 +402,13 @@ func main() {
 
 ## Schemas and engines
 
-Define each ClickHouse table once and reuse its typed column handles in DDL, queries, and inserts. The table's engine type controls which query methods Go allows, and each column's role controls where you can use it.
+Layer 2b (`schema`) defines ClickHouse tables as plain Go structs with zero reflection, compile-time column read/write roles, unified ClickHouse type descriptors, 3-tier open engine capabilities, and deterministic `CREATE` / `DROP` DDL compilers. `schema` imports zero `query`, `ckexec`, networking, or `database/sql` packages.
 
 ### Define a table
 
-Use `NewTableBuilder(name, engine)` or `NewTableBuilderIn(database, name, engine)`. Call `AddColumn(builder, column)` for each column and keep the returned bound handle. Supply up to one `TableOptions` value to `builder.Build`. The result is a `Table[E]` that carries the engine type `E` and can be passed to `From`, `Insert`, or DDL helpers.
+Embed `schema.Table[Self, C]` inside a Go struct with typed column fields, then instantiate it with `schema.Define`, `schema.DefineIn`, or `schema.DefineTemporary`. Pointer promotion binds the embedded `Table` automatically — no manual `d.Build()` assignment is required, and omitting the embedded `schema.Table` fails at compile time.
+
+Inside the initializer, `*schema.Def[C]` provides Go 1.27 concrete generic methods (`Col[T any]`, `Materialized[T any]`, `Alias[T any]`, `Ephemeral[T any]`) that infer `T` directly from the `schema` type descriptor.
 
 ```go
 package main
@@ -416,180 +417,152 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/ecospec/go-ckom"
-	"github.com/ecospec/go-ckom/fn"
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-func main() {
-	builder := ckom.NewTableBuilderIn("telemetry", "probes",
-		ckom.NewReplacingMergeTree("version", ""))
-	id := ckom.AddColumn(builder, ckom.Column("probe_id", ckom.String()))
-	ckom.AddColumn(builder, ckom.Column("version", ckom.UInt64()))
-	source := ckom.AddColumn(builder, ckom.Column("source", ckom.String()).Ephemeral())
-	ckom.AddColumn(builder, ckom.Column("normalized_source", ckom.String()).
-		Materialized(fn.Lower(source.Ref())))
+type probesTable struct {
+	schema.Table[probesTable, schema.CapFinalizable]
+	ProbeID          schema.Col[string]
+	Version          schema.Col[uint64]
+	Source           schema.EphemeralCol[string]
+	NormalizedSource schema.ComputedCol[string]
+}
 
-	probes := builder.Build(ckom.TableOptions{OrderBy: []ckom.AnyExpr{id}})
-	schema := ckom.NewSchema()
-	if err := schema.RegisterTable(probes); err != nil {
-		log.Fatal(err)
-	}
-	ddl, err := ckom.ExportDDL(schema, ckom.ExportOptions{})
+var probes = schema.DefineIn("telemetry", "probes", func(t *probesTable, d *schema.Def[schema.CapFinalizable]) {
+	t.ProbeID = d.Col("probe_id", schema.LowCardinality(schema.String()))
+	t.Version = d.Col("version", schema.UInt64())
+	t.Source = d.Ephemeral("source", schema.String())
+	t.NormalizedSource = d.Materialized("normalized_source", schema.String(), expr.Lower(t.ProbeID))
+	d.Engine(schema.ReplacingMergeTree(t.Version))
+	d.OrderBy(t.ProbeID)
+})
+
+func main() {
+	ddl, err := probes.CreateDDL(true)
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Print(string(ddl))
+	fmt.Println(ddl)
 }
 ```
 
-`NewTable(name, engine, opts ...TableOptions)` and `NewTableIn(database, name, engine, opts ...TableOptions)` construct a table directly. Set `TableOptions.Columns` to supply declarations. Use `ColFrom(table, col)` to bind a column handle when you did not obtain it from `AddColumn`. `BindWritable`, `BindComputed`, and `BindEphemeral` are role-specific forms of `ColFrom`.
-
-`table.WithOptions(opts)` returns a table with the same identity and replacement options. A nil `opts.Columns` keeps the existing columns. Validation is surfaced by consumers such as DDL compilation and schema registration. Creating or exporting a definition does not alter existing tables. [DDL and migrations](reference/12-ddl-and-migrations.md)
-
-Use `Alias(table, name)` or `table.As(name)` when the same table appears more than once in a query. Rebind the original columns to the aliased source with `ColFrom(alias, col)` before referencing that occurrence. A column bound to one table cannot be rebound to an unrelated table. [Joins and nullability](reference/08-joins-and-nullability.md)
+When a table appears more than once in a query (such as a self-join), call `t.As("alias")`. It returns a fresh `Self` with every column field rebound to `"alias"` and a distinct `SourceID` with zero reflection. [Joins and nullability](reference/08-joins-and-nullability.md)
 
 ### Column roles and modifiers
 
-| Go type | How to declare it | Where to use it |
+| Go type | Declared via (`*schema.Def[C]`) | Compile-time permissions |
 | --- | --- | --- |
-| `WritableCol[T]` | Start with `Column(name, DataType[T])`. Use `.Default(v T)` for a literal default or `.DefaultExpr(e Expr[T])` for an expression default. | Select it or pass it to insert helpers. |
-| `ComputedCol[T]` | Call `.Materialized(e Expr[T])` or `.Alias(e Expr[T])` on a writable declaration. | Select it. The insert column interface excludes it at compile time. |
-| `EphemeralCol[T]` | Call `.Ephemeral()` or `.Ephemeral(e Expr[T])` with a single default expression. | Supply it on insert. Use `.Ref()` to reference it from another column's DDL expression. It is unavailable as a readable projection. |
+| `schema.Col[T]` | `d.Col[T any](name, typ, opts...)` | Readable (`expr.Expr[T]` embedded: `.Eq`, `.Gt`, `.As`, `.Asc`, `.Cast[U]`) AND writable (`schema.InsertCol[T]`, `.Set`, `.SetDefault`, `.SetOptional`). |
+| `schema.ComputedCol[T]` | `d.Materialized[T any](name, typ, ex, opts...)` · `d.Alias[T any](name, typ, ex, opts...)` | Readable (`expr.Expr[T]` embedded). Does NOT implement `schema.InsertColumn` and has no `.Set` — rejected by `InsertInto` and `InsertBlock.Col` at compile time. |
+| `schema.EphemeralCol[T]` | `d.Ephemeral[T any](name, typ)` | Writable (`schema.InsertCol[T]`, `.Set`, `.SetDefault`, `.SetOptional`). Does NOT embed `expr.Expr[T]` or implement `expr.AnyExpr` — rejected by `Select`, `Where`, and `OrderBy` at compile time. |
 
-`Insert(...).Values` and `InsertFromSelect` require every ordinary column without a declared default. A `DEFAULT` value or expression makes the column optional and describes what ClickHouse supplies for omitted data. `.RequiredOnInsert()` also requires a defaulted, `Nested`, or ephemeral column, rejects an explicit `DEFAULT`, and keeps the column mandatory in a batch projection. [Inserts and batches](reference/09-inserts-and-batches.md)
+Attach column DDL modifiers via `schema.ColOption`:
 
-`.Key(key string)` sets the logical projection key while keeping the physical ClickHouse column name. `.TTL(expr AnyExpr)` and `.Comment(text string)` attach column DDL metadata. `.Codec(codecs ...CodecSpec)` declares a storage codec chain in order. Use `CodecDelta`, `CodecDoubleDelta`, or `CodecGorilla` with an optional integer width, `CodecLZ4HC` or `CodecZSTD` with an optional level, or the no-argument constructors `CodecLZ4()`, `CodecNone()`, and `CodecT64()`. Use `NewCodec(name string, args ...AnyExpr)` for an explicit codec name and DDL arguments. ClickHouse determines which codec and column combinations it supports.
+- `schema.Default(expr.AnyExpr)`: Declares a column `DEFAULT` expression (use `expr.Lit` for inline DDL constants).
+- `schema.Codec(codecs...)`: Declares a compression codec chain using `schema.DoubleDelta`, `Delta`, `Gorilla`, `FPC`, `T64`, `LZ4`, `LZ4HC`, `ZSTD(level...)`, or `CustomCodec(name, args...)`.
 
-### Engines and capabilities
+### Engines and 3-tier open capabilities
 
-Keep the concrete engine type through `Table[E]` and `Query[E]` so Go can check the available methods.
+Rather than encoding dozens of rigid engine types into `Query`, `schema` classifies engines into 3 open capability tags implementing `schema.Cap`:
 
-| Interface | Capability |
+| Capability tag | Constraint | Allowed query modifiers | Representative engines |
+| --- | --- | --- | --- |
+| `schema.CapPlain` | `Cap` | Standard SQL only (`PREWHERE`, `SAMPLE`, `FINAL` rejected at compile time) | `Memory()`, `View()`, `LogEngine()`, `TinyLog()`, `StripeLog()`, `NullEngine()` |
+| `schema.CapMergeTree` | `MergeTreeCap` | `Pipe(query.Prewhere, ...)` and `Pipe(query.Sample, ...)` (`FINAL` rejected at compile time) | `MergeTree()`, `ReplicatedMergeTree(zkPath, replica)`, `SharedMergeTree()`, `Distributed(MergeTree(), cfg)` |
+| `schema.CapFinalizable` | `MergeTreeCap` & `FinalizableCap` | `Pipe(query.Prewhere, ...)`, `Pipe(query.Sample, ...)`, AND `Pipe(query.Final)` | `ReplacingMergeTree`, `SummingMergeTree`, `AggregatingMergeTree`, `CollapsingMergeTree`, `VersionedCollapsingMergeTree`, `CoalescingMergeTree` (plus `Replicated*`, `Shared*`, and `Distributed[CapFinalizable]`) |
+
+#### Capability-preserving `Distributed` and `CustomEngine`
+
+- **`schema.Distributed[C Cap](local Engine[C], cfg DistConfig) Engine[C]`**: Preserves the exact capability tag `C` of the underlying local engine. A local dev table using `ReplacingMergeTree()` and a production table using `Distributed(SharedReplacingMergeTree(), cfg)` share the identical Go type `schema.Table[MyTable, schema.CapFinalizable]`.
+- **`schema.CustomEngine[C Cap](engineSQL string, colRefs ...EngineColRef) Engine[C]`**: Opens the type system to any specialized or future ClickHouse engine while still enforcing capability tag `C` and validating column references.
+
+Per-source modifiers `schema.Final(tbl)` (requires `FinalizableCap`) and `schema.Sample(tbl, ratio, offset...)` (requires `MergeTreeCap`) return a `schema.ModifiedTable[C]` that preserves `FINAL`/`SAMPLE` across JOINs and `cksql` templates without reflection.
+
+### Table clauses, indexes, projections, and TTL
+
+Call these methods on `*schema.Def[C]` inside `schema.Define`:
+
+| Method on `*schema.Def[C]` | ClickHouse DDL clause |
 | --- | --- |
-| `Engine` | A supported table engine. |
-| `MergeTreeFamily` | Enables `Prewhere` and `Sample` or `SampleExpr`. The server still needs a sampling key for sampling. |
-| `FinalizableEngine` | Enables `Final` for the supported Replacing, Summing, Aggregating, Collapsing, and VersionedCollapsing engines and their replicated forms. |
-| `AlterableEngine` | Marks the MergeTree-family engines as eligible for column alteration. |
-| `ReplicatedEngine` | Marks the replicated MergeTree variants. |
+| `d.Engine(e Engine[C])` | `ENGINE = ...` (engine column arguments validated against the table schema) |
+| `d.OrderBy(cols...)` | `ORDER BY ...` |
+| `d.PartitionBy(ex)` | `PARTITION BY ...` |
+| `d.PrimaryKey(cols...)` | `PRIMARY KEY ...` |
+| `d.SampleBy(ex)` | `SAMPLE BY ...` |
+| `d.Index(idx IndexDef)` | `INDEX ...` via `schema.SkipIndex(...)`, `schema.TextIndex(name, col, TextIndexConfig{...})` (ClickHouse 26.x native `TYPE text`), or `schema.VectorIndex(name, col, VectorIndexConfig{...})` (`TYPE vector_similarity`) |
+| `d.Projection(p ProjectionDef)` | `PROJECTION name (SELECT ... [GROUP BY ...] [ORDER BY ...])` via `schema.Projection(name, exprs...)` (supports virtual `schema.PartOffset()` `_part_offset`) |
+| `d.TTL(rules...)` | `TTL ...` via `schema.TTLDelete`, `TTLToDisk`, `TTLToVolume`, `TTLRecompress` |
+| `d.Settings(kvs...)` | `SETTINGS ...` via `schema.Setting(key, val)` |
 
-#### MergeTree family
+### DDL methods on `Table`
 
-| Engine | Constructor and role |
-| --- | --- |
-| `MergeTree` | `NewMergeTree()` stores sorted parts. |
-| `ReplacingMergeTree` | `NewReplacingMergeTree(versionColumn, isDeletedColumn)` supports replacement by sorting key. Pass empty strings to omit both arguments. The deletion flag requires a version column. Supply physical column names, including `is_deleted` when that is the name of your deletion flag. |
-| `SummingMergeTree` | `NewSummingMergeTree(columns ...string)` optionally names columns to sum during merges. |
-| `AggregatingMergeTree` | `NewAggregatingMergeTree()` merges aggregate state columns. |
-| `CollapsingMergeTree` | `NewCollapsingMergeTree(signColumn)` uses a sign column to collapse rows. |
-| `VersionedCollapsingMergeTree` | `NewVersionedCollapsingMergeTree(signColumn, versionColumn)` adds a version column to the collapse rules. |
-| `CoalescingMergeTree` | `NewCoalescingMergeTree(columns ...string)` optionally names columns to coalesce during merges. Check server support. |
-| `GraphiteMergeTree` | `NewGraphiteMergeTree(configName)` names a server-side Graphite rollup configuration. |
+Every table struct inherits these methods from `schema.Table[Self, C]`:
 
-Each replicated constructor takes `zooKeeperPath, replicaName string` first, followed by the corresponding engine arguments. The types are `ReplicatedMergeTree`, `ReplicatedReplacingMergeTree`, `ReplicatedSummingMergeTree`, `ReplicatedAggregatingMergeTree`, `ReplicatedCollapsingMergeTree`, `ReplicatedVersionedCollapsingMergeTree`, `ReplicatedCoalescingMergeTree`, and `ReplicatedGraphiteMergeTree`. The DDL compiler requires a nonempty coordination path and replica name.
+- `CreateDDL(ifNotExists ...bool) (string, error)`
+- `CreateTemporaryDDL(ifNotExists ...bool) (string, error)` (rejects database-qualified tables because ClickHouse temporary tables are session-scoped)
+- `DropDDL(ifExists ...bool) (string, error)`
+- `Validate() error`, `Columns() []ColumnMeta`, `TableName()`, `Database()`, `AliasName()`, `Temporary()`, `SourceID()`
 
-#### Other engines
-
-| Engine | Constructor and role |
-| --- | --- |
-| `Memory` | `NewMemory()` keeps rows in memory. Use it for the temporary-table workflow in the [quickstart](reference/02-quickstart.md). |
-| `Log`, `TinyLog`, `StripeLog` | `NewLog()`, `NewTinyLog()`, and `NewStripeLog()` select the corresponding log-family storage engine. |
-| `Buffer` | `NewBuffer(database, table, numLayers, minTime, maxTime, minRows, maxRows, minBytes, maxBytes)` buffers writes to a destination. The layer count and all thresholds are `uint64`. |
-| `Distributed` | `NewDistributed(cluster, database, table, shardingKey, policy)` addresses a cluster table. The sharding key is an `AnyExpr`. Pass `nil` and an empty policy to omit both. A policy requires a sharding key. |
-| `NullEngine` | `NewNullEngine()` renders ClickHouse's `Null` engine, which discards stored rows. |
-
-### Table options
-
-| Field | Type and use |
-| --- | --- |
-| `Columns` | `[]AnyColumn` supplies declarations. `Build` places columns registered with `AddColumn` first. |
-| `OrderBy`, `PartitionBy`, `PrimaryKey` | `[]AnyExpr` describes the MergeTree sorting, partition, and primary-key expressions. A non-nil empty `OrderBy` emits `ORDER BY tuple()`. The compiler also emits that clause when both sorting and primary keys are absent. |
-| `SampleBy` | `AnyExpr` defines the MergeTree sampling key. |
-| `TTL` | `[]AnyExpr` specifies table-level MergeTree TTL rules. |
-| `Settings` | `[]Setting` supplies engine settings. Construct entries with `SettingKV` or `SettingExpr`. |
-| `OnCluster` | `string` names the cluster for table DDL. |
-| `Indices` | `[]IndexDef` declares data-skipping indexes. Use `Index(name, expr, kind, granularity, args...)`, where granularity is `uint64` and extra arguments are `AnyExpr` values. |
-| `Projections` | `[]ProjectionDef` declares stored projections, each with a `Name string` and a `Select AnyQuery` over columns of this table. |
-| `Comment` | `string` attaches a table comment. |
-| `Temporary` | `bool` marks a session-local table. Use an unqualified name and an engine supported for temporary tables. |
-| `DependsOn` | `[]TableRef` records explicit dependencies for ordering during schema export. |
-
-### Registry and views
-
-Create a registry with `NewSchema()`. `RegisterTable(AnyTable) error` and `RegisterMaterializedView(MaterializedView) error` register definitions and reject duplicate database and object names. `MustRegisterTable` and `MustRegisterMaterializedView` panic on invalid registration. Export the registry with `ExportDDL` or `ExportSchemaSQL`. [DDL and migrations](reference/12-ddl-and-migrations.md)
-
-Use `NewMaterializedView(name, opts)` or `NewMaterializedViewIn(database, name, opts)` for a materialized view. Provide `Select AnyQuery` and choose either `To MaterializedViewTarget` (a table or `TableRef`) or `Engine Engine` for view-owned storage. Set `Populate` only with view-owned storage. `MaterializedViewOptions` also accepts `IfNotExists bool`, `OnCluster string`, `Settings []Setting`, and `Comment string`. When using `To`, alias each computed SELECT expression to its physical destination column name.
-
-For an ordinary ClickHouse view, issue `CREATE VIEW` with a command. Describe its readable columns with `NewTable` or `NewTableIn` for SELECT queries, and use commands for the view's DDL. The typed view constructor and registry entry are for `MaterializedView`. [Raw SQL with cksql](reference/13-raw-sql-cksql.md)
+Execute compiled DDL strings with `ckexec.Run(ctx, drv, query.CompiledPlan{Statement: ddl})` or create managed temporary tables with `session.CreateTemporaryTable(ctx, tbl)`. [DDL and migrations](reference/12-ddl-and-migrations.md)
 
 ## Types and values
 
-Choose a `ckom.DataType[T]` for each column or typed parameter. It describes the ClickHouse declaration and gives Go the value type `T` for writes and typed reads. The `cktype` package supplies representations for values that need exact precision, explicit nullability, or ClickHouse-specific structure.
+ClickHouse column and parameter type descriptors (`cktype.Type[T]`) are constructed in `schema` (`schema.String()`, `schema.Decimal(20, 5)`, `schema.DateTime64(3, "UTC")`) so there is zero `Type` suffix stuttering. Exact Go value representations live in Layer 1 (`cktype`), independent of SQL ASTs, transports, and `database/sql`. Every `cktype` value implements `Scan(any) error` and `SQLValue() (any, error)` via duck typing.
 
 ### Scalar types
 
-| Constructors in `ckom` | Go value |
+| Descriptor in `schema` | Go value type `T` |
 | --- | --- |
 | `Int8()`, `Int16()`, `Int32()`, `Int64()` | `int8`, `int16`, `int32`, `int64` |
 | `UInt8()`, `UInt16()`, `UInt32()`, `UInt64()` | `uint8`, `uint16`, `uint32`, `uint64` |
 | `Int128()`, `Int256()`, `UInt128()`, `UInt256()` | `cktype.Int128`, `cktype.Int256`, `cktype.UInt128`, `cktype.UInt256` |
 | `Float32()`, `Float64()` | `float32`, `float64` |
-| `BFloat16()` | `cktype.BFloat16` stores the 16-bit representation. Construct it with `BFloat16FromBits` or `BFloat16FromFloat32` and read it with `.Bits()` or `.Float32()`. |
+| `BFloat16()` | `cktype.BFloat16` (`BFloat16FromBits`, `BFloat16FromFloat32`, `.Bits()`, `.Float32()`) |
 | `Bool()` | `bool` |
-| `String()`, `FixedString(length int)` | `string`. The fixed width counts bytes. The binary encoder pads shorter values with zero bytes and rejects values that exceed the width. |
-| `UUID()` | `cktype.UUID` |
-| `IPv4()`, `IPv6()` | `netip.Addr`. Match the address to the column family. |
+| `String()`, `FixedString(n int)` | `string` (fixed width counts bytes; shorter binary inputs are zero-padded and wider inputs fail) |
+| `UUID()` | `cktype.UUID` (`NewUUID`, `NewUUIDv7`, `ParseUUID`, `MustParseUUID`; RFC byte order in Go, 64-bit lane-swapped on ClickHouse wire) |
+| `IPv4()`, `IPv6()` | `netip.Addr` |
 
-Wide integers hold two or four `uint64` limbs in least-significant-first order. Signed values use two's complement. The binary forms encode each limb little-endian. Convert with `BigInt()` or use the checked `*FromBigInt` constructors and `ParseInt128`, `ParseInt256`, `ParseUInt128`, or `ParseUInt256`. JSON marshaling emits the exact integer as a string. Unmarshaling accepts a quoted integer or a bare JSON integer, with range checks.
-
-`cktype.NewUUID()` generates a v4 UUID, `NewUUIDv7()` generates v7, and `ParseUUID` parses text. `Bytes()` and `UUIDFromBytes` use RFC byte order. `AppendClickHouseBinary` and `ReadUUIDClickHouseBinary` use ClickHouse wire order, which reverses the bytes within each 64-bit lane.
+Wide integers store two or four `uint64` limbs in least-significant-first order (two's complement for signed values) with checked `*FromBigInt`, `*FromInt64`/`*FromUint64`, and `Parse*` constructors.
 
 ### Exact decimals
 
-`Decimal(precision, scale uint8)` and `Decimal32(scale uint8)`, `Decimal64(scale uint8)`, `Decimal128(scale uint8)`, and `Decimal256(scale uint8)` all use `cktype.Decimal`. Precision must be from 1 to 76, and scale must be between zero and precision. The width-specific constructors have precision 9, 18, 38, and 76 respectively. Build a value from text with `cktype.ParseDecimal`, from a coefficient with `NewDecimal` or `DecimalFromBigInt`, or through exact arithmetic on Decimal values. JSON encodes the value as decimal text in a string and accepts either a string or a JSON number on input.
+`schema.Decimal(p, s)`, `Decimal32(s)`, `Decimal64(s)`, `Decimal128(s)`, and `Decimal256(s)` all bind to `cktype.Decimal`. Precision must be in `1..76` and scale in `0..p`.
 
-`cktype.NewDecimalSpec(precision, scale uint8)` validates a binary decimal declaration. `DecimalSpec` exposes `Validate`, `ByteWidth`, `AppendBinary`, and `ReadBinary`. Its encoder requires exact conversion to the column scale and rejects coefficients outside the declared precision. Apply `Quantize` or `Quo` with an explicit `RoundingMode` when the application needs rounding.
+Internally, `cktype.Decimal` uses a 3-tier representation — inline `int64`, inline 2-limb `Int128`, and owned `*big.Int` — keeping `Decimal(20, 5)` and `Decimal128` heap-allocation-free in columnar slices. Construct values cleanly with:
 
-| `cktype.RoundingMode` | Rule |
-| --- | --- |
-| `RoundHalfAwayFromZero` | Round to nearest, with ties away from zero. |
-| `RoundHalfEven` | Round to nearest, with ties to an even coefficient. |
-| `RoundTowardZero` | Truncate toward zero. |
-| `RoundFloor` | Round toward negative infinity. |
-| `RoundCeil` | Round toward positive infinity. |
-| `RoundExact` | Return an error if reducing the scale would discard a nonzero digit. |
+- `cktype.ParseDecimal(s)` / `MustParseDecimal(s)`
+- `cktype.ParseDecimalStrict(text, prec, scale)` / `MustDecimalStrict(text, prec, scale)` (checks declared precision and scale)
+- `cktype.DecimalFromUnscaledInt64(unscaled, prec, scale)`, `DecimalFromUnscaledInt128`, `DecimalFromUnscaledBigInt` (explicit unscaled integer naming prevents scale-magnitude ambiguity and checks overflow strictly)
+- `cktype.NewDecimal(coef, scale)` / `DecimalFromBigInt(coef, scale)`
 
-`fn.SumDecimal` uses the input's Decimal metadata and casts the SQL result to a Decimal with the original scale and precision widened to at least 38, up to 76. For example, summing `Decimal(20, 5)` produces `Decimal(38, 5)` and decodes as `cktype.Decimal`. Provide type metadata when the input is a custom expression. [Quickstart](reference/02-quickstart.md)
+`cktype.NewDecimalSpec(precision, scale)` validates binary storage bounds and requires exact rescaling unless you explicitly call `Quantize` or `Quo` with a `cktype.RoundingMode` (`RoundHalfAwayFromZero`, `RoundHalfEven`, `RoundTowardZero`, `RoundFloor`, `RoundCeil`, `RoundExact`).
 
 ### Dates, instants, and clock values
 
-| Constructor in `ckom` | Go value and interpretation |
-| --- | --- |
-| `Date()` | `cktype.Date` counts unsigned 16-bit days since 1970-01-01. Use `NewDate`, `ParseDate`, or `DateFromTime`. |
-| `Date32()` | `cktype.Date32` counts signed 32-bit days. The default constructors and readers use the portable 1900–2299 range. Pass `WithWideDateRange()` to the value constructors or `ReadDate32Binary` for the full signed day count. Check server support separately. |
-| `DateTime(tz ...string)` | `time.Time` with second precision. Supply up to one timezone name in the column declaration. |
-| `DateTime64(precision uint8, tz ...string)` | `cktype.DateTime64` stores signed epoch ticks, precision from 0 to 9, and a display location. Supply up to one timezone name in the column declaration. |
-| `Time()` | `cktype.Time` stores a signed clock value or duration in seconds up to ±999:59:59. Use `NewTime` or `ParseTime`. |
-| `Time64(precision uint8)` | `cktype.Time64` stores signed ticks at precision 0 to 9. Use `NewTime64` or `ParseTime64`. `Time64Spec{Precision: p}` reads and writes binary values with exact rescaling. |
-
-Use `cktype.NewDateTime64` with a `time.Time`, `ParseDateTime64` with text, or `DateTime64FromTicks` with ticks. `WithLocation(loc)` sets the display location and interprets input without an offset in that location. The default is UTC. Sub-tick precision is normally dropped toward the earlier instant. `WithExactSubseconds()` rejects a value that needs that truncation. `WithWideRange()` allows the full signed tick range at the given precision. `DateTime64Spec` carries `Precision`, `Location`, and `WideRange` for binary reads and writes. Its encoder requires exact rescaling.
-
-The `Time` and `Time64` values carry no timezone. Confirm server support and settings before using their ClickHouse column types. [Compatibility and benchmarks](reference/20-compatibility-and-benchmarks.md)
-
-### Nullable values and enums
-
-`Nullable(inner)` returns `DataType[cktype.Option[T]]`. Use `State()` to distinguish omission from an explicit SQL NULL. `Get()` returns the value and whether it is present. The type parser rejects `Nullable` around Array, Map, Tuple, Nested, Variant, Dynamic, or another Nullable. To store an array of nullable elements, apply `Nullable` to the element type.
-
-| State | Constructor | Meaning |
+| Descriptor in `schema` | Go value type `T` | Notes |
 | --- | --- | --- |
-| `Unset` | `cktype.None[T]()` or the zero Go value | Omitted input. An insert path that supports defaults can use it to request the column's default. |
-| `NullState` | `cktype.Null[T]()` | Explicit NULL. |
-| `Present` | `cktype.Some(v)` | A value, including a zero value such as `0` or `""`. |
+| `Date()` | `cktype.Date` | Unsigned 16-bit days since `1970-01-01` (`NewDate`, `ParseDate`, `DateFromTime`). |
+| `Date32()` | `cktype.Date32` | Signed 32-bit days (`1900–2299` portable default; pass `cktype.WithWideDateRange()` for full range). |
+| `DateTime(tz ...string)` | `time.Time` | Second precision with optional IANA timezone. |
+| `DateTime64(p uint8, tz ...string)` | `time.Time` | Sub-second precision `0..9`. Wire formatting (`cktype.FormatTime64Param`) avoids `time.Time.UnixNano()` overflow and validates `[1900-01-01, 2299-12-31]`. |
+| `DateTime64Ticks(p uint8, tz ...string)` | `cktype.Ticks64` | GC-free raw int64 ticks (`cktype.Ticks64FromTime`), ideal for zero-copy `ColTicks` / `AppendTicks`. |
 
-`OptFromPtr(p)` maps a nil pointer to explicit null and copies the value of a non-nil pointer. For JSON struct fields, use a tag such as `json:"assignee,omitzero"`. It omits unset options and keeps explicit null and present values. Marshaling an unset option directly returns an error. [Inserts and batches](reference/09-inserts-and-batches.md)
+`cktype` also provides standalone `cktype.DateTime64` (ticks + precision + location), `cktype.Time`, and `cktype.Time64` value types with binary codecs and specs (`DateTime64Spec`, `Time64Spec`) for low-level wire processing.
 
-`LowCardinality(inner)` keeps the Go value type of the inner declaration. Use `Enum8` or `Enum16` for string labels, and `Enum8As[S]` or `Enum16As[S]` for a named string type. Declare members with `EnumMember{Label: "open", Value: 2}`. Labels must be nonempty and unique, and values must be unique and fit the signed width, from −128 to 127 for `Enum8` or −32768 to 32767 for `Enum16`. Pass the label as the Go value and use one of the declared labels when writing it.
+### Nullable vs Optional and enums
 
-The support queue example models status and priority as `Enum8`, validates the email at its input boundary, and projects a typed JSON plan field. [Support tickets example](../examples/support-tickets/README.md)
+go-ckom v2 separates SQL nullability from 3-state insert omission:
+
+| Type | States | Constructors | Use |
+| --- | --- | --- | --- |
+| `cktype.Nullable[T]` (2-state) | `Valid == false` (NULL) · `Valid == true` (`Val`) | `cktype.SomeNullable(v)`, `cktype.NullValue[T]()`, `cktype.NullableFromPtr(p)` | Returned by `schema.Nullable(inner)`, `expr.Nullable(col)`, `expr.JSONPath`, `expr.NullIf`, `expr.SafeDivideDecimal`, `expr.TryCast[U]`. Zero ambiguity between unset and NULL. |
+| `cktype.Optional[T]` / `cktype.Option[T]` (3-state) | `Unset` · `NullState` · `Present` | `cktype.None[T]()`, `cktype.Null[T]()`, `cktype.Some(v)`, `cktype.OptFromPtr(p)` | Used with `col.SetOptional(opt)` and JSON/generated insert rows (`json:"qty,omitzero"`) to distinguish omitting a column (`DEFAULT`) from explicit SQL `NULL` or a zero value. |
+
+`schema.LowCardinality(inner)` preserves the inner Go type `T`. `schema.Enum8(members...)` and `schema.Enum16(members...)` bind to `string` using `schema.EnumMember{Name: "open", Value: 2}`, validating signed width (`-128..127` / `-32768..32767`) and escaping labels independently.
+
+The support-tickets example uses `Enum8` columns and typed `JSONPath` extraction. [Support tickets example](../examples/support-tickets/README.md)
 
 
 [Example source: support-tickets](../examples/support-tickets/)
@@ -598,13 +571,12 @@ The support queue example models status and priority as `Enum8`, validates the e
 
 ```sql
 CREATE TEMPORARY TABLE `tickets` (
-  `ticket_id` UInt32,
-  `status` Enum8('new' = 1, 'open' = 2, 'pending' = 3, 'hold' = 4, 'solved' = 5, 'closed' = 6),
-  `priority` Enum8('low' = 1, 'normal' = 2, 'high' = 3, 'urgent' = 4),
-  `requester_email` String,
-  `account` JSON(plan String)
-)
-ENGINE = Memory
+    `ticket_id` UInt32,
+    `status` Enum8('new' = 1, 'open' = 2, 'pending' = 3, 'hold' = 4, 'solved' = 5, 'closed' = 6),
+    `priority` Enum8('low' = 1, 'normal' = 2, 'high' = 3, 'urgent' = 4),
+    `requester_email` String,
+    `account` JSON(plan String)
+) ENGINE = Memory
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
@@ -617,25 +589,21 @@ ENGINE = Memory
 **insert_tickets**
 
 ```sql
-INSERT INTO `tickets` (`ticket_id`, `status`, `priority`, `requester_email`, `account`) FORMAT Values
-(101, 'open', 'normal', 'ana@example.com', '{"plan":"team","seats":12}'), (102, 'new', 'urgent', 'ben@example.com', '{"plan":"enterprise","seats":400}'), (103, 'pending', 'high', 'cy@example.com', '{"plan":"free","seats":1}'), (104, 'solved', 'urgent', 'dee@example.com', '{"plan":"team","seats":5}'), (105, 'open', 'urgent', 'eve@example.com', '{"plan":"free","seats":2}')
+INSERT INTO `tickets` (`ticket_id`, `status`, `priority`, `requester_email`, `account`) VALUES (101, 'open', 'normal', 'ana@example.com', '{"plan":"team","seats":12}'), (102, 'new', 'urgent', 'ben@example.com', '{"plan":"enterprise","seats":400}'), (103, 'pending', 'high', 'cy@example.com', '{"plan":"free","seats":1}'), (104, 'solved', 'urgent', 'dee@example.com', '{"plan":"team","seats":5}'), (105, 'open', 'urgent', 'eve@example.com', '{"plan":"free","seats":2}')
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **query_ticket_queue**
 
 ```sql
-SELECT `tickets`.`ticket_id`, `tickets`.`status`, `tickets`.`priority`, `tickets`.`requester_email`, `tickets`.`account`.plan AS `plan` FROM `tickets` WHERE (`tickets`.`status` IN {orm_param1:Array(Enum8('new' = 1, 'open' = 2, 'pending' = 3, 'hold' = 4, 'solved' = 5, 'closed' = 6))}) ORDER BY `tickets`.`priority` DESC, `tickets`.`ticket_id` ASC
--- param orm_param1 = ['new','open']
+SELECT `tickets`.`ticket_id`, `tickets`.`status`, `tickets`.`priority`, `tickets`.`requester_email`, `tickets`.`account`.plan AS `plan` FROM `tickets` WHERE `tickets`.`status` IN {ckp_1:Array(Enum8('new' = 1, 'open' = 2, 'pending' = 3, 'hold' = 4, 'solved' = 5, 'closed' = 6))} ORDER BY `tickets`.`priority` DESC, `tickets`.`ticket_id` ASC
+-- param ckp_1 = ['new','open']
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
@@ -662,26 +630,18 @@ DROP TEMPORARY TABLE IF EXISTS `tickets`
 
 ### JSON columns and paths
 
-`JSON(opts ...JSONOption)` maps ClickHouse's JSON type to `cktype.JSONDoc`. Construct a document with `cktype.ParseJSONDoc(raw)`. It validates and copies one top-level object, rejects duplicate keys and invalid UTF-8, and retains the original bytes and number spellings. The zero value represents `{}`. The default limits are 16 MiB and 128 levels, configurable with `WithMaxJSONBytes` and `WithMaxJSONDepth`. Use `doc.Path("commit", "collection")` for local access to raw JSON values, or `cktype.JSONAs[T](doc)` to decode to a Go type with the standard JSON v2 decoder.
+`schema.JSON(opts...)` maps ClickHouse's native `JSON` type to `cktype.JSONDoc`. Construct values with `cktype.ParseJSONDoc(raw, opts...)` (`WithMaxJSONBytes`, `WithMaxJSONDepth`; defaults 16 MiB and 128 levels) and decode locally with `cktype.JSONAs[T](doc)`.
 
-| Declaration option | Use |
-| --- | --- |
-| `JSONHintPath(path, typ)` | Declare a typed path such as `JSONHintPath("commit.collection", LowCardinality(String()))`. |
-| `MaxDynamicPaths(n int)`, `MaxDynamicTypes(n int)` | Set the ClickHouse dynamic path and per-path type limits. |
-| `SkipPath(path string)`, `SkipRegexp(pattern string)` | Declare a path or pattern to skip. |
+For SQL projections, `expr.JSONPath[U](doc, targetType, segments...)` takes variadic path segments and returns `Expr[cktype.Nullable[U]]`. Variadic segments cleanly disambiguate nested objects from flat dotted keys (such as OpenTelemetry attributes):
 
-Use the following expression builders for static paths. Path segments are checked as identifiers. Alias the resulting expression if you use it as a named output field.
+```text
+expr.JSONPath(payload, schema.Int64(), "attributes", "http.response.status_code")
+  => `payload`.`attributes`.`http.response.status_code`.:Int64
+```
 
-| Expression | SQL operation |
-| --- | --- |
-| `JSONPathExpr[T](col, path, typ ...DataType[T])` | Select a native path. An exact hint on the column supplies type metadata when no explicit type is passed. |
-| `JSONDynamicCastExpr(col, path, target)` | Select a Dynamic subtype with ClickHouse's `.:Type` syntax. Use a result type appropriate for missing or mismatched values. |
-| `JSONHintCastExpr(col, path, target)` | Apply SQL `CAST` to a native path. |
-| `JSONSubobjectExpr(col, path)` | Select a JSON subobject with the `^` prefix. The result is `Expr[cktype.JSONDoc]`. |
-| `JSONMergedExpr[T](col, path, typ ...DataType[T])` | Select a merged path with the `@` prefix. |
-| `JSONArrayExpr[T](col, path, elemTyp ...DataType[T])` | Add the `[]` array traversal suffix and return `Expr[[]T]`. |
+Use `expr.JSONSubobject(doc, segments...)` to extract a nested subobject (`doc.^`seg``) as `Expr[cktype.JSONDoc]`.
 
-The Bluesky example uses typed hints for event metadata, selects a Dynamic string subtype from a post record, and reads the complete commit subobject alongside the scalar fields. [Bluesky events example](../examples/bluesky-events/README.md)
+The Bluesky example projects hinted paths, dynamic string subtypes via `expr.JSONPath`, and full commit subobjects via `expr.JSONSubobject`. [Bluesky events example](../examples/bluesky-events/README.md)
 
 
 [Example source: bluesky-events](../examples/bluesky-events/)
@@ -690,69 +650,44 @@ The Bluesky example uses typed hints for event metadata, selects a Dynamic strin
 
 ```sql
 CREATE TEMPORARY TABLE `bluesky` (
-  `data` JSON(commit.collection LowCardinality(String), commit.operation LowCardinality(String), did String, kind LowCardinality(String), time_us UInt64)
-)
-ENGINE = Memory
+    `data` JSON(commit.collection LowCardinality(String), commit.operation LowCardinality(String), did String, kind LowCardinality(String), time_us UInt64)
+) ENGINE = Memory
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert events**
 
 ```sql
-INSERT INTO `bluesky` (`data`) FORMAT Values
-('{"commit":{"collection":"app.bsky.feed.post","operation":"create","record":{"langs":["en"],"text":"hello"},"rev":"rev-1732206349000167"},"did":"did:plc:alice","kind":"commit","time_us":1732206349000167}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"create","record":{"subject":"at://did:plc:alice/app.bsky.feed.post/1"},"rev":"rev-1732206350000000"},"did":"did:plc:bob","kind":"commit","time_us":1732206350000000}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"create","record":{"subject":"at://did:plc:carol/app.bsky.feed.post/2"},"rev":"rev-1732206351000000"},"did":"did:plc:alice","kind":"commit","time_us":1732206351000000}'), ('{"commit":{"collection":"app.bsky.feed.post","operation":"create","record":{"langs":["fr"],"text":"bonjour"},"rev":"rev-1732206352000000"},"did":"did:plc:carol","kind":"commit","time_us":1732206352000000}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"delete","record":{},"rev":"rev-1732206353000000"},"did":"did:plc:bob","kind":"commit","time_us":1732206353000000}'), ('{"commit":{"collection":"app.bsky.graph.follow","operation":"create","record":{"subject":"did:plc:carol"},"rev":"rev-1732206354000000"},"did":"did:plc:alice","kind":"commit","time_us":1732206354000000}')
+INSERT INTO `bluesky` (`data`) VALUES ('{"commit":{"collection":"app.bsky.feed.post","operation":"create","record":{"langs":["en"],"text":"hello"},"rev":"rev-1732206349000167"},"did":"did:plc:alice","kind":"commit","time_us":1732206349000167}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"create","record":{"subject":"at://did:plc:alice/app.bsky.feed.post/1"},"rev":"rev-1732206350000000"},"did":"did:plc:bob","kind":"commit","time_us":1732206350000000}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"create","record":{"subject":"at://did:plc:carol/app.bsky.feed.post/2"},"rev":"rev-1732206351000000"},"did":"did:plc:alice","kind":"commit","time_us":1732206351000000}'), ('{"commit":{"collection":"app.bsky.feed.post","operation":"create","record":{"langs":["fr"],"text":"bonjour"},"rev":"rev-1732206352000000"},"did":"did:plc:carol","kind":"commit","time_us":1732206352000000}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"delete","record":{},"rev":"rev-1732206353000000"},"did":"did:plc:bob","kind":"commit","time_us":1732206353000000}'), ('{"commit":{"collection":"app.bsky.graph.follow","operation":"create","record":{"subject":"did:plc:carol"},"rev":"rev-1732206354000000"},"did":"did:plc:alice","kind":"commit","time_us":1732206354000000}')
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **count created events by collection**
 
 ```sql
-SELECT `bluesky`.`data`.commit.collection AS `collection`, count() AS `events`, uniqExact(`bluesky`.`data`.did) AS `users` FROM `bluesky` WHERE ((`bluesky`.`data`.kind = {orm_param1:String}) AND (`bluesky`.`data`.commit.operation = {orm_param2:String})) GROUP BY `bluesky`.`data`.commit.collection ORDER BY count() DESC, `bluesky`.`data`.commit.collection ASC
--- param orm_param1 = commit
--- param orm_param2 = create
+SELECT `bluesky`.`data`.commit.collection AS `collection`, count() AS `events`, uniqExact(`bluesky`.`data`.did) AS `users` FROM `bluesky` WHERE (`bluesky`.`data`.kind = {ckp_1:String}) AND (`bluesky`.`data`.commit.operation = {ckp_2:String}) GROUP BY `bluesky`.`data`.commit.collection ORDER BY count() DESC, `bluesky`.`data`.commit.collection ASC
+-- param ckp_1 = commit
+-- param ckp_2 = create
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
 **read posts**
 
 ```sql
-SELECT `bluesky`.`data`.did AS `did`, `bluesky`.`data`.time_us AS `time_us`, `bluesky`.`data`.commit.record.text.:String AS `text`, `bluesky`.`data`.^commit AS `commit` FROM `bluesky` WHERE ((`bluesky`.`data`.kind = {orm_param1:String}) AND (`bluesky`.`data`.commit.operation = {orm_param2:String}) AND (`bluesky`.`data`.commit.collection = {orm_param3:String})) ORDER BY `bluesky`.`data`.time_us ASC
--- param orm_param1 = commit
--- param orm_param2 = create
--- param orm_param3 = app.bsky.feed.post
+SELECT `bluesky`.`data`.did AS `did`, `bluesky`.`data`.time_us AS `time_us`, `bluesky`.`data`.`commit`.`record`.`text`.:String AS `text`, `bluesky`.`data`.^`commit` AS `commit` FROM `bluesky` WHERE (`bluesky`.`data`.kind = {ckp_1:String}) AND (`bluesky`.`data`.commit.operation = {ckp_2:String}) AND (`bluesky`.`data`.commit.collection = {ckp_3:String}) ORDER BY `bluesky`.`data`.time_us ASC
+-- param ckp_1 = commit
+-- param ckp_2 = create
+-- param ckp_3 = app.bsky.feed.post
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -762,27 +697,18 @@ SELECT `bluesky`.`data`.did AS `did`, `bluesky`.`data`.time_us AS `time_us`, `bl
 DROP TEMPORARY TABLE IF EXISTS `bluesky`
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
-### Arrays, maps, tuples, and nested rows
+### Arrays and maps
 
-| Constructor in `ckom` | Go value |
-| --- | --- |
-| `Array(elem)` | `[]T`. For nullable elements, use `Array(Nullable(elem))`. |
-| `Map(key, value)` | `[]cktype.MapEntry[K, V]`. Entries have `Key` and `Value` fields. `K` must be comparable in Go and supported as a map key by ClickHouse. |
-| `Tuple2(a, b)`, `Tuple3(a, b, c)`, `Tuple4(a, b, c, d)`, `Tuple5(a, b, c, d, e)` | `ckom.Pair`, `ckom.Triple`, `ckom.Quad`, and `ckom.Quint`, with fields `V1` through the final position. |
-| `Nested(fields ...NestedField)` | `[]map[string]any`. Declare each named field with `Field(name, typ)` and supply values of the corresponding types. The insert builder can expand the nested rows to physical field arrays. A read returns each field as the Go type of its constructor, such as `uint64` or `[]string`. NULL is `nil`, a tuple is `[]any`, a map is `[]cktype.MapEntry[any, any]`, and an array whose elements are nullable, tuples, or maps is `[]any`. Over HTTP JSON, `Dynamic` and `Variant` fields return the plain value because the response has no type tag, and `NaN` or `Inf` arrives as null unless the query sets `output_format_json_quote_denormals = 1`. With `flatten_nested = 1`, the server reports a geometry field as its tuple form, so it returns `[]any`. |
+| Descriptor in `schema` | Go value type `T` | Helpers |
+| --- | --- | --- |
+| `schema.Array(elem)` | `[]T` | `expr.Has`, `expr.ArrayConcat`, `expr.ArraySort`, `expr.ArrayFold`, `query.ArrayElem` |
+| `schema.Map(k, v)` | `map[K]V` | `expr.MapAt`, `expr.MapContains`; `cktype.MapEntry[K, V]`, `EntriesToMap`, `MapToEntries` when preserving wire entry order or duplicates |
 
-Keep the entry slice when you need wire order or duplicate keys. `cktype.EntriesToMap(entries, policy)` converts to a Go map with a `MapCollisionPolicy` of `MapCollisionError`, `MapCollisionKeepFirst`, or `MapCollisionKeepLast`. `cktype.MapToEntries(m)` takes ordered key types and emits entries sorted by key.
-
-The dynamic-signals example uses `Map(String(), Float64())`. It checks `fn.MapContains` before comparing the score, because ClickHouse's map lookup returns the value type's default for an absent key. [Dynamic signals example](../examples/dynamic-signals/README.md)
+The dynamic-signals example pairs `expr.MapContains` with `expr.MapAt` to distinguish absent map keys from explicit zero scores. [Dynamic signals example](../examples/dynamic-signals/README.md)
 
 
 [Example source: dynamic-signals](../examples/dynamic-signals/)
@@ -791,48 +717,28 @@ The dynamic-signals example uses `Map(String(), Float64())`. It checks `fn.MapCo
 
 ```sql
 CREATE TEMPORARY TABLE `interactions` (
-  `interaction_id` String,
-  `signals` Map(String, Float64)
-)
-ENGINE = Memory
+    `interaction_id` String,
+    `signals` Map(String, Float64)
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert interactions**
 
 ```sql
-INSERT INTO `interactions` (`interaction_id`, `signals`) FORMAT Values
-('above', {'new_model':0.9,'legacy_model':0.2}), ('boundary', {'new_model':0.8}), ('below', {'new_model':0.79}), ('zero', {'new_model':0.0}), ('missing', {'legacy_model':0.99}), ('empty', {})
+INSERT INTO `interactions` (`interaction_id`, `signals`) VALUES ('above', {'legacy_model':0.2,'new_model':0.9}), ('boundary', {'new_model':0.8}), ('below', {'new_model':0.79}), ('zero', {'new_model':0.0}), ('missing', {'legacy_model':0.99}), ('empty', {})
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **filter model signals**
 
 ```sql
-SELECT `interactions`.`interaction_id`, arrayElement(`interactions`.`signals`, {orm_param1:String}) AS `score` FROM `interactions` WHERE (mapContains(`interactions`.`signals`, {orm_param2:String}) AND (arrayElement(`interactions`.`signals`, {orm_param3:String}) >= {orm_param4:Float64})) ORDER BY `interactions`.`interaction_id` ASC
--- param orm_param1 = new_model
--- param orm_param2 = new_model
--- param orm_param3 = new_model
--- param orm_param4 = 0.8
+SELECT `interactions`.`interaction_id`, `interactions`.`signals`[{ckp_1:String}] AS `score` FROM `interactions` WHERE (mapContains(`interactions`.`signals`, {ckp_2:String})) AND (`interactions`.`signals`[{ckp_3:String}] >= {ckp_4:Float64}) ORDER BY `interactions`.`interaction_id` ASC
+-- param ckp_1 = new_model
+-- param ckp_2 = new_model
+-- param ckp_3 = new_model
+-- param ckp_4 = 0.8
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -841,37 +747,23 @@ SELECT `interactions`.`interaction_id`, arrayElement(`interactions`.`signals`, {
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `interactions`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
 ### Tagged, aggregate, spatial, and vector values
 
-| Constructor in `ckom` | Go representation and use |
-| --- | --- |
-| `Variant(members ...AnyDataType)` | `cktype.Variant` stores a tagged value from the declared alternatives or NULL. Construct it with `cktype.NewVariant(typeName, value)` or `NullVariant()`. Use `cktype.VariantAs[T](v, typeName)` to test the tag and extract the value. |
-| `Dynamic(maxTypes ...int)` | `cktype.Dynamic` stores a tagged value or NULL and takes up to one `max_types` declaration argument. Use `cktype.NewDynamic`, `NullDynamic`, and `cktype.DynamicAs[T](v, typeName)`. |
-| `SimpleAggregateFunction(fnName, val)` | Stores the Go type of `val`. Use it for a compatible aggregate that stores a value of the underlying type. |
-| `AggregateFunction[T](signature, args ...AnyDataType)` | Stores `cktype.AggState[T]`. The state contains a function signature and an opaque payload. `T` denotes the result type after merging or finalizing. Match the function, parameters, and input types across creation and merge. If the wire codec cannot read the state, finalize it in SQL and select the resulting value. |
-| `Point()`, `Ring()`, `LineString()`, `MultiLineString()`, `Polygon()`, `MultiPolygon()` | Use the corresponding `cktype` type. A point is a pair of finite `float64` coordinates. Rings and lines are slices of points, polygons are slices of rings, and multi-geometries are slices of their component geometry. |
-| `QBit[T](elem DataType[T], dim int)` | The result uses `cktype.QBit[T]`. `QBitElement` allows `cktype.BFloat16`, `float32`, and `float64`. Use `cktype.NewQBit(values)` and match the vector length to the column dimension. |
+| Descriptor in `schema` | Go value type `T` | Notes |
+| --- | --- | --- |
+| `schema.Variant(types...)` | `cktype.Variant` | Tagged union (`NewVariant`, `NullVariant`, `VariantAs[T]`); extract in SQL with `expr.ExtractType(col, typ)`. |
+| `schema.Dynamic(maxTypes...)` | `cktype.Dynamic` | Dynamic tagged column (`NewDynamic`, `NullDynamic`, `DynamicAs[T]`); extract in SQL with `expr.ExtractType(col, typ)`. |
+| `schema.SimpleAggregateFunction(fn, arg)` | `T` | Stores the finalized Go type `T`. |
+| `schema.AggregateFunction[T](fn, params, argTypes...)` | `cktype.AggState[T]` | Stores an opaque aggregate state tied to its signature. `expr.Merge(col)` derives `<fn>Merge` and fails fast in `ToSQL()` on ClickHouse Code 43 mismatches. |
+| `schema.QBit[E](elem, dim, stride...)` | `cktype.QBit[E]` | Quantized vector column (`int8`, `cktype.BFloat16`, `float32`, `float64`); query with `expr.CosineDistanceTransposed`. |
+| Custom / Geometry | `cktype.NewType[T](sql)` | `cktype.Point`, `Ring`, `LineString`, `MultiLineString`, `Polygon`, `MultiPolygon`, `Geometry`, `GeometryAs[T]`. |
 
-For `Variant` and `Dynamic`, the tagged value exposes `Type()`, `Value()`, and `IsNull()`. The type tag matters when the same JSON shape could represent several alternatives. Native serialization support depends on the server release and format. [Compatibility and benchmarks](reference/20-compatibility-and-benchmarks.md) · [Expressions and functions](reference/07-expressions-and-functions.md)
+### Inspect a type descriptor
 
-### Inspect a type declaration
-
-`DataType[T].String()` returns the ClickHouse spelling, and `.TypeInfo()` returns public metadata. Use `ParseTypeInfo(decl string) (TypeInfo, error)` to inspect a declaration from server metadata. `DataTypeFromInfo[T](info)` associates it with the Go type you choose. The caller must select a Go type that the decoder can populate. Constructor errors surface when an invalid type is used to build a query or DDL statement.
-
-| Inspection | Methods |
-| --- | --- |
-| Identity and classification | `String`, `Valid`, `Kind`, `Equal`, `IsNullable`, `IsNumeric` |
-| Scalar attributes | `Precision`, `Scale`, `Timezone`, `FixedLen`, `QBitDim` |
-| Child types | `Elem`, `Key`, `Value`, `TupleFields`, `Variants`, `AggFunc`, `AggArgs` |
-| Wrapper handling | `UnwrapStorage` removes storage wrappers. `UnwrapValue` also unwraps nullability. |
+Every `cktype.Type[T]` implements `cktype.AnyType` exposing `.SQL() string` and `.Valid() bool`. Use `cktype.NewType[T](canonicalSQL)` when targeting a specialized ClickHouse type not covered by a dedicated constructor in `schema`.
 
 ```go
 package main
@@ -880,80 +772,84 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-func main() {
-	builder := ckom.NewTableBuilder("events", ckom.NewMemory())
-	payload := ckom.AddColumn(builder, ckom.Column("data",
-		ckom.JSON(ckom.JSONHintPath("commit.collection", ckom.String()))))
-	events := builder.Build()
+type eventsTable struct {
+	schema.Table[eventsTable, schema.CapPlain]
+	Payload schema.Col[cktype.JSONDoc]
+}
 
-	collection := ckom.As(ckom.JSONPathExpr[string](payload, "commit.collection"), "collection")
-	query, err := ckom.From(events).Select1(collection).ToSQL()
+var events = schema.Define("events", func(t *eventsTable, d *schema.Def[schema.CapPlain]) {
+	t.Payload = d.Col("payload", schema.JSON("max_dynamic_paths=64"))
+	d.Engine(schema.Memory())
+})
+
+func main() {
+	statusCode := expr.JSONPath(events.Payload, schema.Int64(), "attributes", "http.response.status_code").As("http_status")
+	plan, err := query.From(events).Select(statusCode).ToSQL()
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Println(query.Statement)
+	fmt.Println(plan.Statement)
 }
 ```
 
 ## Query builder
 
-Build a ClickHouse SELECT from typed columns and expressions, then choose how to decode its rows. Query methods return new builders, so a base query can supply a page, a count, or an aggregate without changing the original filters.
+Layer 3a (`query`) provides the immutable, stateless ClickHouse `SELECT` and `INSERT` query builder. Every builder method returns a new `Query[C]` value, so one base query can safely derive a page, a count query, or an aggregate without mutating shared filters. `query` imports zero `ckexec`, networking, `database/sql`, `log/slog`, or `unsafe` packages.
 
 ### Source and projection
 
-Use `From(table)` for a table or aliased table. It returns `Query[E]` with the concrete engine type. Use package-level `Select(exprs ...AnyExpr)` for a SELECT without a source. On a query, `Select(exprs ...AnyExpr)` replaces the current projection. If you omit the projection, a schema-backed table expands its readable columns. A derived source without an explicit projection can fall back to `SELECT *`.
+Start a query from a table (`query.From(tbl)`), a CTE (`query.FromCTE(cte)`), or an aliased subquery (`query.FromSubquery(sub)`).
 
-| Selection method | Result |
+- `Select(cols ...expr.SelectItem)` appends projections (columns, aliased expressions, aggregates, window functions).
+- `ReplaceSelect(cols ...expr.SelectItem)` replaces the existing projection list (useful when deriving `expr.Count()` from a base filtered query).
+- `ClearPagination()` clears `ORDER BY`, `LIMIT BY`, `LIMIT`, and `OFFSET` in one step.
+- `Distinct()` and `DistinctOn(exprs...)` emit `SELECT DISTINCT` / `SELECT DISTINCT ON (...)`.
+
+#### Context-aware aliases and projection metadata
+
+Call `.As("alias")` on any `expr.Expr[T]`, `expr.Agg[T]`, `expr.Window[T]`, or `expr.Bool`. Context-aware rendering automatically resolves declared `SELECT` aliases in `GROUP BY`, `HAVING`, `QUALIFY`, `ORDER BY`, `LIMIT BY`, and `INTERPOLATE` — no `.Ref()` helper is needed.
+
+Compiled projection names, aliases, canonical `TypeSQL`, nullability, and `SourceID` are exposed in `CompiledPlan.Projections []query.ProjectionMeta`.
+
+### Capability-gated modifiers (`Pipe`, `PipeWhen`, and `Apply`)
+
+`Query[C]` carries the table's 3-tier capability tag (`CapPlain`, `CapMergeTree`, `CapFinalizable`). Apply capability-checked modifiers left-to-right using the Go 1.27 concrete generic method `Query[C].Pipe[A any]`:
+
+```text
+func (q Query[C]) Pipe[A any](fn func(Query[C], ...A) Query[C], args ...A) Query[C]
+```
+
+| Modifier | Capability bound | SQL effect |
+| --- | --- | --- |
+| `q.Pipe(query.Final)` | `schema.FinalizableCap` | Emits `FINAL` on the `FROM` source. Rejected on plain `MergeTree` and `Memory` at compile time. |
+| `q.Pipe(query.Prewhere, p1, p2)` | `schema.MergeTreeCap` | Emits `PREWHERE p1 AND p2`. Rejected on `CapPlain` tables at compile time. |
+| `q.Pipe(query.Sample, ratio, offset...)` | `schema.MergeTreeCap` | Emits `SAMPLE ratio [OFFSET offset]`. |
+| `q.PipeWhen(cond, fn)` | Same `C` | Lazily invokes `fn(q)` only when `cond` is true, avoiding eager nil-pointer dereference bugs. |
+| `q.Apply(mods ...query.Mod)` | Any `C` (non-generic) | Applies reusable `query.Mod` helpers (`query.Where`, `query.OrderBy`, `query.Limit`, `query.Offset`, `query.Settings`, or custom tenant/pagination functions taking `query.Builder`) across any table capability. |
+
+### Grouping, filtering, ordering, and pagination
+
+| Method | SQL clause & behavior |
 | --- | --- |
-| `Select1(a)` | `QueryRows[T]` for the value type of `a`. |
-| `Select2(a, b)`, `Select3(a, b, c)`, `Select4(a, b, c, d)`, `Select5(a, b, c, d, e)` | `QueryRows` of `Row2` through `Row5`, with typed fields `V1` through the final position. |
-| `SelectRow[R](func(*RowBinder, *R))` | Bind each expression to a field on the supplied row. The callback must use the same projections and field bindings on each invocation. |
-| `ScanStructs[R](cols ...AnyExpr)` | Match named projections to exported struct fields using the `db` tag, then the `ch` tag, then the Go field name. Omitting `cols` uses the current projection. |
+| `Where(preds ...expr.Bool)` | Accumulates predicates with `AND`. Omitted optional filters (`expr.Opt`, `expr.OptSlice`, `expr.When`) are skipped cleanly. |
+| `GroupBy(cols ...expr.GroupItem)` / `GroupByAll()` | Groups rows; supports partial `query.Rollup(...)`, `query.Cube(...)`, `query.GroupingSets(...)`, and `expr.Grouping(...)`. |
+| `Having(preds ...expr.Bool)` | Filters grouped rows after aggregation. |
+| `Window(name, spec)` | Declares a named `WINDOW name AS (...)` clause referenced via `.OverNamed(name)`. |
+| `Qualify(preds ...expr.Bool)` | Emits ClickHouse `QUALIFY` filtering after window evaluation. |
+| `WithTotals()` | Emits `WITH TOTALS` (sets `CompiledPlan.WithTotals = true` and requires `CapTotals`). |
+| `OrderBy(orders ...expr.Order)` / `OrderByAll()` | Uses `col.Asc()` / `col.Desc()` with optional `.NullsFirst()`, `.NullsLast()`, `.Collate(c)`, and `.WithFill(opts...)`. |
+| `Interpolate(items ...query.InterpolateItem)` | Emits `INTERPOLATE (...)` using bare LOCF `query.Carry(col)` or `query.InterpolateAs(col, ex)`. |
+| `Limit(n)`, `Offset(n)`, `LimitBy(n, cols...)`, `LimitByOffset(n, off, cols...)` | Standard pagination and ClickHouse per-key `LIMIT BY`. |
+| `Settings(kvs ...query.SettingKV)` | Attaches query-level settings via `query.Setting(key, val)`. |
+| `Format(name)` | Explicitly attaches a SQL `FORMAT` suffix when compiling standalone SQL. |
 
-`QueryRows[T]` exposes `All`, `One`, and `Stream`. Use `One` when exactly one row is expected. It returns `ErrNoRows` or `ErrMultipleRows` when the cardinality differs. [Scanning and streaming](reference/10-scanning-and-streaming.md)
-
-#### Projection names and conflicts
-
-A direct column uses its physical name or the logical name supplied by `.Key`. `As(expr, name)` supplies an explicit output name and preserves the Go expression type. Use `AsAny(expr, name)` when the expression is already an `AnyExpr`, such as an element of a heterogeneous projection slice. Alias computed expressions when you need named scanning or access from an outer query.
-
-Give projections distinct names, especially when selecting the same physical name from two joined sources. The compiler rejects duplicate output keys or aliases even when the columns come from different tables. `ScanStructs` also requires every output name to resolve to a struct field. `CompiledQuery.Metadata.Projections` contains `ProjectionInfo{Key, Alias, Type, Column}` entries. `Column` is a `*ColumnInfo` for direct columns, with the source identity, physical name, logical key, type metadata, and role flags. [Joins and nullability](reference/08-joins-and-nullability.md)
-
-### Filters and source modifiers
-
-`Where(predicates ...BoolExpr)` combines predicates with AND and appends them to earlier filters. The optional predicate helpers omit their conditions when the input is absent. Use `Or` for an alternative group. `Distinct()` adds `SELECT DISTINCT` over the projection. [Expressions and functions](reference/07-expressions-and-functions.md)
-
-| Modifier | Use |
-| --- | --- |
-| `Prewhere(q, predicates...)` | Add a `PREWHERE` filter. The package-level function requires `Query[E]` with `E` satisfying `MergeTreeFamily`. |
-| `Final(q)` | Apply `FINAL` to the source table. The package-level function requires `FinalizableEngine`. Use it when the read needs the engine's merge semantics. |
-| `Sample(q, ratio float64, offset ...float64)` | Sample a MergeTree-family source with a positive finite ratio and up to one nonnegative finite offset. |
-| `SampleExpr(q, ratio AnyExpr, offset ...AnyExpr)` | Supply sampling expressions, such as a UInt64 literal for a target row count. The source still needs a compatible sampling key. |
-
-### Grouping, order, and pagination
-
-| Method | Use |
-| --- | --- |
-| `GroupBy(exprs ...AnyExpr)` | Group rows by one or more expressions. |
-| `Having(predicates ...BoolExpr)` | Filter after aggregation. Use `Where` for filters that should apply to input rows. |
-| `WithTotals()` | Add `WITH TOTALS` to a grouped query. Use `AllWithTotals(ctx, runner, opts...)` on its typed selection. |
-| `OrderBy(orders ...Order)` | Append keys created with `Asc(expr)` or `Desc(expr)`. Add a unique tie-breaker for stable pagination. |
-| `Limit(n uint64)`, `Offset(n uint64)` | Set the page size and row offset. |
-| `LimitExpr(expr AnyExpr)`, `OffsetExpr(expr AnyExpr)` | Supply expressions for the row limit or offset. Literal inputs must be nonnegative integers. |
-| `LimitBy(limit uint64, by ...AnyExpr)`, `LimitByOffset(limit, offset uint64, by ...AnyExpr)` | Limit rows per grouping key without collapsing them into aggregate rows. The offset applies per key. |
-| `Settings(settings ...Setting)` | Add a SQL `SETTINGS` clause. Use `SettingKV(key, value)` for a value or `SettingExpr(key, expr)` for an expression. Distinct keys are required. |
-
-`TotalsResult[T]` contains `Rows []T`, `HasTotals bool`, `Totals T`, and `Statistics QueryStatistics`. Check `HasTotals` before reading `Totals`. Use HTTP `JSON` or Native TCP when you need the separate totals row. Check ClickHouse's totals settings when combining `WITH TOTALS` with `HAVING`.
-
-#### Count the filtered rows or the complete result
-
-`CountRows() QueryRows[uint64]` counts an ungrouped, non-distinct query before pagination. It keeps the source and filters, removes ordering and `LIMIT BY`, `LIMIT`, and `OFFSET`, and selects `count()`. It rejects grouping, `HAVING`, `WITH TOTALS`, `DISTINCT`, and unions. Use it for a total alongside an ordered page.
-
-`CountQuery() QueryRows[uint64]` wraps the complete SELECT in an outer count. It counts the rows the inner query would yield, including the effects of grouping, distinct selection, set operations, and limits. Execute either count with `.One(ctx, runner)`.
-
-The trace list builds optional filters, orders by timestamp and trace ID, and uses `CountRows` for the total before paging. [Trace list example](../examples/trace-list/README.md)
+The trace-list example applies optional filters with `expr.Opt` and `expr.Has`, stable keyset-friendly ordering, and derives a separate `ckexec.Scalar[uint64]` count query from the same immutable base query. [Trace list example](../examples/trace-list/README.md)
 
 
 [Example source: trace-list](../examples/trace-list/)
@@ -962,16 +858,15 @@ The trace list builds optional filters, orders by timestamp and trace ID, and us
 
 ```sql
 CREATE TEMPORARY TABLE `traces` (
-  `project_id` String,
-  `trace_id` String,
-  `name` String,
-  `user_id` String,
-  `tags` Array(String),
-  `latency_ms` Float64,
-  `total_cost` Decimal(18, 6),
-  `timestamp` DateTime64(3, 'UTC')
-)
-ENGINE = Memory
+    `project_id` String,
+    `trace_id` String,
+    `name` String,
+    `user_id` String,
+    `tags` Array(String),
+    `latency_ms` Float64,
+    `total_cost` Decimal(18, 6),
+    `timestamp` DateTime64(3, 'UTC')
+) ENGINE = Memory
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -983,24 +878,20 @@ ENGINE = Memory
 **insert_traces**
 
 ```sql
-INSERT INTO `traces` (`project_id`, `trace_id`, `name`, `user_id`, `tags`, `latency_ms`, `total_cost`, `timestamp`) FORMAT Values
-('acme', 't1', 'chat', 'alice', ['prod'], 820.0, 0.001200, 1772359200000), ('acme', 't2', 'chat', 'bob', ['prod', 'beta'], 2400.0, 0.004500, 1772359500000), ('acme', 't3', 'summarize', 'alice', ['prod'], 1500.0, 0.002000, 1772359800000), ('acme', 't4', 'chat', 'alice', ['staging'], 3100.0, 0.006100, 1772360100000), ('acme', 't5', 'chat', 'carol', [], 450.0, 0.000700, 1772360100000), ('other', 'x1', 'chat', 'alice', ['prod'], 9000.0, 0.100000, 1772360400000)
+INSERT INTO `traces` (`project_id`, `trace_id`, `name`, `user_id`, `tags`, `latency_ms`, `total_cost`, `timestamp`) VALUES ('acme', 't1', 'chat', 'alice', ['prod'], 820.0, CAST('0.001200' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:00:00.000', 3, 'UTC')), ('acme', 't2', 'chat', 'bob', ['prod','beta'], 2400.0, CAST('0.004500' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:05:00.000', 3, 'UTC')), ('acme', 't3', 'summarize', 'alice', ['prod'], 1500.0, CAST('0.002000' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:10:00.000', 3, 'UTC')), ('acme', 't4', 'chat', 'alice', ['staging'], 3100.0, CAST('0.006100' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:15:00.000', 3, 'UTC')), ('acme', 't5', 'chat', 'carol', [], 450.0, CAST('0.000700' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:15:00.000', 3, 'UTC')), ('other', 'x1', 'chat', 'alice', ['prod'], 9000.0, CAST('0.100000' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:20:00.000', 3, 'UTC'))
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **list_traces**
 
 ```sql
-SELECT `traces`.`trace_id`, `traces`.`name`, `traces`.`user_id`, `traces`.`latency_ms`, `traces`.`total_cost`, `traces`.`timestamp` FROM `traces` WHERE (`traces`.`project_id` = {orm_param1:String}) ORDER BY `traces`.`timestamp` DESC, `traces`.`trace_id` ASC LIMIT 2 OFFSET 0
--- param orm_param1 = acme
+SELECT `traces`.`trace_id`, `traces`.`name`, `traces`.`user_id`, `traces`.`latency_ms`, `traces`.`total_cost`, `traces`.`timestamp` FROM `traces` WHERE `traces`.`project_id` = {ckp_1:String} ORDER BY `traces`.`timestamp` DESC, `traces`.`trace_id` ASC LIMIT 2 OFFSET 0
+-- param ckp_1 = acme
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -1013,8 +904,8 @@ SELECT `traces`.`trace_id`, `traces`.`name`, `traces`.`user_id`, `traces`.`laten
 **count_traces**
 
 ```sql
-SELECT count() AS `count` FROM `traces` WHERE (`traces`.`project_id` = {orm_param1:String})
--- param orm_param1 = acme
+SELECT count() AS `count` FROM `traces` WHERE `traces`.`project_id` = {ckp_1:String}
+-- param ckp_1 = acme
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -1037,7 +928,7 @@ DROP TEMPORARY TABLE IF EXISTS `traces`
 ```
 
 
-The website analytics example filters to a half-open time range and groups by path. It projects `Count` and `UniqExact` under explicit aliases so each aggregate maps to a struct field. [Website analytics example](../examples/website-analytics/README.md)
+The website-analytics example filters a half-open UTC window and groups `expr.Count()` and `expr.UniqExact(...)` by path. [Website analytics example](../examples/website-analytics/README.md)
 
 
 [Example source: website-analytics](../examples/website-analytics/)
@@ -1046,51 +937,31 @@ The website analytics example filters to a half-open time range and groups by pa
 
 ```sql
 CREATE TEMPORARY TABLE `website_events` (
-  `site_id` String,
-  `user_id` String,
-  `name` String,
-  `pathname` String,
-  `timestamp` DateTime64(3, 'UTC')
-)
-ENGINE = Memory
+    `site_id` String,
+    `user_id` String,
+    `name` String,
+    `pathname` String,
+    `timestamp` DateTime64(3, 'UTC')
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert_website_events**
 
 ```sql
-INSERT INTO `website_events` (`site_id`, `user_id`, `name`, `pathname`, `timestamp`) FORMAT Values
-('example.com', 'alice', 'pageview', '/', 1767225600000), ('example.com', 'alice', 'pageview', '/', 1767268800000), ('example.com', 'bob', 'pageview', '/', 1767311999999), ('example.com', 'alice', 'pageview', '/pricing', 1767268800000), ('example.com', 'before', 'pageview', '/', 1767225599999), ('example.com', 'at-end', 'pageview', '/', 1767312000000), ('other.example', 'other', 'pageview', '/', 1767268800000), ('example.com', 'custom', 'signup', '/', 1767268800000)
+INSERT INTO `website_events` (`site_id`, `user_id`, `name`, `pathname`, `timestamp`) VALUES ('example.com', 'alice', 'pageview', '/', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('example.com', 'alice', 'pageview', '/', toDateTime64('2026-01-01 12:00:00.000', 3, 'UTC')), ('example.com', 'bob', 'pageview', '/', toDateTime64('2026-01-01 23:59:59.999', 3, 'UTC')), ('example.com', 'alice', 'pageview', '/pricing', toDateTime64('2026-01-01 12:00:00.000', 3, 'UTC')), ('example.com', 'before', 'pageview', '/', toDateTime64('2025-12-31 23:59:59.999', 3, 'UTC')), ('example.com', 'at-end', 'pageview', '/', toDateTime64('2026-01-02 00:00:00.000', 3, 'UTC')), ('other.example', 'other', 'pageview', '/', toDateTime64('2026-01-01 12:00:00.000', 3, 'UTC')), ('example.com', 'custom', 'signup', '/', toDateTime64('2026-01-01 12:00:00.000', 3, 'UTC'))
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **query_pageviews**
 
 ```sql
-SELECT `website_events`.`pathname`, count() AS `pageviews`, uniqExact(`website_events`.`user_id`) AS `visitors` FROM `website_events` WHERE ((`website_events`.`site_id` = {orm_param1:String}) AND (`website_events`.`name` = {orm_param2:String}) AND (`website_events`.`timestamp` >= {orm_param3:DateTime64(3, 'UTC')}) AND (`website_events`.`timestamp` < {orm_param4:DateTime64(3, 'UTC')})) GROUP BY `website_events`.`pathname` ORDER BY `website_events`.`pathname` ASC
--- param orm_param1 = example.com
--- param orm_param2 = pageview
--- param orm_param3 = 2026-01-01 00:00:00.000
--- param orm_param4 = 2026-01-02 00:00:00.000
+SELECT `website_events`.`pathname`, count() AS `pageviews`, uniqExact(`website_events`.`user_id`) AS `visitors` FROM `website_events` WHERE (`website_events`.`site_id` = {ckp_1:String}) AND (`website_events`.`name` = {ckp_2:String}) AND (`website_events`.`timestamp` >= {ckp_3:DateTime64(3, 'UTC')}) AND (`website_events`.`timestamp` < {ckp_4:DateTime64(3, 'UTC')}) GROUP BY `website_events`.`pathname` ORDER BY `website_events`.`pathname` ASC
+-- param ckp_1 = example.com
+-- param ckp_2 = pageview
+-- param ckp_3 = 2026-01-01 00:00:00.000
+-- param ckp_4 = 2026-01-02 00:00:00.000
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -1099,31 +970,24 @@ SELECT `website_events`.`pathname`, count() AS `pageviews`, uniqExact(`website_e
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `website_events`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
 ### Subqueries, CTEs, and set operations
 
-| Operation | API |
+| Feature | API |
 | --- | --- |
-| Read a SELECT as a relation | Use `AsSubquery(q, alias ...string)` to create the source and `FromSubquery(source)` to read it. `FromSubquery(q, alias)` also accepts a query directly. Both accept up to one alias. |
-| Use a scalar subquery in an expression | Use `SubqueryExpr[T](q, typ ...TypeInfo)` with up to one result type descriptor. Select a single column and make sure the result has scalar cardinality for the expression. |
-| Define a CTE | Use `NewCTE(name, q)` for a named CTE or `NewAnonymousCTE(q)` for a compiler-generated name. Use `CTE.As(alias)` to alias a source occurrence. |
-| Add a CTE to a query | Use `Query.With(ctes ...CTE)` to declare CTEs in scope. `FromCTE(cte, alias ...string)` uses a CTE as the source and includes its definition automatically. |
-| Combine SELECTs | Use `UnionAll(branches ...AnyQuery)` to retain all rows or `UnionDistinct(branches ...AnyQuery)` to deduplicate. Align projection counts, positions, and server-compatible types across branches. |
+| Named table CTE | `query.CTE(name, q)`, `query.MaterializedCTE(name, q)`, `query.NotMaterializedCTE(name, q)`. Auto-hoisted into `WITH` whenever used in `FromCTE` or any `JOIN`. Derive typed columns via Go 1.27 generic methods `cte.Col[T any](col)` or `cte.ColByName[T any](name, typ)`. |
+| Scalar CTE | `query.ScalarCTE[T](name, ex)` returns a `ScalarRef[T]` that embeds `expr.Expr[T]` and auto-hoists `WITH ex AS name` wherever referenced. |
+| Recursive CTE | `query.RecursiveCTE[Self](name, defineCols, buildBody)` embeds `query.RecursiveTable` and binds forward columns via pointer promotion and `(*RecursiveDef).Col[T any]` (zero `self.Handle()`). |
+| Explicit `WITH` | `q.With(defs ...query.CTEDef)` explicitly attaches CTE definitions when needed. |
+| Aliased subquery | `sub := query.Subquery("alias", innerQ)`; read via `query.FromSubquery(sub)` or join against `sub`; derive columns via Go 1.27 generic `sub.Col[T any](col)`. |
+| Set operations | `q.UnionAll(other)` and `q.UnionDistinct(other)` combine queries with branch-local scope and positional validation. |
 
-Use `DerivedCol(source, projectedExpr)` to reference an inner projection by its column key or alias. Use `DerivedColByName(source, name, typ)` when you have a known output name and type. If you need to bind a reference to an aliased relation, build the reference from the same relation occurrence you pass as the source. To sort or limit the combined result of a union, wrap it with `FromSubquery` and apply those clauses to the outer query.
+### Array expansion and external tables
 
-### Expand arrays and read table functions
-
-`ArrayJoin(items ...AnyExpr)` expands array elements into rows. `LeftArrayJoin(items ...AnyExpr)` preserves a row with an empty array by yielding a default element. Use `ArrayJoinElem(array, "item")` to get the aliased join expression and a typed `Col[T]`. Pass the first return value into the join clause and use the second in filters or projections on that query.
-
-`NewTableFn(name, args ...AnyExpr)` builds a table function. Pass it to `FromTableFn` and use `DerivedColByName` for named outputs. `fn.Numbers(args ...any)` accepts one to three arguments, each a nonnegative integer or a query expression. It exposes a UInt64 column named `number`.
+- **`ArrayJoin` / `LeftArrayJoin`**: Pair with `item, elem := query.ArrayElem(tbl.Tags, "tag")`. Pass `item` to `q.ArrayJoin(item)` or `q.LeftArrayJoin(item)` and use the typed `elem` (`expr.Expr[T]`) in `Select`, `Where`, or `GroupBy`. `ARRAY JOIN` always renders before `JOIN` clauses in ClickHouse-valid order.
+- **`ExternalTables`**: Attach external lookup tables with `query.NewExternalTable(name, format, []query.ExternalTableColumn{query.ExternalCol(name, typ)}, data)` and `q.ExternalTables(ext)`.
 
 ```go
 package main
@@ -1132,39 +996,58 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/ecospec/go-ckom"
-	"github.com/ecospec/go-ckom/fn"
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
+type spansTable struct {
+	schema.Table[spansTable, schema.CapFinalizable]
+	Service    schema.Col[string]
+	DurationMS schema.Col[uint64]
+	Tags       schema.Col[[]string]
+}
+
+var spans = schema.Define("spans", func(t *spansTable, d *schema.Def[schema.CapFinalizable]) {
+	t.Service = d.Col("service", schema.LowCardinality(schema.String()))
+	t.DurationMS = d.Col("duration_ms", schema.UInt64())
+	t.Tags = d.Col("tags", schema.Array(schema.String()))
+	d.Engine(schema.ReplacingMergeTree())
+	d.OrderBy(t.Service)
+})
+
 func main() {
-	source := fn.Numbers(10)
-	number := ckom.DerivedColByName(source, "number", ckom.UInt64())
-	query := ckom.FromTableFn(source).
-		Where(ckom.Gte(number, 5)).
-		OrderBy(ckom.Asc(number)).
-		Limit(3).
-		Select1(number)
-	compiled, err := query.ToSQL(ckom.PrettySQL())
+	tagItem, tag := query.ArrayElem(spans.Tags, "tag")
+	slow := query.CTE("slow_spans",
+		query.From(spans).
+			Pipe(query.Final).
+			Pipe(query.Prewhere, spans.DurationMS.Gte(100)).
+			ArrayJoin(tagItem).
+			Select(spans.Service, tag),
+	)
+	plan, err := query.FromCTE(slow).
+		Select(slow.Col(spans.Service), slow.Col(tag), expr.Count().As("hits")).
+		GroupBy(slow.Col(spans.Service), slow.Col(tag)).
+		OrderBy(expr.Count().Desc()).
+		Limit(20).
+		ToSQL()
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Println(compiled.Statement)
+	fmt.Println(plan.Statement)
 }
 ```
 
-### Inspect SQL and parameters
+### Compile to `CompiledPlan`
 
-`ToSQL(opts ...ToSQLOption) (CompiledQuery, error)` validates and compiles a query offline. `Statement` contains the SQL with typed placeholders. `Params` holds Go values, `ParamTypes` holds the ClickHouse types by placeholder name, and `HTTPParams` holds ClickHouse-escaped text with unprefixed names. `DefaultSettings`, `ForcedSettings`, and `Metadata` describe runtime requirements and projections. `Body` is available for statements such as inserts with a separate payload.
+`q.ToSQL(opts ...query.CompileOption) (query.CompiledPlan, error)` validates and compiles the query offline with zero driver coupling:
 
-| Compiler option | Use |
-| --- | --- |
-| `PrettySQL()` | Format the statement for inspection. |
-| `WithCompilerSettings(settings ...Setting)` | Supply caller settings to the compiler for validation against settings the query requires. |
-| `WithMaxASTDepth(n int)` | Bound expression and query nesting. The default is 128. |
-| `WithMaxParams(n int)` | Bound the parameter count. The default is 10,000. |
-| `WithMaxParamBytes(n int)` | Bound the total serialized parameter bytes. The default is 16 MiB. |
+- **`Statement`**: Single-statement-verified ClickHouse SQL with `{ckp_N:Type}` placeholders by default.
+- **`OrderedParams []query.BoundParam`**: Each parameter carries `Name`, `Ordinal`, `TypeSQL`, raw `Value`, and pre-formatted `HTTPText` (TSV-escaped) and `NativeText` (FieldDump-quoted).
+- **`ForcedSettings` / `UserSettings` / `EffectiveSettings()`**: Controlled by `query.WithTarget(target)` (`query.DefaultTarget()`, `query.HTTPTarget()`, `query.StdSQLTarget(positional...)`), `query.WithParamDialect(...)`, `query.WithParamPrefix(...)`, and `query.WithSettingsMode(...)` (`SettingsWireOutOfBand`, `SettingsInlineForced`, `SettingsInlineAll`).
+- **`RequiredCaps`**: Bitmask (`CapTotals`, `CapJSON`, `CapVariant`, `CapDynamic`, `CapQBit`, `CapStreaming`, `CapBatch`, `CapExternalTables`, `CapNativeParams`) checked fail-fast by Layer 4 drivers before execution.
 
-The literal search example binds a search term containing wildcard characters and a backslash. The capture shows the placeholder in the SQL and the separately escaped value sent over HTTP. [Literal search example](../examples/literal-search/README.md)
+The literal-search example binds a substring containing `%`, `_`, and `\`, demonstrating separate SQL placeholder compilation and escaped parameter transport. [Literal search example](../examples/literal-search/README.md)
 
 
 [Example source: literal-search](../examples/literal-search/)
@@ -1173,46 +1056,26 @@ The literal search example binds a search term containing wildcard characters an
 
 ```sql
 CREATE TEMPORARY TABLE `probes` (
-  `probe_id` String,
-  `seen_at` DateTime64(3, 'UTC')
-)
-ENGINE = Memory
+    `probe_id` String,
+    `seen_at` DateTime64(3, 'UTC')
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert probes**
 
 ```sql
-INSERT INTO `probes` (`probe_id`, `seen_at`) FORMAT Values
-('Needle%_\\tail', 1767225600000), ('NeedleX_\\tail', 1767225600000), ('Needle%X\\tail', 1767225600000), ('Needle%_tail', 1767225600000), ('old-Needle%_\\tail', 1767225599999)
+INSERT INTO `probes` (`probe_id`, `seen_at`) VALUES ('Needle%_\\tail', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('NeedleX_\\tail', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('Needle%X\\tail', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('Needle%_tail', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('old-Needle%_\\tail', toDateTime64('2025-12-31 23:59:59.999', 3, 'UTC'))
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select probes**
 
 ```sql
-SELECT `probes`.`probe_id` FROM `probes` WHERE ((`probes`.`probe_id` LIKE {orm_param1:String}) AND (`probes`.`seen_at` >= {orm_param2:DateTime64(3, 'UTC')})) ORDER BY `probes`.`probe_id` ASC LIMIT 5
--- param orm_param1 = %Needle\\%\\_\\\\tail%
--- param orm_param2 = 2026-01-01 00:00:00.000
+SELECT `probes`.`probe_id` FROM `probes` WHERE (position(`probes`.`probe_id`, {ckp_1:String}) > 0) AND (`probes`.`seen_at` >= {ckp_2:DateTime64(3, 'UTC')}) ORDER BY `probes`.`probe_id` ASC LIMIT 5
+-- param ckp_1 = Needle%_\\tail
+-- param ckp_2 = 2026-01-01 00:00:00.000
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -1221,80 +1084,71 @@ SELECT `probes`.`probe_id` FROM `probes` WHERE ((`probes`.`probe_id` LIKE {orm_p
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `probes`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 ## Expressions and functions
 
-Compose ClickHouse expressions from typed columns, bound values, predicates, and functions. The Go result type controls typed selection and scanning. SQL type metadata carries ClickHouse details such as a Decimal scale or the input signature of an aggregate state.
+Layer 2a (`expr`) merges expressions, predicates, kind-constrained scalar functions, composable aggregates, window frames, JSON paths, and lazy dynamic filters into one zero-transport package. `expr` imports zero `schema`, `query`, `ckexec`, networking, `database/sql`, or `unsafe` packages.
 
-### Build a typed expression
+### `Expr[T]` universal methods and Go 1.27 generic casts
 
-`Expr[T]` represents an expression whose Go result is `T`. `BoolExpr` is `Expr[bool]` and `NullableExpr[T]` is `Expr[cktype.Option[T]]`. Use `AnyExpr` for a collection of expressions with different result types.
+`expr.Expr[T]` is a concrete immutable value carrying static Go type `T` (embedded by `schema.Col[T]`, `schema.ComputedCol[T]`, `expr.Agg[T]`, and `expr.Window[T]`). Only universal SQL operations live as methods on `Expr[T]` so domain-specific functions never pollute autocomplete on unrelated types:
 
-| Builder | Use |
+| Category | Methods on `Expr[T]` |
 | --- | --- |
-| `Param(typ DataType[T], value T)` | Bind a value as a typed ClickHouse parameter. Use it for runtime inputs. |
-| `Literal(typ DataType[T], value T)` | Render a typed inline literal. Use it for constants, including values in persisted DDL, where bound parameters are forbidden. |
-| `As(expr Expr[T], alias string)` | Assign a projection alias while preserving `T`. |
-| `Cast(expr AnyExpr, target DataType[T])`, `CastToTypeInfo[T](expr, target TypeInfo)` | Emit SQL `CAST` with a typed declaration or a parsed type descriptor. |
-| `BinaryExpr[T](op string, left, right AnyExpr)` | Build a comparison, arithmetic, or concatenation expression. The operators are `=`, `!=`, `<`, `<=`, `>`, `>=`, `<=>`, `+`, `-`, `*`, `/`, `%`, and `\|\|`. Choose a Go result type that matches what ClickHouse returns. |
-| `UnaryExpr[T](op string, expr AnyExpr)` | Apply unary `-`, `+`, or `~`. |
-| `FuncExpr[T](name string, args ...AnyExpr)` | Emit a function call with a Go result type. |
-| `TypedFuncExpr[T](name string, typ TypeInfo, args ...AnyExpr)` | Emit a call with explicit ClickHouse result metadata. |
-| `ParametricFuncExpr[T](name string, params []AnyExpr, args ...AnyExpr)` | Emit `name(params)(args)`, with separate parameter and argument lists. |
-| `DistinctFuncExpr[T](name string, args ...AnyExpr)` | Emit a call whose argument list starts with `DISTINCT`. |
-| `WithExprType(expr Expr[T], typ TypeInfo)` | Attach result metadata without adding a SQL cast. Read available metadata with `ExprTypeInfo(expr)`. |
+| Value comparisons | `Eq(v)`, `Neq(v)`, `Lt(v)`, `Lte(v)`, `Gt(v)`, `Gte(v)`, `Between(lo, hi)` |
+| Expression comparisons | `EqExpr(e)`, `NeqExpr(e)`, `LtExpr(e)`, `LteExpr(e)`, `GtExpr(e)`, `GteExpr(e)`, `BetweenExpr(lo, hi)` |
+| Variadic set membership | `In(vals...)`, `NotIn(vals...)`, `GlobalIn(vals...)`, `GlobalNotIn(vals...)` (binds one typed `Array(T)` parameter) |
+| Subquery membership | `InSubquery(q)`, `NotInSubquery(q)`, `GlobalInSubquery(q)`, `GlobalNotInSubquery(q)` |
+| Nullability checks | `IsNull()`, `IsNotNull()` (also recognized as outer-join null barriers) |
+| Alias & ordering | `As(alias)` (context-aware; zero `.Ref()`), `Asc()`, `Desc()`, `ResultName()`, `AliasName()` |
+| Go 1.27 generic casts | `Cast[U any](typ cktype.Type[U]) Expr[U]` · `TryCast[U any](typ cktype.Type[U]) Expr[cktype.Nullable[U]]` (`accurateCastOrNull`) |
 
-Function builders validate function names as identifiers. The server resolves overloads and determines the actual SQL result type. Supply result metadata when another builder needs it for type-dependent behavior, such as `SumDecimal`. [Types and values](reference/05-types-and-values.md)
+Build inline constants with `expr.Lit(typ, val)`, explicit bound parameters with `expr.Param(typ, val)`, arbitrary scalar functions with `expr.Call(name, retType, args...)`, tuples with `expr.Tuple(items...)`, and searched `CASE` expressions with `expr.Case[T]().When(cond, then).Else(fb).End()`.
 
-### Predicates
+### Arithmetic: `Number` vs exact `Decimal`
 
-Use `Eq`, `Neq`, `Gt`, `Gte`, `Lt`, or `Lte` with a typed expression and a Go value. They bind the value as a parameter. Use the corresponding `EqExpr`, `NeqExpr`, `GtExpr`, `GteExpr`, `LtExpr`, or `LteExpr` for two expressions of the same Go type. The `EqOpt`, `NeqOpt`, `GtOpt`, `GteOpt`, `LtOpt`, and `LteOpt` variants accept a `*T` and omit the predicate when the pointer is nil.
+Standard arithmetic (`expr.Add`, `expr.Sub`, `expr.Mul`, `expr.Div`, `expr.SafeDiv`) is constrained to `expr.Number` (Go integers and floats only — rejecting `string`, `bool`, and `cktype.Decimal` at compile time). `expr.SafeDiv` emits `(a / nullIf(b, 0))` returning 2-state `Expr[cktype.Nullable[float64]]`.
 
-| Predicate | Behavior |
+Exact ClickHouse `Decimal` arithmetic uses dedicated precision-preserving helpers:
+
+| Function | Return type & behavior |
 | --- | --- |
-| `IsNull(x)`, `IsNotNull(x)` | Test for SQL NULL. Ordinary comparison helpers reject an explicitly NULL operand. |
-| `NullSafeEq(left, value)`, `NullSafeEqExpr(left, right)` | Emit `<=>` for null-safe equality. An explicit null value is allowed. |
-| `Between(x, low, high)`, `BetweenExpr(x, low, high)` | Test inclusive bounds supplied as values or expressions. Bounds must be non-null. |
-| `And(predicates...)`, `Or(predicates...)`, `Not(predicate)` | Compose boolean expressions. Omitted predicates are skipped. An empty group or the negation of an omitted predicate is itself omitted. |
-| `Exists(q)`, `NotExists(q)` | Test whether a subquery yields any rows. |
+| `expr.AddDecimal(a, b, scale...)` | `Expr[cktype.Decimal]` (no float coercion; optional output scale) |
+| `expr.SubDecimal(a, b, scale...)` | `Expr[cktype.Decimal]` |
+| `expr.MultiplyDecimal(a, b, scale)` | `Expr[cktype.Decimal]` (`multiplyDecimal(a, b, scale)`) |
+| `expr.DivideDecimal(a, b, scale)` | `Expr[cktype.Decimal]` (`divideDecimal(a, b, scale)`) |
+| `expr.DivideDecimalOpt(a, b, scale)` | Accepts `Decimal` or `Nullable[Decimal]` (`DecimalLike`) and returns `Expr[cktype.Nullable[cktype.Decimal]]` |
+| `expr.SafeDivideDecimal(a, b, scale)` | Guards against ClickHouse vectorized division-by-zero (`Code 153`) and returns SQL `NULL` (`Expr[cktype.Nullable[cktype.Decimal]]`) when `b` is 0 or `NULL` |
 
-#### Membership and bound lists
+### Lazy dynamic filters, keyset pagination, and search
 
-- `In(x, values)` and `NotIn(x, values)` accept a `[]T`. An empty slice makes `In` false and `NotIn` true. `InOpt` and `NotInOpt` omit the predicate for an empty or nil slice.
-- `InExprs(x, exprs...)` and `NotInExprs(x, exprs...)` accept expressions of the left operand's Go type.
-- `InSubquery(x, q)` and `NotInSubquery(x, q)` compare against the results of a single-column query. Select a compatible type.
+`expr.Bool` supports `.And(others...)`, `.Or(others...)`, `.Not()`, and `.As(alias)`, plus package-level `expr.And`, `expr.Or`, `expr.Not`, `expr.True()`, `expr.False()`, and `expr.Omitted()`.
 
-The normal value-list path binds a typed array. The compiler measures the escaped HTTP parameter text in UTF-16 code units, counting supplementary characters as two units. It targets at most 40,000 code units per chunk, including the array delimiters and separators. It preserves whole elements, so one oversized element can exceed that target on its own. Multiple chunks are joined with `arrayConcat` in the SQL and retain the original order. If the type is unknown and the values infer different types, the compiler uses individual parameters. The compiler's overall parameter limits still apply. [Query builder](reference/06-query-builder.md)
-
-#### Literal search, patterns, and arrays
-
-Use the literal match helpers for search text. Each escapes backslash, percent, and underscore before adding the wildcards for its match position. The case-insensitive helpers use `ILIKE` with the same escaping.
-
-| Match | Case-sensitive | Case-insensitive |
+| Filter helper | Empty / false behavior | Security & safety contract |
 | --- | --- | --- |
-| Anywhere | `Contains`, `ContainsOpt` | `ContainsIgnoreCase`, `ContainsIgnoreCaseOpt` |
-| Prefix | `StartsWith`, `StartsWithOpt` | `StartsWithIgnoreCase`, `StartsWithIgnoreCaseOpt` |
-| Suffix | `EndsWith`, `EndsWithOpt` | `EndsWithIgnoreCase`, `EndsWithIgnoreCaseOpt` |
+| `expr.Opt(ptr, fn)` | Returns `Omitted()` when `ptr == nil` | Fail-open optional UI filter; taints predicate so `ckadmin` rejects it on `DELETE`/`UPDATE`. |
+| `expr.OptSlice(vals, fn)` | Returns `Omitted()` when `len(vals) == 0` | Accepts variadic method values directly (e.g. `expr.OptSlice(statuses, tbl.Status.In)`). |
+| `expr.When(cond, func() expr.Bool)` | Returns `Omitted()` when `!cond` | Lazy closure prevents eager nil-pointer dereference bugs (`expr.When(p != nil, func() expr.Bool { ... })`). |
+| `expr.RequiredSlice(vals, fn)` | Returns `expr.False()` (`0 = 1`) when `len(vals) == 0` | Fail-closed authorization filter for tenant/RBAC lists — never silently drops the constraint. |
 
-The `Opt` forms accept `*string`. A nil pointer omits the filter, while a pointer to an empty string supplies an empty search term.
+For MergeTree primary-key-pruning-safe pagination (preserving index granules where tuple comparisons break them), use OR-expanded keyset helpers:
 
-Use `Like`, `ILike`, `NotLike`, or `NotILike` when the input is a ClickHouse pattern. These bind the whole pattern and preserve wildcard and escape semantics. Their `Expr` forms accept a pattern expression, and their `Opt` forms omit a nil pattern. [Literal search example](reference/06-query-builder.md#inspect-sql-and-parameters)
+- `expr.KeysetLt2(c1, v1, c2, v2)` emits `((c1 < v1) OR ((c1 = v1) AND (c2 < v2)))`.
+- `expr.KeysetGt2(c1, v1, c2, v2)` emits `((c1 > v1) OR ((c1 = v1) AND (c2 > v2)))`.
+- `expr.KeysetCursor(c1, c2, cursor, desc)` accepts `*expr.Cursor2[A, B]` and returns `Omitted()` when `cursor == nil`.
 
-For an array expression, `Has` tests for a single item, `HasAny` and `HasAll` test any or all items in a slice, and `HasSubstr` tests for a contiguous subsequence in the same order. Use `HasExpr`, `HasAnyExpr`, `HasAllExpr`, or `HasSubstrExpr` when the right side is an expression.
+String and ClickHouse 26.x full-text search predicates: `expr.Contains` (escapes `\`, `%`, `_` before adding wildcards), `expr.Like`, `expr.ILike`, `expr.Regexp`, `expr.HasToken`, `expr.HasTokenCaseInsensitive`, `expr.HasAnyTokens`, `expr.HasAllTokens`, `expr.StartsWith`, `expr.EndsWith`, and `expr.MultiSearchAnyCaseInsensitive`.
 
 ### Window expressions
 
-A `WindowExpr[T]` can serve as an `Expr[T]` or take an `OVER` clause. Attach `OVER` to window functions such as `RowNumber`, and to aggregates when computing over a frame. `WindowOver(w, spec WindowSpec)` attaches a specification directly. `fn.Over(w, spec ...ckom.WindowSpec)` accepts up to one specification and emits `OVER ()` when omitted. Build a specification with `fn.Window(fn.PartitionBy(...), fn.OrderBy(...), fn.Frame(...))`. Window ordering is independent of the outer query's result ordering.
+`expr.Window[T]` embeds `expr.Expr[T]` and exposes `.Over(spec)`, `.OverNamed(name)`, `.IgnoreNulls()`, and `.RespectNulls()`. Built-in window functions include `expr.RowNumber()`, `expr.Rank()`, `expr.DenseRank()`, and `expr.LagInFrame(ex, offset...)`; any `expr.Agg[T]` also supports `.Over(spec)` and `.OverNamed(name)`.
 
-Use `Rows(start)` or `Range(start)` for a single-bound frame with an implicit end at the current row. Use `RowsBetween(start, end)` or `RangeBetween(start, end)` for both bounds. `ROWS` counts row positions and `RANGE` uses the ordering values and their peers. The bound constructors are `UnboundedPreceding()`, `Preceding(n uint64)`, `CurrentRow()`, `Following(n uint64)`, and `UnboundedFollowing()`. The compiler rejects invalid bound ordering. ClickHouse checks whether the frame is compatible with the ordering expressions.
+Build window specifications with `expr.WindowDef().PartitionBy(...).OrderBy(...)` and frame clauses:
 
-`CastWindow(w, target TypeInfo)` keeps a call window-capable and puts the cast around the result of the call with `OVER`. `WithWindowType(w, typ)` attaches metadata without adding a cast. For unwrapped SQL functions, use `FuncWindowExpr[T]`, `DistinctWindowExpr[T]`, or `ParametricWindowExpr[T]` when you need to attach `OVER`.
+- `RowsBetween(start, end)`, `RangeBetween(start, end)`, `GroupsBetween(start, end)`, `Ref(name)`
+- Numeric bounds: `UnboundedPreceding()`, `Preceding(n)`, `CurrentRow()`, `Following(n)`, `UnboundedFollowing()`
+- Time-based `RANGE` interval bounds: `expr.PrecedingInterval(5, cktype.Minute)` and `expr.FollowingInterval(5, cktype.Minute)`
 
 ```go
 package main
@@ -1302,73 +1156,61 @@ package main
 import (
 	"fmt"
 	"log"
+	"time"
 
-	"github.com/ecospec/go-ckom"
-	"github.com/ecospec/go-ckom/fn"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-func main() {
-	builder := ckom.NewTableBuilder("usage_samples", ckom.NewMemory())
-	account := ckom.AddColumn(builder, ckom.Column("account", ckom.String()))
-	sequence := ckom.AddColumn(builder, ckom.Column("sequence", ckom.UInt64()))
-	units := ckom.AddColumn(builder, ckom.Column("units", ckom.UInt32()))
-	samples := builder.Build()
+type usageTable struct {
+	schema.Table[usageTable, schema.CapPlain]
+	Account    schema.Col[string]
+	RecordedAt schema.Col[time.Time]
+	Units      schema.Col[uint64]
+}
 
-	window := fn.Window(
-		fn.PartitionBy(account),
-		fn.OrderBy(ckom.Asc(sequence)),
-		fn.Frame(ckom.RowsBetween(ckom.UnboundedPreceding(), ckom.CurrentRow())),
-	)
-	running := ckom.As(fn.Over(fn.Sum[uint64](units), window), "running_units")
-	query, err := ckom.From(samples).OrderBy(ckom.Asc(account), ckom.Asc(sequence)).
-		Select3(account, sequence, running).ToSQL(ckom.PrettySQL())
+var usage = schema.Define("usage_samples", func(t *usageTable, d *schema.Def[schema.CapPlain]) {
+	t.Account = d.Col("account", schema.String())
+	t.RecordedAt = d.Col("recorded_at", schema.DateTime64(3, "UTC"))
+	t.Units = d.Col("units", schema.UInt64())
+	d.Engine(schema.Memory())
+})
+
+func main() {
+	w5m := expr.WindowDef().
+		PartitionBy(usage.Account).
+		OrderBy(usage.RecordedAt.Asc()).
+		RangeBetween(expr.PrecedingInterval(5, cktype.Minute), expr.CurrentRow())
+
+	rolling := expr.Sum(usage.Units).OverNamed("w5m").As("rolling_5m")
+	plan, err := query.From(usage).
+		Select(usage.Account, usage.RecordedAt, rolling).
+		Window("w5m", w5m).
+		OrderBy(usage.Account.Asc(), usage.RecordedAt.Asc()).
+		ToSQL()
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Println(query.Statement)
+	fmt.Println(plan.Statement)
 }
 ```
 
-| Function in `fn` | Result |
-| --- | --- |
-| `RowNumber()`, `Rank()`, `DenseRank()` | `uint64`. Number rows from 1, rank tied rows with gaps after ties, or rank with no gaps. |
-| `LagInFrame(x, offsetAndDefault ...any)`, `LeadInFrame(x, offsetAndDefault ...any)` | Read an earlier or later row within the frame. The optional offset is a nonnegative integer or expression. The optional default follows the offset and can be an expression or a value of the exact Go type of `x`. |
-| `FirstValue(x)`, `LastValue(x)` | Read the first or last value in the frame. Include the end of the partition in the frame when you need the partition's last value. |
+### Composable aggregates and Code 43 state safety
 
-### Aggregates in fn
+`expr.Agg[T]` embeds `expr.Expr[T]` and supports ClickHouse combinators cleanly without exponential function proliferation:
 
-The aggregate helpers in this table return `WindowExpr` values. Use them directly with `GroupBy` or pass them to `fn.Over` when the server supports that aggregate as a window function.
+- Constructors: `expr.Count()`, `expr.CountCol(ex)`, `expr.Sum(ex)` (works uniformly on `Number` and `cktype.Decimal`), `expr.SumArray(arr)`, `expr.Avg(ex)`, `expr.Min(ex)`, `expr.Max(ex)`, `expr.ArgMax(val, by)`, `expr.ArgMin(val, by)`, `expr.UniqExact(ex)`, `expr.UniqCombined(ex)`, `expr.QuantileTDigest(level, ex)`, `expr.QuantilesTDigest(levels, ex)`, and `expr.WindowFunnel(windowSec, ts, conds...).Modes(expr.FunnelStrictOrder, expr.FunnelStrictDeduplication, ...)`.
+- Combinators on `Agg[T]`: `.If(cond)` (e.g. `expr.Count().If(cond)` emits `countIf`), `.Distinct()`, `.OrDefault()`, `.OrNull()` (returns `Window[cktype.Nullable[T]]`), `.Filter(cond)` (`FILTER (WHERE ...)`), `.Over(spec)`, `.OverNamed(name)`.
 
-| Function | Result and behavior |
-| --- | --- |
-| `Count()`, `CountOf(x)`, `CountIf(pred)` | `uint64` count of all rows, rows where `x` is non-NULL, or rows that satisfy the predicate. |
-| `Sum[R](x)`, `SumIf[R](x, pred)` | Sum with a widened result. Use `int64` for standard signed integers, `uint64` for standard unsigned integers, and `float64` for ordinary floats and BFloat16. Wide integers keep their width. The conditional form sums matching rows. |
-| `SumDecimal(x)`, `SumIfDecimal(x, pred)` | `cktype.Decimal`. Preserve the input scale and widen the precision using a SQL cast. |
-| `Avg(x)` | `float64` arithmetic mean. |
-| `Min(x)`, `Max(x)` | The smallest or largest value, with the Go type of `x`. |
-| `ArgMax(value, key)`, `ArgMin(value, key)` | A value associated with the extreme key. Use a key that breaks ties if the choice must be deterministic. |
-| `GroupArray(x)`, `GroupArrayLimit(limit uint64, x)` | Collect non-NULL values. The second form requires a positive limit. Avoid relying on aggregate input order. |
-| `Quantile[R](level float64, x)`, `Quantiles[R](levels []float64, x)` | Estimate one quantile or a slice of quantiles in level order. Levels must be in `[0, 1]`, and the plural form requires at least one. Choose `R` for the server result, commonly `float64` for numeric inputs. |
-| `Uniq(args...)`, `UniqExact(args...)`, `UniqCombined64(args...)` | Approximate, exact, or combined 64-bit-hash distinct counts of argument combinations, as `uint64`. Each requires at least one expression. |
-| `WindowFunnel(window uint64, timestamp AnyExpr, conds ...BoolExpr)` | `uint8` length of the longest successive sequence matched within the window. Supply at least one condition. |
-| `Retention(conds ...BoolExpr)` | `[]uint8` flags for the first condition and its co-occurrence with each later condition in the group. Supply 1–32 conditions. |
+#### Aggregate state and merge (fail-fast Code 43 protection)
 
-#### Aggregate state and merge
+- `.State()` produces `Expr[cktype.AggState[T]]` preserving the exact pre-state aggregate name (e.g. `sum` vs `sumIf` vs `quantileTDigest(0.99)`).
+- `.StateIf(cond)` appends `-StateIf` (`sumStateIf(x, cond)`), which produces `AggregateFunction(sum, T)` mergeable with `sumMerge` (distinct from `sumIfState` which requires `sumIfMerge`).
+- `expr.Merge(st)` automatically derives `<AggFunc>Merge` (including parametric prefixes like `quantileTDigestMerge(0.99)`) directly from `st`'s `AggregateFunction` descriptor. Explicit `expr.SumMerge`, `expr.SumIfMerge`, `expr.ArgMaxMerge`, and `expr.QuantileTDigestMerge` fail fast in `ToSQL()` if the state signature mismatches, catching ClickHouse `Code 43` before hitting the server.
 
-Use `State` to produce `Expr[cktype.AggState[T]]` for partial aggregation. Store it in a matching `AggregateFunction` column, then use `Merge` to return the final value of type `T`. Use `MergeState` when another aggregation stage still needs a state. Keep the function signature, input types, and any parameters consistent across stages.
-
-| Family | Build a state | Finalize merged states | Keep a merged state |
-| --- | --- | --- | --- |
-| Count | `CountState()`, `CountOfState(x)` | `CountMerge(x)` | `CountMergeState(x)` |
-| Sum | `SumState[R](x)` | `SumMerge(x)` | `SumMergeState(x)` |
-| Average | `AvgState(x)` | `AvgMerge(x)` | `AvgMergeState(x)` |
-| Minimum | `MinState(x)` | `MinMerge(x)` | `MinMergeState(x)` |
-| Maximum | `MaxState(x)` | `MaxMerge(x)` | `MaxMergeState(x)` |
-| Value by maximum key | `ArgMaxState(value, key)` | `ArgMaxMerge(x)` | Use `fn.Call[cktype.AggState[T]]("argMaxMergeState", x)`. |
-| Quantile | `QuantileState[R](level, x)` | `QuantileMerge(level, x)` | Use `fn.ParametricCall[cktype.AggState[R]]("quantileMergeState", params, x)` with the matching level. |
-| Approximate distinct | `UniqState(args...)` | `UniqMerge(x)` | `UniqMergeState(x)` |
-
-The request-latency example stores count, average, and exact quantile states. It uses parametric expressions for the exact quantile combinators and projects the p95 and p99 elements individually after merging. [Request latency example](../examples/request-latency/README.md)
+The request-latency example merges count, average, and exact quantile states via `expr.Merge`. [Request latency example](../examples/request-latency/README.md)
 
 
 [Example source: request-latency](../examples/request-latency/)
@@ -1377,13 +1219,12 @@ The request-latency example stores count, average, and exact quantile states. It
 
 ```sql
 CREATE TABLE `ckom_example_latency_requests` (
-  `tenant_id` String,
-  `operation` String,
-  `occurred_at` DateTime64(3, 'UTC'),
-  `status` UInt16,
-  `latency_ms` Float64
-)
-ENGINE = MergeTree
+    `tenant_id` String,
+    `operation` String,
+    `occurred_at` DateTime64(3, 'UTC'),
+    `status` UInt16,
+    `latency_ms` Float64
+) ENGINE = MergeTree()
 ORDER BY (`tenant_id`, `operation`, `occurred_at`)
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -1396,14 +1237,13 @@ ORDER BY (`tenant_id`, `operation`, `occurred_at`)
 
 ```sql
 CREATE TABLE `ckom_example_latency_minutes` (
-  `tenant_id` String,
-  `operation` String,
-  `minute` DateTime64(3, 'UTC'),
-  `requests_state` AggregateFunction(count),
-  `average_state` AggregateFunction(avg, Float64),
-  `latency_state` AggregateFunction(quantilesExact(0.95, 0.99), Float64)
-)
-ENGINE = AggregatingMergeTree
+    `tenant_id` String,
+    `operation` String,
+    `minute` DateTime64(3, 'UTC'),
+    `requests_state` AggregateFunction(count),
+    `average_state` AggregateFunction(avg, Float64),
+    `latency_state` AggregateFunction(quantilesExact(0.95, 0.99), Float64)
+) ENGINE = AggregatingMergeTree()
 ORDER BY (`tenant_id`, `operation`, `minute`)
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -1415,8 +1255,7 @@ ORDER BY (`tenant_id`, `operation`, `minute`)
 **create ckom_example_latency_mv**
 
 ```sql
-CREATE MATERIALIZED VIEW `ckom_example_latency_mv` TO `ckom_example_latency_minutes`
-AS SELECT `ckom_example_latency_requests`.`tenant_id`, `ckom_example_latency_requests`.`operation`, CAST(toStartOfInterval(`ckom_example_latency_requests`.`occurred_at`, INTERVAL 1 MINUTE, 'UTC') AS DateTime64(3, 'UTC')) AS `minute`, countState() AS `requests_state`, avgState(`ckom_example_latency_requests`.`latency_ms`) AS `average_state`, quantilesExactState(0.95, 0.99)(`ckom_example_latency_requests`.`latency_ms`) AS `latency_state` FROM `ckom_example_latency_requests` WHERE ((`ckom_example_latency_requests`.`status` >= 200) AND (`ckom_example_latency_requests`.`status` < 300)) GROUP BY `ckom_example_latency_requests`.`tenant_id`, `ckom_example_latency_requests`.`operation`, CAST(toStartOfInterval(`ckom_example_latency_requests`.`occurred_at`, INTERVAL 1 MINUTE, 'UTC') AS DateTime64(3, 'UTC'))
+CREATE MATERIALIZED VIEW `ckom_example_latency_mv` TO `ckom_example_latency_minutes` AS SELECT `ckom_example_latency_requests`.`tenant_id`, `ckom_example_latency_requests`.`operation`, CAST(toStartOfInterval(`ckom_example_latency_requests`.`occurred_at`, INTERVAL 1 Minute, 'UTC') AS DateTime64(3, 'UTC')) AS `minute`, countState() AS `requests_state`, avgState(`ckom_example_latency_requests`.`latency_ms`) AS `average_state`, quantilesExactState(0.95, 0.99)(`ckom_example_latency_requests`.`latency_ms`) AS `latency_state` FROM `ckom_example_latency_requests` WHERE (`ckom_example_latency_requests`.`status` >= 200) AND (`ckom_example_latency_requests`.`status` < 300) GROUP BY `ckom_example_latency_requests`.`tenant_id`, `ckom_example_latency_requests`.`operation`, CAST(toStartOfInterval(`ckom_example_latency_requests`.`occurred_at`, INTERVAL 1 Minute, 'UTC') AS DateTime64(3, 'UTC'))
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -1427,39 +1266,33 @@ AS SELECT `ckom_example_latency_requests`.`tenant_id`, `ckom_example_latency_req
 **insert ckom_example_latency_requests**
 
 ```sql
-INSERT INTO `ckom_example_latency_requests` (`tenant_id`, `operation`, `occurred_at`, `status`, `latency_ms`) FORMAT Values
+INSERT INTO `ckom_example_latency_requests` (`tenant_id`, `operation`, `occurred_at`, `status`, `latency_ms`) VALUES ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 1.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 2.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 3.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 4.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 5.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 6.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 7.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 8.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 9.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 10.0), ('alpha', 'GetUser', toDateTime64('2026-01-01 00:00:15.000', 3, 'UTC'), 200, 100.0), ('beta', 'Search', toDateTime64('2026-01-01 00:00:20.000', 3, 'UTC'), 200, 500.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:01:00.000', 3, 'UTC'), 200, 5.0), ('alpha', 'Search', toDateTime64('2025-12-31 23:59:59.999', 3, 'UTC'), 200, 9999.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:30.000', 3, 'UTC'), 199, 9999.0)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert ckom_example_latency_requests**
 
 ```sql
-INSERT INTO `ckom_example_latency_requests` (`tenant_id`, `operation`, `occurred_at`, `status`, `latency_ms`) FORMAT Values
+INSERT INTO `ckom_example_latency_requests` (`tenant_id`, `operation`, `occurred_at`, `status`, `latency_ms`) VALUES ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 11.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 12.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 13.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 14.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 15.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 16.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 17.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 18.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 19.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 20.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:59.999', 3, 'UTC'), 299, 21.0), ('alpha', 'GetUser', toDateTime64('2026-01-01 00:00:45.000', 3, 'UTC'), 200, 200.0), ('beta', 'Search', toDateTime64('2026-01-01 00:00:50.000', 3, 'UTC'), 200, 700.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:01:59.999', 3, 'UTC'), 200, 15.0), ('beta', 'Search', toDateTime64('2026-01-01 00:01:00.000', 3, 'UTC'), 200, 40.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:02:00.000', 3, 'UTC'), 200, 9999.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:30.000', 3, 'UTC'), 300, 9999.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:30.000', 3, 'UTC'), 500, 9999.0)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select ckom_example_latency_minutes**
 
 ```sql
-SELECT `ckom_example_latency_minutes`.`tenant_id`, `ckom_example_latency_minutes`.`operation`, `ckom_example_latency_minutes`.`minute`, countMerge(`ckom_example_latency_minutes`.`requests_state`) AS `requests`, avgMerge(`ckom_example_latency_minutes`.`average_state`) AS `average_ms`, arrayElement(quantilesExactMerge(0.95, 0.99)(`ckom_example_latency_minutes`.`latency_state`), 1) AS `p95_ms`, arrayElement(quantilesExactMerge(0.95, 0.99)(`ckom_example_latency_minutes`.`latency_state`), 2) AS `p99_ms` FROM `ckom_example_latency_minutes` WHERE ((`ckom_example_latency_minutes`.`minute` >= {orm_param1:DateTime64(3, 'UTC')}) AND (`ckom_example_latency_minutes`.`minute` < {orm_param2:DateTime64(3, 'UTC')})) GROUP BY `ckom_example_latency_minutes`.`tenant_id`, `ckom_example_latency_minutes`.`operation`, `ckom_example_latency_minutes`.`minute` ORDER BY `ckom_example_latency_minutes`.`tenant_id` ASC, `ckom_example_latency_minutes`.`operation` ASC, `ckom_example_latency_minutes`.`minute` ASC
--- param orm_param1 = 2026-01-01 00:00:00.000
--- param orm_param2 = 2026-01-01 00:02:00.000
+SELECT `ckom_example_latency_minutes`.`tenant_id`, `ckom_example_latency_minutes`.`operation`, `ckom_example_latency_minutes`.`minute`, countMerge(`ckom_example_latency_minutes`.`requests_state`) AS `requests`, avgMerge(`ckom_example_latency_minutes`.`average_state`) AS `average_ms`, arrayElement(quantilesExactMerge(0.95, 0.99)(`ckom_example_latency_minutes`.`latency_state`), 1) AS `p95_ms`, arrayElement(quantilesExactMerge(0.95, 0.99)(`ckom_example_latency_minutes`.`latency_state`), 2) AS `p99_ms` FROM `ckom_example_latency_minutes` WHERE (`ckom_example_latency_minutes`.`minute` >= {ckp_1:DateTime64(3, 'UTC')}) AND (`ckom_example_latency_minutes`.`minute` < {ckp_2:DateTime64(3, 'UTC')}) GROUP BY `ckom_example_latency_minutes`.`tenant_id`, `ckom_example_latency_minutes`.`operation`, `ckom_example_latency_minutes`.`minute` ORDER BY `ckom_example_latency_minutes`.`tenant_id` ASC, `ckom_example_latency_minutes`.`operation` ASC, `ckom_example_latency_minutes`.`minute` ASC
+-- param ckp_1 = 2026-01-01 00:00:00.000
+-- param ckp_2 = 2026-01-01 00:02:00.000
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -1502,7 +1335,7 @@ DROP TABLE IF EXISTS `ckom_example_latency_requests` SYNC
 ```
 
 
-The usage-metering example writes count and sum states through a materialized view and merges them by tenant, user, and minute when reading the rollup. [Usage metering example](../examples/usage-metering/README.md)
+The usage-metering example writes `sumState` and `countState` through a materialized view and merges them with `expr.SumMerge` and `expr.Merge`. [Usage metering example](../examples/usage-metering/README.md)
 
 
 [Example source: usage-metering](../examples/usage-metering/)
@@ -1511,13 +1344,12 @@ The usage-metering example writes count and sum states through a materialized vi
 
 ```sql
 CREATE TABLE `ckom_example_usage_events` (
-  `tenant_id` String,
-  `user_id` String,
-  `meter` String,
-  `occurred_at` DateTime64(3, 'UTC'),
-  `units` UInt64
-)
-ENGINE = MergeTree
+    `tenant_id` String,
+    `user_id` String,
+    `meter` String,
+    `occurred_at` DateTime64(3, 'UTC'),
+    `units` UInt64
+) ENGINE = MergeTree()
 ORDER BY (`tenant_id`, `user_id`, `meter`, `occurred_at`)
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -1530,14 +1362,13 @@ ORDER BY (`tenant_id`, `user_id`, `meter`, `occurred_at`)
 
 ```sql
 CREATE TABLE `ckom_example_usage_minutes` (
-  `tenant_id` String,
-  `user_id` String,
-  `meter` String,
-  `minute` DateTime64(3, 'UTC'),
-  `usage_state` AggregateFunction(sum, UInt64),
-  `events_state` AggregateFunction(count)
-)
-ENGINE = AggregatingMergeTree
+    `tenant_id` String,
+    `user_id` String,
+    `meter` String,
+    `minute` DateTime64(3, 'UTC'),
+    `usage_state` AggregateFunction(sum, UInt64),
+    `events_state` AggregateFunction(count)
+) ENGINE = AggregatingMergeTree()
 ORDER BY (`tenant_id`, `user_id`, `meter`, `minute`)
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -1549,8 +1380,7 @@ ORDER BY (`tenant_id`, `user_id`, `meter`, `minute`)
 **create ckom_example_usage_mv**
 
 ```sql
-CREATE MATERIALIZED VIEW `ckom_example_usage_mv` TO `ckom_example_usage_minutes`
-AS SELECT `ckom_example_usage_events`.`tenant_id`, `ckom_example_usage_events`.`user_id`, `ckom_example_usage_events`.`meter`, CAST(toStartOfInterval(`ckom_example_usage_events`.`occurred_at`, INTERVAL 1 MINUTE, 'UTC') AS DateTime64(3, 'UTC')) AS `minute`, sumState(`ckom_example_usage_events`.`units`) AS `usage_state`, countState() AS `events_state` FROM `ckom_example_usage_events` GROUP BY `ckom_example_usage_events`.`tenant_id`, `ckom_example_usage_events`.`user_id`, `ckom_example_usage_events`.`meter`, CAST(toStartOfInterval(`ckom_example_usage_events`.`occurred_at`, INTERVAL 1 MINUTE, 'UTC') AS DateTime64(3, 'UTC'))
+CREATE MATERIALIZED VIEW `ckom_example_usage_mv` TO `ckom_example_usage_minutes` AS SELECT `ckom_example_usage_events`.`tenant_id`, `ckom_example_usage_events`.`user_id`, `ckom_example_usage_events`.`meter`, CAST(toStartOfInterval(`ckom_example_usage_events`.`occurred_at`, INTERVAL 1 Minute, 'UTC') AS DateTime64(3, 'UTC')) AS `minute`, sumState(`ckom_example_usage_events`.`units`) AS `usage_state`, countState() AS `events_state` FROM `ckom_example_usage_events` GROUP BY `ckom_example_usage_events`.`tenant_id`, `ckom_example_usage_events`.`user_id`, `ckom_example_usage_events`.`meter`, CAST(toStartOfInterval(`ckom_example_usage_events`.`occurred_at`, INTERVAL 1 Minute, 'UTC') AS DateTime64(3, 'UTC'))
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -1561,40 +1391,34 @@ AS SELECT `ckom_example_usage_events`.`tenant_id`, `ckom_example_usage_events`.`
 **insert ckom_example_usage_events**
 
 ```sql
-INSERT INTO `ckom_example_usage_events` (`tenant_id`, `user_id`, `meter`, `occurred_at`, `units`) FORMAT Values
+INSERT INTO `ckom_example_usage_events` (`tenant_id`, `user_id`, `meter`, `occurred_at`, `units`) VALUES ('alpha', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 2), ('alpha', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:00:59.999', 3, 'UTC'), 3), ('alpha', 'blair', 'api_tokens', toDateTime64('2026-01-01 00:00:15.000', 3, 'UTC'), 7), ('beta', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:00:20.000', 3, 'UTC'), 11), ('alpha', 'alex', 'storage_bytes', toDateTime64('2026-01-01 00:00:30.000', 3, 'UTC'), 13), ('alpha', 'alex', 'api_tokens', toDateTime64('2025-12-31 23:59:59.999', 3, 'UTC'), 1000)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert ckom_example_usage_events**
 
 ```sql
-INSERT INTO `ckom_example_usage_events` (`tenant_id`, `user_id`, `meter`, `occurred_at`, `units`) FORMAT Values
+INSERT INTO `ckom_example_usage_events` (`tenant_id`, `user_id`, `meter`, `occurred_at`, `units`) VALUES ('alpha', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:00:30.000', 3, 'UTC'), 5), ('alpha', 'blair', 'api_tokens', toDateTime64('2026-01-01 00:01:00.000', 3, 'UTC'), 17), ('beta', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:01:59.999', 3, 'UTC'), 19), ('alpha', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:01:00.000', 3, 'UTC'), 23), ('alpha', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:02:00.000', 3, 'UTC'), 2000)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select ckom_example_usage_minutes**
 
 ```sql
-SELECT `ckom_example_usage_minutes`.`tenant_id`, `ckom_example_usage_minutes`.`user_id`, `ckom_example_usage_minutes`.`minute`, sumMerge(`ckom_example_usage_minutes`.`usage_state`) AS `usage`, countMerge(`ckom_example_usage_minutes`.`events_state`) AS `events` FROM `ckom_example_usage_minutes` WHERE ((`ckom_example_usage_minutes`.`meter` = {orm_param1:String}) AND (`ckom_example_usage_minutes`.`minute` >= {orm_param2:DateTime64(3, 'UTC')}) AND (`ckom_example_usage_minutes`.`minute` < {orm_param3:DateTime64(3, 'UTC')})) GROUP BY `ckom_example_usage_minutes`.`tenant_id`, `ckom_example_usage_minutes`.`user_id`, `ckom_example_usage_minutes`.`minute` ORDER BY `ckom_example_usage_minutes`.`tenant_id` ASC, `ckom_example_usage_minutes`.`user_id` ASC, `ckom_example_usage_minutes`.`minute` ASC
--- param orm_param1 = api_tokens
--- param orm_param2 = 2026-01-01 00:00:00.000
--- param orm_param3 = 2026-01-01 00:02:00.000
+SELECT `ckom_example_usage_minutes`.`tenant_id`, `ckom_example_usage_minutes`.`user_id`, `ckom_example_usage_minutes`.`minute`, sumMerge(`ckom_example_usage_minutes`.`usage_state`) AS `usage`, countMerge(`ckom_example_usage_minutes`.`events_state`) AS `events` FROM `ckom_example_usage_minutes` WHERE (`ckom_example_usage_minutes`.`meter` = {ckp_1:String}) AND (`ckom_example_usage_minutes`.`minute` >= {ckp_2:DateTime64(3, 'UTC')}) AND (`ckom_example_usage_minutes`.`minute` < {ckp_3:DateTime64(3, 'UTC')}) GROUP BY `ckom_example_usage_minutes`.`tenant_id`, `ckom_example_usage_minutes`.`user_id`, `ckom_example_usage_minutes`.`minute` ORDER BY `ckom_example_usage_minutes`.`tenant_id` ASC, `ckom_example_usage_minutes`.`user_id` ASC, `ckom_example_usage_minutes`.`minute` ASC
+-- param ckp_1 = api_tokens
+-- param ckp_2 = 2026-01-01 00:00:00.000
+-- param ckp_3 = 2026-01-01 00:02:00.000
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -1637,111 +1461,94 @@ DROP TABLE IF EXISTS `ckom_example_usage_events` SYNC
 ```
 
 
-### Date and interval functions
+### Temporal, collection, JSON, Dynamic, and vector functions
 
-`fn.DateUnit` defines `UnitNanosecond`, `UnitMicrosecond`, `UnitMillisecond`, `UnitSecond`, `UnitMinute`, `UnitHour`, `UnitDay`, `UnitWeek`, `UnitMonth`, `UnitQuarter`, and `UnitYear`. `fn.Interval{Value, Unit}` pairs a `uint64` count with a `DateUnit`. Use `fn.NewInterval(5, fn.UnitMinute)` to describe a five-minute bucket. The consuming helper validates the unit and requires a positive count.
-
-| Function in `fn` | Result and behavior |
+| Area | Functions in `expr` |
 | --- | --- |
-| `Now(tz ...string)`, `ToDateTime(x, tz ...string)` | `time.Time` for the current query-analysis time or a converted DateTime. |
-| `ToDate(x, tz ...string)` | `cktype.Date`. |
-| `ToUnixTimestamp(x, tz ...string)` | `uint32` seconds since the Unix epoch. |
-| `ToYYYYMM(x, tz ...string)`, `ToYYYYMMDD(x, tz ...string)` | `uint32` calendar values in the given numeric form. |
-| `ToStartOfMinute`, `ToStartOfFiveMinutes`, `ToStartOfFifteenMinutes`, `ToStartOfHour`, `ToStartOfDay` | Round an instant down to a bucket and return an expression typed as `time.Time`. These helpers accept an optional timezone. |
-| `ToStartOfWeek(x, opts ...any)`, `ToStartOfMonth(x)` | Expressions typed as `cktype.Date`. The week helper accepts an optional `int` mode from 0 to 9, an optional timezone string, or both in that order. |
-| `ToStartOfInterval(x, interval, tz ...string)`, `ToStartOfIntervalAs[R](x, interval, tz ...string)` | Round down to an interval. The first returns `Expr[time.Time]`. The second lets you choose an `Instant` result type for the server overload and settings in use. |
-| `DateDiff(unit, start, end, tz ...string)` | `int64` count of unit boundaries crossed from start to end. |
-
-Use at most one timezone where the signature accepts `tz ...string`. `ckom.Instant` includes `time.Time`, `cktype.DateTime64`, `cktype.Date`, and `cktype.Date32`. Date rounding overloads and server settings can affect the SQL result type. Use `ckom.Cast` to pin it when a downstream column requires a specific type, as the latency and metering examples do for `DateTime64`.
-
-### Scalar and collection functions
-
-| Function in `fn` | Use |
-| --- | --- |
-| `If(cond, thenVal, elseVal)`, `MultiIf[T](args...)` | Choose a branch. `If` takes two results of the same Go type. `MultiIf` takes condition/value pairs followed by a fallback. Make sure ClickHouse can find a common SQL type for the results. |
-| `Coalesce[T](args...)`, `NullIf(left, right)` | Return the first non-NULL value, or return NULL when the two arguments are equal. `NullIf` has a nullable result. |
-| `Length(x)`, `Empty(x)`, `NotEmpty(x)` | Measure a string in bytes or a collection in elements, or test whether its length is zero or nonzero. |
-| `Lower(x)`, `Upper(x)`, `Trim(x)` | Convert ASCII letter case or trim leading and trailing ASCII whitespace. |
-| `Substring(x, offset, length ...any)`, `Concat(args...)` | Slice bytes using a one-based offset and optional length, or concatenate arguments. Offset and length may be integers or expressions. |
-| `ReplaceAll(x, pattern, replacement)`, `Match(x, pattern)`, `Extract(x, pattern)` | Replace literal text, test a regular expression, or extract a regex match. The pattern and replacement arguments accept strings or expressions. Strings are bound as parameters. |
-| `ArrayJoin(arr)`, `ArrayMap[R](lambda, arr, more...)`, `ArrayFilter(lambda, arr, more...)` | Expand elements into rows, map elements through a lambda, or keep matching elements. Pass lambdas as `ckom.Fragment` and keep SQL lambda syntax developer-authored. |
-| `ArrayDistinct(arr)`, `ArraySort(arr, lambda ...ckom.Fragment)` | Deduplicate elements or sort them ascending, with an optional lambda for the sort key. |
-| `ArraySlice(arr, offset, length ...any)`, `ArrayElement(arr, index)` | Slice or select by a one-based position. Negative element indexes count from the end. Pass positions as integers or expressions. |
-| `ArrayFlatten(arr)`, `ArrayConcat(first, rest...)`, `ArrayExcept(source, except)`, `ArrayRemove(arr, elem)` | Flatten nested arrays, concatenate, remove elements present in a second array, or remove every occurrence of one element. |
-| `MapContains(m, key)`, `MapKeys(m)`, `MapValues(m)` | Test key presence or read the key or value array. The map expression uses ordered `cktype.MapEntry` values, and `MapContains` takes a typed key expression. |
-| `JSONExtract(x, typ, path...)`, `JSONPath[T](col, path, typ ...ckom.DataType[T])`, `JSONAllPaths(col)` | Extract a typed value with keys, indices, or path expressions, project a native JSON path, or list native JSON paths as `[]string`. |
-| `DynamicType(x)`, `VariantType(x)` | Read the active type name as a string. |
-| `Tuple2(a, b)`, `Tuple3(a, b, c)`, `TupleElement[R](tuple, indexOrName, defaultVal...)` | Build a typed pair or triple, or read a field by name or one-based index with an optional fallback expression. |
-| `CityHash64(args...)` | Hash one or more arguments to a `uint64` with ClickHouse's CityHash function. |
-| `Numbers(args ...any)` | Build a table function for `FromTableFn`. [Query builder](reference/06-query-builder.md#expand-arrays-and-read-table-functions) |
-| `Call[T](name, args...)`, `ParametricCall[T](name, params, args...)` | Build an ordinary or parametric call for a function without a dedicated helper. The caller supplies the correct result type and arguments. |
+| Temporal | `Now(tz...)`, `Now64(prec, tz...)`, `ToDate(ts)`, `ToDateTime(ts, tz...)`, `ToDateTime64(ts, prec, tz...)`, `ToYYYYMM(ts)`, `ToStartOfInterval(ts, iv, opts...)` (`Origin`, `OriginTime`, `IntervalTZ`), `Interval(n, unit)`, `AddInterval(ts, iv)`, `SubInterval(ts, iv)` |
+| Strings & nulls | `Lower`, `Upper`, `Nullable` (2-state lift), `IfNull`, `IfNullExpr`, `IfNullOpt`, `IfNullOptExpr`, `Coalesce`, `CoalesceOpt`, `NullIf`, `NullIfExpr` |
+| Arrays & lambdas | `Has`, `ArrayConcat`, `ArraySort(fn, primary, parallel...)`, `ArrayFold(fn, init, arrs...)`, `LambdaParam`, `Lambda1`, `Lambda2` |
+| Maps, JSON & Dynamic | `MapAt`, `MapContains`, `JSONPath(doc, typ, segments...)`, `JSONSubobject(doc, segments...)`, `ExtractType(col, typ)` |
+| Vectors | `CosineDistance(col, target)`, `CosineDistanceTransposed(col, target, bits)` (for `QBit`) |
+| Decimal conversions | `ToDecimal128(ex, scale)`, `ToDecimal256(ex, scale)` |
 
 ## Joins and nullability
 
-Join tables, subqueries, and CTEs with typed predicates. For outer joins, choose a nullable Go destination for scalar values on the side that can be absent. Add a match marker when you need to distinguish an absent row from a matched row whose value is NULL or empty.
+Join tables, aliased self-joins, subqueries, and CTEs with typed predicates. Outer joins (`LeftJoin`, `RightJoin`, `FullJoin`, `AsofLeftJoin`) enforce `join_use_nulls = 1` by default and audit projections across the entire AST so unmatched nullable columns cannot silently decode into non-nullable Go types.
 
 ### Choose a join
 
-| Method | Scoped variant | Rows returned |
+| Method on `Query[C]` | Semantics |
+| --- | --- |
+| `InnerJoin(rel, on, opts...)` | Matching rows from both sides. |
+| `LeftJoin(rel, on, opts...)` | All left rows, with optional right matches. |
+| `RightJoin(rel, on, opts...)` | All right rows, with optional left matches. |
+| `FullJoin(rel, on, opts...)` | All rows from both sides. |
+| `CrossJoin(rel, opts...)` | Cartesian product (no `ON` predicate). |
+| `AsofJoin(rel, on, opts...)` | Inner closest-match join (equality keys + one inequality). |
+| `AsofLeftJoin(rel, on, opts...)` | Outer closest-match join retaining unmatched left rows. |
+| `LeftSemiJoin(rel, on, opts...)` / `LeftAntiJoin(rel, on, opts...)` | Semi-join and anti-join (illegal `INNER SEMI`/`ANTI` is disallowed by construction). |
+| `PasteJoin(rel)` | ClickHouse positional `PASTE JOIN`. |
+
+Customize joins with `query.JoinOption`: `query.All()`, `query.Any()`, `query.Semi()`, `query.Anti()`, `query.Global()`, `query.Local()`, and `query.Using(cols...)`. Per-source `FINAL` or `SAMPLE` modifiers can be attached directly to joined tables with `schema.Final(tbl)` and `schema.Sample(tbl, ratio)`. When combining `ArrayJoin`/`LeftArrayJoin` with `JOIN`, the compiler always emits `ARRAY JOIN` before `JOIN` in ClickHouse-valid order.
+
+### Outer-join nullability audit and 1-call barriers
+
+On `LeftJoin`, `RightJoin`, `FullJoin`, and `AsofLeftJoin`, the compiler forces `join_use_nulls = 1` by default (stored in `CompiledPlan.ForcedSettings` and inlined automatically when targeting `database/sql` via `SettingsInlineForced`). It then walks the AST of projected expressions and fails `ToSQL()` if a column from a nullable side is projected raw without handling NULL:
+
+| Handling strategy | API | Go result type |
 | --- | --- | --- |
-| `InnerJoin(rel, on, opts...)` | `InnerJoinScoped` | Matching rows from both sides. |
-| `LeftJoin(rel, on, opts...)` | `LeftJoinScoped` | Every left row, with an optional right match. |
-| `RightJoin(rel, on, opts...)` | `RightJoinScoped` | Every right row, with an optional left match. |
-| `FullJoin(rel, on, opts...)` | `FullJoinScoped` | Every row from both sides, including unmatched rows. |
-| `CrossJoin(rel, opts...)` | `CrossJoinScoped` | The Cartesian product. There is no `ON` argument. |
-| `AsofJoin(rel, on, opts...)` | `AsofJoinScoped` | Left rows with a closest right match. |
-| `AsofLeftJoin(rel, on, opts...)` | `AsofLeftJoinScoped` | Every left row, with an optional closest right match. |
-
-Each method also has a package-level helper that takes the query first. Each `Scoped` variant takes the same arguments as the corresponding join and returns `(Query[E], JoinScope)`. The returned scope refers to the newly joined relation. Use `Scope(rel)` to refer to an existing relation, such as the `FROM` side of a right join.
-
-| `JoinOption` | Effect |
-| --- | --- |
-| `All()` | Keep all matches. A left row with three right matches produces three rows. |
-| `Any()` | Use ClickHouse's `ANY` strictness to suppress match multiplication. Use ASOF or preselect a specific row if the choice must follow an ordering rule. |
-| `Global()` | Emit `GLOBAL JOIN` so ClickHouse can build the joined input on the initiating server and send it to the participating servers. |
-| `WithMatchMarker(name)` | Wrap the joined input with a `toUInt8(1)` projection under `name`. Choose a valid identifier distinct from the input's columns. |
-
-Omitting strictness leaves the choice to ClickHouse for ordinary joins. The compiler rejects conflicting strictness options, `ANY` on a full join, and explicit `ALL` or `ANY` on cross and ASOF joins. [ClickHouse JOIN reference](https://clickhouse.com/docs/reference/statements/select/join)
-
-### Preserve missing values
-
-The builder forces `join_use_nulls = 1` for left, right, full, and ASOF left joins. This applies even when you only select from the preserved side. The requirement travels with the query into subqueries, CTEs, and expression subqueries. A conflicting `join_use_nulls = 0` in query, compiler, or runtime settings fails validation before execution, including conflicts in nested queries. For ClickHouse's type-default behavior, use [raw SQL](reference/13-raw-sql-cksql.md) and set `join_use_nulls = 0` there.
-
-For a left or ASOF left join, lift scalar projections from the right. For a right join, lift projections from the preceding left input. For a full join, lift projections from both. The compiler checks direct column projections, including aliased columns. For computed projections, choose a result type that reflects how the function handles NULL inputs.
-
-| Helper | Use |
-| --- | --- |
-| `JoinedNullable(scope, x)` | Lift `Expr[T]` to `NullableExpr[T]`, read as `cktype.Option[T]`. The expression must refer to the scoped source. |
-| `JoinedNullablePass(scope, x)` | Keep an existing `NullableExpr[T]` while checking its source. |
-| `JoinedPtr(scope, x)` | Lift a scalar to `Expr[*T]`. SQL NULL scans as a nil pointer. |
-| `LiftNullable(x)` | Lift a scalar outside a join scope, for example to give branches of an expression compatible Go types. |
-| `PassNullable(x)` | Keep an existing `NullableExpr[T]` as-is. |
-| `NullLiteral[T]()` | Represent SQL `NULL` as a `NullableExpr[T]` with `Nullable(Nothing)` SQL metadata. |
-
-Go distinguishes `Expr[T]` from `Expr[cktype.Option[T]]`. The pass-through helpers retain a single `Option[T]` layer, so an already-nullable value avoids the `Option[Option[T]]` that a second lift would produce. `JoinedNullable` checks relation identity. `LiftNullable` works on an expression alone. Both describe the nullable result for binding and preserve the underlying SQL expression.
-
-On the scope returned by a join with `WithMatchMarker`, `MatchMarker()` returns `NullableExpr[uint8]`. The value is `1` for a matched row and NULL when the marked input is absent. `IsMatched()` tests the marker with `IS NOT NULL`, and can be used as a predicate or selected as a Boolean. Use the returned scope for marker access. `Scope(rel)` carries relation identity only.
+| Preserve SQL NULL (2-state) | `expr.Nullable(rightTbl.Col)` | `cktype.Nullable[T]` (`Valid bool`, `Val T`) |
+| 1-call non-null fallback barrier | `expr.IfNull(rightTbl.Col, fallback)` or `expr.IfNullExpr(col, fbExpr)` | Concrete `T` (eliminates nested null-lifting boilerplate) |
+| Multi-branch fallback barrier | `expr.Coalesce(first, more...)` | Concrete `T` |
+| Row-match presence predicate | `rightTbl.KeyCol.IsNotNull()` / `.IsNull()` | `bool` (recognized as a null barrier) |
+| Explicit ClickHouse default-value mode | `q.JoinUseDefaults()` | Sets `join_use_nulls = 0` explicitly so unmatched rows return ClickHouse type defaults without barriers |
 
 ```go
 package joins
 
-import "github.com/ecospec/go-ckom"
+import (
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
+)
 
-func missionQuery() (ckom.CompiledQuery, error) {
-	probes := ckom.NewTableBuilder("probes", ckom.NewMemory())
-	probeID := ckom.AddColumn(probes, ckom.Column("id", ckom.UInt64()))
-	missions := ckom.NewTableBuilder("missions", ckom.NewMemory())
-	missionProbeID := ckom.AddColumn(missions, ckom.Column("probe_id", ckom.UInt64()))
-	missionName := ckom.AddColumn(missions, ckom.Column("name", ckom.Nullable(ckom.String())))
+type probesTable struct {
+	schema.Table[probesTable, schema.CapPlain]
+	ID schema.Col[uint64]
+}
 
-	q, mission := ckom.From(probes.Build()).LeftJoinScoped(missions.Build(),
-		ckom.EqExpr(probeID, missionProbeID), ckom.WithMatchMarker("mission_present"))
-	return q.Select3(probeID, ckom.JoinedNullablePass(mission, missionName),
-		ckom.As(mission.IsMatched(), "matched")).ToSQL()
+type missionsTable struct {
+	schema.Table[missionsTable, schema.CapPlain]
+	ProbeID schema.Col[uint64]
+	Name    schema.Col[string]
+}
+
+var probes = schema.Define("probes", func(t *probesTable, d *schema.Def[schema.CapPlain]) {
+	t.ID = d.Col("id", schema.UInt64())
+	d.Engine(schema.Memory())
+})
+
+var missions = schema.Define("missions", func(t *missionsTable, d *schema.Def[schema.CapPlain]) {
+	t.ProbeID = d.Col("probe_id", schema.UInt64())
+	t.Name = d.Col("name", schema.String())
+	d.Engine(schema.Memory())
+})
+
+func MissionQuery() (query.CompiledPlan, error) {
+	return query.From(probes).
+		LeftJoin(missions, probes.ID.EqExpr(missions.ProbeID)).
+		Select(
+			probes.ID,
+			expr.Nullable(missions.Name).As("mission_name"),
+			expr.Upper(expr.IfNull(missions.Name, "UNASSIGNED")).As("mission_label"),
+			missions.ProbeID.IsNotNull().As("matched"),
+		).
+		ToSQL()
 }
 ```
 
-Use `matched` to distinguish a missing mission row from a mission row with a NULL name. An empty string is still a present `cktype.Option[string]` value. [Scanning and streaming](reference/10-scanning-and-streaming.md)
+Use `matched` (`missions.ProbeID.IsNotNull()`) to distinguish an absent mission row from a matched mission row whose name is empty. [Scanning and streaming](reference/10-scanning-and-streaming.md)
 
 
 [Example source: left-join](../examples/left-join/)
@@ -1750,76 +1557,41 @@ Use `matched` to distinguish a missing mission row from a mission row with a NUL
 
 ```sql
 CREATE TEMPORARY TABLE `probes` (
-  `probe_id` String
-)
-ENGINE = Memory
+    `probe_id` String
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **create missions**
 
 ```sql
 CREATE TEMPORARY TABLE `missions` (
-  `probe_id` String,
-  `name` String
-)
-ENGINE = Memory
+    `probe_id` String,
+    `name` String
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert probes**
 
 ```sql
-INSERT INTO `probes` (`probe_id`) FORMAT Values
-('alpha'), ('beta'), ('gamma')
+INSERT INTO `probes` (`probe_id`) VALUES ('alpha'), ('beta'), ('gamma')
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert missions**
 
 ```sql
-INSERT INTO `missions` (`probe_id`, `name`) FORMAT Values
-('alpha', 'Voyager'), ('gamma', '')
+INSERT INTO `missions` (`probe_id`, `name`) VALUES ('alpha', 'Voyager'), ('gamma', '')
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select probes**
 
 ```sql
-SELECT `probes`.`probe_id`, `missions`.`name` AS `mission`, `missions`.`matched` FROM `probes` LEFT JOIN (SELECT *, toUInt8(1) AS `matched` FROM `missions`) AS `missions` ON (`probes`.`probe_id` = `missions`.`probe_id`) ORDER BY `probes`.`probe_id` ASC LIMIT 10
+SELECT `probes`.`probe_id`, `missions`.`name` AS `mission`, `missions`.`probe_id` IS NOT NULL AS `matched` FROM `probes` LEFT JOIN `missions` ON `probes`.`probe_id` = `missions`.`probe_id` ORDER BY `probes`.`probe_id` ASC LIMIT 10
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
 -- setting join_use_nulls = 1
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -1828,11 +1600,6 @@ SELECT `probes`.`probe_id`, `missions`.`name` AS `mission`, `missions`.`matched`
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `missions`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **drop probes**
@@ -1840,25 +1607,25 @@ DROP TEMPORARY TABLE IF EXISTS `missions`
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `probes`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
-### Identify each relation occurrence
+### Zero-reflection self-joins and aliases
 
-Use `Alias(table, name)` or `table.As(name)` to create an `AliasedTable[E]` with its own source identity. In a self-join, give each occurrence a different alias and use `ColFrom(alias, column)` to bind the original column to that occurrence. Use those rebound columns in `ON`, projections, and scoped nullable helpers.
+Call `t.As("alias")` on any `schema.Table[Self, C]` struct to create an aliased copy with every column field automatically rebound to `"alias"` and a distinct `SourceID` — zero reflection and zero manual column rebinding:
 
-For a subquery or CTE, use `DerivedCol(rel, expr)` to look up the original expression's projected alias or column key. Use `DerivedColByName(rel, name, typ)` when you have the output name directly and need to provide fallback type metadata. When the builder knows the inner projection list it checks the name and uses the available projection metadata. In the compiled query, `Metadata.Joins` is a slice of `JoinInfo` values with fields `SourceID`, `SourceAlias`, and `MatchMarker`. [Query builder](reference/06-query-builder.md)
+```text
+parent, child := Spans.As("parent"), Spans.As("child")
+query.From(parent).
+    LeftJoin(child, child.ParentID.EqExpr(parent.SpanID)).
+    Select(parent.SpanID.As("parent_id"), expr.Nullable(child.SpanID).As("child_id"))
+```
 
-### Match the closest row with ASOF
+For CTEs and subqueries, derive bound column handles with Go 1.27 generic methods `cte.Col[T any](col)`, `cte.ColByName[T any](name, typ)`, or `sub.Col[T any](col)`. [Query builder](reference/06-query-builder.md)
 
-To price a trade with the latest quote at or before execution, put symbol equality first in `And(...)` and `GteExpr(tradeTime, quoteTime)` last. The resulting predicate is `trades.symbol = quotes.symbol AND trades.trade_time >= quotes.quote_time`. Use `GtExpr` for strictly earlier quotes. `LteExpr` and `LtExpr` choose the earliest quote at or after the trade and strictly after it, respectively. Supply exactly one closest-match inequality between left and right columns. ClickHouse validates the predicate and supported key types and join algorithms. The builder emits the `ON` form. [ClickHouse ASOF syntax](https://clickhouse.com/docs/reference/statements/select/join#asof-join-usage)
+### Match the closest row with `ASOF`
 
-`AsofLeftJoin` retains trades with no qualifying quote. In outer joins with `join_use_nulls = 1`, a liftable unmatched scalar such as a Decimal price comes back as NULL. An unmatched `Array(T)` comes back as `[]` because ClickHouse cannot wrap an array in `Nullable`. Project the array directly and select `IsMatched()` if both an absent row and a matched row with an empty array matter.
+Combine equality keys first in `.And(...)` and a single closest-match inequality last (e.g. `Trades.Symbol.EqExpr(Quotes.Symbol).And(Trades.TradeTs.GteExpr(Quotes.QuoteTs))`). `AsofLeftJoin` preserves unmatched trades under `join_use_nulls = 1`, where `expr.Nullable(Quotes.Price)` returns `cktype.Nullable[cktype.Decimal]`.
 
 
 [Example source: asof-price](../examples/asof-price/)
@@ -1867,79 +1634,44 @@ To price a trade with the latest quote at or before execution, put symbol equali
 
 ```sql
 CREATE TEMPORARY TABLE `trades` (
-  `trade_id` UInt32,
-  `symbol` String,
-  `trade_time` DateTime64(3, 'UTC')
-)
-ENGINE = Memory
+    `trade_id` UInt32,
+    `symbol` String,
+    `trade_time` DateTime64(3, 'UTC')
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **create quotes**
 
 ```sql
 CREATE TEMPORARY TABLE `quotes` (
-  `symbol` String,
-  `quote_time` DateTime64(3, 'UTC'),
-  `price` Decimal(20, 5)
-)
-ENGINE = Memory
+    `symbol` String,
+    `quote_time` DateTime64(3, 'UTC'),
+    `price` Decimal(20, 5)
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert trades**
 
 ```sql
-INSERT INTO `trades` (`trade_id`, `symbol`, `trade_time`) FORMAT Values
-(6, 'BTCUSD', 1767261599000), (4, 'ETHUSD', 1767261605000), (2, 'BTCUSD', 1767261605000), (8, 'ETHUSD', 1767261610000), (5, 'DOGEUSD', 1767261620000), (1, 'BTCUSD', 1767261600000), (7, 'BTCUSD', 1767261630000), (3, 'BTCUSD', 1767261610000)
+INSERT INTO `trades` (`trade_id`, `symbol`, `trade_time`) VALUES (6, 'BTCUSD', toDateTime64('2026-01-01 09:59:59.000', 3, 'UTC')), (4, 'ETHUSD', toDateTime64('2026-01-01 10:00:05.000', 3, 'UTC')), (2, 'BTCUSD', toDateTime64('2026-01-01 10:00:05.000', 3, 'UTC')), (8, 'ETHUSD', toDateTime64('2026-01-01 10:00:10.000', 3, 'UTC')), (5, 'DOGEUSD', toDateTime64('2026-01-01 10:00:20.000', 3, 'UTC')), (1, 'BTCUSD', toDateTime64('2026-01-01 10:00:00.000', 3, 'UTC')), (7, 'BTCUSD', toDateTime64('2026-01-01 10:00:30.000', 3, 'UTC')), (3, 'BTCUSD', toDateTime64('2026-01-01 10:00:10.000', 3, 'UTC'))
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert quotes**
 
 ```sql
-INSERT INTO `quotes` (`symbol`, `quote_time`, `price`) FORMAT Values
-('BTCUSD', 1767261660000, 99999.99999), ('ETHUSD', 1767261610000, 3510.54321), ('BTCUSD', 1767261600000, 65000.00001), ('ETHUSD', 1767261603000, 3500.12345), ('BTCUSD', 1767261610000, 65010.00002)
+INSERT INTO `quotes` (`symbol`, `quote_time`, `price`) VALUES ('BTCUSD', toDateTime64('2026-01-01 10:01:00.000', 3, 'UTC'), CAST('99999.99999' AS Decimal(20, 5))), ('ETHUSD', toDateTime64('2026-01-01 10:00:10.000', 3, 'UTC'), CAST('3510.54321' AS Decimal(20, 5))), ('BTCUSD', toDateTime64('2026-01-01 10:00:00.000', 3, 'UTC'), CAST('65000.00001' AS Decimal(20, 5))), ('ETHUSD', toDateTime64('2026-01-01 10:00:03.000', 3, 'UTC'), CAST('3500.12345' AS Decimal(20, 5))), ('BTCUSD', toDateTime64('2026-01-01 10:00:10.000', 3, 'UTC'), CAST('65010.00002' AS Decimal(20, 5)))
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **match trade prices**
 
 ```sql
-SELECT `trades`.`trade_id`, `trades`.`symbol`, `quotes`.`price`, (`quotes`.`quote_present` IS NOT NULL) AS `matched` FROM `trades` LEFT ASOF JOIN (SELECT *, toUInt8(1) AS `quote_present` FROM `quotes`) AS `quotes` ON ((`trades`.`symbol` = `quotes`.`symbol`) AND (`trades`.`trade_time` >= `quotes`.`quote_time`)) ORDER BY `trades`.`trade_id` ASC
+SELECT `trades`.`trade_id`, `trades`.`symbol` AS `symbol`, `quotes`.`price` AS `price`, `quotes`.`symbol` IS NOT NULL AS `matched` FROM `trades` ASOF LEFT JOIN `quotes` ON (`trades`.`symbol` = `quotes`.`symbol` AND `trades`.`trade_time` >= `quotes`.`quote_time`) ORDER BY `trades`.`trade_id` ASC
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
 -- setting join_use_nulls = 1
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -1948,11 +1680,6 @@ SELECT `trades`.`trade_id`, `trades`.`symbol`, `quotes`.`price`, (`quotes`.`quot
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `quotes`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **drop trades**
@@ -1960,31 +1687,23 @@ DROP TEMPORARY TABLE IF EXISTS `quotes`
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `trades`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 ## Inserts and batches
 
-Use `Insert` for a small set of typed rows, `InsertFromSelect` to copy or transform rows inside ClickHouse, and `InsertJSONEachRowStream` for records from an iterator. Use a Native-format batch when you can write many rows with the same column list and want to flush them in blocks.
+Layer 3 (`query.InsertInto`) compiles typed `VALUES` inserts, `INSERT SELECT` plans, and decoupled `query.InsertSpec` batch metadata while rejecting `schema.ComputedCol[T]` (`MATERIALIZED` / `ALIAS`) at compile time. Layer 4 (`ckexec`) executes small inserts with `ckexec.Run`, struct slices with `ckexec.InsertStructs`, high-throughput reusable columnar blocks with `ckexec.InsertBlock`, and streaming newline-delimited JSON with `InsertJSONEachRowStream`.
 
-### Insert typed rows
+### Insert typed rows (`VALUES`)
 
-`Insert(table).Columns(...)` fixes the statement's column list. Call `Values(assignments...)` once per row or pass several `[]ckom.Assignment` values to `ValuesRows(rows...)`. Without an explicit list, the first row's assignments determine the projection when that row names columns. Use `Columns` if a later row needs to supply a value for a column the first row omits. Assignments are matched to that list by column name. Unexpected or duplicate assignments fail validation.
+Build a `VALUES` plan with `query.InsertInto(tbl).Columns(...).Row(...)` using column assignment methods:
 
-| Assignment | Input |
+| Method on `Col[T]` / `EphemeralCol[T]` | Behavior |
 | --- | --- |
-| `Value(col, v)` | A typed value for a `WritableCol[T]`. For a nullable column, the column's value type is already `cktype.Option[T]`. |
-| `DefaultValue(col, opt)` | `Some(v)` supplies a value, `None[T]()` requests `DEFAULT`, and `Null[T]()` requests explicit NULL. The column must accept NULL for the last case. |
-| `EphemeralValue(col, v)` | A typed input for an `EphemeralCol[T]`. |
-| `EphemeralDefaultValue(col, opt)` | The same option states for an `EphemeralCol[T]`. |
+| `col.Set(v T)` | Assigns a typed Go value `v`. |
+| `col.SetDefault()` | Emits SQL `DEFAULT`. |
+| `col.SetOptional(opt cktype.Optional[T])` | Maps 3-state `Optional[T]`: `None` -> `DEFAULT`, `Null` -> SQL `NULL`, `Some(v)` -> `v`. |
 
-Every row must assign each ordinary column that has no declared default. Otherwise ClickHouse would silently store the type's default value, such as an empty string or zero. To request that value on purpose, pass `DefaultValue(col, cktype.None[T]())`. Defaulted, `Nested`, and ephemeral columns are optional: a selected column omitted in a row uses a `DEFAULT` cell, and a column omitted from the entire projection is filled by ClickHouse. `RequiredOnInsert()` rejects omission and `DEFAULT` in the typed Values builder, even if the schema declares a default. `MATERIALIZED` and `ALIAS` columns are generated by ClickHouse and have no typed write assignment. `EPHEMERAL` columns are insert inputs available to default and materialized expressions. ClickHouse does not store them as selectable columns.
-
-`ToSQL()` returns the header in `CompiledQuery.Statement` and encoded row text in `CompiledQuery.Body`. The builder sends `FORMAT Values` with expression interpretation and template deduction disabled. Use `Settings(ckom.SettingKV(...))` for scalar insert settings. Use `Exec(ctx, runner, opts...)` to compile and send the insert through a `Client` or `Session`.
+`schema.ComputedCol[T]` does not implement `schema.InsertColumn` and has no `.Set` method, preventing writes to `MATERIALIZED` or `ALIAS` columns at compile time. Compile with `ToSQL(opts...)` (use `query.WithParamDialect(query.ParamInlineLiteral)` when sending inline `VALUES` literals directly) and execute with `ckexec.Run`.
 
 ```go
 package writes
@@ -1992,28 +1711,45 @@ package writes
 import (
 	"context"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
 	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-func insertReadings(ctx context.Context, runner ckom.Runner) error {
-	b := ckom.NewTableBuilder("readings", ckom.NewMemory())
-	id := ckom.AddColumn(b, ckom.Column("id", ckom.UInt64()).RequiredOnInsert())
-	units := ckom.AddColumn(b, ckom.Column("units", ckom.UInt32()).Default(1))
-	return ckom.Insert(b.Build()).Columns(id, units).ValuesRows(
-		[]ckom.Assignment{ckom.Value(id, 1)},
-		[]ckom.Assignment{ckom.Value(id, 2), ckom.DefaultValue(units, cktype.Some(uint32(4)))},
-	).Settings(ckom.SettingKV("async_insert", 0)).Exec(ctx, runner)
+type readingsTable struct {
+	schema.Table[readingsTable, schema.CapPlain]
+	ID    schema.Col[uint64]
+	Units schema.Col[uint32]
+}
+
+var readings = schema.Define("readings", func(t *readingsTable, d *schema.Def[schema.CapPlain]) {
+	t.ID = d.Col("id", schema.UInt64())
+	t.Units = d.Col("units", schema.UInt32(), schema.Default(expr.Lit(schema.UInt32(), uint32(1))))
+	d.Engine(schema.Memory())
+})
+
+func InsertReadings(ctx context.Context, drv ckexec.Executor) error {
+	plan, err := query.InsertInto(readings).
+		Columns(readings.ID, readings.Units).
+		Row(readings.ID.Set(1), readings.Units.SetDefault()).
+		Row(readings.ID.Set(2), readings.Units.SetOptional(cktype.Some(uint32(4)))).
+		Settings(query.Setting("async_insert", 0)).
+		ToSQL(query.WithParamDialect(query.ParamInlineLiteral))
+	if err != nil {
+		return err
+	}
+	_, err = ckexec.Run(ctx, drv, plan)
+	return err
 }
 ```
 
-### Insert from a SELECT
+### Insert from a `SELECT`
 
-`InsertFromSelect(table, query, cols...)` compiles a single `INSERT INTO ... SELECT ...`. ClickHouse processes and moves the rows on the server. Supply `cols` to match SELECT outputs by position. When you omit it, the builder uses the SELECT projection keys and writes the INSERT column list in projection order. `TargetMap(map[string]string{...})` maps a SELECT projection key to a target column name or key. An unknown projection key fails validation. When you use both a map and an explicit column list, the two must agree for mapped entries.
+`query.InsertInto(target).Columns(...).FromSelect(sel).ToSQL()` compiles `INSERT INTO target (cols...) SELECT ...`. When target columns include `schema.AggregateFunction[T]`, `ToSQL()` checks that the `SELECT` expressions produce matching aggregate state signatures (`sumState` / `sumStateIf` vs `sumIfState`), catching ClickHouse `Code 43` mismatches before execution.
 
-Project every column marked `RequiredOnInsert()` and every ordinary writable column without a declared default, except an optional `Nested` column. Optional defaulted and ephemeral inputs may be omitted. To populate `Nested`, project a direct `Nested` column with matching fields. The compiler expands it into the physical `column.field` arrays. Select expressions of the target types and use explicit casts where needed. ClickHouse executes the final type conversions.
-
-The CDC rollup example uses `FINAL` to select the current rows from a versioned table, then runs a second `INSERT ... SELECT` to aggregate daily revenue. [cdc-rollup](../examples/cdc-rollup/README.md)
+The CDC rollup example runs `Pipe(query.Final)` into `FromSelect` to resolve versioned tombstones and compute daily revenue rollups. [cdc-rollup](../examples/cdc-rollup/README.md)
 
 
 [Example source: cdc-rollup](../examples/cdc-rollup/)
@@ -2022,123 +1758,74 @@ The CDC rollup example uses `FINAL` to select the current rows from a versioned 
 
 ```sql
 CREATE TEMPORARY TABLE `orders_cdc` (
-  `order_id` UInt32,
-  `customer_id` String,
-  `status` String,
-  `amount` Decimal(18, 2),
-  `created_at` DateTime64(3, 'UTC'),
-  `_peerdb_is_deleted` Int8,
-  `_peerdb_version` UInt64
-)
-ENGINE = ReplacingMergeTree(`_peerdb_version`)
+    `order_id` UInt32,
+    `customer_id` String,
+    `status` String,
+    `amount` Decimal(18, 2),
+    `created_at` DateTime64(3, 'UTC'),
+    `_peerdb_is_deleted` Int8,
+    `_peerdb_version` UInt64
+) ENGINE = ReplacingMergeTree(`_peerdb_version`)
 ORDER BY `order_id`
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **create current_orders**
 
 ```sql
 CREATE TEMPORARY TABLE `current_orders` (
-  `order_id` UInt32,
-  `customer_id` String,
-  `status` String,
-  `amount` Decimal(18, 2),
-  `day` Date
-)
-ENGINE = Memory
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
+    `order_id` UInt32,
+    `customer_id` String,
+    `status` String,
+    `amount` Decimal(18, 2),
+    `day` Date
+) ENGINE = Memory
 ```
 
 **create daily_revenue**
 
 ```sql
 CREATE TEMPORARY TABLE `daily_revenue` (
-  `day` Date,
-  `orders` UInt64,
-  `revenue` Decimal(38, 2)
-)
-ENGINE = Memory
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
+    `day` Date,
+    `orders` UInt64,
+    `revenue` Decimal(38, 2)
+) ENGINE = Memory
 ```
 
 **insert orders_cdc**
 
 ```sql
-INSERT INTO `orders_cdc` (`order_id`, `customer_id`, `status`, `amount`, `created_at`, `_peerdb_is_deleted`, `_peerdb_version`) FORMAT Values
+INSERT INTO `orders_cdc` (`order_id`, `customer_id`, `status`, `amount`, `created_at`, `_peerdb_is_deleted`, `_peerdb_version`) VALUES (1, 'c1', 'paid', CAST('120.00' AS Decimal(18, 2)), toDateTime64('2026-02-01 09:00:00.000', 3, 'UTC'), 0, 1), (2, 'c2', 'paid', CAST('80.50' AS Decimal(18, 2)), toDateTime64('2026-02-01 15:30:00.000', 3, 'UTC'), 0, 1), (3, 'c1', 'paid', CAST('42.00' AS Decimal(18, 2)), toDateTime64('2026-02-02 08:00:00.000', 3, 'UTC'), 0, 1), (4, 'c3', 'pending', CAST('10.00' AS Decimal(18, 2)), toDateTime64('2026-02-02 23:59:59.999', 3, 'UTC'), 0, 1)
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert orders_cdc**
 
 ```sql
-INSERT INTO `orders_cdc` (`order_id`, `customer_id`, `status`, `amount`, `created_at`, `_peerdb_is_deleted`, `_peerdb_version`) FORMAT Values
+INSERT INTO `orders_cdc` (`order_id`, `customer_id`, `status`, `amount`, `created_at`, `_peerdb_is_deleted`, `_peerdb_version`) VALUES (2, 'c2', 'refunded', CAST('80.50' AS Decimal(18, 2)), toDateTime64('2026-02-01 15:30:00.000', 3, 'UTC'), 0, 2), (3, 'c1', 'paid', CAST('42.00' AS Decimal(18, 2)), toDateTime64('2026-02-02 08:00:00.000', 3, 'UTC'), 1, 2), (4, 'c3', 'paid', CAST('10.00' AS Decimal(18, 2)), toDateTime64('2026-02-02 23:59:59.999', 3, 'UTC'), 0, 2)
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert current_orders**
 
 ```sql
-INSERT INTO `current_orders` (`order_id`, `customer_id`, `status`, `amount`, `day`) SELECT `orders_cdc`.`order_id`, `orders_cdc`.`customer_id`, `orders_cdc`.`status`, `orders_cdc`.`amount`, toDate(`orders_cdc`.`created_at`, 'UTC') AS `day` FROM `orders_cdc` FINAL WHERE (`orders_cdc`.`_peerdb_is_deleted` = {orm_param1:Int8})
--- param orm_param1 = 0
+INSERT INTO `current_orders` SELECT `orders_cdc`.`order_id`, `orders_cdc`.`customer_id`, `orders_cdc`.`status`, `orders_cdc`.`amount`, toDate(`orders_cdc`.`created_at`, 'UTC') AS `day` FROM `orders_cdc` FINAL WHERE `orders_cdc`.`_peerdb_is_deleted` = {ckp_1:Int8}
+-- param ckp_1 = 0
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
 -- setting optimize_move_to_prewhere_if_final = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert daily_revenue**
 
 ```sql
-INSERT INTO `daily_revenue` (`day`, `orders`, `revenue`) SELECT `current_orders`.`day`, count() AS `orders`, CAST(sum(`current_orders`.`amount`) AS Decimal(38, 2)) AS `revenue` FROM `current_orders` WHERE (`current_orders`.`status` = {orm_param1:String}) GROUP BY `current_orders`.`day`
--- param orm_param1 = paid
+INSERT INTO `daily_revenue` SELECT `current_orders`.`day`, count() AS `orders`, CAST(sum(`current_orders`.`amount`) AS Decimal(38, 2)) AS `revenue` FROM `current_orders` WHERE `current_orders`.`status` = {ckp_1:String} GROUP BY `current_orders`.`day`
+-- param ckp_1 = paid
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **select daily_revenue**
 
 ```sql
 SELECT `daily_revenue`.`day`, `daily_revenue`.`orders`, `daily_revenue`.`revenue` FROM `daily_revenue` ORDER BY `daily_revenue`.`day` ASC
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -2146,70 +1833,41 @@ SELECT `daily_revenue`.`day`, `daily_revenue`.`orders`, `daily_revenue`.`revenue
 
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `daily_revenue`
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **drop current_orders**
 
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `current_orders`
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **drop orders_cdc**
 
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `orders_cdc`
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
-### Send JSONEachRow records
+### Ergonomic struct slices (`InsertStructs`)
 
-These helpers take a `Runner`, a schema table or `TableRef`, and a source of `map[string]any` records.
+For moderate batches where struct ergonomics beat manual column writers, build a `query.InsertSpec` with `.BatchSpec()` and call:
 
-| Helper | Source |
-| --- | --- |
-| `InsertJSONEachRow` | An existing slice of records. |
-| `InsertJSONEachRowSeq` | `iter.Seq[map[string]any]` for a producer that yields records. |
-| `InsertJSONEachRowStream` | `iter.Seq2[map[string]any, error]` for a producer that may fail. |
+```text
+err := ckexec.InsertStructs(ctx, batchExec, spec, rows, opts...)
+```
 
-For a source backed by an `io.Reader`, adapt the decoder to the iterator. Yield `(row, nil)` for each record and `(nil, err)` for a read or decode failure, then return. Stop as soon as `yield` returns false. When the reader also implements `io.Closer`, pass `WithSourceCloser(reader)` so the helper can release it and unblock reads on failure. Use a cancellation-aware source for work that can block. The helper encodes the first record before sending, then pipes one encoded record at a time to the transport. An empty source sends no insert. Built-in HTTP streams the request with backpressure. The Native TCP path currently reads the full encoded body before sending, so use Native-format batches for bounded-memory bulk writes on TCP.
+`InsertStructs` matches struct fields by `ch:"col"`, `db:"col"`, or snake_case name against `spec.Columns`, pushes columnar slices through `BatchExecutor.OpenInsert`, and commits.
 
-Inside a map record, an unset `cktype.Option[T]` omits the key, `cktype.Null[T]()` writes JSON `null`, and `cktype.Some(v)` writes `v`, including a zero value. For structs you marshal yourself, `json:"field,omitzero"` gives the same distinction. Marshaling an unset option without omitting the field returns an error. Map inserts let ClickHouse handle omitted and unknown inputs. Use `WithExecSettings` for input settings such as `input_format_defaults_for_omitted_fields` and `input_format_skip_unknown_fields` when needed. Apply any application-required field checks in your producer.
+### High-throughput reusable columnar `InsertBlock`
 
-With a schema, recognized fields use their ClickHouse column types. `time.Time` and `cktype.DateTime64` values for `DateTime` and `DateTime64` encode as epoch seconds or ticks at the column precision, respectively. Strings and numbers supplied as-is are interpreted by ClickHouse. With a bare `TableRef`, a `time.Time` uses its JSON timestamp representation and the request defaults to `date_time_input_format = best_effort`. A schema-aware insert can also flatten logical `Nested` values into their physical arrays.
+For high-throughput ingestion with zero per-row boxing and zero slice reallocation across flushes:
 
-### Fill and flush Native-format batches
-
-`Batch(ctx, runner, table, cols...)` returns a `*BatchWriter`. The projection is fixed when the batch is opened. Omitting `cols` selects all writable columns, including ephemeral inputs. Supply an explicit projection to omit a column, and keep each column marked `RequiredOnInsert()`. ClickHouse fills an omitted column with its declared default or, without one, the type's default value. Every selected column must contribute the same number of values to each block. A Native block encodes a column vector for every selected column, so it cannot omit a different column on each row. To mix rows with and without a defaulted column, use separate batches with distinct projections or use the Values builder.
-
-| Operation | Effect |
-| --- | --- |
-| `AppendRow(values...)` | Append one row in projection order. |
-| `AppendColumn(batch, col, values)` | Append a typed slice to a selected `WritableCol[T]`. |
-| `AppendDefaultColumn(batch, col, values)` | Append a slice of `cktype.Option[T]` for a writable column. Use present values or explicit NULL where allowed. An unset element cannot be encoded in a selected column. |
-| `AppendEphemeralColumn(batch, col, values)` | Append a typed slice to a selected `EphemeralCol[T]`. |
-| `Rows()` | Report complete rows currently buffered, using the shortest column length. A flush resets the buffers. |
-| `Flush(ctx)` | Send an aligned buffered block to the batch backend and keep the batch open. |
-| `Send(ctx)` | Flush remaining rows, finish the insert, and return its completion error. |
-| `Abort(ctx)` | Close the batch and discard its buffers. Blocks sent before abort can already have reached ClickHouse. |
-
-`NewTypedBatch` creates a batch with typed column handles. `WrapBatch(writer)` exposes the same handles and checkpoints over an existing `*BatchWriter`. Use `BindBatchColumn` for a writable column and `BindBatchEphemeralColumn` for an ephemeral column. A bound `BatchColumn[T]` accepts `Append(value)` and `AppendSlice(values)`.
-
-When building a row through separate column handles, take a `Checkpoint()` before appending. `CommitRow(point)` checks that the buffers were aligned at the checkpoint and that exactly one value was appended to each selected column. On an append or commit error, `Rollback(point)` restores all column lengths. Serialize the checkpoint, append, and commit or rollback sequence if several goroutines share the batch. Flush only after a successful commit. A flush invalidates older checkpoints, and rollback operates on buffered values only. `TypedBatch` also exposes `Flush`, `Send`, `Abort`, and `Rows`.
+1. Build an immutable `query.InsertSpec` once via `query.InsertInto(tbl).Columns(...).BatchSpec()`.
+2. Open a streaming block writer on any `ckexec.BatchExecutor` (`*native.Client`, `*ckhttp.Client`, `*ckexec.Session`, `*ckexec.Tx`, `*stdsql.Wrapper`, or `contrib/{clickhousev2,chgo}`) with `ckexec.NewInsertBlock(ctx, bx, spec, opts...)`.
+3. Defer `ib.Close()` (idempotently aborts uncommitted streams and releases resources).
+4. Bind statically typed `*ckexec.ColWriter[T]` handles using the Go 1.27 concrete generic method `func (b *InsertBlock) Col[T any](col schema.InsertCol[T]) (*ColWriter[T], error)`. Passing a `ComputedCol[T]` fails at compile time.
+5. Append values with `w.Append(v)` / `w.AppendSlice(vs)`, or use zero-copy packed helpers `ckexec.AppendBytes(strW, [][]byte)` and `ckexec.AppendTicks(tsW, []int64)`.
+6. Monitor `ib.Rows()` and `ib.Bytes()`, call `ib.Flush(ctx)` to stream a block and reset buffers while retaining backing slice capacity, `ib.Reset()` to discard staged rows without closing the stream, and `ib.Commit(ctx)` to flush remaining rows and await server acknowledgement.
 
 ```go
 package batches
@@ -2218,39 +1876,63 @@ import (
 	"context"
 	"errors"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-func insertReading(ctx context.Context, runner ckom.Runner) (err error) {
-	b := ckom.NewTableBuilder("readings", ckom.NewMemory())
-	id := ckom.AddColumn(b, ckom.Column("id", ckom.UInt64()))
-	units := ckom.AddColumn(b, ckom.Column("units", ckom.UInt32()))
-	batch, err := ckom.NewTypedBatch(ctx, runner, b.Build(), id, units)
+type metricsTable struct {
+	schema.Table[metricsTable, schema.CapMergeTree]
+	ID    schema.Col[uint64]
+	Label schema.Col[string]
+	Units schema.Col[uint32]
+}
+
+var metrics = schema.Define("metrics", func(t *metricsTable, d *schema.Def[schema.CapMergeTree]) {
+	t.ID = d.Col("id", schema.UInt64())
+	t.Label = d.Col("label", schema.String())
+	t.Units = d.Col("units", schema.UInt32())
+	d.Engine(schema.MergeTree())
+	d.OrderBy(t.ID)
+})
+
+func StreamChunks(ctx context.Context, bx ckexec.BatchExecutor, ids []uint64, labels [][]byte, units []uint32) (err error) {
+	spec, err := query.InsertInto(metrics).Columns(metrics.ID, metrics.Label, metrics.Units).BatchSpec()
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, batch.Abort(ctx)) }()
-	ids, err := ckom.BindBatchColumn(batch, id)
+	ib, err := ckexec.NewInsertBlock(ctx, bx, spec)
 	if err != nil {
 		return err
 	}
-	counts, err := ckom.BindBatchColumn(batch, units)
+	defer func() { err = errors.Join(err, ib.Close()) }()
+
+	idW, err := ib.Col(metrics.ID)
 	if err != nil {
 		return err
 	}
-	point := batch.Checkpoint()
-	if err := ids.Append(42); err != nil {
-		return errors.Join(err, batch.Rollback(point))
+	labelW, err := ib.Col(metrics.Label)
+	if err != nil {
+		return err
 	}
-	if err := counts.Append(3); err != nil {
-		return errors.Join(err, batch.Rollback(point))
+	unitsW, err := ib.Col(metrics.Units)
+	if err != nil {
+		return err
 	}
-	if err := batch.CommitRow(point); err != nil {
-		return errors.Join(err, batch.Rollback(point))
+
+	idW.AppendSlice(ids)
+	if err := ckexec.AppendBytes(labelW, labels); err != nil {
+		return err
 	}
-	return batch.Send(ctx)
+	unitsW.AppendSlice(units)
+	if err := ib.Flush(ctx); err != nil {
+		return err
+	}
+	return ib.Commit(ctx)
 }
 ```
+
+The Native TCP batch example streams two columnar blocks through `InsertBlock`, demonstrates alignment validation and `Reset()`, and streams the written rows back with `StreamMapped`. [native-tcp-batch](../examples/native-tcp-batch/README.md)
 
 
 [Example source: native-tcp-batch](../examples/native-tcp-batch/)
@@ -2259,10 +1941,9 @@ func insertReading(ctx context.Context, runner ckom.Runner) (err error) {
 
 ```sql
 CREATE TABLE `ckom_example_native_readings` (
-  `id` UInt64,
-  `units` UInt64
-)
-ENGINE = MergeTree
+    `id` UInt64,
+    `units` UInt64
+) ENGINE = MergeTree()
 ORDER BY `id`
 ```
 
@@ -2273,7 +1954,7 @@ INSERT INTO `ckom_example_native_readings` (`id`, `units`) FORMAT Native
 -- format = Native
 ```
 
-**insert an atomic row**
+**insert an aligned row**
 
 ```sql
 INSERT INTO `ckom_example_native_readings` (`id`, `units`) FORMAT Native
@@ -2283,8 +1964,8 @@ INSERT INTO `ckom_example_native_readings` (`id`, `units`) FORMAT Native
 **stream readings**
 
 ```sql
-SELECT `ckom_example_native_readings`.`id`, `ckom_example_native_readings`.`units` FROM `ckom_example_native_readings` WHERE (`ckom_example_native_readings`.`id` >= {orm_param1:UInt64}) ORDER BY `ckom_example_native_readings`.`id` ASC
--- param orm_param1 = 1
+SELECT `ckom_example_native_readings`.`id`, `ckom_example_native_readings`.`units` FROM `ckom_example_native_readings` WHERE `ckom_example_native_readings`.`id` >= {ckp_1:UInt64} ORDER BY `ckom_example_native_readings`.`id` ASC
+-- param ckp_1 = 1
 -- setting max_block_size = 2
 -- format = Native
 ```
@@ -2299,37 +1980,46 @@ SELECT count(), sum(`ckom_example_native_readings`.`units`) FROM `ckom_example_n
 **drop readings**
 
 ```sql
-DROP TABLE `ckom_example_native_readings` SYNC
+DROP TABLE IF EXISTS `ckom_example_native_readings` SYNC
 ```
 
 
-### Wait for async inserts to finish
+### Streaming `JSONEachRow` inserts
 
-When the effective settings enable `async_insert = 1`, go-ckom enforces `wait_for_async_insert = 1` and rejects an explicit `wait_for_async_insert = 0`. Waiting makes a successful return acknowledge completion of the server's flush and allows ClickHouse to report write errors from buffered inserts. Use `async_insert = 0` for synchronous inserts, such as a seed write followed immediately by a read of a materialized view in an integration test. [DDL and migrations](reference/12-ddl-and-migrations.md)
+Both built-in drivers support bounded-memory `JSONEachRow` streaming:
+
+- `(*ckhttp.Client).InsertJSONEachRowStream(ctx, spec, producer, opts...)`: Streams newline-delimited JSON objects over HTTP using `io.Pipe` backpressure.
+- `(*native.Client).InsertJSONEachRowStream(ctx, spec, r io.Reader, chunkRows int, opts...)`: Streams newline-delimited JSON from `r` over Native TCP in bounded row chunks (never buffering the whole input with `io.ReadAll`).
+
+### Wait for async inserts
+
+When effective settings enable `async_insert = 1`, drivers enforce `wait_for_async_insert = 1` and reject an explicit `wait_for_async_insert = 0` so a successful return acknowledges flush completion and surfaces ClickHouse write errors. Set `query.Setting("async_insert", 0)` when tests require synchronous visibility immediately after insert.
 
 ## Scanning and streaming
 
-Choose a typed projection when you know the result shape and raw rows when you need to inspect it at runtime. Read a bounded result with `All` or `One`. For a large result, use `Stream` or a streaming raw format and process each row before advancing.
+Layer 4 (`ckexec`) provides a 5-tier read stack over any `ckexec.Executor` (`*native.Client`, `*ckhttp.Client`, `*ckexec.Session`, `*ckexec.Tx`, `*stdsql.Wrapper`, `contrib/clickhousev2`, or `contrib/chgo`). Every read function has both a query variant (`q query.AnyQuery`) and a pre-compiled plan variant (`*Plan*`, accepting a `query.CompiledPlan` from `query`, `cksql`, or `ckadmin`).
 
-### Execute a typed projection
+### The 5-tier read stack
 
-`QueryRows[T]` pairs a SELECT with a Go destination. Its execution methods accept a context, a `Runner` such as `*Client` or `*Session`, and optional `ExecOption` values.
+| Tier | Functions in `ckexec` | Best for | Allocation & safety profile |
+| --- | --- | --- | --- |
+| Tier 1 — Scalar | `Scalar[T]`, `ScalarPlan[T]` | Single-column, single-row results (e.g. `count()`, `EXISTS`) | Returns `ckexec.ErrNoRows` when empty. |
+| Tier 2 — Struct scan | `ScanStructs[R]`, `ScanPlanStructs[R]` | Ergonomic struct hydration using `ch` / `db` tags or snake_case names | Caches compiled `*RowPlan[R]` by struct type; returns `Result[R]` (`Rows`, `Totals`, `Extremes`, `Stats`). |
+| Tier 3a — Mapped result | `Bind[R]` + `QueryMapped`, `QueryPlanMapped` | Compile-time column-to-field type checks with zero per-row callbacks | Validates field offsets once against `reflect.TypeFor[R]()`; rejects embedded pointer fields. |
+| Tier 3b — Reusable buffer | `Bind[R]` + `ReadInto`, `ReadPlanInto` | Repeated batch reads reusing `(*dst)[:0]` | Zero allocations per row on native columnar slices; `-tags=purego` drops `unsafe` completely. |
+| Tier 3c — Pull stream | `Bind[R]` + `StreamMapped`, `StreamPlanMapped` | Constant-memory row streaming via Go 1.27 `iter.Seq2[R, error]` | Lazy pull; breaking out of `for row, err := range ...` cancels the stream immediately. |
+| Tier 4 — Column blocks | `ReadBlocks`, `ReadPlanBlocks` | Maximum throughput, analytics, Arrow/Parquet export | Zero-copy `ColumnBlock` callback (`ColSlice`, `ColTicks`, `ColBytes`); 100% `unsafe`-free. |
+| Tier 5 — Dynamic cursor | `QueryDynamic`, `QueryPlanDynamic` | Runtime-chosen columns and ad-hoc dashboards | `*DynamicCursor` with `Columns()`, `Next(ctx)`, `Get(name)`, `Row()`, `Totals()`, `Extremes()`, `Stats()`, `Err()`, `Close()`. |
 
-| Method | Result |
-| --- | --- |
-| `All(ctx, runner, opts...)` | A slice of decoded `T` values. Check the error even when the slice contains rows. |
-| `One(ctx, runner, opts...)` | A single `T`. `ErrNoRows` means the result was empty, and `ErrMultipleRows` means a second row arrived. Use `errors.Is` to test the sentinels. |
-| `Stream(ctx, runner, opts...)` | A lazy `iter.Seq2[T, error]`. Iteration opens the query and yields each decoded row. |
-| `AllWithTotals(ctx, runner, opts...)` | A `TotalsResult[T]` with `Rows`, `Totals`, `HasTotals`, and `Statistics`. Read `Totals` when `HasTotals` is true. |
-| `ToSQL(opts...)` | A `CompiledQuery` without contacting ClickHouse. Accepts `ToSQLOption` values. |
+### Pre-compiled `RowPlan[R]` and Go 1.27 `Binder[R]`
 
-For grouped queries, request totals with `WithTotals()` and use a format that carries them, such as HTTP `JSON` or the Native TCP result stream. `QueryStatistics` can include elapsed time, result rows, read rows and bytes, and a rows-before-limit estimate. `HasRowsBeforeLimit` indicates whether that estimate is available.
+Compile a `*ckexec.RowPlan[R]` once (typically at package initialization) using `ckexec.Bind[R]`. Inside the callback, `*ckexec.Binder[R]` provides three Go 1.27 concrete generic methods that check `T` against `*T` at compile time:
 
-### Bind without generated code
+- `func (b *Binder[R]) Bind[T any](col expr.TypedExpr[T], dst *T)` — binds by column or aliased expression handle.
+- `func (b *Binder[R]) BindAt[T any](colIdx int, dst *T)` — binds by 0-based projection position.
+- `func (b *Binder[R]) BindName[T any](colName string, dst *T)` — binds by explicit output column name.
 
-Use `Select1(expr)` for a scalar `T`. `Select2`, `Select3`, `Select4`, and `Select5` return `Row2` through `Row5` with typed fields `V1` through `V5` in expression order. The full five-column shape is `Row5[A, B, C, D, F]`.
-
-Use `SelectRow[R](func(*RowBinder, *R))` when you want named fields with explicit expression-to-field bindings. `RowBinder.Bind(expr, &row.Field)` ties the expression and destination to the same Go type. The builder invokes the callback on two prototype rows to validate a consistent projection and bindings to distinct fields of the supplied row. The callback runs again for each decoded row to bind that row's field addresses. Keep binding order and expressions stable and only bind fields on the supplied row.
+`Bind` computes and validates every field offset once against `reflect.TypeFor[R]()` and returns `ckexec.ErrEmbeddedPointerField` via `rp.Err()` if `R` contains an embedded pointer struct. Under `-tags=purego`, the binder switches cleanly to a pure-Go reflection path with zero `unsafe` imports.
 
 ```go
 package scans
@@ -2337,23 +2027,36 @@ package scans
 import (
 	"context"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-type reading struct {
+type readingsTable struct {
+	schema.Table[readingsTable, schema.CapPlain]
+	ID    schema.Col[uint64]
+	Units schema.Col[uint32]
+}
+
+var readings = schema.Define("readings", func(t *readingsTable, d *schema.Def[schema.CapPlain]) {
+	t.ID = d.Col("id", schema.UInt64())
+	t.Units = d.Col("units", schema.UInt32())
+	d.Engine(schema.Memory())
+})
+
+type Reading struct {
 	ID    uint64
 	Units uint32
 }
 
-func visitReadings(ctx context.Context, runner ckom.Runner, visit func(reading) bool) error {
-	b := ckom.NewTableBuilder("readings", ckom.NewMemory())
-	id := ckom.AddColumn(b, ckom.Column("id", ckom.UInt64()))
-	units := ckom.AddColumn(b, ckom.Column("units", ckom.UInt32()))
-	query := ckom.From(b.Build()).OrderBy(ckom.Asc(id)).SelectRow(func(bind *ckom.RowBinder, row *reading) {
-		bind.Bind(id, &row.ID)
-		bind.Bind(units, &row.Units)
-	})
-	for row, err := range query.Stream(ctx, runner) {
+var readingPlan = ckexec.Bind(func(b *ckexec.Binder[Reading], r *Reading) {
+	b.Bind(readings.ID, &r.ID)
+	b.Bind(readings.Units, &r.Units)
+})
+
+func VisitReadings(ctx context.Context, drv ckexec.Executor, visit func(Reading) bool) error {
+	q := query.From(readings).Select(readings.ID, readings.Units).OrderBy(readings.ID.Asc())
+	for row, err := range ckexec.StreamMapped(ctx, drv, q, readingPlan) {
 		if err != nil {
 			return err
 		}
@@ -2363,84 +2066,102 @@ func visitReadings(ctx context.Context, runner ckom.Runner, visit func(reading) 
 	}
 	return nil
 }
+
+func SumUnitsZeroCopy(ctx context.Context, drv ckexec.Executor) (uint64, error) {
+	q := query.From(readings).Select(readings.Units)
+	var sum uint64
+	_, err := ckexec.ReadBlocks(ctx, drv, q, func(blk ckexec.ColumnBlock) error {
+		units, ok := ckexec.ColSlice(blk, readings.Units)
+		if !ok {
+			return nil
+		}
+		for _, u := range units {
+			sum += uint64(u)
+		}
+		return nil
+	})
+	return sum, err
+}
 ```
 
-Use `ScanStructs[R](cols...)` when matching named projections to an existing struct is simpler. `R` must be a struct. The scanner caches the reflected field layout by type. It uses `db` tags, then `ch` tags, then exported Go field names. Use `db:"-"` to skip a field. A projection must have a unique alias or key that maps to a field. Missing or duplicate projection names, unknown aliases, and ambiguous struct field names are validation errors. Unselected fields keep their zero values. Without explicit columns, a joined query projects only its root table. A struct with a field outside that table fails validation, so list the columns to read from both sides. Use `As(expr, "name")` to name a computed expression or distinguish columns with the same name. `ScanStructs` reduces binding declarations. `SelectRow` makes each mapping explicit and checks the expression and field types at compile time.
+### Column-block lifetime, `Totals`, `Extremes`, and commands
 
-Reading an integer or `Decimal` column into a `float32` or `float64` returns a decode error when the value would be rounded. This also covers pointers, `cktype.Option`, slices, and map values. `12.34` fits a `float64`, and the `UInt64` value `9007199254740993` does not. Decode the exact type, or cast to `Float64` in SQL when rounding is acceptable. The check needs the column's type, so it does not cover `Dynamic` and `Variant` values, structs filled through `json` tags, or `sql.Scanner` destinations such as `sql.NullFloat64`.
+- **Zero-copy slice lifetime in `ReadBlocks`**: Slices returned by `ckexec.ColSlice`, `ckexec.ColSliceAt`, `ckexec.ColTicks`, and `ckexec.ColBytes` (or `ColumnData.RawSlice`/`RawTicks`/`RawBytes`) are valid **only during the current callback invocation**. Explicitly copy any data retained beyond the callback.
+- **`Result[R]` side channels**: `ScanStructs` and `QueryMapped` return `ckexec.Result[R]` containing `Rows []R`, `Totals []R` (when `WithTotals()` is requested), `Extremes []R`, and `Stats ckexec.QueryStats` (`Elapsed`, `Rows`, `ReadRows`, `ReadBytes`, `BlocksRead`, `RowsBeforeLimitAtLeast`, `HasRowsBeforeLimit`).
+- **Non-row commands**: Execute DDL, `INSERT`, `ckadmin` mutations, or `cksql` commands with `summary, err := ckexec.Run(ctx, drv, plan, opts...)`, returning `ckexec.ExecSummary` (`QueryID`, `WrittenRows`, `WrittenBytes`, `Stats`, `HTTPStatus`).
 
-### Read raw rows or execute a command
+### Bounded memory, `ctx` cancellation, and terminal errors
 
-`Client` and `Session` implement `Runner`. `QueryRaw(ctx, sql, opts...)` accepts trusted SQL text. `RawQueryFragment(ctx, fragment, opts...)` accepts a composable `Fragment`. Both return `*RawRows`. `RawQuery` is a deprecated alias for `QueryRaw`. [Raw SQL with cksql](reference/13-raw-sql-cksql.md)
+- `StreamMapped`, `ReadBlocks`, and `QueryDynamic` pull one ClickHouse `ColumnBlock` at a time so heap usage remains bounded independently of total result row count.
+- Breaking early from a `StreamMapped` range loop or calling `cursor.Close()` immediately cancels the underlying stream: Native TCP sends `ClientCancel` (or forces a socket deadline and retires the connection if I/O is blocked); HTTP closes the response body and schedules out-of-session `KILL QUERY SYNC` recovery for named sessions.
+- If a ClickHouse server exception arrives mid-stream (Native `Exception` packet or HTTP 25.11+ tagged `__exception__` frame) after valid prefix rows were yielded, `StreamMapped` yields the terminal error once with a zero `R` and `DynamicCursor` stops `Next(ctx)` and surfaces the error via `Err()`. Always check the terminal error. [Errors and security](reference/18-errors-and-security.md)
 
-| `RawRows` method | Use |
-| --- | --- |
-| `Columns()` | Read `[]ColumnMeta`, each with `Name` and `Type` (`TypeInfo`). This can read ahead to obtain metadata. `JSONEachRow` supplies column names without server type metadata. |
-| `Next()` | Advance to the next row. When it returns false, check `Err()`. |
-| `Row()` | Read the current row as `[]any` in result column order. |
-| `ScanRow(dst...)` | Decode into destination pointers in result column order. Supply one pointer per column and check the returned error. |
-| `Totals()` | Return the totals row and a presence flag when the response carries totals. |
-| `Extremes()` | Return the extremes rows and a presence flag when the response carries extremes. |
-| `Statistics()` | Read available query statistics. Read after draining for complete server metadata. |
-| `Err()` | Read a terminal iteration or close error. |
-| `Close()` | Release the stream, including when stopping early. Defer it after opening rows successfully. |
+## Sessions, temporary tables, and transactions
 
-`QueryColumnMetadata(ctx, sql, opts...)` returns `[]ColumnMeta`. It runs and drains the supplied query, so use a metadata-only query such as a SELECT with `LIMIT 0` and a format that sends column metadata if you only need the shape.
+Use `ckexec.RunInSession` whenever operations must stay on the same ClickHouse session — such as populating session-scoped temporary tables, joining them against permanent tables, or executing explicit ClickHouse transactions with `s.RunInTx`. Every dependent call receives `*ckexec.Session` (or `*ckexec.Tx`) as its `ckexec.Executor` and `ckexec.BatchExecutor`, guaranteeing transport affinity and LIFO cleanup on exit.
 
-`Exec` runs a statement and returns an error. `Command` is a deprecated alias for `Exec`. `ExecRaw` returns `ExecResult` with `QueryID`, `Body`, `HTTPStatus`, `Headers`, and `Statistics` as available. For a result set you need to scan, use a query method. For typed DDL and commands, see [DDL and migrations](reference/12-ddl-and-migrations.md).
+### Run a scoped temporary-table workflow
 
-### Bound memory and handle terminal errors
-
-On HTTP, `QueryRaw` defaults to eager `JSON` unless the client sets another default. For raw streaming, pass `WithExecFormat("JSONEachRow")` to read records or `WithExecFormat("Native")` to read binary blocks. Typed `Stream` chooses `JSONEachRow` with the standard HTTP defaults. Native TCP uses Native blocks. Streaming retains working buffers for a record or block. Application code that collects all the yielded rows still grows with the result size. Choose reasonable block sizes for wide rows or large cell values.
-
-The recorded `TestLoadStreamingMillion` run on ClickHouse `26.3.76.2` measured HTTP at `3.94 s` with `2.76 MB` peak sampled heap growth and Native TCP at `6.68 s` with `2.54 MB`. The test seeds one million `UInt64` values in batches, scans with Native format and `max_block_size = 4096`, and verifies both complete consumption and early close. These are whole-test timings and sampled Go heap measurements for that fixture. [Architecture verification](architecture.md#6-verification-and-zero-rot-documentation) · [Load test source](../e2e/load_e2e_test.go)
-
-Breaking a range loop makes `yield` return false and closes the typed stream. Context cancellation or a later ClickHouse error can end a query after it has delivered valid rows. `Stream` yields the terminal error with the zero value of `T`. The raw iterator stops and exposes the error through `RawRows.Err()`. For a named session, closing an unfinished stream can trigger recovery before the next request can acquire the session slot. [Sessions and temporary tables](reference/11-sessions-and-temp-tables.md)
-
-## Sessions and temporary tables
-
-Use `RunInSession` when several operations need the same ClickHouse session, such as loading a temporary staging table and joining it to a permanent table. Execute every dependent operation through the callback's `*Session` so it uses the same pinned transport, and let the session drop its registered temporary tables on exit.
-
-### Run a scoped workflow
-
-`RunInSession[T](ctx, runner, fn, opts...)` takes a `Runner` and a callback of type `func(context.Context, *Session) (T, error)`. It returns the callback's result and any relevant error. By default it generates an ID with `CreateSessionID()`, which returns `ckom_` followed by a UUID with underscores in place of hyphens. Read the active ID through `ID()` or `SessionID()`.
-
-`Session` implements the same `Runner` methods as `Client`, including SQL execution and row queries, persistent DDL, and `Ping`. Pass the session to typed query and insert builders as their runner. `session.WithSettings(settings)` creates a view of the same session with additional defaults. Both handles share the lifetime, transport pin, and temporary-table registry. A session handle is closed when its callback exits.
+`ckexec.RunInSession[T](ctx, drv, fn, opts...)` opens a pinned `SessionHandle` on a `SessionExecutor` (`*native.Client` or `*ckhttp.Client`), runs `fn(ctx, session)`, and closes the session on exit. By default it generates a unique ClickHouse session identifier with `ckexec.CreateSessionID()` (read via `session.ID()`).
 
 ```go
 package staging
 
 import (
 	"context"
+	"errors"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-func stagedIDs(ctx context.Context, runner ckom.Runner, ids []uint64) ([]uint64, error) {
-	b := ckom.NewTableBuilder("stage_ids", ckom.NewMemory())
-	id := ckom.AddColumn(b, ckom.Column("id", ckom.UInt64()))
-	table := b.Build(ckom.TableOptions{Temporary: true})
-	return ckom.RunInSession(ctx, runner, func(ctx context.Context, session *ckom.Session) ([]uint64, error) {
-		if err := session.CreateTemporaryTable(ctx, table); err != nil {
+type stageIDsTable struct {
+	schema.Table[stageIDsTable, schema.CapPlain]
+	ID schema.Col[uint64]
+}
+
+var stageIDs = schema.DefineTemporary("stage_ids", func(t *stageIDsTable, d *schema.Def[schema.CapPlain]) {
+	t.ID = d.Col("id", schema.UInt64())
+	d.Engine(schema.Memory())
+})
+
+type stageRow struct {
+	ID uint64 `db:"id"`
+}
+
+func StagedIDs(ctx context.Context, drv ckexec.Executor, ids []uint64) ([]stageRow, error) {
+	return ckexec.RunInSession(ctx, drv, func(ctx context.Context, session *ckexec.Session) (rows []stageRow, err error) {
+		if err := session.CreateTemporaryTable(ctx, stageIDs); err != nil {
 			return nil, err
 		}
-		batch, err := ckom.Batch(ctx, session, table, id)
+		spec, err := query.InsertInto(stageIDs).Columns(stageIDs.ID).BatchSpec()
 		if err != nil {
 			return nil, err
 		}
-		defer batch.Abort(ctx)
-		if err := ckom.AppendColumn(batch, id, ids); err != nil {
+		ib, err := ckexec.NewInsertBlock(ctx, session, spec)
+		if err != nil {
 			return nil, err
 		}
-		if err := batch.Send(ctx); err != nil {
+		defer func() { err = errors.Join(err, ib.Close()) }()
+		idW, err := ib.Col(stageIDs.ID)
+		if err != nil {
 			return nil, err
 		}
-		return ckom.From(table).OrderBy(ckom.Asc(id)).Select1(id).All(ctx, session)
+		idW.AppendSlice(ids)
+		if err := ib.Commit(ctx); err != nil {
+			return nil, err
+		}
+		q := query.From(stageIDs).Select(stageIDs.ID).OrderBy(stageIDs.ID.Asc())
+		res, err := ckexec.ScanStructs[stageRow](ctx, session, q)
+		return res.Rows, err
 	})
 }
 ```
 
-`CreateTemporaryTable(ctx, table, opts...)` compiles a temporary CREATE from the schema and registers its name for cleanup. Temporary tables use unqualified names. `Memory` is a common engine for scoped staging. `CreateTemporaryTableRaw(ctx, name, sql, opts...)` takes a name and the complete trusted statement, such as `CREATE TEMPORARY TABLE stage_ids (id UInt64) ENGINE = Memory`. Keep the name and the statement's target in agreement. It validates one statement and requires the owning session. Both helpers register before sending the command so cleanup can still attempt a drop if the outcome is uncertain. If your own command creates a temporary table, call `RegisterTempTable(name)` to include it in cleanup. Re-registering the same name is harmless.
+- `session.CreateTemporaryTable(ctx, tbl, opts...)`: Compiles `CreateTemporaryDDL()` from any `schema.Table`, validates and registers the table name **before** sending DDL, and executes it on the pinned session.
+- `session.CreateTemporaryTableRaw(ctx, name, ddl, opts...)`: Registers `name` before running a single-statement trusted temporary DDL string.
+- `session.RegisterTempTable(name)`: Registers an already-created temporary table for LIFO cleanup (duplicate registrations are deduplicated).
 
 
 [Example source: session-temp-table](../examples/session-temp-table/)
@@ -2449,10 +2170,9 @@ func stagedIDs(ctx context.Context, runner ckom.Runner, ids []uint64) ([]uint64,
 
 ```sql
 CREATE TABLE `ckom_example_session_products` (
-  `product_id` UInt64,
-  `product_name` String
-)
-ENGINE = MergeTree
+    `product_id` UInt64,
+    `product_name` String
+) ENGINE = MergeTree()
 ORDER BY `product_id`
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -2464,26 +2184,36 @@ ORDER BY `product_id`
 **insert products**
 
 ```sql
-INSERT INTO `ckom_example_session_products` (`product_id`, `product_name`) FORMAT Values
+INSERT INTO `ckom_example_session_products` (`product_id`, `product_name`) VALUES (10, 'pencil'), (20, 'eraser')
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **create temporary staging**
 
 ```sql
 CREATE TEMPORARY TABLE `ckom_example_session_staging` (
-  `product_id` UInt64,
-  `units` UInt32
-)
-ENGINE = Memory
+    `product_id` UInt64,
+    `units` UInt32
+) ENGINE = Memory
+-- setting date_time_output_format = iso
+-- setting http_write_exception_in_output_format = 0
+-- setting output_format_json_quote_64bit_integers = 1
+-- setting output_format_json_quote_decimals = 1
+-- setting wait_end_of_query = 1
+```
+
+**create temporary adjustments**
+
+```sql
+CREATE TEMPORARY TABLE `ckom_example_session_adjustments` (
+    `product_id` UInt64,
+    `delta` UInt32
+) ENGINE = Memory
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -2494,16 +2224,25 @@ ENGINE = Memory
 **insert staging rows**
 
 ```sql
-INSERT INTO `ckom_example_session_staging` (`product_id`, `units`) FORMAT Values
+INSERT INTO `ckom_example_session_staging` (`product_id`, `units`) VALUES (10, 3), (20, 1), (99, 5)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
+```
+
+**insert adjustment rows**
+
+```sql
+INSERT INTO `ckom_example_session_adjustments` (`product_id`, `delta`) VALUES (10, 1)
+-- setting async_insert = 0
+-- setting date_time_output_format = iso
+-- setting http_write_exception_in_output_format = 0
+-- setting output_format_json_quote_64bit_integers = 1
+-- setting output_format_json_quote_decimals = 1
+-- setting wait_end_of_query = 1
 ```
 
 **check independent visibility**
@@ -2518,19 +2257,32 @@ EXISTS TEMPORARY TABLE `ckom_example_session_staging`
 -- format = JSON
 ```
 
-**join lookup and staging**
+**join CTE and lookup**
 
 ```sql
-SELECT `p`.`product_name`, `s`.`units` FROM `ckom_example_session_staging` AS `s` INNER JOIN `ckom_example_session_products` AS `p` ON (`s`.`product_id` = `p`.`product_id`) ORDER BY `s`.`product_id` ASC
+WITH `staged_orders` AS (SELECT `s`.`product_id` AS `product_id`, CAST(plus(`s`.`units`, ifNull(`a`.`delta`, {ckp_1:UInt32})) AS UInt32) AS `units` FROM `ckom_example_session_staging` AS `s` LEFT JOIN `ckom_example_session_adjustments` AS `a` ON `s`.`product_id` = `a`.`product_id`) SELECT `p`.`product_name`, `staged_orders`.`units` FROM `staged_orders` INNER JOIN `ckom_example_session_products` AS `p` ON `staged_orders`.`product_id` = `p`.`product_id` ORDER BY `staged_orders`.`product_id` ASC
+-- param ckp_1 = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
+-- setting join_use_nulls = 1
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
-**drop temporary staging**
+**drop temporary adjustments (LIFO)**
+
+```sql
+DROP TEMPORARY TABLE IF EXISTS `ckom_example_session_adjustments`
+-- setting date_time_output_format = iso
+-- setting http_write_exception_in_output_format = 0
+-- setting output_format_json_quote_64bit_integers = 1
+-- setting output_format_json_quote_decimals = 1
+-- setting wait_end_of_query = 1
+```
+
+**drop temporary staging (LIFO)**
 
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `ckom_example_session_staging`
@@ -2556,7 +2308,7 @@ EXISTS TEMPORARY TABLE `ckom_example_session_staging`
 **drop lookup**
 
 ```sql
-DROP TABLE `ckom_example_session_products` SYNC
+DROP TABLE IF EXISTS `ckom_example_session_products` SYNC
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -2567,160 +2319,104 @@ DROP TABLE `ckom_example_session_products` SYNC
 
 ### Configure a session
 
-| `SessionOption` | Effect |
+| `ckexec.SessionOption` | Effect |
 | --- | --- |
-| `WithSession(id)`, `WithSessionName(id)`, `WithSessionIDOpt(id)` | Equivalent ways to choose an explicit ID. An empty ID generates one. |
-| `WithSessionCheck(check)` | Request an existing HTTP server session with `session_check = 1`. `true` requires an explicit ID and a top-level `RunInSession` call. |
-| `WithSessionTimeout(seconds)` | Set the HTTP server session timeout in seconds. The zero value leaves the server default in effect. |
-| `WithSessionSettings(settings)` | Add ClickHouse settings for this session. |
-| `WithSessionHeaders(headers)` | Add HTTP headers through an `http.Header`. |
-| `WithSessionParams(params)` | Add default named query parameters through a `map[string]any`. |
-| `WithSessionOnCleanupError(func([]error, string))` | Receive all cleanup errors and the session ID. |
-| `WithSessionCleanupTimeout(duration)` | Give cleanup its own deadline. Zero uses the configured request timeout, or 30 seconds if no timeout is configured. |
+| `WithSessionID(id)` | Select an explicit ClickHouse `session_id` (empty generates one via `CreateSessionID`). |
+| `WithSessionCheck(check)` | Enable ClickHouse `session_check = 1` (requires explicit `WithSessionID` on a top-level session). |
+| `WithSessionTimeout(seconds)` | Set ClickHouse `session_timeout` in seconds (zero leaves server default). |
+| `WithSessionSettings(kvs...)` | Attach default `query.SettingKV` values to all statements in the session. |
+| `WithSessionCleanupTimeout(d)` | Independent context deadline for LIFO temporary-table cleanup on exit. |
+| `WithSessionOnCleanupError(fn)` | Hook `func(errs []error, sessionID string)` receiving cleanup and lease-close errors. |
 
-Nested sessions inherit settings, headers, and default parameters. Child options can override the inherited values. A nested session has its own ID, pin, table registry, and per-ID queue entry. It cannot reuse any active ancestor's ID or set `session_check = 1`. The parent session's temporary tables stay with the parent.
+Nested `RunInSession` calls open a distinct child session with its own ID, pin, and temporary-table registry, and reject reuse of ancestor session IDs or nested `session_check = 1`.
 
-### Transport pinning and concurrency
+### Transport pinning, FIFO concurrency, and cleanup
 
-Native TCP pins a physical connection lease for the session. If that connection is lost, temporary state is lost with it. HTTP pins one configured endpoint and sends the session ID on requests to it. HTTP can use different pooled connections to that same endpoint. These pins keep a session workflow on the server that owns its state. A nested Native session needs a separate connection. [Clients and transports](reference/03-clients-and-transports.md)
+- **Native TCP (`ckexec/native`)**: Pins a single physical TCP socket lease for the lifetime of the session. If the physical socket drops or `Retire()` is called, the handle refuses to silently reconnect to a fresh stateless socket because temporary state and active transactions would be lost.
+- **HTTP(S) (`ckexec/ckhttp`)**: Pins one endpoint, attaches `session_id`, and gates overlapping requests through a per-session FIFO `ckexec.SessionQueue` with O(1) doubly-linked-list waiter removal on context cancellation (`SessionMaxConcurrentRequests` defaults to `1`). When a streaming query in a named session is closed early, background recovery issues an out-of-session `KILL QUERY WHERE query_id = {ckp_1:String} SYNC` and polls `SELECT 1` with 10 ms → 250 ms backoff while `SESSION_IS_LOCKED` persists before releasing the queue slot.
+- **LIFO cleanup**: When the callback returns, `RunInSession` closes the session to new operations and issues `DROP TEMPORARY TABLE IF EXISTS` in **reverse registration order (LIFO)** using a fresh context bounded by `WithSessionCleanupTimeout`. Callback errors are always preserved; if the callback succeeded and cleanup failed without an `OnCleanupError` hook, the cleanup errors are returned wrapped in a session error.
 
-The root client maintains a FIFO queue per effective session ID. A client with derived settings and its sessions share the root queue. `Config.SessionMaxConcurrentRequests`, also settable with `WithSessionMaxConcurrentRequests`, defaults to `1`. Cancelling a queued request removes its waiter in O(1). Distinct session IDs use separate entries, and requests without an ID bypass the queue. Keep the default for dependent work within a session. Raising the local limit can still lead to ClickHouse's `SESSION_IS_LOCKED` when requests overlap.
+### Explicit ClickHouse transaction sessions (`RunInTx` and `BeginTx`)
 
-A streaming query holds its slot until it finishes or closes. For an abandoned named-session stream, the runtime attempts `KILL QUERY WHERE query_id = {id:String} SYNC` outside the session. It then probes the original session with `SELECT 1` and retries `SESSION_IS_LOCKED` with exponential backoff from `10 ms` up to `250 ms` per delay. Recovery is best effort and bounded by the request timeout. The slot stays held during recovery so the next queued request waits for the lock to clear. Consume or close rows before starting a dependent operation. [Scanning and streaming](reference/10-scanning-and-streaming.md)
+ClickHouse explicit transactions (`BEGIN TRANSACTION`, `COMMIT`, `ROLLBACK`, `SET TRANSACTION SNAPSHOT`) are **server-experimental, session-scoped, and engine-constrained** (non-replicated MergeTree family; not supported on Distributed tables or mixed engines; requires server-side transaction configuration). go-ckom models this boundary honestly rather than pretending ClickHouse offers general OLTP ACID:
 
-### Cleanup and errors
-
-On callback exit, `RunInSession` closes the session to normal requests and drops registered names in reverse registration order with `DROP TEMPORARY TABLE IF EXISTS`. Cleanup uses a fresh context with its own timeout, so cancellation of the callback context still allows cleanup to run. It attempts all registered drops and then releases the pin. Only registered temporary tables are managed by this lifecycle. Create and remove persistent objects through the [DDL methods](reference/12-ddl-and-migrations.md).
-
-If configured, `WithSessionOnCleanupError` receives the collected drop and pin-close errors. A caller can log them or retain them for separate reporting. Without a hook, a successful callback followed by failed cleanup returns a session error wrapping the joined cleanup errors. If the callback already returned an error, that primary error remains the returned error in either case.
-
-## DDL and migrations
-
-Compile or execute a single DDL statement from a table or materialized view definition. Register related objects in a `Schema` to export deterministic desired-state SQL for a migration tool. Track changes to existing tables and migration history in that tool.
-
-### Compile or run one statement
-
-Each compiler returns `(CompiledDDL, error)`. `CompiledDDL.Statement` contains SQL and `CompiledDDL.TableName` contains the object name. Compilation requires no connection. The `Client` and `Session` runtime methods accept a context and send the statement to ClickHouse.
-
-| Compiler | Runtime method |
-| --- | --- |
-| `CompileCreateTable(table, opts...)` | `CreateTable(ctx, table, opts...)` |
-| `CompileCreateTemporaryTable(table, opts...)` | `Session.CreateTemporaryTable(ctx, table, opts...)` registers the table for cleanup. |
-| `CompileCreateMaterializedView(view, opts...)` | `CreateMaterializedView(ctx, view, opts...)` |
-| `CompileDropTable(table, opts...)` | `DropTable(ctx, table, opts...)` |
-| `CompileDropTableName(database, name, opts...)` | `DropTableRef(ctx, ckom.TableRef{Database: database, Name: name}, opts...)` |
-
-Create methods use `ExportOptions`. Pass one options value when you need deployment flags. `IfNotExists` allows an existing object and leaves its definition as it is. `OnCluster` supplies the fallback cluster for persistent objects. An object's own cluster takes precedence. `CompileCreateTable` honors `TableOptions.Temporary`, and `CompileCreateTemporaryTable` sets it explicitly. Use an unqualified name and a temporary-compatible engine such as `Memory`. For managed cleanup, use the session-specific method. [Schemas and engines](reference/04-schemas-and-engines.md) · [Sessions and temporary tables](reference/11-sessions-and-temp-tables.md)
-
-Drop methods use `DropOptions`.
-
-| Field | SQL and behavior |
-| --- | --- |
-| `IfExists` | Emit `IF EXISTS` so a missing object is allowed. |
-| `Sync` | Emit `SYNC` to request synchronous drop completion from ClickHouse. |
-| `Temporary` | Emit `DROP TEMPORARY TABLE` for a session-local table. |
-| `OnCluster` | Emit `ON CLUSTER` for a cluster-wide drop. It is incompatible with `Temporary`. |
-
-The table-based drop APIs inherit `Temporary` from the definition when you omit options. If you supply options for a temporary table, set `Temporary: true` in that value. Name and reference drops use the supplied options directly. Use a view's `Ref()` for `DropTableRef` when dropping a materialized view. Dropping a view with a `TO` target leaves the target table and its rows in place.
-
-### Create an insert-triggered materialized view
-
-`NewMaterializedView(name, opts)` uses an unqualified name. `NewMaterializedViewIn(database, name, opts)` qualifies it. Both take `MaterializedViewOptions`.
-
-| Field | Use |
-| --- | --- |
-| `To` | Write to an existing table from a schema definition or `TableRef`. Create the target first. |
-| `Engine` | Give the view its own storage engine. Use it when there is no `To` target. A MergeTree-family engine here renders `ORDER BY tuple()`. |
-| `Select` | Supply the SELECT that transforms newly inserted source rows. |
-| `Populate` | Emit `POPULATE` for an engine-backed view so it can read existing data during CREATE. The compiler rejects it with `To`. |
-| `IfNotExists` | Add `IF NOT EXISTS`. |
-| `OnCluster` | Choose the view's deployment cluster. |
-| `Settings` | Persist SELECT settings as `[]Setting` in the view statement. Settings forced by its query builder, such as `join_use_nulls`, are also carried into the DDL. |
-| `Comment` | Add a view comment. |
-
-ClickHouse matches the view's SELECT output to the `TO` table by column name. When `To` is a schema table, compilation applies the rules of `InsertFromSelect`: each projection must name a target column by its key or physical name, and an unknown column or a missing column without a default fails. A projection whose name differs from the physical column is renamed in an outer SELECT. A SELECT with `Star()`, `ColumnsMatch`, or an unnamed raw SQL projection cannot be checked, so the server reports any mismatch. When `To` is a `TableRef`, there is no schema to check, so alias each expression to the target's physical name. Supply compatible output types and account for any destination defaults. For a view with `To`, backfill existing rows explicitly with `InsertFromSelect`. When seeding the source for an immediate readback, use `WithExecSettings(ckom.Settings{"async_insert": 0})` on the insert to exercise the synchronous path. [Inserts and batches](reference/09-inserts-and-batches.md)
-
-### Export a schema in dependency order
-
-Register tables and views with `RegisterTable` and `RegisterMaterializedView`. `MustRegisterTable` and `MustRegisterMaterializedView` are the panic-on-error forms. Register each database and object name once. `ExportDDL(schema, opts)` returns the SQL as `[]byte`. `ExportSchemaSQL(w, schema, opts)` writes the same bytes to an `io.Writer`.
+- Transaction APIs live strictly on `*ckexec.Session` (`s.RunInTx` and `s.BeginTx`) — never on stateless pooled clients — making it impossible at compile time for `BEGIN` and `COMMIT` to drift onto different connections.
+- `s.RunInTx(ctx, func(ctx context.Context, tx *ckexec.Tx) error, opts...)` executes `BEGIN TRANSACTION` (plus optional `SET TRANSACTION SNAPSHOT` via `ckexec.WithTxSnapshot(csn)` and settings via `ckexec.WithTxSettings(...)`), runs the callback with `*ckexec.Tx` (which implements `Executor`, `BatchExecutor`, and `CreateTemporaryTable`), automatically calls `Rollback` on error or panic, and calls `Commit` when the callback returns `nil`.
+- Server errors (such as transactions disabled or unsupported engine) are propagated verbatim with their ClickHouse error code. If the connection drops or `ctx` cancels mid-commit, the returned error carries `ckexec.ExecutionStateUnknown` and the physical session lease is retired.
 
 ```go
-package migrations
+package txworkflow
 
 import (
-	"io"
+	"context"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/query"
 )
 
-func exportSchema(out io.Writer) error {
-	raw := ckom.NewTableBuilder("raw_usage", ckom.NewMergeTree())
-	units := ckom.AddColumn(raw, ckom.Column("units", ckom.UInt64()))
-	source := raw.Build(ckom.TableOptions{OrderBy: []ckom.AnyExpr{units}})
-
-	usage := ckom.NewTableBuilder("usage", ckom.NewMergeTree())
-	usedUnits := ckom.AddColumn(usage, ckom.Column("used_units", ckom.UInt64()))
-	target := usage.Build(ckom.TableOptions{OrderBy: []ckom.AnyExpr{usedUnits}})
-	view := ckom.NewMaterializedView("usage_mv", ckom.MaterializedViewOptions{
-		To:     target,
-		Select: ckom.From(source).Select(ckom.As(units, "used_units")),
+func ApplyAtomicBatch(ctx context.Context, drv ckexec.Executor, insertPlan query.CompiledPlan) error {
+	_, err := ckexec.RunInSession(ctx, drv, func(ctx context.Context, s *ckexec.Session) (struct{}, error) {
+		return struct{}{}, s.RunInTx(ctx, func(ctx context.Context, tx *ckexec.Tx) error {
+			_, err := ckexec.Run(ctx, tx, insertPlan)
+			return err
+		})
 	})
-
-	schema := ckom.NewSchema()
-	if err := schema.RegisterMaterializedView(view); err != nil {
-		return err
-	}
-	if err := schema.RegisterTable(target); err != nil {
-		return err
-	}
-	if err := schema.RegisterTable(source); err != nil {
-		return err
-	}
-	return ckom.ExportSchemaSQL(out, schema, ckom.ExportOptions{Plain: true})
+	return err
 }
 ```
 
-The exporter topologically sorts objects and uses qualified-name order for objects that are ready at the same time. It accounts for view SELECT sources and `TO` targets, Distributed and Buffer targets, and explicit `TableOptions.DependsOn` references. It rejects duplicate registrations, dependency cycles, unresolved dependencies by default, and persistent objects that depend on temporary objects. The output has one semicolon-terminated statement per object and zero parameter slots. DDL expressions render typed values as SQL literals.
+## DDL, migrations, and `ckadmin`
 
-| `ExportOptions` field | Effect |
+go-ckom v2 compiles deterministic table DDL in Layer 2b (`schema`) and operational/maintenance statements in Layer 3c (`ckadmin`) with zero network I/O. Runtime AutoMigrate and schema-diff engines are intentionally out of scope: export desired-state SQL for Atlas or run explicit SQL migrations with Goose over `ckexec/stdsql`.
+
+### Compile and execute table DDL
+
+Every table struct embedding `schema.Table[Self, C]` exposes deterministic DDL methods:
+
+| Method on `schema.Table` | Output |
 | --- | --- |
-| `IfNotExists` | Add the idempotent create clause. |
-| `OnCluster` | Supply a fallback cluster for persistent objects. |
-| `IncludeTemporary` | Include registered temporary objects in the export. By default their statements are omitted. |
-| `AllowExternalDependencies` | Allow references to objects managed outside the registry. |
-| `Plain` | Omit `IF NOT EXISTS` and `ON CLUSTER`, including flags set on an object, for canonical desired-state SQL. |
+| `tbl.CreateDDL(ifNotExists ...bool) (string, error)` | `CREATE [TEMPORARY] TABLE [IF NOT EXISTS] [db.]name (...) ENGINE = ...` including `CODEC`, `DEFAULT`, `MATERIALIZED`, `ALIAS`, `EPHEMERAL`, `INDEX` (`SkipIndex`, `TextIndex`, `VectorIndex`), `PROJECTION`, `PARTITION BY`, `PRIMARY KEY`, `ORDER BY`, `SAMPLE BY`, `TTL`, and `SETTINGS`. |
+| `tbl.CreateTemporaryDDL(ifNotExists ...bool) (string, error)` | `CREATE TEMPORARY TABLE [IF NOT EXISTS] name (...)` (rejects database-qualified tables). |
+| `tbl.DropDDL(ifExists ...bool) (string, error)` | `DROP [TEMPORARY] TABLE [IF EXISTS] [db.]name`. |
 
-### Generate and apply migrations
+Pass the compiled DDL string to `ckexec.Run(ctx, drv, query.CompiledPlan{Statement: ddl})`, or pass the table directly to `session.CreateTemporaryTable(ctx, tbl)` for managed LIFO cleanup. For materialized views, compile `CREATE MATERIALIZED VIEW` statements cleanly with `cksql.SQL` (as shown in the `usage-metering` and `request-latency` examples).
+
+### Migrations with Atlas and Goose
 
 #### Atlas desired state
 
-Export the registry with `Plain: true` to `schema.sql`. Give Atlas a disposable ClickHouse dev database with the same version as the deployment target. Set `CKOM_ATLAS_DEV_URL` to that database's Atlas URL and run the diff from the directory containing `schema.sql`. [Atlas ClickHouse guide](https://www.atlasgo.io/guides/clickhouse)
+Write deterministic `CreateDDL()` outputs into `schema.sql` (omitting `IF NOT EXISTS`) and diff against a disposable, version-matched ClickHouse dev database:
 
 ```sh
 atlas migrate diff initial --to file://schema.sql --dev-url "$CKOM_ATLAS_DEV_URL"
 ```
 
-Review the migration, apply it to a clean dev database, and check that a subsequent diff against the same desired state is empty. ClickHouse can normalize equivalent expressions and engine clauses in `SHOW CREATE`, so compare schema semantics when inspecting the replay. [DDL verification in the architecture record](architecture.md#deterministic-ddl-and-atlas)
+Review the generated migration, apply it to a clean dev database, and verify that a second diff is empty. [Atlas ClickHouse guide](https://atlasgo.io/guides/clickhouse)
 
-#### Goose over `database/sql`
+#### Goose over `ckexec/stdsql`
 
-Use `sqlcompat.OpenDB(client)` to pass a `*sql.DB` to goose with its ClickHouse dialect. Mark SQL migration files with `-- +goose NO TRANSACTION` so goose executes the statements outside a transaction. Use `-- +goose Up` and, when applicable, `-- +goose Down` to delimit the migration directions. The adapter executes one statement per call and reports `sqlcompat.ErrTransactionsUnsupported` for DDL inside a Native insert batch. A later failure can leave earlier migration statements applied. [SQL compatibility](reference/17-sqlcompat-database-sql.md) · [Goose SQL annotations](https://pressly.github.io/goose/documentation/annotations/)
+Wrap any Layer 4 driver (`*native.Client` or `*ckhttp.Client`) with `stdsql.OpenDB(client)` to obtain a standard `*sql.DB` for Goose's ClickHouse dialect. Mark SQL migration files with `-- +goose NO TRANSACTION` so Goose executes each DDL statement outside a transaction. [stdsql and external drivers](reference/17-stdsql-and-external-drivers.md)
 
-### Compile other statements with `ckadmin`
+### Pure-compile operations with `ckadmin`
 
-The root package compiles the statements that create and drop the tables and views a schema declares. The `ckadmin` package compiles the other statements a migration or an operations tool sends. It only compiles. Nothing in it sends a statement.
+Layer 3c (`ckadmin`) compiles mutations, partition maintenance, `OPTIMIZE`, `KILL QUERY`, and explicit transaction statements into `query.CompiledPlan` without performing network I/O or importing `ckexec` / `log/slog`:
 
-| Area | Compilers |
+| Builder in `ckadmin` | Compiled ClickHouse SQL & modifiers |
 | --- | --- |
-| Databases, views, dictionaries, functions | `CompileCreateDatabase`, `CompileAlterDatabase`, `CompileDropDatabase`, `CompileCreateView`, `CompileDropView`, `CompileRefreshView`, `CompileCreateDictionary`, `CompileDropDictionary`, `CompileCreateFunction`, `CompileDropFunction` |
-| Table changes | `CompileAlterTable` with `AlterTableAction` values such as `AlterAddColumn` and `AlterModifyColumn`, `CompileRenameTable`, `CompileExchangeTables`, `CompileTruncateTable`, `CompileOptimizeTable`, `CompileAttachTable`, `CompileDetachTable`, `CompileUndropTable` |
-| Row changes | `CompileDeleteFrom`, `CompileUpdate`, and the `AlterDeleteWhere` and `AlterUpdateWhere` actions |
-| Introspection | `CompileExists`, `CompileShow`, `CompileDescribe`, `CompileExplain`, `CompileCheckTable` |
-| Server and session | `CompileSystem`, `CompileKill`, `CompileSet`, `CompileUse` |
-| Access control | `CompileCreateUser`, `CompileCreateRole`, `CompileGrant`, `CompileRevoke`, `CompileCreateQuota`, `CompileCreateRowPolicy`, `CompileCreateSettingsProfile`, and their `Drop` forms |
-| Transactions and backups | `CompileBeginTransaction`, `CompileCommit`, `CompileRollback`, `CompileBackup`, `CompileRestore` |
+| `ckadmin.LightweightDelete(tbl, where)` | `DELETE FROM [db.]tbl [ON CLUSTER ...] [IN PARTITION ...] WHERE ...` — modifiers: `.InPartitionID(id)`, `.InPartitionExpr(ex)`, `.OnCluster(c)`, `.LightweightDeletesSync(0\|1\|2)`, `.MutationsSync(0\|1\|2)`, `.Settings(...)`. |
+| `ckadmin.AlterDelete(tbl, where)` | `ALTER TABLE [db.]tbl [ON CLUSTER ...] DELETE [IN PARTITION ...] WHERE ...` — same partition/cluster/sync modifiers. |
+| `ckadmin.AlterUpdate(tbl, assigns, where)` | `ALTER TABLE [db.]tbl [ON CLUSTER ...] UPDATE col = ... [IN PARTITION ...] WHERE ...` — takes `[]schema.Assignment` (`col.Set(...)`). |
+| `ckadmin.Optimize(tbl, opts...)` | `OPTIMIZE TABLE [db.]tbl [ON CLUSTER ...] [PARTITION ...] [FINAL] [CLEANUP] [DEDUPLICATE [BY ...]]` via `ckadmin.OptimizeOptions`. |
+| `ckadmin.DropPartition(tbl, partID)` | `ALTER TABLE [db.]tbl [ON CLUSTER ...] DROP PARTITION ID 'partID'` — modifiers: `.OnCluster(c)`, `.Sync()`, `.Settings(...)`. |
+| `ckadmin.ReplacePartition(tbl, partID, fromTbl)` | `ALTER TABLE [db.]tbl [ON CLUSTER ...] REPLACE PARTITION ID 'partID' FROM [db.]fromTbl` — modifiers: `.OnCluster(c)`, `.Sync()`, `.Settings(...)`. |
+| `ckadmin.KillQuery(queryID)` | `KILL QUERY [ON CLUSTER ...] WHERE query_id = {ckp_1:String} [SYNC\|ASYNC\|TEST]` — modifiers: `.Sync()`, `.Async()`, `.Test()`, `.OnCluster(c)`, `.Settings(...)`. |
+| `ckadmin.BeginTransaction()`, `Commit()`, `Rollback()`, `SetTransactionSnapshot(csn)` | Pure-compile explicit ClickHouse transaction statements (prefer `session.RunInTx` / `session.BeginTx` in Layer 4). |
 
-Most compilers return `ckom.CompiledDDL`. Send it with `Exec(ctx, ddl.Statement)`. A `CompiledDDL` carries no parameters, so build its expressions from `Literal` and the `Expr` comparison forms such as `EqExpr`. `CompileDeleteFrom` and `CompileUpdate` return `ckom.CompiledQuery` and can bind values. Send it with `ExecCompiled(ctx, query)`.
+#### Mandatory non-tainted `WHERE` safety guard
+
+In `SELECT` queries, `expr.Opt` and `expr.OptSlice` produce omitted predicates that `Where` safely skips. In a `DELETE` or `UPDATE`, skipping an optional predicate would silently broaden the mutation (for example, deleting every row for a tenant when an ID slice is empty).
+
+`ckadmin.LightweightDelete`, `AlterDelete`, and `AlterUpdate` therefore reject empty, omitted, or **optional-filter-tainted** `WHERE` predicates at `ToSQL()` time (`expr.Bool.IsOmitted()` or `IsTainted()`). Handle empty caller input explicitly before building a mutation.
 
 ```go
 package migrations
@@ -2728,207 +2424,225 @@ package migrations
 import (
 	"context"
 
-	"github.com/ecospec/go-ckom"
 	"github.com/ecospec/go-ckom/ckadmin"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-func retireTenant(ctx context.Context, client *ckom.Client, tenantID uint32) error {
-	events := ckom.NewTableBuilder("events", ckom.NewMergeTree())
-	tenant := ckom.AddColumn(events, ckom.Column("tenant_id", ckom.UInt32()))
-	table := events.Build(ckom.TableOptions{OrderBy: []ckom.AnyExpr{tenant}})
+type eventsTable struct {
+	schema.Table[eventsTable, schema.CapMergeTree]
+	Tenant schema.Col[uint32]
+	Status schema.Col[string]
+}
 
-	alter, err := ckadmin.CompileAlterTable(table.Ref(), []ckadmin.AlterTableAction{
-		ckadmin.AlterAddColumn{Column: ckom.Column("note", ckom.String()), IfNotExists: true},
-	})
+var events = schema.Define("events", func(t *eventsTable, d *schema.Def[schema.CapMergeTree]) {
+	t.Tenant = d.Col("tenant_id", schema.UInt32())
+	t.Status = d.Col("status", schema.String())
+	d.Engine(schema.MergeTree())
+	d.OrderBy(t.Tenant)
+})
+
+func RetireTenant(ctx context.Context, drv ckexec.Executor, tenantID uint32) error {
+	ddl, err := events.CreateDDL(true)
 	if err != nil {
 		return err
 	}
-	if err := client.Exec(ctx, alter.Statement); err != nil {
+	if _, err := ckexec.Run(ctx, drv, query.CompiledPlan{Statement: ddl}); err != nil {
 		return err
 	}
 
-	del, err := ckadmin.CompileDeleteFrom(table.Ref(), ckom.Eq(tenant, tenantID))
+	delPlan, err := ckadmin.LightweightDelete(events, events.Tenant.Eq(tenantID)).
+		InPartitionID("202601").
+		LightweightDeletesSync(1).
+		ToSQL()
 	if err != nil {
 		return err
 	}
-	_, err = client.ExecCompiled(ctx, del)
+	if _, err := ckexec.Run(ctx, drv, delPlan); err != nil {
+		return err
+	}
+
+	optPlan, err := ckadmin.Optimize(events, ckadmin.OptimizeOptions{
+		Final:       true,
+		Cleanup:     true,
+		PartitionID: "202601",
+	}).ToSQL()
+	if err != nil {
+		return err
+	}
+	_, err = ckexec.Run(ctx, drv, optPlan)
 	return err
 }
 ```
 
-`CompileDeleteFrom`, `CompileUpdate`, `AlterDeleteWhere`, `AlterUpdateWhere`, and `CompileKill` require a complete `WHERE` predicate. In a SELECT, `And` and `Or` skip a predicate that an `Opt` helper omitted. In these statements that would widen the effect: `And(Eq(tenant, 7), InOpt(id, ids))` with an empty `ids` would delete every row of the tenant. They return an error instead, so decide what an empty input means before you build the statement. [Expressions and functions](reference/07-expressions-and-functions.md)
+## Raw SQL with `cksql`
 
-## Raw SQL with cksql
+Layer 3b (`cksql`) is the compile-time safe escape hatch for ClickHouse SQL statements and expressions that fall outside `query` or `expr`. Every template must be either a Go string constant (`cksql.SQL`) or a static file in a compiler-sealed `embed.FS` (`cksql.Embed`). `cksql` uses typed AST interfaces with **zero `reflect`**, preserving `schema.Final(tbl)` and `schema.Sample(tbl, ...)` verbatim and compiling directly to `query.CompiledPlan`.
 
-Use `cksql` for a ClickHouse statement or expression that is clearer in SQL or needs syntax outside the typed builder. A `ckom.Fragment` keeps trusted SQL text, checked identifiers, and parameter values in separate parts so the compiler can compose them with typed expressions and SELECT plans.
+### Compile-time constant templates (`cksql.SQL`)
 
-### Start with a constant template
+`cksql.SQL(tmpl constantSQL, args ...any) cksql.Fragment` takes an unexported string constant type (`constantSQL`). Passing a runtime `var s string` or `fmt.Sprintf(...)` result fails to compile.
 
-`cksql.SQL(template, args...)` is the default way to write raw SQL. The template must be an untyped string constant. A string variable, a concatenation with one, or a `fmt.Sprintf` result does not compile, so run-time text cannot reach the template by accident. Each `?` consumes one argument, and a plain string argument is bound as a value. Pass the fragment to `ExecFragment` or `RawQueryFragment`.
+- Each `?` in SQL code consumes one argument; use `??` for a literal question mark.
+- Question marks inside quotes, backticks, comments, and `$tag$...$tag$` heredocs are left untouched.
+- Table sources (`schema.Table`, `schema.Final(tbl)`, `schema.Sample(tbl, ratio)`), subqueries, CTEs, and `expr.AnyExpr` values render directly through AST interfaces.
+- Plain Go values bind as typed `{ckp_N:Type}` parameters with pre-formatted `HTTPText` and `NativeText`.
 
-### Compose SQL with `Build` and `Format`
+### Compiler-sealed `.sql` files (`cksql.Embed`)
 
-Use these helpers when trusted SQL is assembled at run time. `cksql.Build(parts...)` concatenates its parts without inserting spaces. A plain `string` part is trusted SQL text. Use `Param(ckom.String(), value)` when a string in `Build` is data. `cksql.Format(template, args...)` takes any trusted string as its template. Like `SQL`, it treats `?` in SQL code as an interpolation slot and `??` as one literal question mark. A plain string passed to a slot is bound as a ClickHouse `String` value. Use `Raw` for trusted syntax in a slot.
+Keep large or reviewable SQL templates in `.sql` files loaded via `//go:embed`:
 
-Question marks inside quoted text, backticks, heredocs, and comments are copied as written. Each `?` in SQL code consumes one argument. Missing or extra arguments and unterminated tokens produce a fragment validation error when you compile or execute it.
+```text
+func Embed(fsys embed.FS, path constantPath, args ...any) Fragment
+```
 
-`SQL` and `Format` can interpolate fragments, typed expressions, subqueries, and table references as structured SQL. Other supported Go values become bound parameters with inferred types. Use a typed `Param` where you need control of the ClickHouse type, such as for an ambiguous NULL or the element type of a composite value.
+Because `Embed` requires the concrete `embed.FS` type and a compile-time constant `path`, arbitrary `fs.FS` implementations (`os.DirFS`, `fstest.MapFS`) and runtime path strings are rejected at compile time. Security teams can audit every raw SQL boundary across a repository with a single search for `github.com/ecospec/go-ckom/cksql`.
+
+### Interpolation, lifting, and keyword helpers
+
+| Helper in `cksql` | Purpose |
+| --- | --- |
+| `cksql.SQL(tmpl, args...)` | Build a verified `Fragment` from a compile-time constant SQL template. |
+| `cksql.Embed(embedFS, path, args...)` | Build a verified `Fragment` from a static `//go:embed` file path. |
+| `cksql.Join(parts, sep)` | Concatenate `[]Fragment` using a compile-time constant separator (e.g. `", "`, `" AND "`). |
+| `cksql.Ident(name)` | Validate and backtick-quote an inline SQL identifier. |
+| `cksql.IdentParam(name)` | Bind `name` as a ClickHouse `{ckp_N:Identifier}` parameter (unquoted HTTP param text; FieldDump-quoted Native TCP text). |
+| `cksql.Param[T](typ, val)` | Bind `val` with an explicit `cktype.Type[T]` descriptor (from `schema`). |
+| `cksql.RawParam(typ, val)` | Bind an untyped `val` with an explicit `cktype.AnyType` descriptor. |
+| `cksql.Keyword(kw)` / `IsKeyword(s)` / `AllKeywords()` | Validate and embed a canonical ClickHouse keyword from the `system.keywords` catalog. |
+| `cksql.Expr[T](frag, typ)` | Lift a `Fragment` into a typed `expr.Expr[T]` usable inside `query.Select`, `Where`, `GroupBy`, etc. |
+| `cksql.Bool(frag)` | Lift a `Fragment` into a typed `expr.Bool` predicate. |
+| `cksql.WindowExpr[T](frag, typ)` | Lift a `Fragment` into a typed `expr.Window[T]`. |
+
+### Statement boundary check and execution
+
+`frag.ToSQL(opts ...query.CompileOption) (query.CompiledPlan, error)` verifies that the rendered SQL is a single non-empty statement (scanning quotes, backticks, comments, and matching heredocs while rejecting multiple statements or unterminated tokens) and collects all bound parameters under the shared `{ckp_N:Type}` namespace.
+
+Pass the resulting `query.CompiledPlan` to any Layer 4 executor helper:
+
+- `ckexec.ScalarPlan[T](ctx, drv, plan, opts...)`
+- `ckexec.ScanPlanStructs[R](ctx, drv, plan, opts...)`
+- `ckexec.QueryPlanMapped(ctx, drv, plan, rowPlan, opts...)` / `ReadPlanInto` / `StreamPlanMapped`
+- `ckexec.ReadPlanBlocks(ctx, drv, plan, fn, opts...)` / `QueryPlanDynamic`
+- `ckexec.Run(ctx, drv, plan, opts...)`
 
 ```go
 package rawsql
 
 import (
 	"context"
+	"embed"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
 	"github.com/ecospec/go-ckom/cksql"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-func countReadings(ctx context.Context, runner ckom.Runner, database, site string) (count uint64, err error) {
-	query := cksql.SQL("SELECT count() AS n FROM ? WHERE ? = ?",
-		cksql.QualifiedIdentifier(database, "readings"), cksql.Identifier("site"), site)
-	rows, err := runner.RawQueryFragment(ctx, query)
+type probesTable struct {
+	schema.Table[probesTable, schema.CapFinalizable]
+	ProbeID schema.Col[string]
+	Status  schema.Col[int16]
+}
+
+var probes = schema.Define("probes", func(t *probesTable, d *schema.Def[schema.CapFinalizable]) {
+	t.ProbeID = d.Col("probe_id", schema.String())
+	t.Status = d.Col("status", schema.Int16())
+	d.Engine(schema.ReplacingMergeTree())
+	d.OrderBy(t.ProbeID)
+})
+
+func CountActive(ctx context.Context, drv ckexec.Executor, status int16) (uint64, error) {
+	plan, err := cksql.SQL(
+		"SELECT count() FROM ? WHERE ? = ?",
+		schema.Final(probes), cksql.Ident("status"), cksql.Param(schema.Int16(), status),
+	).ToSQL(query.WithTarget(drv.CompileTarget()))
 	if err != nil {
 		return 0, err
 	}
-	defer rows.Close()
-	if !rows.Next() {
-		if err := rows.Err(); err != nil {
-			return 0, err
-		}
-		return 0, ckom.ErrNoRows
-	}
-	if err := rows.ScanRow(&count); err != nil {
-		return 0, err
-	}
-	if rows.Next() {
-		return 0, ckom.ErrMultipleRows
-	}
-	return count, rows.Err()
+	return ckexec.ScalarPlan[uint64](ctx, drv, plan)
+}
+
+// CompileFromEmbed loads a static //go:embed file and preserves schema.Final(probes).
+func CompileFromEmbed(sqlFS embed.FS, colName string, status int16) (query.CompiledPlan, error) {
+	return cksql.Embed(
+		sqlFS, "queries/active_probes.sql",
+		cksql.IdentParam(colName), schema.Final(probes), cksql.Param(schema.Int16(), status),
+	).ToSQL()
 }
 ```
 
-### Choose an interpolation helper
+## Code generation with `ckgen`
 
-| `cksql` helper | Use |
-| --- | --- |
-| `SQL(template, args...)` | Bind arguments into a constant template. |
-| `Raw(sql)` | Embed trusted SQL verbatim. Keep external values in parameters. |
-| `Identifier(name)` | Validate and quote a single identifier. |
-| `QualifiedIdentifier(parts...)` | Validate and quote each segment of a path, such as `database`, `table`. |
-| `Param(typ, value)` | Bind a value against a `ckom.DataType[T]`. |
-| `Decimal(value, precision, scale)` | Bind a `cktype.Decimal` with a specific `Decimal(P, S)` type. Precision and scale are `uint8`. |
-| `Join(sep, items...)` | Join fragments with a separator made of whitespace, commas, or parentheses. Use `Raw` for keyword tokens. |
-| `Expr(fragment, typ)` | Give a fragment a typed result for a SELECT projection or expression. |
-| `Bool(fragment)` | Give a fragment a Boolean result for a predicate such as `Where`. |
-| `ValidateSingleStatement(stmt)` | Check the statement boundary and return normalized SQL or an error. |
-
-The root package exposes the same primitives as `RawFragment`, `IdentifierFragment`, `QualifiedIdentifierFragment`, `TypedParamFragment`, and `JoinFragments`. `ParamFragment` infers the type of a Go value. `ExprFragment` embeds a structured `AnyExpr`. `SubqueryFragment` embeds an `AnyQuery` as a parenthesized SELECT. `RawExpr[T](fragment, typ...)` gives a fragment a Go result type and accepts at most one `DataType[T]` for SQL metadata. `RawExprWithTypeInfo[T](fragment, info)` supplies metadata from a `TypeInfo`, for example one obtained from `ParseTypeInfo`. Declaring the type helps binding and decoding. Use an explicit SQL cast if ClickHouse needs a conversion. [Expressions and functions](reference/07-expressions-and-functions.md)
-
-Compile the whole query after composing it. Fragments, nested SELECTs, and CTEs share one collector that assigns `{orm_paramN:Type}` placeholders to automatic parameters. The collected values and types appear in `CompiledQuery.Params`, `ParamTypes`, and `HTTPParams`. Leave the `orm_param` prefix to the compiler. Binding a value or quoting an identifier keeps it out of the trusted SQL text. [Errors and security](reference/18-errors-and-security.md)
-
-### Check the statement boundary
-
-The single-statement lexer scans SQL code for semicolon terminators. It skips semicolons inside single or double quotes, backticks, `--` and `#` line comments, nested `/* ... */` block comments, and `$tag$...$tag$` or `$$...$$` heredocs. Quotes can contain backslash escapes and doubled delimiters. Heredoc closing delimiters must match exactly.
-
-Trailing semicolons are removed and outer whitespace is trimmed. After the first code-level semicolon, only whitespace, comments, and more terminators are allowed. Empty or comment-only input, unterminated quotes, block comments or heredocs, and multiple statements return errors. Boundary validation leaves SQL grammar and permissions to ClickHouse.
-
-### Execute with the format and parameters you need
-
-`Client` and `Session` expose `ExecFragment` for commands and `RawQueryFragment` for rows. The methods that take a string, `Exec`, `ExecRaw`, `QueryRaw`, and `QueryColumnMetadata`, send it as trusted SQL. Never build that string from request data. Use `ExecRaw` with a string when you need the `ExecResult`, including the raw response body on HTTP. `QueryRaw` takes a string and returns `*RawRows` for structured decoding. `Command`, `CommandFragment`, and `RawQuery` are deprecated aliases for `Exec`, `ExecFragment`, and `QueryRaw`.
-
-| API | Format behavior |
-| --- | --- |
-| `QueryRaw` or `RawQueryFragment` over HTTP | Accepts `JSON`, `JSONEachRow`, and `Native` through `WithExecFormat`. The client's initial default is `JSON`. The other two formats stream records or blocks. |
-| Query over Native TCP | Uses `Native`. An explicit incompatible format fails validation. |
-| `ExecRaw` over HTTP | Returns `ExecResult.Body` as bytes. Set a ClickHouse output format such as `CSV` with `WithExecFormat("CSV")` for a query you want to read as raw bytes. |
-
-Use `WithExecParams(map[string]any{...})` with authored placeholders like `{site:String}` and unprefixed keys such as `site`. The client infers parameter types for encoding. Use `WithTypedExecParam(name, typeInfo, value)` to encode against an explicit type and keep it aligned with the placeholder's declaration. For a `time.Time` bound to an authored `DateTime` or `DateTime64` placeholder, use a UTC type to preserve the intended instant. [Scanning and streaming](reference/10-scanning-and-streaming.md)
-
-```go
-package exports
-
-import (
-	"context"
-
-	"github.com/ecospec/go-ckom"
-)
-
-func exportSite(ctx context.Context, httpClient *ckom.Client, site string, minID uint64) ([]byte, error) {
-	result, err := httpClient.ExecRaw(ctx,
-		"SELECT id, site FROM readings WHERE site = {site:String} AND id >= {min_id:UInt64} ORDER BY id",
-		ckom.WithExecFormat("CSV"),
-		ckom.WithExecParams(map[string]any{"site": site}),
-		ckom.WithTypedExecParam("min_id", ckom.UInt64().TypeInfo(), minID),
-	)
-	if err != nil {
-		return nil, err
-	}
-	return result.Body, nil
-}
-```
-
-## Code generation with ckgen
-
-Use `cmd/ckgen` when you want Go result structs and typed batch writers generated from your schema declarations. Generation is optional. The generated batch code uses public APIs such as `NewTypedBatch` and `BindBatchColumn`, and the generated result structs work with `RowBinder` and `ScanStructs`. Generated bindings do not import go-ckom's `internal/` packages or connect to ClickHouse.
+Code generation in go-ckom v2 is strictly optional — hand-written `schema.Define` tables, `ckexec.Bind` row plans, and `ckexec.InsertBlock` column writers already provide full compile-time type safety with zero codegen. Use `cmd/ckgen` when you want generated select/insert row structs and atomic typed batch-inserter wrappers maintained from your schema declarations. Generated code imports only public packages and never connects to ClickHouse.
 
 ### Set up generation
 
-Keep declarations visible during generation. The following `schema.go` follows the pattern from `examples/codegen-typed-batch/schema.go`, using the module path in the directive so it works from a consumer package. The example in the repository uses `../../cmd/ckgen` to invoke the local generator. [Example schema source](../examples/codegen-typed-batch/schema.go)
+Keep your table schema declaration in a file without build-tag exclusion (following `examples/codegen-typed-batch/schema.go`). [Example schema source](../examples/codegen-typed-batch/schema.go)
 
 ```go
 package orderschema
 
 import (
-	"github.com/ecospec/go-ckom"
-	"github.com/ecospec/go-ckom/fn"
+	"time"
+
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-//go:generate go run github.com/ecospec/go-ckom/cmd/ckgen -out generated_schema_gen.go -tags ckgen
+type OrdersTable struct {
+	schema.Table[OrdersTable, schema.CapMergeTree]
+	ID           schema.Col[uint64]
+	Quantity     schema.Col[uint32]
+	Amount       schema.Col[cktype.Decimal]
+	CreatedAt    schema.Col[time.Time]
+	Channel      schema.Col[string]
+	ChannelUpper schema.ComputedCol[string]
+}
 
-var (
-	ordersBuilder = ckom.NewTableBuilder("ckom_example_codegen_orders", ckom.NewMergeTree())
-	orderID       = ckom.AddColumn(ordersBuilder, ckom.Column("id", ckom.UInt64()).Key("ID").RequiredOnInsert())
-	quantity      = ckom.AddColumn(ordersBuilder, ckom.Column("quantity", ckom.UInt32()).Default(2))
-	amount        = ckom.AddColumn(ordersBuilder, ckom.Column("amount", ckom.Decimal(18, 2)))
-	createdAt     = ckom.AddColumn(ordersBuilder, ckom.Column("created_at", ckom.DateTime64(3, "UTC")))
-	channel       = ckom.AddColumn(ordersBuilder, ckom.Column("channel", ckom.LowCardinality(ckom.String())))
-	channelUpper  = ckom.AddColumn(ordersBuilder, ckom.Column("channel_upper", ckom.String()).Materialized(fn.Upper(channel)))
-	orders        = ordersBuilder.Build(ckom.TableOptions{OrderBy: []ckom.AnyExpr{orderID}})
-)
+var Orders = schema.Define("ckom_example_codegen_orders", func(t *OrdersTable, d *schema.Def[schema.CapMergeTree]) {
+	d.Engine(schema.MergeTree())
+	t.ID = d.Col("id", schema.UInt64())
+	t.Quantity = d.Col("quantity", schema.UInt32(), schema.Default(expr.Lit(schema.UInt32(), uint32(2))))
+	t.Amount = d.Col("amount", schema.Decimal(18, 2))
+	t.CreatedAt = d.Col("created_at", schema.DateTime64(3, "UTC"))
+	t.Channel = d.Col("channel", schema.LowCardinality(schema.String()))
+	t.ChannelUpper = d.Materialized("channel_upper", schema.String(), expr.Upper(t.Channel))
+	d.OrderBy(t.ID)
+})
 ```
 
-Put `//go:build !ckgen` followed by a blank line at the top of files that refer to generated symbols, such as the example's `main.go`. Run `go generate` in the package directory. The `ckgen` build tag makes `go list` omit those consumers during discovery, and the generator skips the output file and other files it recognizes as its own generated code. A normal build sees both the generated bindings and their consumers. Keep the schema itself free of the `!ckgen` constraint so discovery can resolve it on the first run. [Example application source](../examples/codegen-typed-batch/main.go)
-
-`ckgen` reads and type-checks source. Give it declarations it can resolve statically, such as the table builder and columns in the example. The generated prefix comes from the Go declaration, so `orders` produces `OrdersSelectRow` even when the physical table name starts with `ckom_example_`.
+#### CLI flags
 
 | Flag | Meaning |
 | --- | --- |
-| `-dir` | Package directory to load. Defaults to `.`. |
-| `-out` | Output file. Defaults to `ckgen_gen.go` in the package directory. A bare filename is resolved there. A relative path with directories is resolved from the command's working directory. |
-| `-tags` | Build tags passed to `go list`. Use `ckgen` for the `!ckgen` workflow. |
-| `-check` | Compare with the expected output and exit nonzero if the file is missing or stale. This mode writes no file. |
+| `-dir` | Package directory to load (defaults to `.`). |
+| `-out` | Output file path (defaults to `ckgen_gen.go` in the package directory). |
+| `-tags` | Build tags passed to `go list` (for example `-tags ckgen` when consumer files carry `//go:build !ckgen`). |
+| `-check` | Compare against the expected output without writing; exits nonzero if missing or out of date. |
 
-### Use the generated bindings
+### Use the v2 typed row and batch bindings
 
-| Generated symbol | Use |
+In `examples/codegen-typed-batch`, the generated bindings compose directly on top of v2 public Layer 3/4 primitives (`query.InsertInto`, `ckexec.Bind`, `ckexec.NewInsertBlock`, and Go 1.27 generic `block.Col[T any]`):
+
+| Binding | Role |
 | --- | --- |
-| `<Table>SelectRow` | Readable fields with Go types from the schema. Pass the struct to `ScanStructs` or bind its fields explicitly in a `SelectRow` callback. |
-| `<Table>InsertRow` | Input fields for writable and ephemeral columns. |
-| `<Table>BatchInserter` | Typed row appends over public `TypedBatch` and `BatchColumn[T]` handles. |
-| `New<Table>BatchInserter(ctx, runner, table, cols...)` | Create a batch and bind the requested write projection. |
-| `New<Table>BatchInserterFromBatch(batch)` | Bind an existing `*ckom.TypedBatch` with a compatible table and projection. |
-
-`Append(row)` takes a checkpoint, appends the selected fields, and calls `CommitRow`. If an append or commit fails, it rolls back to the checkpoint. `AppendRows(rows)` restores the buffered state from before the group if any row fails. The inserter forwards `Flush`, `Send`, `Abort`, and `Rows`. For direct checkpoint operations, `Batch()` exposes the underlying `*TypedBatch` with `Checkpoint`, `CommitRow`, and `Rollback`. Coordinate direct batch operations with calls to the inserter if you share it across goroutines. [Inserts and batches](reference/09-inserts-and-batches.md) · [Scanning and streaming](reference/10-scanning-and-streaming.md)
+| `<Table>SelectRow` | Struct with readable columns (`Col` + `ComputedCol`) tagged for `db` and `json`, compatible with `ckexec.ScanStructs` and `<Table>RowPlan`. |
+| `<Table>InsertRow` | Struct with writable/ephemeral input fields; defaulted columns use 3-state `cktype.Option[T]` (`json:"...,omitzero"`) so callers explicitly distinguish omitted server defaults from explicit values or NULLs. |
+| `<Table>RowPlan()` | Pre-compiled `*ckexec.RowPlan[<Table>SelectRow]` built via `ckexec.Bind` for zero-alloc `QueryMapped`, `ReadInto`, and `StreamMapped`. |
+| `<Table>BatchInserter` | Wraps `*ckexec.InsertBlock` and typed `*ckexec.ColWriter[T]` handles bound via `block.Col(...)`, validating every row before mutating any column buffer. |
+| `New<Table>BatchInserter(ctx, bx, cols...)` | Compiles `query.InsertInto(...).BatchSpec()`, opens a streaming `*ckexec.InsertBlock`, and binds the requested column subset. |
+| `New<Table>BatchInserterFromBlock(block, spec)` | Attaches typed column writers to an existing `*ckexec.InsertBlock`. |
 
 #### Defaults and generated columns
 
-- A writable column declared with `Default` or `DefaultExpr` uses an insert field of type `cktype.Option[T]`, or keeps its existing option type when already nullable. Its JSON tag includes `,omitzero` so an unset value can be omitted from JSON.
-- A Native block needs a value or allowed NULL for every selected column. To use a server default, exclude the column from the whole batch projection and leave its option unset. If it is selected, pass `cktype.Some(value)` or an explicit NULL for a nullable column. Appending an unset value to a selected column fails.
-- `RequiredOnInsert()` keeps the column mandatory in the batch projection, even when the column also declares a default.
-- `MATERIALIZED` and `ALIAS` columns appear in the select struct only. `EPHEMERAL` columns appear in the insert struct only and bind through `BindBatchEphemeralColumn`.
+- A Native block encodes a full vector for every selected column. To let ClickHouse apply a server-side `DEFAULT` (such as `DEFAULT 2` on `quantity`), omit that column from `cols...` when opening the batch and leave its `cktype.Option[T]` unset.
+- `MATERIALIZED` and `ALIAS` (`schema.ComputedCol[T]`) appear in `<Table>SelectRow` and `<Table>RowPlan` only — never in `<Table>InsertRow` or `<Table>BatchInserter`.
+- `EPHEMERAL` (`schema.EphemeralCol[T]`) appear in `<Table>InsertRow` and `<Table>BatchInserter` only — never in `<Table>SelectRow`.
 
-The example sends two separate Native-format inserts over HTTP. The first projection omits `quantity` so ClickHouse uses its default of `2`. The second includes `quantity` and supplies `cktype.Some(uint32(4))`. Both read paths check the Decimal and millisecond timestamp fields and the server-generated uppercase channel. [codegen-typed-batch](../examples/codegen-typed-batch/README.md)
+The `codegen-typed-batch` example writes two Native batches over HTTP — the first omitting `quantity` to exercise `DEFAULT 2` and the second supplying `cktype.Some(uint32(4))` — then verifies both `ckexec.QueryMapped` and `ckexec.ScanStructs`. [codegen-typed-batch](../examples/codegen-typed-batch/README.md)
 
 
 [Example source: codegen-typed-batch](../examples/codegen-typed-batch/)
@@ -2937,44 +2651,28 @@ The example sends two separate Native-format inserts over HTTP. The first projec
 
 ```sql
 CREATE TABLE `ckom_example_codegen_orders` (
-  `id` UInt64,
-  `quantity` UInt32 DEFAULT 2,
-  `amount` Decimal(18, 2),
-  `created_at` DateTime64(3, 'UTC'),
-  `channel` LowCardinality(String),
-  `channel_upper` String MATERIALIZED upper(`channel`)
-)
-ENGINE = MergeTree
+    `id` UInt64,
+    `quantity` UInt32 DEFAULT 2,
+    `amount` Decimal(18, 2),
+    `created_at` DateTime64(3, 'UTC'),
+    `channel` LowCardinality(String),
+    `channel_upper` String MATERIALIZED upper(`channel`)
+) ENGINE = MergeTree()
 ORDER BY `id`
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **inspect schema**
 
 ```sql
-SELECT name, type, default_kind FROM system.columns WHERE database = currentDatabase() AND table = {orm_param1:String} ORDER BY position
--- param orm_param1 = ckom_example_codegen_orders
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = JSON
+SELECT name, type, default_kind FROM system.columns WHERE database = currentDatabase() AND table = {ckp_1:String} ORDER BY position
+-- param ckp_1 = ckom_example_codegen_orders
+-- format = Native
 ```
 
 **insert with server default**
 
 ```sql
 INSERT INTO `ckom_example_codegen_orders` (`id`, `amount`, `created_at`, `channel`) FORMAT Native
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = Native
 ```
 
@@ -2982,85 +2680,66 @@ INSERT INTO `ckom_example_codegen_orders` (`id`, `amount`, `created_at`, `channe
 
 ```sql
 INSERT INTO `ckom_example_codegen_orders` (`id`, `quantity`, `amount`, `created_at`, `channel`) FORMAT Native
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = Native
 ```
 
-**read with RowBinder**
+**read with RowPlan**
 
 ```sql
-SELECT `ckom_example_codegen_orders`.`id` AS `ID`, `ckom_example_codegen_orders`.`quantity`, `ckom_example_codegen_orders`.`amount`, `ckom_example_codegen_orders`.`created_at`, `ckom_example_codegen_orders`.`channel`, `ckom_example_codegen_orders`.`channel_upper` FROM `ckom_example_codegen_orders` ORDER BY `ckom_example_codegen_orders`.`id` ASC
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = JSON
+SELECT `ckom_example_codegen_orders`.`id`, `ckom_example_codegen_orders`.`quantity`, `ckom_example_codegen_orders`.`amount`, `ckom_example_codegen_orders`.`created_at`, `ckom_example_codegen_orders`.`channel`, `ckom_example_codegen_orders`.`channel_upper` FROM `ckom_example_codegen_orders` ORDER BY `ckom_example_codegen_orders`.`id` ASC
+-- format = Native
 ```
 
-**scan generated struct**
+**scan typed struct**
 
 ```sql
-SELECT `ckom_example_codegen_orders`.`id` AS `ID`, `ckom_example_codegen_orders`.`quantity`, `ckom_example_codegen_orders`.`amount`, `ckom_example_codegen_orders`.`created_at`, `ckom_example_codegen_orders`.`channel`, `ckom_example_codegen_orders`.`channel_upper` FROM `ckom_example_codegen_orders` ORDER BY `ckom_example_codegen_orders`.`id` ASC
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = JSON
+SELECT `ckom_example_codegen_orders`.`id`, `ckom_example_codegen_orders`.`quantity`, `ckom_example_codegen_orders`.`amount`, `ckom_example_codegen_orders`.`created_at`, `ckom_example_codegen_orders`.`channel`, `ckom_example_codegen_orders`.`channel_upper` FROM `ckom_example_codegen_orders` ORDER BY `ckom_example_codegen_orders`.`id` ASC
+-- format = Native
 ```
 
 **drop orders**
 
 ```sql
-DROP TABLE `ckom_example_codegen_orders` SYNC
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
+DROP TABLE IF EXISTS `ckom_example_codegen_orders` SYNC
 ```
 
 
 ### Check generated code in CI
 
-Commit generated bindings with the schema declarations. Run the generator with `-check` using the same output path and tags as the generation directive. For the repository example, run these commands from the repository root.
+Commit generated bindings alongside schema declarations and verify drift in CI using `-check` with the same `-dir`, `-out`, and `-tags` flags used for generation:
 
 ```sh
-go generate ./examples/codegen-typed-batch
-go run ./cmd/ckgen -dir ./examples/codegen-typed-batch -out generated_schema_gen.go -tags ckgen -check
+go run ./cmd/ckgen -dir ./path/to/schema -out generated_schema_gen.go -tags ckgen -check
 ```
 
-Run the second command in CI to detect drift. After editing the schema, run the first command locally and review the generated diff before committing.
+## Plugins, `log/slog`, and OpenTelemetry
 
-## Plugins and OpenTelemetry
+Layer 4 observability is strictly isolated from Layers 1–3 (core SQL builders never import `log/slog` or telemetry packages). `ckexec` provides a zero-overhead `QueryPlugin` lifecycle and standard-library `NewSlogPlugin`; `ckexec/ckotel` provides zero-dependency W3C Trace Context and OpenTelemetry Database Semantic Conventions contracts; and the independent `contrib/otel` submodule bridges them to the OpenTelemetry Go SDK.
 
-Register query plugins to measure ClickHouse latency, log query outcomes, and pass trace context to the server. The root module provides structured logging, a dependency-free telemetry adapter, and a recording transport for offline tests. Applications that use the OpenTelemetry Go SDK can add the separate bridge module.
+### Zero-overhead `QueryPlugin` lifecycle
 
-### Query plugin lifecycle
+Register plugins via `native.Config.Plugins` / `native.WithPlugins` or `ckhttp.Config.Plugins` / `ckhttp.WithPlugins` (and `contrib/{clickhousev2,chgo}` `WithPlugins`).
 
-Set `Config.Plugins` when using `ckom.Open`, or pass `ckom.WithPlugins` to `ckom.OpenDSN`. A `QueryPlugin` implements `Start(context.Context, QueryStart) QueryScope`. `QueryStart` carries the operation, mode, protocol, structural SQL fingerprint and hash, identifiers, and request metadata. A `QueryScope` can supply context values for subsequent hooks, a trace for the outgoing request, and a `Finish func(QueryEnd)` callback.
+A `ckexec.QueryPlugin` implements `Start(ctx context.Context, event ckexec.QueryStartEvent) ckexec.QueryScope`:
 
-Start hooks run in registration order. Finish hooks unwind in reverse order. Once an operation enters the hook lifecycle, each returned finish callback runs exactly once. Commands finish when the transport returns. Row queries finish when consumption ends or the rows close. A break from `Stream` closes the iterator's rows, and a failure after partial results still finishes the same observation with the terminal error. When using raw rows, close them on early exit and check `Err()` after iteration. [Scanning and streaming](reference/10-scanning-and-streaming.md)
+- `Start` hooks run in registration order; `Finish(ckexec.QueryFinishEvent)` callbacks run in **reverse registration order** exactly once per operation — including early `StreamMapped` breaks, `DynamicCursor.Close()`, and mid-stream failures after prefix rows.
+- Hook and logger panics are isolated so query results and remaining finish callbacks still complete (`REL-003`).
+- **Zero-allocation fast path**: When no logger or plugins are configured, `ckexec.Observe` returns immediately without constructing `QueryStartEvent`, computing SQL fingerprints, or dispatching hooks.
 
-`QueryEnd` carries duration, the row count when available (`HasRows`), query statistics, and bounded error classification. Raw SQL and raw errors have separate opt-ins. Hook and logger panics are contained so the query result and the other hooks can complete (`REL-003`). With no plugins or logger configured, the query uses the direct path without observation allocation, fingerprinting, or hook dispatch. [Errors and security](reference/18-errors-and-security.md)
+### Structured logging with `log/slog`
 
-### Structured logging with slog
+`ckexec.NewSlogPlugin(logger *slog.Logger, opts ...ckexec.SlogOption)` records ClickHouse operations using only Go's standard library `log/slog`:
 
-`Logger` exposes `Enabled(context.Context, slog.Level) bool` and `LogAttrs(context.Context, slog.Level, string, ...slog.Attr)`. A standard `*slog.Logger` implements it. `NewSlogPlugin(logger, opts...)` logs starts and successful completions at debug level and failures at error level.
+- **Safe by default**: Emits low-cardinality fields only (`op`, `transport`, `query_id`, `duration_ms`, `rows`, `bytes`, `execution_state`, `error_kind`, `ch_code`, plus `trace_id` and `span_id` whenever a valid W3C `TraceContext` is present in `ctx`). Raw SQL, parameter values, credentials, and response bodies are **never** logged by default.
+- **Options**:
+  - `ckexec.WithSlogLevel(level)` — sets the minimum slog level.
+  - `ckexec.WithSlogUnsafeStatement(true)` — explicit opt-in to log bounded, redacted SQL statements (`RedactDiagnostic`).
+  - `ckexec.WithSlogUnsafeErrorDiagnostics(true)` — explicit opt-in to log bounded, redacted raw errors.
+  - `ckexec.WithSlogMaxDiagnosticBytes(n)` — caps redacted diagnostic text (default `1024`, max `4096`).
 
-| Configuration | Effect |
-| --- | --- |
-| `WithSlogLevel(level)` | Sets the plugin's minimum level. The logger's own `Enabled` check still applies. |
-| `WithSlogUnsafeStatement(true)` | Gives this explicit slog plugin raw SQL text. |
-| `WithSlogUnsafeErrorDiagnostics(true)` | Gives this explicit slog plugin the original error for logging. |
-| `Config.Logger` and `Config.LogLevel` | Install a built-in slog plugin ahead of `Config.Plugins`. Use `LogLevelValue(slog.LevelDebug)` to populate the level pointer or `WithLogLevel` with a DSN. This plugin takes its unsafe flags from `Config`. |
+Passing `native.WithLogger(l)` or `ckhttp.WithLogger(l)` installs `ckexec.NewSlogPlugin(l)` automatically.
 
-The query-plugins example logs a report's create, insert, query, and cleanup operations. [Query plugins example](../examples/query-plugins/README.md)
+The `query-plugins` example composes a custom lifecycle hook, `ckexec.NewSlogPlugin`, and `ckotel.NewMetricsPlugin`. [Query plugins example](../examples/query-plugins/README.md)
 
 
 [Example source: query-plugins](../examples/query-plugins/)
@@ -3069,10 +2748,9 @@ The query-plugins example logs a report's create, insert, query, and cleanup ope
 
 ```sql
 CREATE TEMPORARY TABLE `readings` (
-  `probe_id` String,
-  `signal` Float64
-)
-ENGINE = Memory
+    `probe_id` String,
+    `signal` Float64
+) ENGINE = Memory
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -3083,16 +2761,13 @@ ENGINE = Memory
 **insert readings**
 
 ```sql
-INSERT INTO `readings` (`probe_id`, `signal`) FORMAT Values
+INSERT INTO `readings` (`probe_id`, `signal`) VALUES ('alpha', 1.5), ('alpha', 2.5), ('beta', 4.0)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select readings**
@@ -3119,80 +2794,63 @@ DROP TEMPORARY TABLE IF EXISTS `readings`
 ```
 
 
-### W3C trace context
+### W3C Trace Context propagation
 
-Use `ParseTraceContext(traceparent, tracestate)` to validate incoming W3C fields and `WithTraceContext(ctx, trace)` to attach the result to a context. `TraceContextFromContext` retrieves a valid value. `Traceparent()` and `Tracestate()` serialize it, and `IsSampled()` reports the sampling flag.
+`ckexec.TraceContext` (aliased as `ckotel.TraceContext`) carries `TraceID`, `SpanID`, `TraceFlags`, and `TraceState` across `ckexec`, `ckotel`, `NewSlogPlugin`, `ckexec/native`, and `ckexec/ckhttp`:
 
-The HTTP transport sends `traceparent` and `tracestate` headers. Native TCP puts the trace ID, span ID, state, and flags in `ClientInfo`. Use `WithExecTrace` for an explicit per-request value. A valid trace returned by the first plugin that supplies one fills an empty request trace. A trace already attached to the request takes precedence.
+- Parse and format with `ckotel.ParseTraceparent(tp, ts...)` and `ckotel.FormatTraceparent(tc)`.
+- Attach and read via `ckotel.ContextWithTrace(ctx, tc)` and `ckotel.TraceFromContext(ctx)`.
+- Over HTTP(S), valid trace contexts propagate as `traceparent` and `tracestate` headers.
+- Over Native TCP, valid trace contexts propagate inside `ClientInfo` using ClickHouse's reversed-byte-per-64-bit-word encoding.
 
-### Dependency-free telemetry
+### Dependency-free OpenTelemetry contracts (`ckexec/ckotel`)
 
-Use `github.com/ecospec/go-ckom/otel` when you want to supply your own tracer or metrics recorder. `otel.Plugin(tracer, opts...)` returns a `ckom.QueryPlugin`.
+`github.com/ecospec/go-ckom/ckexec/ckotel` implements OpenTelemetry Database Semantic Conventions (`db.system.name=clickhouse`, `db.operation.name`, `db.namespace`, `db.query.summary`, `db.response.status_code`, `db.response.returned_rows`, `network.peer.address`, `network.peer.port`, `error.type`) with zero external dependencies:
 
-| API | Role |
+| API in `ckexec/ckotel` | Role |
 | --- | --- |
-| `Tracer.Start(ctx, SpanStart)` | Opens a span and returns its context. `SpanStart` contains the span name, query metadata, and attributes. |
-| `Span.TraceContext()` and `Span.Finish(SpanResult)` | Provide trace propagation and the final status, duration, rows, statistics, and classification. `SpanStatus` is `StatusUnset`, `StatusOK`, or `StatusError`. |
-| `Metrics.ObserveQuery(ctx, LatencySample)` | Consumes latency and outcome data. Pass a nil tracer for metrics-only use. |
-| `Attribute` | Create scalar attributes with `StringAttr`, `IntAttr`, `Int64Attr`, `Float64Attr`, or `BoolAttr`. |
-| `DiagnosticError` | Holds the redacted diagnostic message and its closed error type when diagnostics are enabled. |
-
-| Option | Effect |
-| --- | --- |
-| `WithAttributes(attrs...)` | Adds scalar attributes. Built-in database and terminal error fields are reserved. |
-| `WithMetrics(metrics)` | Sets the latency observer. |
-| `WithIncludeStatement(bool)` | Controls inclusion of SQL text supplied by the client. An unset option permits inclusion when the client supplies it. |
-| `WithIncludeRowCount(bool)` | Controls row-count span attributes. Defaults to including them for query mode when a count is available. `SpanResult` and `LatencySample` still carry `Rows` and `HasRows`. |
-| `WithIncludeErrorDiagnostics(bool)` | Enables redacted exception messages and is off by default. |
-| `WithPropagateTraceContext(bool)` | Lets a valid sampled span supply the outgoing trace when the request has none. |
-| `WithMaxDiagnosticBytes(n)` | Sets the diagnostic message limit. The default is 1,024 bytes, capped at 4,096 bytes. |
-| `WithOptions(opts)` | Sets a complete `otel.Options` value at that point in the option list. |
-
-Treat statements and error diagnostics as two-gate exports. To opt in explicitly, pair `Config.UnsafeIncludeStatement` with `WithIncludeStatement(true)`, or `Config.UnsafeIncludeErrorDiagnostics` with `WithIncludeErrorDiagnostics(true)`. The client flags control what reaches the plugin. Set `WithIncludeStatement(false)` to suppress statements even if the client supplies them. Tracing reports a bounded `DiagnosticError` after redaction. Raw statements can contain literals.
-
-The following program logs a command and measures its completion offline.
+| `NewTracingPlugin(tracer, opts...)` | Creates client spans via `ckotel.Tracer` (`Start(ctx, SpanStart) -> (ctx, Span)`) and injects `span.TraceContext()` into `ctx` for wire and `slog` correlation (`WithPropagateTraceContext(true)` by default). |
+| `NewMetricsPlugin(rec, opts...)` | Records low-cardinality `ckotel.MetricObservation` samples via `ckotel.MetricsRecorder` (never raw SQL or IDs). |
+| `Attribute` constructors | `StringAttr`, `IntAttr`, `Int64Attr`, `Float64Attr`, `BoolAttr`. |
+| Tracing & metrics options | `WithTracingAttributes`, `WithMetricsAttributes`, `WithIncludeStatement`, `WithIncludeErrorDiagnostics`, `WithPropagateTraceContext`, `WithMaxDiagnosticBytes`. |
 
 ```go
 package main
 
 import (
 	"context"
-	"log"
 	"log/slog"
 	"os"
 
-	ckom "github.com/ecospec/go-ckom"
-	"github.com/ecospec/go-ckom/otel"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/ckexec/ckotel"
 )
 
-type metrics struct{ logger *slog.Logger }
+type logMetrics struct{ logger *slog.Logger }
 
-func (m metrics) ObserveQuery(ctx context.Context, sample otel.LatencySample) {
-	m.logger.InfoContext(ctx, "ClickHouse latency",
-		"operation", sample.Operation, "duration", sample.Duration)
+func (m logMetrics) RecordQuery(ctx context.Context, obs ckotel.MetricObservation) {
+	m.logger.InfoContext(ctx, "clickhouse_metric",
+		"op", obs.Operation,
+		"duration_ms", obs.Duration.Milliseconds(),
+		"status", obs.Status.String(),
+	)
 }
 
 func main() {
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	client, err := ckom.Open(ckom.Config{
-		Protocol:  ckom.ProtocolHTTP,
-		Transport: ckom.NewRecordingTransport(nil),
-		Plugins: []ckom.QueryPlugin{
-			ckom.NewSlogPlugin(logger),
-			otel.Plugin(nil, otel.WithMetrics(metrics{logger: logger})),
-		},
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	plugins := []ckexec.QueryPlugin{
+		ckexec.NewSlogPlugin(logger),
+		ckotel.NewMetricsPlugin(logMetrics{logger: logger}),
+	}
+	ctx, obs := ckexec.Observe(context.Background(), plugins, "SELECT 1", func() ckexec.QueryStartEvent {
+		return ckexec.QueryStartEvent{Operation: "SELECT", Transport: "native", Database: "default"}
 	})
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer client.Close()
-	if err := client.Exec(context.Background(), "SELECT 1"); err != nil {
-		log.Fatal(err)
-	}
+	_ = ctx
+	obs.Finish(1, 8, true, ckexec.QueryStats{Rows: 1}, nil)
 }
 ```
 
-The tracing example starts child spans for a session report, forwards the sampled trace over HTTP, and prints finished spans and latency samples. [OTel tracing example](../examples/otel-tracing/README.md)
+The `otel-tracing` example runs a temporary-table session with `ckotel.NewTracingPlugin`, `ckotel.NewMetricsPlugin`, and `ckexec.NewSlogPlugin`, verifying W3C `traceparent` headers and matching `trace_id`/`span_id` log attributes. [OTel tracing example](../examples/otel-tracing/README.md)
 
 
 [Example source: otel-tracing](../examples/otel-tracing/)
@@ -3201,10 +2859,9 @@ The tracing example starts child spans for a session report, forwards the sample
 
 ```sql
 CREATE TEMPORARY TABLE `readings` (
-  `probe_id` String,
-  `signal` Float64
-)
-ENGINE = Memory
+    `probe_id` String,
+    `signal` Float64
+) ENGINE = Memory
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -3215,16 +2872,13 @@ ENGINE = Memory
 **insert readings**
 
 ```sql
-INSERT INTO `readings` (`probe_id`, `signal`) FORMAT Values
+INSERT INTO `readings` (`probe_id`, `signal`) VALUES ('alpha', 1.5), ('alpha', 2.5), ('beta', 4.0)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select readings**
@@ -3251,109 +2905,97 @@ DROP TEMPORARY TABLE IF EXISTS `readings`
 ```
 
 
-### OpenTelemetry Go SDK bridge
+### OpenTelemetry Go SDK submodule (`contrib/otel`)
 
-Install `github.com/ecospec/go-ckom/contrib/otel` in the application module when using SDK providers. The bridge has its own `go.mod`.
+To bridge `ckexec/ckotel` directly to the official OpenTelemetry Go SDK (`go.opentelemetry.io/otel v1.47.0`), install the independent submodule:
 
 ```sh
 go get github.com/ecospec/go-ckom/contrib/otel
 ```
 
-| Constructor | Role |
+| Constructor in `contrib/otel` | Behavior |
 | --- | --- |
-| `NewPlugin(tracer, meter, opts...)` | Returns a query plugin backed by an OTel tracer and, when supplied, a meter. A nil tracer uses the global tracer provider. |
-| `NewTracingPlugin(tracer, opts...)` | Creates the tracing-only plugin. |
-| `NewTracer(tracer)` | Adapts an SDK tracer to the root `otel.Tracer` interface. |
-| `NewMetrics(meter)` | Adapts a meter to `otel.Metrics`. Records `db.client.operation.duration` in seconds and increments the `ckom.client.operation.count` and `ckom.client.operation.rows` counters when applicable. |
+| `otel.NewPlugins(tracer, meter, opts...)` | Constructs both tracing and metrics `ckexec.QueryPlugin`s (omits metrics if `meter == nil`). |
+| `otel.NewTracingPlugin(tracer, opts...)` | Emits OpenTelemetry spans (uses global `otel.GetTracerProvider()` if `tracer == nil`) and propagates W3C trace context into `ctx` for Native/HTTP wire propagation and `slog` correlation. |
+| `otel.NewMetricsPlugin(meter, opts...)` | Records `db.client.operation.duration`, `ckom.client.operation.count`, `ckom.client.operation.rows`, `ckom.client.operation.bytes`, and `ckom.client.error.count`. |
+| `otel.NewTracer(tracer)` / `otel.NewMetrics(meter)` | Low-level adapters implementing `ckotel.Tracer` and `ckotel.MetricsRecorder`. |
 
-The bridge provides `WithIncludeStatement`, `WithIncludeRowCount`, `WithIncludeErrorDiagnostics`, `WithPropagateTraceContext`, and `WithMaxDiagnosticBytes`. Its `WithAttributes` accepts scalar OpenTelemetry `attribute.KeyValue` values. Pass the resulting plugin to the client and call it with the application's span context. The same client gates apply to SQL text and error diagnostics. [OTel tracing example](../examples/otel-tracing/README.md)
+Options mirror `ckotel`: `WithAttributes`, `WithTracingAttributes`, `WithMetricsAttributes`, `WithIncludeStatement`, `WithIncludeErrorDiagnostics`, `WithPropagateTraceContext`, and `WithMaxDiagnosticBytes`.
 
-### Record requests offline
+### Offline testing without a server
 
-`ckom.NewRecordingTransport(inner)` captures normalized transport requests and optionally forwards them to `inner`. Pass nil for a no-server command test or wrap a scripted transport to supply deterministic query rows and errors. `Requests()` returns snapshots as `[]ckom.RecordedRequest`, each embedding `TransportRequest`. Assert on SQL, parameters, settings, and format. Captures contain request data, so use fixture values. [Examples guide](reference/19-examples-guide.md#capture-sql-offline)
+Because `ckexec.Executor`, `ckexec.BatchExecutor`, `ckexec.ColumnBlock`, and `ckexec.BlockStream` are open interfaces (with ready-to-use `ckexec.MemBlock`, `ckexec.MemColumn`, and `ckexec.NewStringColumn`), tests can implement a lightweight in-memory executor or wrap a local `httptest.Server` to inspect `query.CompiledPlan` statements, parameters, settings, and plugin observations without ClickHouse. [Examples guide](reference/19-examples-guide.md#capture-sql-offline)
 
 ## Pooling and failover
 
-Reuse a client to share transport connections across operations. Configure Native TCP socket leases and HTTP connections through `PoolConfig`, and list alternate endpoints for failures during connection establishment. Treat an ambiguous outcome as a separate application decision before retrying a write or restarting a stream.
+Reuse one `*native.Client` or `*ckhttp.Client` across goroutines to share connection pools. Configure pool limits, timeouts, and multi-endpoint failover in `native.Config` or `ckhttp.Config`. Pre-send establishment failures fail over automatically; once a request may have reached ClickHouse (`ExecutionStateUnknown`), the drivers never replay writes automatically.
 
 ### Connection limits and timeouts
 
-Set `Config.Pool` or pass `ckom.WithPool` when opening a DSN. Native TCP checks out a handshaken socket exclusively for one exchange. A query holds its lease while rows are open. A batch holds its lease through completion or abort. Before reusing an idle socket, the pool checks it with Ping/Pong. It retires sockets that are unhealthy, expired, or left at an unsynchronized protocol boundary.
+- **Native TCP (`ckexec/native`)**: Checks out a handshaken TCP socket exclusively for each query or `InsertBlock`. Idle sockets are validated with `Ping`/`Pong` before reuse, and sockets left at an unsynchronized boundary or interrupted by a cancel deadline are permanently retired.
+- **HTTP(S) (`ckexec/ckhttp`)**: Uses a pooled `http.Transport`. Consuming a stream to `io.EOF` or calling `Close()` releases the response body and returns the connection to the pool.
 
-If an execution supplies no roles and its Native lease retains a client-managed role selection from earlier work, the client runs `SET ROLE DEFAULT` on that socket before sending the new statement. [Clients and transports](reference/03-clients-and-transports.md)
-
-HTTP uses the connection pool in `http.Transport`. Consuming rows to completion or closing the response releases its resources. A custom `RoundTripper` owns its own connection policy.
-
-| `PoolConfig` field | Native TCP | Default HTTP transport |
+| Config field | `native.Config` (Native TCP) | `ckhttp.Config` (HTTP/S) |
 | --- | --- | --- |
-| `MaxOpenConns` | Caps all open sockets, including sockets being established. Zero is unlimited. | Use `MaxConnsPerHost`. |
-| `MaxIdleConns` | Caps retained idle sockets across addresses. Zero retains none. | Caps idle connections across hosts. Zero selects 100. |
-| `ConnMaxLifetime` | Retires a socket on reuse or release if its age exceeds the limit. Zero disables the limit. | No lifetime override. |
-| `ConnMaxIdleTime` | Rejects an expired idle socket on checkout. Zero disables the limit. | Sets `IdleConnTimeout`. Zero selects 90 seconds. |
-| `MaxIdleConnsPerHost` | HTTP only. | Caps idle connections per host. Zero uses the standard library default. |
-| `MaxConnsPerHost` | HTTP only. | Caps dialing, active, and idle connections per host. Zero is unlimited. |
-| `DialTimeout` | Covers each endpoint's dial, TLS handshake, and Native Hello. Zero selects five seconds. | Configures the default dialer. Zero selects 30 seconds. |
-| `ReadTimeout` | Bounds explicit Ping and idle-socket validation when configured. | Use the request context or `RequestTimeout` for the response body. |
-| `TLSHandshakeTimeout` | Uses the establishment budget from `DialTimeout`. | Bounds the TLS handshake. Zero selects 10 seconds. |
-| `ResponseHeaderTimeout` | HTTP only. | Bounds the wait for response headers after writing the request. Zero disables the limit. |
+| `MaxOpenConns` | Caps open and dialing sockets (0 = unlimited). | Use `MaxConnsPerHost`. |
+| `MaxIdleConns` | Caps idle sockets across addresses. | Caps idle connections across hosts (0 = 100). |
+| `MaxIdleConnsPerHost` | Native uses `MaxIdleConns`. | Caps idle connections per host. |
+| `MaxConnsPerHost` | Native uses `MaxOpenConns`. | Caps active + dialing + idle connections per host (0 = unlimited). |
+| `ConnMaxLifetime` | Retires sockets older than this duration. | Managed by transport/idle time. |
+| `ConnMaxIdleTime` | Rejects expired idle sockets on checkout. | Sets `IdleConnTimeout` (0 = 90 s). |
+| `DialTimeout` | Covers TCP dial, TLS handshake, and Native Hello. | Configures default dialer timeout. |
+| `ReadTimeout` | Bounds Ping and idle-socket checks. | Use `ctx` or `RequestTimeout`. |
+| `TLSHandshakeTimeout` | Covered by `DialTimeout`. | Bounds TLS handshake (0 = 10 s). |
+| `ResponseHeaderTimeout` | HTTP only. | Bounds wait for response headers. |
+| `RequestTimeout` | Default per-operation deadline. | Default per-operation deadline. |
 
-Use the request context or `Config.RequestTimeout` to bound query execution and row consumption. Close a stream promptly if a caller stops reading. [Scanning and streaming](reference/10-scanning-and-streaming.md)
+### Multi-endpoint failover strategies
 
-### Configure multiple endpoints
-
-Set `Config.Endpoints` to HTTP or HTTPS URLs, or `Config.Addrs` to Native TCP `host:port` addresses. Supply shared credentials with `Config.Auth` for structured endpoints. A DSN can use a comma-separated host list. [Clients and transports](reference/03-clients-and-transports.md)
+Configure multiple endpoints via `native.Config.Addrs`, `ckhttp.Config.Endpoints`, or a comma-separated DSN host list. Both drivers support the same failover strategies:
 
 | Strategy | Starting endpoint |
 | --- | --- |
-| `FailoverInOrder` | Starts with the first entry. This is the default. |
-| `FailoverRoundRobin` | Advances the starting position on each HTTP request or new Native dial. |
-| `FailoverRandom` | Picks a random starting position on each HTTP request or new Native dial. |
-
-On an eligible establishment failure, the transport tries the remaining entries in list order, wrapping at the end. A reused Native lease keeps its address. Round-robin and random therefore distribute new Native connections.
+| `FailoverInOrder` | Starts at index 0 (default). |
+| `FailoverRoundRobin` | Advances starting index on each HTTP request or new Native dial. |
+| `FailoverRandom` | Picks a random starting index on each HTTP request or new Native dial. |
 
 ```go
-package example
+package pooling
 
 import (
 	"time"
 
-	ckom "github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec/ckhttp"
 )
 
-func OpenReplicas() (*ckom.Client, error) {
-	return ckom.Open(ckom.Config{
-		Protocol:       ckom.ProtocolHTTP,
-		Endpoints:      []string{"https://ch-a.example:8443", "https://ch-b.example:8443"},
-		Failover:       ckom.FailoverRoundRobin,
-		RequestTimeout: 15 * time.Second,
-		Pool: ckom.PoolConfig{
-			MaxIdleConns:          32,
-			MaxIdleConnsPerHost:   16,
-			MaxConnsPerHost:       32,
-			DialTimeout:           2 * time.Second,
-			ResponseHeaderTimeout: 5 * time.Second,
-		},
+func OpenReplicas() (*ckhttp.Client, error) {
+	return ckhttp.Open(ckhttp.Config{
+		Endpoints:             []string{"https://ch-a.example:8443", "https://ch-b.example:8443"},
+		Failover:              ckhttp.FailoverRoundRobin,
+		RequestTimeout:        15 * time.Second,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   16,
+		MaxConnsPerHost:       32,
+		DialTimeout:           2 * time.Second,
+		ResponseHeaderTimeout: 5 * time.Second,
 	})
 }
 ```
 
 ### Fail over before sending
 
-Native can try another address after a failed socket establishment or Hello exchange, before sending the query. HTTP can try another endpoint when it can identify an establishment failure before obtaining a connection, writing request headers, or consuming the request body. A server response such as HTTP 503 returns to the caller as a rejected request.
+On an eligible pre-send establishment failure (such as TCP dial refused or Native Hello failure before sending a query), the transport advances through the remaining endpoints in list order.
 
-Once the request may have been sent, the transport returns the failure without replaying the operation. A lost reply or broken stream can produce `ExecutionStateUnknown` even if the server accepted the write or the caller received some rows. Use the operation's idempotency or reconcile its outcome before retrying. [Errors and security](reference/18-errors-and-security.md#decide-whether-to-retry)
+- A server response such as HTTP 503 returns immediately as `ckexec.ExecutionStateRejected` rather than retrying silently.
+- Any failure after request bytes may have reached ClickHouse returns `ckexec.ExecutionStateUnknown` without automatic replay. [Errors and security](reference/18-errors-and-security.md#decide-whether-to-retry)
 
-### Health probes and custom networking
+### Health probes, custom networking, and session pinning
 
-`HealthCheck(ctx)` is a deprecated alias for `Ping(ctx)`. HTTP probes `/ping`. Native sends a Ping and waits for Pong on a lease. A probe checks the endpoint at that moment. An application that wants to route around explicit 503 responses can probe individual endpoints with single-endpoint clients before selecting one.
+- Call `client.Ping(ctx)` to probe endpoint liveness (`GET /ping` over HTTP or `Ping`/`Pong` over Native TCP). Applications that want to route around HTTP 503 nodes can probe endpoints before issuing queries.
+- Supply `DialContext` on either driver, or `RoundTripper`, `ProxyURL`, and `DisableProxy` on `ckhttp.Config` (by default `ckhttp` uses `http.ProxyFromEnvironment`).
+- `ckexec.RunInSession` pins HTTP sessions to a single endpoint and Native sessions to a dedicated single-socket lease; losing a pinned socket ends session continuity rather than silently migrating temporary tables or active transactions to another replica. [Sessions, temporary tables, and transactions](reference/11-sessions-and-temp-tables.md)
 
-- `DialContext` supplies a custom dialer for Native TCP and the built-in HTTP transport. Honor context cancellation in the dialer.
-- `RoundTripper` replaces the built-in HTTP round tripper, including its pool, dialer, and proxy configuration. HTTP failover requires an error that identifies a pre-send establishment failure. Preserve the request context and its tracing hooks in wrappers.
-- `ProxyURL` selects an explicit HTTP proxy. `DisableProxy` takes precedence and disables proxying. Otherwise the built-in transport uses `http.ProxyFromEnvironment`.
-
-`RunInSession` pins HTTP requests to one endpoint and uses the same effective session ID throughout. A Native session uses a dedicated single-socket pool pinned to one address. Losing that session socket invalidates its temporary state. Create a new session and rebuild the state when appropriate. Session-scoped requests do not migrate temporary tables to a different replica. [Sessions and temporary tables](reference/11-sessions-and-temp-tables.md)
-
-The pool-failover example contrasts automatic recovery from a closed port with application-level routing after a 503. [Pool and failover example](../examples/pool-failover/README.md)
+The `pool-failover` example demonstrates automatic in-order failover past a closed port alongside application-level probing around an HTTP 503 replica. [Pool and failover example](../examples/pool-failover/README.md)
 
 
 [Example source: pool-failover](../examples/pool-failover/)
@@ -3370,103 +3012,84 @@ SELECT toUInt8(1) AS ready, hostName() AS node, currentDatabase() AS database
 -- format = JSON
 ```
 
-## sqlcompat and database/sql
+## `ckexec/stdsql` and external drivers
 
-Use `sqlcompat` when a migration tool or application interface needs a standard `*sql.DB`. It wraps the go-ckom client for DDL, non-transactional migrations, commands, scalar queries, and Native insert batches. Use the primary client for typed ClickHouse columns, incremental batch flushing, sessions, and protocol metadata.
+Because Layer 3 (`query`, `cksql`, `ckadmin`) compiles driver-agnostic `query.CompiledPlan` and `query.InsertSpec` values and Layer 4 (`ckexec`) exposes open `Executor`/`BatchExecutor` interfaces, go-ckom interoperates cleanly with Go's standard `database/sql` as well as `clickhouse-go/v2` and `ch-go` — without pulling any third-party driver or `database/sql` into the SQL builder layers.
 
-### Why go-ckom has a columnar API
+### `ckexec/stdsql` (sole `database/sql` importer)
 
-The primary client owns columnar Native TCP and HTTP execution. It can send multi-column blocks, flush a batch incrementally, and consume a stream with its ClickHouse metadata. The standard SQL driver boundary consumes and produces one row at a time. Its seven standard value forms are `nil`, `int64`, `float64`, `bool`, `[]byte`, `string`, and `time.Time`.
+`github.com/ecospec/go-ckom/ckexec/stdsql` is the **only** package in the entire repository permitted to import `database/sql` and `database/sql/driver` (enforced by `TestStrictUnidirectionalDAG` and `.golangci.yml`). It provides three complementary workflows:
 
-Going through that boundary boxes values per cell and adds a conversion pass in `Rows.Scan`, which can copy data or use reflection depending on the source and destination. A typed batch can populate columns in bulk. Arrays, ordered maps, tuples, nested values, and aggregate states need a ClickHouse-aware representation or an explicit conversion to text. The adapter exposes the ordinary row stream through `sql.Rows`. Use `RawRows.Totals()` and `RawRows.Extremes()` for the primary client's separate results. Standard SQL also lacks callbacks for ClickHouse Progress and ProfileInfo packets.
+| Workflow | API in `ckexec/stdsql` | Purpose |
+| --- | --- | --- |
+| 1. Zero-wrapper lowering | `stdsql.Target(positional...)` + `stdsql.Compile(plan, positional...)` | Lowers any Layer 3 `query.CompiledPlan` into `stdsql.Call{SQL, Args}` with `SettingsInlineForced` (inlining `SETTINGS join_use_nulls = 1`, etc.), `ckp_` parameter names, and eagerly validated `driver.Valuer` arguments for direct use with `*sql.DB.QueryContext` / `ExecContext`. |
+| 2. Wrap existing `*sql.DB` / `*sql.Conn` / `*sql.Tx` | `stdsql.Wrap(db, opts...)` (`WithBlockSize`, `WithCapabilities`, `WithPositional`) | Adapts any `stdsql.DBTX` into a Layer 4 `ckexec.Executor` (and `ckexec.BatchExecutor` when `BeginTx` is supported), preserving ClickHouse `WITH TOTALS` via `rows.NextResultSet()`. |
+| 3. Expose `*sql.DB` over any `ckexec.Executor` | `stdsql.OpenDB(drv, opts...)` · `stdsql.NewConnector(drv, opts...)` | Adapts `*native.Client`, `*ckhttp.Client`, or any `ckexec.Executor` into a standard `*sql.DB` / `driver.Connector` implementing `RowsNextResultSet` (`WITH TOTALS`). |
 
-The standard library can retry a driver call after `driver.ErrBadConn`. Returning that signal after sending a write could repeat an operation whose outcome is unknown. The adapter reserves retry signaling for eligible pre-send failures with a usable context, or stale logical connections detected before execution. It preserves ambiguous errors and suppresses `ErrBadConn` from stream failures. [Errors and security](reference/18-errors-and-security.md#decide-whether-to-retry)
+#### `OpenDB` / `NewConnector` options and transactions
 
-The recorded benchmarks show the cost of the API choices for their specific workloads. The adapter's write case issues multiple statements, while its read case consumes one streaming query. [Compatibility and benchmarks](reference/20-compatibility-and-benchmarks.md)
-
-### Open a database handle
-
-| Entry point | Behavior |
+| `stdsql.DriverOption` | Effect |
 | --- | --- |
-| `sqlcompat.OpenDB(client, opts...)` | Returns a `*sql.DB` over an existing client. |
-| `sqlcompat.NewConnector(client, opts...)` | Returns a `driver.Connector` to pass to `sql.OpenDB`. The connector also implements `io.Closer`. |
-| `sqlcompat.OpenConnectorDSN(dsn, opts...)` | Opens a client from a DSN and returns its connector. Pass it to `sql.OpenDB`. |
-| `sqlcompat.Driver{Options: opts}` | Implements the driver entry points for DSNs. To use `sql.Open`, call `sql.Register("ckom", sqlcompat.Driver{})` once in your application, or register an instance with options. |
-
-Close the `*sql.DB` when done. Connectors borrow an existing `*ckom.Client` by default and own a client they create from a DSN. `WithCloseClient(bool)` overrides ownership. A closed owning connector lets active connections finish before the last connection closes the client. The `database/sql` pool manages logical connections. The client manages the underlying HTTP connections and Native leases. [Pooling and failover](reference/16-pooling-and-failover.md)
-
-| Option | Effect |
-| --- | --- |
-| `WithClientOptions(opts ...ckom.Option)` | Configures the client opened from a DSN. Use it with DSN-based constructors. |
-| `WithExecOptions(opts ...ckom.ExecOption)` | Sets default execution options for queries and commands. |
-| `WithSettings(settings ckom.Settings)` | Sets connector-wide ClickHouse settings. |
-| `WithUInt64OverflowError(true)` | Returns a conversion error for a `UInt64` greater than `math.MaxInt64`. |
-
-### Bind and scan values
-
-Use `sql.Named("id", value)` with `{id:UInt64}` to bind an explicit ClickHouse type. The adapter also accepts `@name`, `?`, and `$1` placeholders and infers their types from the input. A statement uses either named or positional parameters. Values travel as typed parameters through the underlying transport. Use an explicit `Nullable(T)` placeholder for a nil value, such as `cktype.Null[T]()`. A present `cktype.Option[T]` binds its inner value, and an unset option returns an error.
-
-In `IN (...)` and `NOT IN (...)`, the adapter combines a list of two or more plain placeholders, such as `IN (?, ?)` or `NOT IN ($1, $2)`, into a single bound `Array(T)` parameter when all values are non-nil and have the same inferred scalar type. Lists with mixed types, nulls, or expressions keep their scalar bindings.
+| `WithCloseExecutor(bool)` | Controls whether `Connector.Close` closes the underlying `ckexec.Executor` (default `false` — borrowed). |
+| `WithExecOptions(opts...)` | Supplies default `ckexec.ExecOption`s applied to queries and commands. |
+| `WithUInt64OverflowError(bool)` | Fails `UInt64 > math.MaxInt64` conversions instead of returning base-10 text. |
+| `WithSessionTransactions()` | Opts into ClickHouse explicit session transactions (`BEGIN TRANSACTION` / `COMMIT` / `ROLLBACK` on a pinned `SessionHandle`) for `db.BeginTx`, instead of the default ClickHouse Native insert-batch `BeginTx` contract (`Begin -> Prepare INSERT -> Exec -> Commit`). |
 
 ```go
-package main
+package stdsqlbridge
 
 import (
 	"context"
 	"database/sql"
-	"fmt"
-	"log"
-	"os"
-	"time"
 
-	"github.com/ecospec/go-ckom/sqlcompat"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/ckexec/stdsql"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-func main() {
-	connector, err := sqlcompat.OpenConnectorDSN(os.Getenv("CKOM_DSN"))
-	if err != nil {
-		log.Fatal(err)
-	}
-	db := sql.OpenDB(connector)
-	defer db.Close()
+type probesTable struct {
+	schema.Table[probesTable, schema.CapPlain]
+	ProbeID schema.Col[string]
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	var id uint64
-	err = db.QueryRowContext(ctx, "SELECT {id:UInt64}", sql.Named("id", uint64(42))).Scan(&id)
+var probes = schema.Define("probes", func(t *probesTable, d *schema.Def[schema.CapPlain]) {
+	t.ProbeID = d.Col("probe_id", schema.String())
+	d.Engine(schema.Memory())
+})
+
+type probeRow struct {
+	ProbeID string `db:"probe_id"`
+}
+
+// Lower a Layer 3 plan directly into *sql.DB arguments with zero wrapper overhead.
+func QueryDirect(ctx context.Context, db *sql.DB, id string) (*sql.Rows, error) {
+	plan, err := query.From(probes).
+		Select(probes.ProbeID).
+		Where(probes.ProbeID.Eq(id)).
+		ToSQL(query.WithTarget(stdsql.Target()))
 	if err != nil {
-		log.Fatal(err)
+		return nil, err
 	}
-	fmt.Println(id)
+	call, err := stdsql.Compile(plan)
+	if err != nil {
+		return nil, err
+	}
+	return db.QueryContext(ctx, call.SQL, call.Args...)
+}
+
+// Or wrap an existing *sql.DB as a ckexec.Executor to use ScanStructs / QueryMapped.
+func QueryWrapped(ctx context.Context, db *sql.DB, id string) ([]probeRow, error) {
+	drv := stdsql.Wrap(db)
+	q := query.From(probes).Select(probes.ProbeID).Where(probes.ProbeID.Eq(id))
+	res, err := ckexec.ScanStructs[probeRow](ctx, drv, q)
+	return res.Rows, err
 }
 ```
 
-Set `CKOM_DSN` to an HTTP or Native DSN for your server. The query prints `42`. [Clients and transports](reference/03-clients-and-transports.md)
+#### Non-transactional migrations with Goose
 
-| ClickHouse result | Value returned to `database/sql` |
-| --- | --- |
-| Signed integers through `Int64`, `UInt8`, `UInt16`, `UInt32` | `int64` |
-| `UInt64` | `int64` through `math.MaxInt64`. Larger values return exact decimal text unless strict overflow handling is enabled. |
-| `Float32`, `Float64`, `BFloat16`, `Bool` | Floating values become `float64`. Bool becomes `bool`. |
-| `String`, `FixedString`, enums | Text, or bytes when the transport exposes bytes. |
-| `Int128`, `UInt128`, `Int256`, `UInt256`, decimals, `UUID`, `IPv4`, `IPv6`, `Time`, `Time64` | Exact strings. Decimal output preserves scale. |
-| `Date`, `Date32`, `DateTime`, `DateTime64` | `time.Time`. Dates represent midnight UTC. |
-| Arrays, maps, tuples, and other composites | JSON text. Native maps retain an ordered entry list. Native `Variant` and `Dynamic` retain type/value tags. Pre-serialized JSON and opaque aggregate state text or bytes can pass through as strings. |
-| SQL NULL | `nil`. Use a nullable destination such as `sql.NullString` when scanning. |
-
-`Rows.ColumnTypes()` exposes the ClickHouse type name, Go scan type, and nullability when metadata is available. It also reports `FixedString` length and decimal precision and scale. `ScanType()` for `UInt64` describes a scan destination, while the driver still supplies one of the value forms above.
-
-`RowsAffected()` uses `written_rows` from HTTP's `X-ClickHouse-Summary` when present. Otherwise it uses a positive row count from the client's result statistics. Native has no HTTP summary and often has no usable affected-row count. In that case `RowsAffected()` returns an error matching `errors.ErrUnsupported`. `LastInsertId()` is unsupported.
-
-### Batch prepared inserts over Native TCP
-
-Begin with `db.BeginTx(ctx, nil)` and prepare a single-row placeholder statement such as `INSERT INTO events (id, label) VALUES (?, ?)`. Each statement execution buffers one row. The adapter uses the schema returned by ClickHouse, including when the statement omits the column list. Commit sends the batch. Rollback or closing the driver connection discards buffered rows. Closing the prepared statement leaves its buffered rows available to commit.
-
-A batch scope accepts one prepared INSERT shape over Native TCP with default transaction options. Queries, raw execution, and additional INSERT shapes return `ErrTransactionsUnsupported` inside this scope. ClickHouse applies its normal INSERT guarantees when the batch reaches the server. A failed commit can report an unknown outcome, so use the error's execution state when deciding whether to retry.
-
-### Run non-transactional migrations
-
-Use the ClickHouse dialect in goose with a `*sql.DB` from the adapter. Put `-- +goose NO TRANSACTION` at the top of each SQL migration so both directions run without `Begin`. Give goose separate statements to execute, and account for changes already applied if a later statement fails. [Goose SQL migrations](https://github.com/pressly/goose#sql-migrations)
+Pass `stdsql.OpenDB(client)` to Goose with its ClickHouse dialect and mark SQL migration files with `-- +goose NO TRANSACTION` so each statement runs outside a transaction block:
 
 ```sql
 -- +goose NO TRANSACTION
@@ -3477,143 +3100,142 @@ CREATE TABLE report_ids (id UInt64) ENGINE = MergeTree ORDER BY id;
 DROP TABLE report_ids;
 ```
 
-| Sentinel | Meaning |
-| --- | --- |
-| `ErrTransactionsUnsupported` | An operation is outside the Native insert batch contract. |
-| `ErrUnsupportedValue` | A value cannot be bound or represented. |
-| `ErrNilClient` | A constructor that wraps an existing client received nil. |
-| `ErrClosed` | The connector is closed. A closed prepared statement also returns this error. |
+### External ClickHouse driver submodules (`contrib/`)
 
-Check wrapped sentinel errors with `errors.Is`. [DDL and migrations](reference/12-ddl-and-migrations.md)
+Both external driver bridges live in independent Go modules under `contrib/` so root-module builds remain zero-dependency. Both inject Layer 3's pre-formatted `NativeText` parameters out of band, bypassing third-party SQL placeholder lexing and escaping bugs.
+
+#### `contrib/clickhousev2` (`clickhouse-go/v2`)
+
+```sh
+go get github.com/ecospec/go-ckom/contrib/clickhousev2
+```
+
+- `clickhousev2.Wrap(conn driver.Conn, opts...) *Driver`: Implements `ckexec.Executor` and `ckexec.BatchExecutor` (supporting `ScanStructs`, `ReadInto`, `StreamMapped`, `ReadBlocks`, `InsertBlock`, `InsertStructs`, `QueryPlugin`, and `slog`). Options: `WithBlockSize`, `WithDatabase`, `WithServerAddress`, `WithSettings`, `WithTimeout`, `WithLogger`, `WithPlugins`.
+- `clickhousev2.BuildWireCall(plan query.CompiledPlan) (WireCall, error)`: Pure-compile bridge converting `plan.OrderedParams` (`NativeText`) and `EffectiveSettings()` into `clickhouse.Parameters` and `clickhouse.Settings`. Call `call.Context(ctx)` to attach parameters via `clickhouse.Context` without placeholder lexing or `clickhouse.Named`/`big.Int` issues.
+
+#### `contrib/chgo` (`ch-go`)
+
+```sh
+go get github.com/ecospec/go-ckom/contrib/chgo
+```
+
+- `chgo.Wrap(runner chgo.Doer, opts...) *Driver`: Wraps `*ch.Client` or `*chpool.Pool` as a Layer 4 `ckexec.Executor` and `ckexec.BatchExecutor` (streaming columnar `MemBlock`s and `proto.Input` batch writes). Options: `WithDatabase`, `WithServerAddress`, `WithSettings`, `WithTimeout`, `WithLogger`, `WithPlugins`.
+- `chgo.BuildProtoQuery(plan query.CompiledPlan) (ProtoQuery, error)`: Converts `plan` into a validated SQL body paired with FieldDump-safe `[]proto.Parameter` and `[]ch.Setting` (`pq.Query()` returns a ready `ch.Query`), preventing unescaped parameter injection (`ch-go#1198`).
 
 ## Errors and security
 
-Use the error kind to locate a failure and the execution state to decide whether retrying is safe. Check stream completion even after receiving valid rows. Use bound values, validated identifiers, and bounded error labels at application boundaries.
+Inspect `*ckexec.Error` to classify failures by `ErrorKind` and decide whether retry is safe using the 3-state `ExecutionState` model. Use `ckexec.ClassifyError` for bounded low-cardinality telemetry, keep SQL templates statically checked via `query`/`cksql`/`ckadmin`, and always check terminal stream errors even after valid prefix rows arrive.
 
 ### Inspect typed errors
 
-| API | What it exposes |
+| API in `ckexec` | What it exposes |
 | --- | --- |
-| `*ckom.Error` | Kind, execution state, operation, query and session IDs, HTTP status or ClickHouse code, and underlying cause when available. |
-| `*ckom.DecodeError` | The failed value, row index, column or path, expected type, and cause. It also matches `*ckom.Error`. |
-| `*ckom.ServerException` | ClickHouse code and any available name, message, stack, and nested exceptions. Inspect `ckom.Error.Exception`. |
-| `AsClickHouseError(err)`, `IsClickHouseError(err)` | Find a wrapped `*ckom.Error` with a recognized kind and execution state. Client errors can also match. |
-| `AsDecodeError(err)`, `IsDecodeError(err)` | Find a wrapped decode error. |
+| `*ckexec.Error` | `Kind`, `ExecutionState`, sanitized `Message`, `Operation`, `QueryID`, `SessionID`, `HTTPStatus`, `ClickHouseCode`, `ClickHouseName`, `ResponseText`, `RequestTimeout`, `Exception`, and `Cause`. |
+| `*ckexec.DecodeError` | `Path`, `Column`, `ExpectedType`, `RowIndex`, `CauseValue`, and wrapped cause. |
+| `*ckexec.ServerException` | ClickHouse `Code`, `Name`, `Message`, `Stack`, and `Nested` exceptions on Native TCP (`Error.Exception`). |
+| `AsClickHouseError(err)` / `IsClickHouseError(err)` | Finds a wrapped `*ckexec.Error` with a recognized kind and execution state. |
+| `AsDecodeError(err)` / `IsDecodeError(err)` | Finds a wrapped `*ckexec.DecodeError`. |
+| Sentinel errors | `ErrNoRows`, `ErrMultipleRows`, `ErrMissingCapability`, `ErrTransactionsUnsupported`, `ErrEmbeddedPointerField`. |
 
-`ErrorKind` is closed. Its values are `client_validation`, `session`, `internal`, `decode`, `request_failed`, `timeout`, and `aborted`. Inspect the fields to distinguish a local validation failure, a transport failure, a server rejection, or a decode error after a response arrived.
+`ckexec.ErrorKind` is closed: `client_validation`, `session`, `internal`, `decode`, `request_failed`, `timeout`, and `aborted`. For server rejections, `Error.Message` and `err.Error()` are sanitized to the ClickHouse code/name or HTTP status. Bounded server diagnostics live explicitly in `Error.ResponseText` (cleared on HTTP auth failures) or `Error.Exception` (Native TCP).
 
-For server rejections over HTTP and Native TCP, `Error.Message` and `err.Error()` are sanitized. The rendered error uses the ClickHouse code and name or HTTP status where available. For explicit diagnostic inspection, HTTP retains bounded server text in `Error.ResponseText` and clears it on authentication failures. Native TCP retains bounded exception details in `Error.Exception`. These diagnostic fields can contain SQL or bound values from the server.
+### Decide whether to retry (`ExecutionState`)
 
-### Decide whether to retry
-
-| `ExecutionState` | What it tells you | Caller action |
+| `ckexec.ExecutionState` | Meaning | Caller action |
 | --- | --- | --- |
-| `not_sent` (`ExecutionStateNotSent`) | The operation failed before the request could be sent. | Correct a validation or session problem first. Transient establishment failures may be retried with a fresh context or alternate endpoint. |
-| `rejected` (`ExecutionStateRejected`) | The request failed with a server rejection, or the client rejected a response, for example on decode. | Inspect the code and kind. Fix the failed condition. A decode failure can occur after execution, and a server exception does not establish rollback. |
-| `unknown` (`ExecutionStateUnknown`) | The transport cannot determine the server outcome. | Reconcile writes by query ID or application key before retrying, or use a verified idempotency policy. Account for any rows already consumed before restarting a read. |
+| `ExecutionStateNotSent` (`"not_sent"`) | Failed locally or before request bytes reached the server. | Fix validation/session errors; pre-send transport failures are safe to retry with a fresh context or alternate endpoint. |
+| `ExecutionStateRejected` (`"rejected"`) | Definitive server rejection or local decode rejection. | Inspect `ClickHouseCode` / `HTTPStatus` / `Kind`. Note that a server error on a multi-block insert does not roll back previously acknowledged blocks. |
+| `ExecutionStateUnknown` (`"unknown"`) | Timeout, cancellation, mid-commit disconnect, or truncated exchange left the server outcome uncertain. | **Never automatically replay writes.** Reconcile by `QueryID` or application idempotency key first; account for already-consumed prefix rows before restarting reads. |
 
-A timeout or cancellation can occur before or after sending. Read the execution state instead of inferring it from the error text. Treat an unclassified error conservatively. The built-in failover path only tries another endpoint when it identifies a pre-send establishment failure. [Pooling and failover](reference/16-pooling-and-failover.md#fail-over-before-sending)
+### Use bounded error labels for telemetry
 
-### Use bounded error labels
+`ckexec.ClassifyError(err)` projects any error into a `ckexec.SafeErrorClassification` (`ErrorType`, `Kind`, `ExecutionState`, `StatusCode`, `ClickHouseCode`, `HTTPStatus`) backed by a closed table of **647 ClickHouse error codes** and **64 HTTP status codes**. Unknown codes map safely to `_OTHER` so dynamic server messages never explode metric cardinality or leak bound values.
 
-`ClassifyError(err)` returns a `SafeErrorClassification` for telemetry. The vocabulary includes 647 recognized ClickHouse error codes and 64 assigned HTTP status codes. A recognized ClickHouse code supplies its canonical name and code label. An assigned HTTP status supplies the status label when there is no ClickHouse code. Unrecognized codes are omitted. Unknown kind or state values map to `_OTHER`, and an untyped error gets the generic `Error` type. A nil error yields an empty classification.
-
-Log the classification fields for low-cardinality error reporting. Raw errors can include server messages, stack traces, SQL fragments, or input values. The root OTel plugin redacts recognized credential patterns and bounds diagnostic messages when both diagnostic gates allow them. Explicit unsafe slog options expose the original error. [Plugins and OpenTelemetry](reference/15-plugins-and-otel.md)
+Use `ckexec.RedactDiagnostic(msg, limit)` when explicitly opting in to diagnostic logs (`WithSlogUnsafeErrorDiagnostics`, `ckotel.WithIncludeErrorDiagnostics`); it strips control characters, scrubs credentials/URL userinfo, and bounds UTF-8 length.
 
 ```go
-package example
+package errlog
 
 import (
 	"context"
 	"log/slog"
 
-	ckom "github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
 )
 
 func LogQueryFailure(ctx context.Context, logger *slog.Logger, err error) {
 	if err == nil {
 		return
 	}
-	safe := ckom.ClassifyError(err)
+	safe := ckexec.ClassifyError(err)
 	logger.ErrorContext(ctx, "ClickHouse request failed",
-		"error_type", safe.ErrorType, "error_kind", safe.Kind,
-		"execution_state", safe.ExecutionState, "status_code", safe.StatusCode)
+		"error_type", safe.ErrorType,
+		"error_kind", safe.Kind,
+		"execution_state", safe.ExecutionState,
+		"status_code", safe.StatusCode,
+	)
 }
 ```
 
-### Check the end of a response
+### Mid-stream exceptions and termination
 
-HTTP can send status 200 and valid rows before emitting a ClickHouse exception. On servers with the 25.11+ tagged format, the in-band frame starts with `\r\n__exception__\r\n<tag>\r\n`. The reader checks the announced `X-ClickHouse-Exception-Tag`, the footer tag, and the message byte length. For legacy framing it uses a 64 KiB tail look-behind and an anchored exception check at an eligible boundary. The text `__exception__` alone can be ordinary row data.
+- **HTTP(S)**: ClickHouse can emit HTTP 200 and valid prefix rows before hitting an exception. `ckexec/ckhttp` verifies ClickHouse 25.11+ tagged `\r\n__exception__\r\n<tag>\r\n...` frames against `X-ClickHouse-Exception-Tag` and message byte length, falling back to an anchored 64 KiB legacy look-behind on older releases.
+- **Native TCP**: Exceptions arrive as typed `Exception` packets.
+- Always drain or close streams and check the terminal error from `StreamMapped` or `DynamicCursor.Err()`.
+- To actively cancel a running server query, attach `ckexec.WithQueryID(id)` on the call and execute `ckadmin.KillQuery(id).Sync().ToSQL()` via `ckexec.Run`.
 
-Native TCP reports server exceptions in typed `Exception` packets with code, name, message, stack, and optional nested entries. Both transports can yield valid prefix rows before a terminal failure. Check `Rows.Err()` or the terminal error from `Stream`, and close rows on early exit. [Scanning and streaming](reference/10-scanning-and-streaming.md)
+### Compile-time SQL safety and invariants
 
-### Build and validate SQL safely
+- **Constant & sealed templates**: `cksql.SQL` accepts only compile-time string constants; `cksql.Embed` accepts only compiler-sealed `embed.FS` plus a constant path. Passing runtime strings or arbitrary `fs.FS` fails at compile time.
+- **Mutation `WHERE` guard**: `ckadmin.LightweightDelete`, `AlterDelete`, and `AlterUpdate` reject empty, omitted, or optional-filter-tainted predicates (`expr.Opt`, `expr.OptSlice`, `expr.When`). Use `expr.RequiredSlice` (fail-closed `0 = 1`) for tenant/RBAC authorization lists.
+- **Literal escaping & settings validation**: `expr.Contains` escapes `\`, `%`, and `_` before adding wildcards. `query.ValidateSettings` rejects invalid/reserved keys and duplicate case-insensitive keys.
 
-Bind values through the typed builder or `cksql.SQL`, whose template only accepts a constant. Use `cksql.Identifier` or `cksql.QualifiedIdentifier` for the corresponding identifier roles. `ValidateIdentifier` checks a single identifier. `ValidateSingleStatement` uses a lexer that respects quoted text and comments, accepts one statement with an optional terminal semicolon, and rejects additional statements. This check controls statement boundaries. Callers still choose which SQL operations to authorize.
-
-For literal substring matching, use `ckom.Contains` or `ckom.ContainsIgnoreCase`. They escape `%`, `_`, and backslash in the value before adding wildcard delimiters and binding it. Use `ValidateSettings` for settings assembled from input. The validator rejects invalid or reserved names, case-insensitive duplicates, and unsupported values. Effective settings also enforce acknowledgement when `async_insert` is enabled. [Raw SQL and cksql](reference/13-raw-sql-cksql.md)
-
-#### Trusted-only APIs
-
-These APIs send caller text as SQL. Pass constants or text your program controls, and keep request data in bound arguments and checked identifiers.
-
-| API | Trusted input |
+| ID | Security & reliability invariant |
 | --- | --- |
-| `Exec`, `Command`, `ExecRaw`, `QueryRaw`, `RawQuery`, `QueryColumnMetadata` | The `sql` string. Prefer `ExecFragment` and `RawQueryFragment` with `cksql.SQL`. |
-| `Session.CreateTemporaryTableRaw`, `ExplainOptions.RawStatement` | The complete statement. |
-| `ExecCompiled` | `Statement` and `Body`, when a builder did not produce them. |
-| `database/sql` queries through `sqlcompat` | The query text. |
-| `cksql.Raw`, `ckom.RawFragment` | The whole string, including when it is an argument of `cksql.SQL`. |
-| `cksql.Build` | Every plain `string` part. |
-| `cksql.Format` | The template. |
+| `F1` | `Enum8` and `Enum16` validate signed widths and escape labels independently. |
+| `SEC-001` | Raw SQL requires compile-time constants (`cksql.SQL`) or sealed `embed.FS` (`cksql.Embed`); `ckadmin` mutations forbid empty/tainted `WHERE`. |
+| `SEC-002` | One parameter collector assigns `{ckp_N:Type}` with pre-formatted `HTTPText`/`NativeText` and forced settings across CTEs, subqueries, unions, and `INSERT ... SELECT`. |
+| `SEC-003` | `RunInSession` validates and registers temporary table names before creation, drops them in LIFO order under an independent deadline, and preserves callback errors. |
+| `SEC-004` | HTTP detects tagged and legacy in-band exceptions at protocol boundaries while preserving valid prefix rows. |
+| `SEC-005` | Default `slog` and `ckotel` telemetry uses closed classification tables and low-cardinality fields; opt-in diagnostics apply bounded redaction. |
+| `SEC-006` | `ParseDSN` strips URL userinfo from endpoints and returns a fixed diagnostic without credentials on invalid DSNs. |
+| `REL-001` | One normalized session ID drives wire parameters, O(1) FIFO queueing, endpoint affinity, and telemetry. |
+| `REL-002` | Streaming batch writes validate inputs before sending, close idempotently, and preserve primary errors. |
+| `REL-003` | Logger and `QueryPlugin` panics are isolated so query results and remaining finish hooks complete. |
 
-### Security and reliability invariants
-
-| ID | Invariant |
-| --- | --- |
-| `F1` | Enum descriptors validate signed `Enum8` and `Enum16` member bounds and escape labels independently. |
-| `SEC-002` | A single parameter collector assigns `{orm_paramN:Type}` placeholders and preserves types, values, and forced settings across nested and outer plans. |
-| `SEC-003` | Sessions validate temporary table names, register the objects they create, and clean up their objects while preserving the callback error. |
-| `SEC-004` | HTTP exception detection verifies the response boundary and tagged framing when available, or uses the bounded legacy fallback. Valid prefix rows survive terminal failures. |
-| `SEC-005` | Telemetry defaults to safe fields and closed classifications. Opted-in OTel error diagnostics apply bounded redaction. |
-| `SEC-006` | Valid DSNs extract auth and strip URL userinfo from endpoints. Invalid DSNs return the fixed `invalid ClickHouse DSN` diagnostic without echoing credentials. |
-| `REL-001` | One normalized effective session ID drives the wire, limiter, routing, and events. Explicit disable and omission have distinct behavior. |
-| `REL-002` | Upload paths validate before acquiring sources, close each source once, and preserve the primary failure. A close error surfaces when it is the only failure. |
-| `REL-003` | The library isolates logger and hook failures from query completion and other hooks. |
-| `REL-004` | The API validates synchronously. Streamed upload producer failures surface at the operation boundary. |
-| `REL-005` | HTTP canonicalizes names before merging headers. Per-call headers override defaults, and protected transport, session, and routing headers apply last. |
-
-See the protocol and verification details in [Architecture](architecture.md).
+See [Architecture](architecture.md) for the complete dependency and protocol verification record.
 
 ## Examples guide
 
-Run the examples to see the public API build, send, and scan ClickHouse queries. All 18 commands support an offline SQL capture. Their tagged tests run the workflows against a live server, with each example's README describing its inputs and setup.
+All 18 runnable examples in `examples/` use the v2 layered public packages (`cktype`, `expr`, `schema`, `query`, `cksql`, `ckexec`, `ckexec/native`, `ckexec/ckhttp`, `ckexec/ckotel`). Every example supports offline SQL capture via `-capture-json`, offline race-checked unit tests, and tagged live E2E tests against ClickHouse.
 
 ### Run the examples
 
-From the repository root, run the offline tests with the race detector. These tests require no ClickHouse server.
+Run all offline example tests with the race detector (zero containers or server required):
 
 ```sh
-go test -count=1 -race ./examples/...
+GOWORK=off go test -count=1 -race ./examples/...
 ```
 
-Capture deterministic JSON for any example with `go run ./examples/<dir> -capture-json`. For example, the following command prints the requests from the Decimal report.
+Capture deterministic JSON for any example with `-capture-json`:
 
 ```sh
-go run ./examples/decimal-sum -capture-json
+GOWORK=off go run ./examples/decimal-sum -capture-json
 ```
 
-Use the Docker harness for live tests, or point the tagged tests at an existing disposable ClickHouse instance. Set `CKOM_E2E_HTTP_URL`, `CKOM_E2E_NATIVE_ADDR`, `CKOM_E2E_USER`, and `CKOM_E2E_PASSWORD` for that instance. The Native TCP batch example needs the Native address. Several tests create and drop disposable databases. [E2E guide](../e2e/README.md)
+Run the live tagged E2E suite against ClickHouse:
 
 ```sh
-make e2e
-# With live endpoints and credentials already configured:
+make test:e2e
+# Or against an existing disposable ClickHouse instance:
 CKOM_E2E=1 go test -tags=e2e -v ./examples/...
 ```
 
+See [E2E guide](../e2e/README.md) for environment variables and credentials.
+
 ### Capture SQL offline
 
-Wrap a transport with `ckom.NewRecordingTransport` to inspect what the client sends. This program uses a nil inner transport to acknowledge a command offline and prints its SQL. Examples that scan rows can wrap a scripted transport or a local HTTP fixture to supply a response.
+Because Layer 4 `ckexec.Executor` is an open interface, tests can record every compiled `query.CompiledPlan` offline with a few lines of Go and zero network I/O:
 
 ```go
 package main
@@ -3623,25 +3245,44 @@ import (
 	"fmt"
 	"log"
 
-	ckom "github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
+type probeTable struct {
+	schema.Table[probeTable, schema.CapPlain]
+	ID schema.Col[string]
+}
+
+var probes = schema.Define("probes", func(t *probeTable, d *schema.Def[schema.CapPlain]) {
+	t.ID = d.Col("id", schema.String())
+	d.Engine(schema.Memory())
+})
+
+type recorder struct{ plans []query.CompiledPlan }
+
+func (r *recorder) Capabilities() ckexec.DriverCap   { return ckexec.CapNativeParams }
+func (r *recorder) CompileTarget() query.CompileTarget { return query.DefaultTarget() }
+func (r *recorder) QueryBlocks(context.Context, query.CompiledPlan, ...ckexec.ExecOption) (ckexec.BlockStream, error) {
+	return nil, ckexec.ErrNoRows
+}
+func (r *recorder) ExecPlan(_ context.Context, p query.CompiledPlan, _ ...ckexec.ExecOption) (ckexec.ExecSummary, error) {
+	r.plans = append(r.plans, p)
+	return ckexec.ExecSummary{}, nil
+}
+
 func main() {
-	recorder := ckom.NewRecordingTransport(nil)
-	client, err := ckom.Open(ckom.Config{
-		Protocol:  ckom.ProtocolHTTP,
-		Transport: recorder,
-	})
+	plan, err := query.InsertInto(probes).Row(probes.ID.Set("alpha")).ToSQL()
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer client.Close()
-
-	if err := client.Exec(context.Background(), "SELECT 1"); err != nil {
+	rec := &recorder{}
+	if _, err := ckexec.Run(context.Background(), rec, plan); err != nil {
 		log.Fatal(err)
 	}
-	for _, request := range recorder.Requests() {
-		fmt.Println(request.SQL)
+	for _, p := range rec.plans {
+		fmt.Println(p.Statement)
 	}
 }
 ```
@@ -3650,7 +3291,7 @@ func main() {
 
 #### Exact decimal totals
 
-Sum active probe readings with `fn.SumDecimal` and scan an exact `Decimal(38, 5)` result. [decimal-sum](../examples/decimal-sum/README.md)
+Sum active probe readings with `expr.Sum` + `.Cast(schema.Decimal(38, 5))` and scan exact `cktype.Decimal` results via `ckexec.Bind` + `QueryMapped`. [decimal-sum](../examples/decimal-sum/README.md)
 
 
 [Example source: decimal-sum](../examples/decimal-sum/)
@@ -3659,46 +3300,26 @@ Sum active probe readings with `fn.SumDecimal` and scan an exact `Decimal(38, 5)
 
 ```sql
 CREATE TEMPORARY TABLE `probes` (
-  `probe_id` String,
-  `signal` Decimal(20, 5),
-  `status` Int16
-)
-ENGINE = Memory
+    `probe_id` String,
+    `signal` Decimal(20, 5),
+    `status` Int16
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert probes**
 
 ```sql
-INSERT INTO `probes` (`probe_id`, `signal`, `status`) FORMAT Values
-('alpha', 1.10001, 1), ('alpha', 2.20002, 1), ('beta', 9.99999, 0)
+INSERT INTO `probes` (`probe_id`, `signal`, `status`) VALUES ('alpha', CAST('1.10001' AS Decimal(20, 5)), 1), ('alpha', CAST('2.20002' AS Decimal(20, 5)), 1), ('beta', CAST('9.99999' AS Decimal(20, 5)), 0)
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select probes**
 
 ```sql
-SELECT `probes`.`probe_id`, CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) AS `total`, toTypeName(CAST(sum(`probes`.`signal`) AS Decimal(38, 5))) AS `total_type` FROM `probes` WHERE (`probes`.`status` = {orm_param1:Int16}) GROUP BY `probes`.`probe_id` ORDER BY CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) DESC, `probes`.`probe_id` ASC LIMIT 20
--- param orm_param1 = 1
+SELECT `probes`.`probe_id`, CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) AS `total`, toTypeName(CAST(sum(`probes`.`signal`) AS Decimal(38, 5))) AS `total_type` FROM `probes` WHERE `probes`.`status` = {ckp_1:Int16} GROUP BY `probes`.`probe_id` ORDER BY CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) DESC, `probes`.`probe_id` ASC LIMIT 20
+-- param ckp_1 = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -3707,17 +3328,12 @@ SELECT `probes`.`probe_id`, CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) AS `t
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `probes`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
 #### Literal search
 
-Search a case-sensitive substring containing wildcard characters and a backslash, with a separate UTC timestamp parameter. [literal-search](../examples/literal-search/README.md)
+Search a case-sensitive substring containing `%`, `_`, and `\` using `expr.Contains`, paired with a bound `DateTime64(3, 'UTC')` `time.Time` parameter. [literal-search](../examples/literal-search/README.md)
 
 
 [Example source: literal-search](../examples/literal-search/)
@@ -3726,46 +3342,26 @@ Search a case-sensitive substring containing wildcard characters and a backslash
 
 ```sql
 CREATE TEMPORARY TABLE `probes` (
-  `probe_id` String,
-  `seen_at` DateTime64(3, 'UTC')
-)
-ENGINE = Memory
+    `probe_id` String,
+    `seen_at` DateTime64(3, 'UTC')
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert probes**
 
 ```sql
-INSERT INTO `probes` (`probe_id`, `seen_at`) FORMAT Values
-('Needle%_\\tail', 1767225600000), ('NeedleX_\\tail', 1767225600000), ('Needle%X\\tail', 1767225600000), ('Needle%_tail', 1767225600000), ('old-Needle%_\\tail', 1767225599999)
+INSERT INTO `probes` (`probe_id`, `seen_at`) VALUES ('Needle%_\\tail', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('NeedleX_\\tail', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('Needle%X\\tail', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('Needle%_tail', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('old-Needle%_\\tail', toDateTime64('2025-12-31 23:59:59.999', 3, 'UTC'))
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select probes**
 
 ```sql
-SELECT `probes`.`probe_id` FROM `probes` WHERE ((`probes`.`probe_id` LIKE {orm_param1:String}) AND (`probes`.`seen_at` >= {orm_param2:DateTime64(3, 'UTC')})) ORDER BY `probes`.`probe_id` ASC LIMIT 5
--- param orm_param1 = %Needle\\%\\_\\\\tail%
--- param orm_param2 = 2026-01-01 00:00:00.000
+SELECT `probes`.`probe_id` FROM `probes` WHERE (position(`probes`.`probe_id`, {ckp_1:String}) > 0) AND (`probes`.`seen_at` >= {ckp_2:DateTime64(3, 'UTC')}) ORDER BY `probes`.`probe_id` ASC LIMIT 5
+-- param ckp_1 = Needle%_\\tail
+-- param ckp_2 = 2026-01-01 00:00:00.000
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -3774,17 +3370,12 @@ SELECT `probes`.`probe_id` FROM `probes` WHERE ((`probes`.`probe_id` LIKE {orm_p
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `probes`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
 #### Trace list
 
-Page through project traces with optional filters, stable ordering, and a separate count of all filtered rows. [trace-list](../examples/trace-list/README.md)
+Page through project traces with `expr.Opt`, `expr.Has`, stable ordering, and a separate `ckexec.Scalar[uint64]` count query derived from the immutable base query. [trace-list](../examples/trace-list/README.md)
 
 
 [Example source: trace-list](../examples/trace-list/)
@@ -3793,16 +3384,15 @@ Page through project traces with optional filters, stable ordering, and a separa
 
 ```sql
 CREATE TEMPORARY TABLE `traces` (
-  `project_id` String,
-  `trace_id` String,
-  `name` String,
-  `user_id` String,
-  `tags` Array(String),
-  `latency_ms` Float64,
-  `total_cost` Decimal(18, 6),
-  `timestamp` DateTime64(3, 'UTC')
-)
-ENGINE = Memory
+    `project_id` String,
+    `trace_id` String,
+    `name` String,
+    `user_id` String,
+    `tags` Array(String),
+    `latency_ms` Float64,
+    `total_cost` Decimal(18, 6),
+    `timestamp` DateTime64(3, 'UTC')
+) ENGINE = Memory
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -3814,24 +3404,20 @@ ENGINE = Memory
 **insert_traces**
 
 ```sql
-INSERT INTO `traces` (`project_id`, `trace_id`, `name`, `user_id`, `tags`, `latency_ms`, `total_cost`, `timestamp`) FORMAT Values
-('acme', 't1', 'chat', 'alice', ['prod'], 820.0, 0.001200, 1772359200000), ('acme', 't2', 'chat', 'bob', ['prod', 'beta'], 2400.0, 0.004500, 1772359500000), ('acme', 't3', 'summarize', 'alice', ['prod'], 1500.0, 0.002000, 1772359800000), ('acme', 't4', 'chat', 'alice', ['staging'], 3100.0, 0.006100, 1772360100000), ('acme', 't5', 'chat', 'carol', [], 450.0, 0.000700, 1772360100000), ('other', 'x1', 'chat', 'alice', ['prod'], 9000.0, 0.100000, 1772360400000)
+INSERT INTO `traces` (`project_id`, `trace_id`, `name`, `user_id`, `tags`, `latency_ms`, `total_cost`, `timestamp`) VALUES ('acme', 't1', 'chat', 'alice', ['prod'], 820.0, CAST('0.001200' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:00:00.000', 3, 'UTC')), ('acme', 't2', 'chat', 'bob', ['prod','beta'], 2400.0, CAST('0.004500' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:05:00.000', 3, 'UTC')), ('acme', 't3', 'summarize', 'alice', ['prod'], 1500.0, CAST('0.002000' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:10:00.000', 3, 'UTC')), ('acme', 't4', 'chat', 'alice', ['staging'], 3100.0, CAST('0.006100' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:15:00.000', 3, 'UTC')), ('acme', 't5', 'chat', 'carol', [], 450.0, CAST('0.000700' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:15:00.000', 3, 'UTC')), ('other', 'x1', 'chat', 'alice', ['prod'], 9000.0, CAST('0.100000' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:20:00.000', 3, 'UTC'))
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **list_traces**
 
 ```sql
-SELECT `traces`.`trace_id`, `traces`.`name`, `traces`.`user_id`, `traces`.`latency_ms`, `traces`.`total_cost`, `traces`.`timestamp` FROM `traces` WHERE (`traces`.`project_id` = {orm_param1:String}) ORDER BY `traces`.`timestamp` DESC, `traces`.`trace_id` ASC LIMIT 2 OFFSET 0
--- param orm_param1 = acme
+SELECT `traces`.`trace_id`, `traces`.`name`, `traces`.`user_id`, `traces`.`latency_ms`, `traces`.`total_cost`, `traces`.`timestamp` FROM `traces` WHERE `traces`.`project_id` = {ckp_1:String} ORDER BY `traces`.`timestamp` DESC, `traces`.`trace_id` ASC LIMIT 2 OFFSET 0
+-- param ckp_1 = acme
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -3844,8 +3430,8 @@ SELECT `traces`.`trace_id`, `traces`.`name`, `traces`.`user_id`, `traces`.`laten
 **count_traces**
 
 ```sql
-SELECT count() AS `count` FROM `traces` WHERE (`traces`.`project_id` = {orm_param1:String})
--- param orm_param1 = acme
+SELECT count() AS `count` FROM `traces` WHERE `traces`.`project_id` = {ckp_1:String}
+-- param ckp_1 = acme
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -3870,7 +3456,7 @@ DROP TEMPORARY TABLE IF EXISTS `traces`
 
 #### Website analytics
 
-Group pageviews and exact distinct visitors by path in a half-open UTC window. [website-analytics](../examples/website-analytics/README.md)
+Group pageviews and exact distinct visitors by path in a half-open UTC window using `expr.Count()`, `expr.UniqExact(...)`, and `ckexec.ScanStructs`. [website-analytics](../examples/website-analytics/README.md)
 
 
 [Example source: website-analytics](../examples/website-analytics/)
@@ -3879,51 +3465,31 @@ Group pageviews and exact distinct visitors by path in a half-open UTC window. [
 
 ```sql
 CREATE TEMPORARY TABLE `website_events` (
-  `site_id` String,
-  `user_id` String,
-  `name` String,
-  `pathname` String,
-  `timestamp` DateTime64(3, 'UTC')
-)
-ENGINE = Memory
+    `site_id` String,
+    `user_id` String,
+    `name` String,
+    `pathname` String,
+    `timestamp` DateTime64(3, 'UTC')
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert_website_events**
 
 ```sql
-INSERT INTO `website_events` (`site_id`, `user_id`, `name`, `pathname`, `timestamp`) FORMAT Values
-('example.com', 'alice', 'pageview', '/', 1767225600000), ('example.com', 'alice', 'pageview', '/', 1767268800000), ('example.com', 'bob', 'pageview', '/', 1767311999999), ('example.com', 'alice', 'pageview', '/pricing', 1767268800000), ('example.com', 'before', 'pageview', '/', 1767225599999), ('example.com', 'at-end', 'pageview', '/', 1767312000000), ('other.example', 'other', 'pageview', '/', 1767268800000), ('example.com', 'custom', 'signup', '/', 1767268800000)
+INSERT INTO `website_events` (`site_id`, `user_id`, `name`, `pathname`, `timestamp`) VALUES ('example.com', 'alice', 'pageview', '/', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('example.com', 'alice', 'pageview', '/', toDateTime64('2026-01-01 12:00:00.000', 3, 'UTC')), ('example.com', 'bob', 'pageview', '/', toDateTime64('2026-01-01 23:59:59.999', 3, 'UTC')), ('example.com', 'alice', 'pageview', '/pricing', toDateTime64('2026-01-01 12:00:00.000', 3, 'UTC')), ('example.com', 'before', 'pageview', '/', toDateTime64('2025-12-31 23:59:59.999', 3, 'UTC')), ('example.com', 'at-end', 'pageview', '/', toDateTime64('2026-01-02 00:00:00.000', 3, 'UTC')), ('other.example', 'other', 'pageview', '/', toDateTime64('2026-01-01 12:00:00.000', 3, 'UTC')), ('example.com', 'custom', 'signup', '/', toDateTime64('2026-01-01 12:00:00.000', 3, 'UTC'))
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **query_pageviews**
 
 ```sql
-SELECT `website_events`.`pathname`, count() AS `pageviews`, uniqExact(`website_events`.`user_id`) AS `visitors` FROM `website_events` WHERE ((`website_events`.`site_id` = {orm_param1:String}) AND (`website_events`.`name` = {orm_param2:String}) AND (`website_events`.`timestamp` >= {orm_param3:DateTime64(3, 'UTC')}) AND (`website_events`.`timestamp` < {orm_param4:DateTime64(3, 'UTC')})) GROUP BY `website_events`.`pathname` ORDER BY `website_events`.`pathname` ASC
--- param orm_param1 = example.com
--- param orm_param2 = pageview
--- param orm_param3 = 2026-01-01 00:00:00.000
--- param orm_param4 = 2026-01-02 00:00:00.000
+SELECT `website_events`.`pathname`, count() AS `pageviews`, uniqExact(`website_events`.`user_id`) AS `visitors` FROM `website_events` WHERE (`website_events`.`site_id` = {ckp_1:String}) AND (`website_events`.`name` = {ckp_2:String}) AND (`website_events`.`timestamp` >= {ckp_3:DateTime64(3, 'UTC')}) AND (`website_events`.`timestamp` < {ckp_4:DateTime64(3, 'UTC')}) GROUP BY `website_events`.`pathname` ORDER BY `website_events`.`pathname` ASC
+-- param ckp_1 = example.com
+-- param ckp_2 = pageview
+-- param ckp_3 = 2026-01-01 00:00:00.000
+-- param ckp_4 = 2026-01-02 00:00:00.000
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -3932,11 +3498,6 @@ SELECT `website_events`.`pathname`, count() AS `pageviews`, uniqExact(`website_e
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `website_events`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
@@ -3944,7 +3505,7 @@ DROP TEMPORARY TABLE IF EXISTS `website_events`
 
 #### Left join
 
-Keep unmatched probes and use nullable values and a match marker to distinguish missing missions from matched empty names. [left-join](../examples/left-join/README.md)
+Keep unmatched probes under `join_use_nulls = 1`, lift right-side columns to 2-state `cktype.Nullable[string]` via `expr.Nullable`, and project `missions.ProbeID.IsNotNull()`. [left-join](../examples/left-join/README.md)
 
 
 [Example source: left-join](../examples/left-join/)
@@ -3953,76 +3514,41 @@ Keep unmatched probes and use nullable values and a match marker to distinguish 
 
 ```sql
 CREATE TEMPORARY TABLE `probes` (
-  `probe_id` String
-)
-ENGINE = Memory
+    `probe_id` String
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **create missions**
 
 ```sql
 CREATE TEMPORARY TABLE `missions` (
-  `probe_id` String,
-  `name` String
-)
-ENGINE = Memory
+    `probe_id` String,
+    `name` String
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert probes**
 
 ```sql
-INSERT INTO `probes` (`probe_id`) FORMAT Values
-('alpha'), ('beta'), ('gamma')
+INSERT INTO `probes` (`probe_id`) VALUES ('alpha'), ('beta'), ('gamma')
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert missions**
 
 ```sql
-INSERT INTO `missions` (`probe_id`, `name`) FORMAT Values
-('alpha', 'Voyager'), ('gamma', '')
+INSERT INTO `missions` (`probe_id`, `name`) VALUES ('alpha', 'Voyager'), ('gamma', '')
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select probes**
 
 ```sql
-SELECT `probes`.`probe_id`, `missions`.`name` AS `mission`, `missions`.`matched` FROM `probes` LEFT JOIN (SELECT *, toUInt8(1) AS `matched` FROM `missions`) AS `missions` ON (`probes`.`probe_id` = `missions`.`probe_id`) ORDER BY `probes`.`probe_id` ASC LIMIT 10
+SELECT `probes`.`probe_id`, `missions`.`name` AS `mission`, `missions`.`probe_id` IS NOT NULL AS `matched` FROM `probes` LEFT JOIN `missions` ON `probes`.`probe_id` = `missions`.`probe_id` ORDER BY `probes`.`probe_id` ASC LIMIT 10
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
 -- setting join_use_nulls = 1
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -4031,11 +3557,6 @@ SELECT `probes`.`probe_id`, `missions`.`name` AS `mission`, `missions`.`matched`
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `missions`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **drop probes**
@@ -4043,17 +3564,12 @@ DROP TEMPORARY TABLE IF EXISTS `missions`
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `probes`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
 #### ASOF price
 
-Match each trade to the most recent quote at or before the trade time and preserve exact decimal prices. [asof-price](../examples/asof-price/README.md)
+Match each trade to the latest quote at or before the trade time with `AsofLeftJoin` and preserve exact `cktype.Nullable[cktype.Decimal]` prices. [asof-price](../examples/asof-price/README.md)
 
 
 [Example source: asof-price](../examples/asof-price/)
@@ -4062,79 +3578,44 @@ Match each trade to the most recent quote at or before the trade time and preser
 
 ```sql
 CREATE TEMPORARY TABLE `trades` (
-  `trade_id` UInt32,
-  `symbol` String,
-  `trade_time` DateTime64(3, 'UTC')
-)
-ENGINE = Memory
+    `trade_id` UInt32,
+    `symbol` String,
+    `trade_time` DateTime64(3, 'UTC')
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **create quotes**
 
 ```sql
 CREATE TEMPORARY TABLE `quotes` (
-  `symbol` String,
-  `quote_time` DateTime64(3, 'UTC'),
-  `price` Decimal(20, 5)
-)
-ENGINE = Memory
+    `symbol` String,
+    `quote_time` DateTime64(3, 'UTC'),
+    `price` Decimal(20, 5)
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert trades**
 
 ```sql
-INSERT INTO `trades` (`trade_id`, `symbol`, `trade_time`) FORMAT Values
-(6, 'BTCUSD', 1767261599000), (4, 'ETHUSD', 1767261605000), (2, 'BTCUSD', 1767261605000), (8, 'ETHUSD', 1767261610000), (5, 'DOGEUSD', 1767261620000), (1, 'BTCUSD', 1767261600000), (7, 'BTCUSD', 1767261630000), (3, 'BTCUSD', 1767261610000)
+INSERT INTO `trades` (`trade_id`, `symbol`, `trade_time`) VALUES (6, 'BTCUSD', toDateTime64('2026-01-01 09:59:59.000', 3, 'UTC')), (4, 'ETHUSD', toDateTime64('2026-01-01 10:00:05.000', 3, 'UTC')), (2, 'BTCUSD', toDateTime64('2026-01-01 10:00:05.000', 3, 'UTC')), (8, 'ETHUSD', toDateTime64('2026-01-01 10:00:10.000', 3, 'UTC')), (5, 'DOGEUSD', toDateTime64('2026-01-01 10:00:20.000', 3, 'UTC')), (1, 'BTCUSD', toDateTime64('2026-01-01 10:00:00.000', 3, 'UTC')), (7, 'BTCUSD', toDateTime64('2026-01-01 10:00:30.000', 3, 'UTC')), (3, 'BTCUSD', toDateTime64('2026-01-01 10:00:10.000', 3, 'UTC'))
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert quotes**
 
 ```sql
-INSERT INTO `quotes` (`symbol`, `quote_time`, `price`) FORMAT Values
-('BTCUSD', 1767261660000, 99999.99999), ('ETHUSD', 1767261610000, 3510.54321), ('BTCUSD', 1767261600000, 65000.00001), ('ETHUSD', 1767261603000, 3500.12345), ('BTCUSD', 1767261610000, 65010.00002)
+INSERT INTO `quotes` (`symbol`, `quote_time`, `price`) VALUES ('BTCUSD', toDateTime64('2026-01-01 10:01:00.000', 3, 'UTC'), CAST('99999.99999' AS Decimal(20, 5))), ('ETHUSD', toDateTime64('2026-01-01 10:00:10.000', 3, 'UTC'), CAST('3510.54321' AS Decimal(20, 5))), ('BTCUSD', toDateTime64('2026-01-01 10:00:00.000', 3, 'UTC'), CAST('65000.00001' AS Decimal(20, 5))), ('ETHUSD', toDateTime64('2026-01-01 10:00:03.000', 3, 'UTC'), CAST('3500.12345' AS Decimal(20, 5))), ('BTCUSD', toDateTime64('2026-01-01 10:00:10.000', 3, 'UTC'), CAST('65010.00002' AS Decimal(20, 5)))
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **match trade prices**
 
 ```sql
-SELECT `trades`.`trade_id`, `trades`.`symbol`, `quotes`.`price`, (`quotes`.`quote_present` IS NOT NULL) AS `matched` FROM `trades` LEFT ASOF JOIN (SELECT *, toUInt8(1) AS `quote_present` FROM `quotes`) AS `quotes` ON ((`trades`.`symbol` = `quotes`.`symbol`) AND (`trades`.`trade_time` >= `quotes`.`quote_time`)) ORDER BY `trades`.`trade_id` ASC
+SELECT `trades`.`trade_id`, `trades`.`symbol` AS `symbol`, `quotes`.`price` AS `price`, `quotes`.`symbol` IS NOT NULL AS `matched` FROM `trades` ASOF LEFT JOIN `quotes` ON (`trades`.`symbol` = `quotes`.`symbol` AND `trades`.`trade_time` >= `quotes`.`quote_time`) ORDER BY `trades`.`trade_id` ASC
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
 -- setting join_use_nulls = 1
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -4143,11 +3624,6 @@ SELECT `trades`.`trade_id`, `trades`.`symbol`, `quotes`.`price`, (`quotes`.`quot
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `quotes`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **drop trades**
@@ -4155,17 +3631,12 @@ DROP TEMPORARY TABLE IF EXISTS `quotes`
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `trades`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
 #### Support tickets
 
-Build an open ticket queue using enum-backed priority and status, normalized email, and a typed JSON plan path. [support-tickets](../examples/support-tickets/README.md)
+Build an open ticket queue using `Enum8` priority and status, normalized email, and typed `expr.JSONPath` extraction. [support-tickets](../examples/support-tickets/README.md)
 
 
 [Example source: support-tickets](../examples/support-tickets/)
@@ -4174,13 +3645,12 @@ Build an open ticket queue using enum-backed priority and status, normalized ema
 
 ```sql
 CREATE TEMPORARY TABLE `tickets` (
-  `ticket_id` UInt32,
-  `status` Enum8('new' = 1, 'open' = 2, 'pending' = 3, 'hold' = 4, 'solved' = 5, 'closed' = 6),
-  `priority` Enum8('low' = 1, 'normal' = 2, 'high' = 3, 'urgent' = 4),
-  `requester_email` String,
-  `account` JSON(plan String)
-)
-ENGINE = Memory
+    `ticket_id` UInt32,
+    `status` Enum8('new' = 1, 'open' = 2, 'pending' = 3, 'hold' = 4, 'solved' = 5, 'closed' = 6),
+    `priority` Enum8('low' = 1, 'normal' = 2, 'high' = 3, 'urgent' = 4),
+    `requester_email` String,
+    `account` JSON(plan String)
+) ENGINE = Memory
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
@@ -4193,25 +3663,21 @@ ENGINE = Memory
 **insert_tickets**
 
 ```sql
-INSERT INTO `tickets` (`ticket_id`, `status`, `priority`, `requester_email`, `account`) FORMAT Values
-(101, 'open', 'normal', 'ana@example.com', '{"plan":"team","seats":12}'), (102, 'new', 'urgent', 'ben@example.com', '{"plan":"enterprise","seats":400}'), (103, 'pending', 'high', 'cy@example.com', '{"plan":"free","seats":1}'), (104, 'solved', 'urgent', 'dee@example.com', '{"plan":"team","seats":5}'), (105, 'open', 'urgent', 'eve@example.com', '{"plan":"free","seats":2}')
+INSERT INTO `tickets` (`ticket_id`, `status`, `priority`, `requester_email`, `account`) VALUES (101, 'open', 'normal', 'ana@example.com', '{"plan":"team","seats":12}'), (102, 'new', 'urgent', 'ben@example.com', '{"plan":"enterprise","seats":400}'), (103, 'pending', 'high', 'cy@example.com', '{"plan":"free","seats":1}'), (104, 'solved', 'urgent', 'dee@example.com', '{"plan":"team","seats":5}'), (105, 'open', 'urgent', 'eve@example.com', '{"plan":"free","seats":2}')
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **query_ticket_queue**
 
 ```sql
-SELECT `tickets`.`ticket_id`, `tickets`.`status`, `tickets`.`priority`, `tickets`.`requester_email`, `tickets`.`account`.plan AS `plan` FROM `tickets` WHERE (`tickets`.`status` IN {orm_param1:Array(Enum8('new' = 1, 'open' = 2, 'pending' = 3, 'hold' = 4, 'solved' = 5, 'closed' = 6))}) ORDER BY `tickets`.`priority` DESC, `tickets`.`ticket_id` ASC
--- param orm_param1 = ['new','open']
+SELECT `tickets`.`ticket_id`, `tickets`.`status`, `tickets`.`priority`, `tickets`.`requester_email`, `tickets`.`account`.plan AS `plan` FROM `tickets` WHERE `tickets`.`status` IN {ckp_1:Array(Enum8('new' = 1, 'open' = 2, 'pending' = 3, 'hold' = 4, 'solved' = 5, 'closed' = 6))} ORDER BY `tickets`.`priority` DESC, `tickets`.`ticket_id` ASC
+-- param ckp_1 = ['new','open']
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
@@ -4238,7 +3704,7 @@ DROP TEMPORARY TABLE IF EXISTS `tickets`
 
 #### Dynamic signals
 
-Filter model scores in a Map by key and threshold. Combine key existence with lookup to distinguish absent and zero scores. [dynamic-signals](../examples/dynamic-signals/README.md)
+Filter `Map(String, Float64)` scores with `expr.MapContains` and `expr.MapAt` to distinguish absent keys from explicit zero scores. [dynamic-signals](../examples/dynamic-signals/README.md)
 
 
 [Example source: dynamic-signals](../examples/dynamic-signals/)
@@ -4247,48 +3713,28 @@ Filter model scores in a Map by key and threshold. Combine key existence with lo
 
 ```sql
 CREATE TEMPORARY TABLE `interactions` (
-  `interaction_id` String,
-  `signals` Map(String, Float64)
-)
-ENGINE = Memory
+    `interaction_id` String,
+    `signals` Map(String, Float64)
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert interactions**
 
 ```sql
-INSERT INTO `interactions` (`interaction_id`, `signals`) FORMAT Values
-('above', {'new_model':0.9,'legacy_model':0.2}), ('boundary', {'new_model':0.8}), ('below', {'new_model':0.79}), ('zero', {'new_model':0.0}), ('missing', {'legacy_model':0.99}), ('empty', {})
+INSERT INTO `interactions` (`interaction_id`, `signals`) VALUES ('above', {'legacy_model':0.2,'new_model':0.9}), ('boundary', {'new_model':0.8}), ('below', {'new_model':0.79}), ('zero', {'new_model':0.0}), ('missing', {'legacy_model':0.99}), ('empty', {})
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **filter model signals**
 
 ```sql
-SELECT `interactions`.`interaction_id`, arrayElement(`interactions`.`signals`, {orm_param1:String}) AS `score` FROM `interactions` WHERE (mapContains(`interactions`.`signals`, {orm_param2:String}) AND (arrayElement(`interactions`.`signals`, {orm_param3:String}) >= {orm_param4:Float64})) ORDER BY `interactions`.`interaction_id` ASC
--- param orm_param1 = new_model
--- param orm_param2 = new_model
--- param orm_param3 = new_model
--- param orm_param4 = 0.8
+SELECT `interactions`.`interaction_id`, `interactions`.`signals`[{ckp_1:String}] AS `score` FROM `interactions` WHERE (mapContains(`interactions`.`signals`, {ckp_2:String})) AND (`interactions`.`signals`[{ckp_3:String}] >= {ckp_4:Float64}) ORDER BY `interactions`.`interaction_id` ASC
+-- param ckp_1 = new_model
+-- param ckp_2 = new_model
+-- param ckp_3 = new_model
+-- param ckp_4 = 0.8
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -4297,17 +3743,12 @@ SELECT `interactions`.`interaction_id`, arrayElement(`interactions`.`signals`, {
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `interactions`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
 #### Bluesky events
 
-Group created commits by collection and project hinted JSON paths, dynamically typed post text, and commit subobjects. [bluesky-events](../examples/bluesky-events/README.md)
+Group created commits by collection and project hinted JSON paths, dynamic string subtypes with `expr.JSONPath`, and full commit subobjects with `expr.JSONSubobject`. [bluesky-events](../examples/bluesky-events/README.md)
 
 
 [Example source: bluesky-events](../examples/bluesky-events/)
@@ -4316,69 +3757,44 @@ Group created commits by collection and project hinted JSON paths, dynamically t
 
 ```sql
 CREATE TEMPORARY TABLE `bluesky` (
-  `data` JSON(commit.collection LowCardinality(String), commit.operation LowCardinality(String), did String, kind LowCardinality(String), time_us UInt64)
-)
-ENGINE = Memory
+    `data` JSON(commit.collection LowCardinality(String), commit.operation LowCardinality(String), did String, kind LowCardinality(String), time_us UInt64)
+) ENGINE = Memory
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert events**
 
 ```sql
-INSERT INTO `bluesky` (`data`) FORMAT Values
-('{"commit":{"collection":"app.bsky.feed.post","operation":"create","record":{"langs":["en"],"text":"hello"},"rev":"rev-1732206349000167"},"did":"did:plc:alice","kind":"commit","time_us":1732206349000167}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"create","record":{"subject":"at://did:plc:alice/app.bsky.feed.post/1"},"rev":"rev-1732206350000000"},"did":"did:plc:bob","kind":"commit","time_us":1732206350000000}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"create","record":{"subject":"at://did:plc:carol/app.bsky.feed.post/2"},"rev":"rev-1732206351000000"},"did":"did:plc:alice","kind":"commit","time_us":1732206351000000}'), ('{"commit":{"collection":"app.bsky.feed.post","operation":"create","record":{"langs":["fr"],"text":"bonjour"},"rev":"rev-1732206352000000"},"did":"did:plc:carol","kind":"commit","time_us":1732206352000000}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"delete","record":{},"rev":"rev-1732206353000000"},"did":"did:plc:bob","kind":"commit","time_us":1732206353000000}'), ('{"commit":{"collection":"app.bsky.graph.follow","operation":"create","record":{"subject":"did:plc:carol"},"rev":"rev-1732206354000000"},"did":"did:plc:alice","kind":"commit","time_us":1732206354000000}')
+INSERT INTO `bluesky` (`data`) VALUES ('{"commit":{"collection":"app.bsky.feed.post","operation":"create","record":{"langs":["en"],"text":"hello"},"rev":"rev-1732206349000167"},"did":"did:plc:alice","kind":"commit","time_us":1732206349000167}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"create","record":{"subject":"at://did:plc:alice/app.bsky.feed.post/1"},"rev":"rev-1732206350000000"},"did":"did:plc:bob","kind":"commit","time_us":1732206350000000}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"create","record":{"subject":"at://did:plc:carol/app.bsky.feed.post/2"},"rev":"rev-1732206351000000"},"did":"did:plc:alice","kind":"commit","time_us":1732206351000000}'), ('{"commit":{"collection":"app.bsky.feed.post","operation":"create","record":{"langs":["fr"],"text":"bonjour"},"rev":"rev-1732206352000000"},"did":"did:plc:carol","kind":"commit","time_us":1732206352000000}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"delete","record":{},"rev":"rev-1732206353000000"},"did":"did:plc:bob","kind":"commit","time_us":1732206353000000}'), ('{"commit":{"collection":"app.bsky.graph.follow","operation":"create","record":{"subject":"did:plc:carol"},"rev":"rev-1732206354000000"},"did":"did:plc:alice","kind":"commit","time_us":1732206354000000}')
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **count created events by collection**
 
 ```sql
-SELECT `bluesky`.`data`.commit.collection AS `collection`, count() AS `events`, uniqExact(`bluesky`.`data`.did) AS `users` FROM `bluesky` WHERE ((`bluesky`.`data`.kind = {orm_param1:String}) AND (`bluesky`.`data`.commit.operation = {orm_param2:String})) GROUP BY `bluesky`.`data`.commit.collection ORDER BY count() DESC, `bluesky`.`data`.commit.collection ASC
--- param orm_param1 = commit
--- param orm_param2 = create
+SELECT `bluesky`.`data`.commit.collection AS `collection`, count() AS `events`, uniqExact(`bluesky`.`data`.did) AS `users` FROM `bluesky` WHERE (`bluesky`.`data`.kind = {ckp_1:String}) AND (`bluesky`.`data`.commit.operation = {ckp_2:String}) GROUP BY `bluesky`.`data`.commit.collection ORDER BY count() DESC, `bluesky`.`data`.commit.collection ASC
+-- param ckp_1 = commit
+-- param ckp_2 = create
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
 **read posts**
 
 ```sql
-SELECT `bluesky`.`data`.did AS `did`, `bluesky`.`data`.time_us AS `time_us`, `bluesky`.`data`.commit.record.text.:String AS `text`, `bluesky`.`data`.^commit AS `commit` FROM `bluesky` WHERE ((`bluesky`.`data`.kind = {orm_param1:String}) AND (`bluesky`.`data`.commit.operation = {orm_param2:String}) AND (`bluesky`.`data`.commit.collection = {orm_param3:String})) ORDER BY `bluesky`.`data`.time_us ASC
--- param orm_param1 = commit
--- param orm_param2 = create
--- param orm_param3 = app.bsky.feed.post
+SELECT `bluesky`.`data`.did AS `did`, `bluesky`.`data`.time_us AS `time_us`, `bluesky`.`data`.`commit`.`record`.`text`.:String AS `text`, `bluesky`.`data`.^`commit` AS `commit` FROM `bluesky` WHERE (`bluesky`.`data`.kind = {ckp_1:String}) AND (`bluesky`.`data`.commit.operation = {ckp_2:String}) AND (`bluesky`.`data`.commit.collection = {ckp_3:String}) ORDER BY `bluesky`.`data`.time_us ASC
+-- param ckp_1 = commit
+-- param ckp_2 = create
+-- param ckp_3 = app.bsky.feed.post
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -4388,12 +3804,7 @@ SELECT `bluesky`.`data`.did AS `did`, `bluesky`.`data`.time_us AS `time_us`, `bl
 DROP TEMPORARY TABLE IF EXISTS `bluesky`
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
@@ -4401,7 +3812,7 @@ DROP TEMPORARY TABLE IF EXISTS `bluesky`
 
 #### Native TCP batch
 
-Flush two columnar blocks through one Native insert, roll back a partial row with a batch checkpoint, and stream the inserted rows back. [native-tcp-batch](../examples/native-tcp-batch/README.md)
+Stream two columnar blocks over `ckexec/native` with `ckexec.NewInsertBlock`, Go 1.27 generic `ib.Col(col)`, `AppendSlice`, `Flush`, alignment validation + `Reset`, and `ckexec.StreamMapped` / `QueryMapped` reads. [native-tcp-batch](../examples/native-tcp-batch/README.md)
 
 
 [Example source: native-tcp-batch](../examples/native-tcp-batch/)
@@ -4410,10 +3821,9 @@ Flush two columnar blocks through one Native insert, roll back a partial row wit
 
 ```sql
 CREATE TABLE `ckom_example_native_readings` (
-  `id` UInt64,
-  `units` UInt64
-)
-ENGINE = MergeTree
+    `id` UInt64,
+    `units` UInt64
+) ENGINE = MergeTree()
 ORDER BY `id`
 ```
 
@@ -4424,7 +3834,7 @@ INSERT INTO `ckom_example_native_readings` (`id`, `units`) FORMAT Native
 -- format = Native
 ```
 
-**insert an atomic row**
+**insert an aligned row**
 
 ```sql
 INSERT INTO `ckom_example_native_readings` (`id`, `units`) FORMAT Native
@@ -4434,8 +3844,8 @@ INSERT INTO `ckom_example_native_readings` (`id`, `units`) FORMAT Native
 **stream readings**
 
 ```sql
-SELECT `ckom_example_native_readings`.`id`, `ckom_example_native_readings`.`units` FROM `ckom_example_native_readings` WHERE (`ckom_example_native_readings`.`id` >= {orm_param1:UInt64}) ORDER BY `ckom_example_native_readings`.`id` ASC
--- param orm_param1 = 1
+SELECT `ckom_example_native_readings`.`id`, `ckom_example_native_readings`.`units` FROM `ckom_example_native_readings` WHERE `ckom_example_native_readings`.`id` >= {ckp_1:UInt64} ORDER BY `ckom_example_native_readings`.`id` ASC
+-- param ckp_1 = 1
 -- setting max_block_size = 2
 -- format = Native
 ```
@@ -4450,13 +3860,13 @@ SELECT count(), sum(`ckom_example_native_readings`.`units`) FROM `ckom_example_n
 **drop readings**
 
 ```sql
-DROP TABLE `ckom_example_native_readings` SYNC
+DROP TABLE IF EXISTS `ckom_example_native_readings` SYNC
 ```
 
 
 #### Generated typed batch
 
-Generate a batch inserter and row structs, then write Native-format batches over HTTP with omitted or explicit quantities. [codegen-typed-batch](../examples/codegen-typed-batch/README.md)
+Bind typed `InsertBlock` wrappers and `RowPlan` bindings over HTTP Native batches, exercising omitted server `DEFAULT` vs explicit `cktype.Some(...)` values. [codegen-typed-batch](../examples/codegen-typed-batch/README.md)
 
 
 [Example source: codegen-typed-batch](../examples/codegen-typed-batch/)
@@ -4465,44 +3875,28 @@ Generate a batch inserter and row structs, then write Native-format batches over
 
 ```sql
 CREATE TABLE `ckom_example_codegen_orders` (
-  `id` UInt64,
-  `quantity` UInt32 DEFAULT 2,
-  `amount` Decimal(18, 2),
-  `created_at` DateTime64(3, 'UTC'),
-  `channel` LowCardinality(String),
-  `channel_upper` String MATERIALIZED upper(`channel`)
-)
-ENGINE = MergeTree
+    `id` UInt64,
+    `quantity` UInt32 DEFAULT 2,
+    `amount` Decimal(18, 2),
+    `created_at` DateTime64(3, 'UTC'),
+    `channel` LowCardinality(String),
+    `channel_upper` String MATERIALIZED upper(`channel`)
+) ENGINE = MergeTree()
 ORDER BY `id`
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **inspect schema**
 
 ```sql
-SELECT name, type, default_kind FROM system.columns WHERE database = currentDatabase() AND table = {orm_param1:String} ORDER BY position
--- param orm_param1 = ckom_example_codegen_orders
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = JSON
+SELECT name, type, default_kind FROM system.columns WHERE database = currentDatabase() AND table = {ckp_1:String} ORDER BY position
+-- param ckp_1 = ckom_example_codegen_orders
+-- format = Native
 ```
 
 **insert with server default**
 
 ```sql
 INSERT INTO `ckom_example_codegen_orders` (`id`, `amount`, `created_at`, `channel`) FORMAT Native
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = Native
 ```
 
@@ -4510,53 +3904,33 @@ INSERT INTO `ckom_example_codegen_orders` (`id`, `amount`, `created_at`, `channe
 
 ```sql
 INSERT INTO `ckom_example_codegen_orders` (`id`, `quantity`, `amount`, `created_at`, `channel`) FORMAT Native
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = Native
 ```
 
-**read with RowBinder**
+**read with RowPlan**
 
 ```sql
-SELECT `ckom_example_codegen_orders`.`id` AS `ID`, `ckom_example_codegen_orders`.`quantity`, `ckom_example_codegen_orders`.`amount`, `ckom_example_codegen_orders`.`created_at`, `ckom_example_codegen_orders`.`channel`, `ckom_example_codegen_orders`.`channel_upper` FROM `ckom_example_codegen_orders` ORDER BY `ckom_example_codegen_orders`.`id` ASC
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = JSON
+SELECT `ckom_example_codegen_orders`.`id`, `ckom_example_codegen_orders`.`quantity`, `ckom_example_codegen_orders`.`amount`, `ckom_example_codegen_orders`.`created_at`, `ckom_example_codegen_orders`.`channel`, `ckom_example_codegen_orders`.`channel_upper` FROM `ckom_example_codegen_orders` ORDER BY `ckom_example_codegen_orders`.`id` ASC
+-- format = Native
 ```
 
-**scan generated struct**
+**scan typed struct**
 
 ```sql
-SELECT `ckom_example_codegen_orders`.`id` AS `ID`, `ckom_example_codegen_orders`.`quantity`, `ckom_example_codegen_orders`.`amount`, `ckom_example_codegen_orders`.`created_at`, `ckom_example_codegen_orders`.`channel`, `ckom_example_codegen_orders`.`channel_upper` FROM `ckom_example_codegen_orders` ORDER BY `ckom_example_codegen_orders`.`id` ASC
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = JSON
+SELECT `ckom_example_codegen_orders`.`id`, `ckom_example_codegen_orders`.`quantity`, `ckom_example_codegen_orders`.`amount`, `ckom_example_codegen_orders`.`created_at`, `ckom_example_codegen_orders`.`channel`, `ckom_example_codegen_orders`.`channel_upper` FROM `ckom_example_codegen_orders` ORDER BY `ckom_example_codegen_orders`.`id` ASC
+-- format = Native
 ```
 
 **drop orders**
 
 ```sql
-DROP TABLE `ckom_example_codegen_orders` SYNC
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
+DROP TABLE IF EXISTS `ckom_example_codegen_orders` SYNC
 ```
 
 
 #### CDC rollup
 
-Resolve versioned orders and delete tombstones with `FINAL`, then roll up the surviving records through `INSERT SELECT`. [cdc-rollup](../examples/cdc-rollup/README.md)
+Resolve versioned orders and delete tombstones with `query.From(ordersCDC).Pipe(query.Final)` into `InsertInto(...).FromSelect(...)` daily revenue rollups. [cdc-rollup](../examples/cdc-rollup/README.md)
 
 
 [Example source: cdc-rollup](../examples/cdc-rollup/)
@@ -4565,123 +3939,74 @@ Resolve versioned orders and delete tombstones with `FINAL`, then roll up the su
 
 ```sql
 CREATE TEMPORARY TABLE `orders_cdc` (
-  `order_id` UInt32,
-  `customer_id` String,
-  `status` String,
-  `amount` Decimal(18, 2),
-  `created_at` DateTime64(3, 'UTC'),
-  `_peerdb_is_deleted` Int8,
-  `_peerdb_version` UInt64
-)
-ENGINE = ReplacingMergeTree(`_peerdb_version`)
+    `order_id` UInt32,
+    `customer_id` String,
+    `status` String,
+    `amount` Decimal(18, 2),
+    `created_at` DateTime64(3, 'UTC'),
+    `_peerdb_is_deleted` Int8,
+    `_peerdb_version` UInt64
+) ENGINE = ReplacingMergeTree(`_peerdb_version`)
 ORDER BY `order_id`
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **create current_orders**
 
 ```sql
 CREATE TEMPORARY TABLE `current_orders` (
-  `order_id` UInt32,
-  `customer_id` String,
-  `status` String,
-  `amount` Decimal(18, 2),
-  `day` Date
-)
-ENGINE = Memory
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
+    `order_id` UInt32,
+    `customer_id` String,
+    `status` String,
+    `amount` Decimal(18, 2),
+    `day` Date
+) ENGINE = Memory
 ```
 
 **create daily_revenue**
 
 ```sql
 CREATE TEMPORARY TABLE `daily_revenue` (
-  `day` Date,
-  `orders` UInt64,
-  `revenue` Decimal(38, 2)
-)
-ENGINE = Memory
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
+    `day` Date,
+    `orders` UInt64,
+    `revenue` Decimal(38, 2)
+) ENGINE = Memory
 ```
 
 **insert orders_cdc**
 
 ```sql
-INSERT INTO `orders_cdc` (`order_id`, `customer_id`, `status`, `amount`, `created_at`, `_peerdb_is_deleted`, `_peerdb_version`) FORMAT Values
+INSERT INTO `orders_cdc` (`order_id`, `customer_id`, `status`, `amount`, `created_at`, `_peerdb_is_deleted`, `_peerdb_version`) VALUES (1, 'c1', 'paid', CAST('120.00' AS Decimal(18, 2)), toDateTime64('2026-02-01 09:00:00.000', 3, 'UTC'), 0, 1), (2, 'c2', 'paid', CAST('80.50' AS Decimal(18, 2)), toDateTime64('2026-02-01 15:30:00.000', 3, 'UTC'), 0, 1), (3, 'c1', 'paid', CAST('42.00' AS Decimal(18, 2)), toDateTime64('2026-02-02 08:00:00.000', 3, 'UTC'), 0, 1), (4, 'c3', 'pending', CAST('10.00' AS Decimal(18, 2)), toDateTime64('2026-02-02 23:59:59.999', 3, 'UTC'), 0, 1)
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert orders_cdc**
 
 ```sql
-INSERT INTO `orders_cdc` (`order_id`, `customer_id`, `status`, `amount`, `created_at`, `_peerdb_is_deleted`, `_peerdb_version`) FORMAT Values
+INSERT INTO `orders_cdc` (`order_id`, `customer_id`, `status`, `amount`, `created_at`, `_peerdb_is_deleted`, `_peerdb_version`) VALUES (2, 'c2', 'refunded', CAST('80.50' AS Decimal(18, 2)), toDateTime64('2026-02-01 15:30:00.000', 3, 'UTC'), 0, 2), (3, 'c1', 'paid', CAST('42.00' AS Decimal(18, 2)), toDateTime64('2026-02-02 08:00:00.000', 3, 'UTC'), 1, 2), (4, 'c3', 'paid', CAST('10.00' AS Decimal(18, 2)), toDateTime64('2026-02-02 23:59:59.999', 3, 'UTC'), 0, 2)
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert current_orders**
 
 ```sql
-INSERT INTO `current_orders` (`order_id`, `customer_id`, `status`, `amount`, `day`) SELECT `orders_cdc`.`order_id`, `orders_cdc`.`customer_id`, `orders_cdc`.`status`, `orders_cdc`.`amount`, toDate(`orders_cdc`.`created_at`, 'UTC') AS `day` FROM `orders_cdc` FINAL WHERE (`orders_cdc`.`_peerdb_is_deleted` = {orm_param1:Int8})
--- param orm_param1 = 0
+INSERT INTO `current_orders` SELECT `orders_cdc`.`order_id`, `orders_cdc`.`customer_id`, `orders_cdc`.`status`, `orders_cdc`.`amount`, toDate(`orders_cdc`.`created_at`, 'UTC') AS `day` FROM `orders_cdc` FINAL WHERE `orders_cdc`.`_peerdb_is_deleted` = {ckp_1:Int8}
+-- param ckp_1 = 0
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
 -- setting optimize_move_to_prewhere_if_final = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert daily_revenue**
 
 ```sql
-INSERT INTO `daily_revenue` (`day`, `orders`, `revenue`) SELECT `current_orders`.`day`, count() AS `orders`, CAST(sum(`current_orders`.`amount`) AS Decimal(38, 2)) AS `revenue` FROM `current_orders` WHERE (`current_orders`.`status` = {orm_param1:String}) GROUP BY `current_orders`.`day`
--- param orm_param1 = paid
+INSERT INTO `daily_revenue` SELECT `current_orders`.`day`, count() AS `orders`, CAST(sum(`current_orders`.`amount`) AS Decimal(38, 2)) AS `revenue` FROM `current_orders` WHERE `current_orders`.`status` = {ckp_1:String} GROUP BY `current_orders`.`day`
+-- param ckp_1 = paid
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **select daily_revenue**
 
 ```sql
 SELECT `daily_revenue`.`day`, `daily_revenue`.`orders`, `daily_revenue`.`revenue` FROM `daily_revenue` ORDER BY `daily_revenue`.`day` ASC
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -4689,39 +4014,24 @@ SELECT `daily_revenue`.`day`, `daily_revenue`.`orders`, `daily_revenue`.`revenue
 
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `daily_revenue`
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **drop current_orders**
 
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `current_orders`
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **drop orders_cdc**
 
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `orders_cdc`
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
 #### Usage metering
 
-Feed a materialized view from synchronous event inserts and merge per-minute count and sum states. [usage-metering](../examples/usage-metering/README.md)
+Feed a materialized view from synchronous event inserts and merge `AggregatingMergeTree` minute states via `expr.SumMerge` and `expr.Merge`. [usage-metering](../examples/usage-metering/README.md)
 
 
 [Example source: usage-metering](../examples/usage-metering/)
@@ -4730,13 +4040,12 @@ Feed a materialized view from synchronous event inserts and merge per-minute cou
 
 ```sql
 CREATE TABLE `ckom_example_usage_events` (
-  `tenant_id` String,
-  `user_id` String,
-  `meter` String,
-  `occurred_at` DateTime64(3, 'UTC'),
-  `units` UInt64
-)
-ENGINE = MergeTree
+    `tenant_id` String,
+    `user_id` String,
+    `meter` String,
+    `occurred_at` DateTime64(3, 'UTC'),
+    `units` UInt64
+) ENGINE = MergeTree()
 ORDER BY (`tenant_id`, `user_id`, `meter`, `occurred_at`)
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -4749,14 +4058,13 @@ ORDER BY (`tenant_id`, `user_id`, `meter`, `occurred_at`)
 
 ```sql
 CREATE TABLE `ckom_example_usage_minutes` (
-  `tenant_id` String,
-  `user_id` String,
-  `meter` String,
-  `minute` DateTime64(3, 'UTC'),
-  `usage_state` AggregateFunction(sum, UInt64),
-  `events_state` AggregateFunction(count)
-)
-ENGINE = AggregatingMergeTree
+    `tenant_id` String,
+    `user_id` String,
+    `meter` String,
+    `minute` DateTime64(3, 'UTC'),
+    `usage_state` AggregateFunction(sum, UInt64),
+    `events_state` AggregateFunction(count)
+) ENGINE = AggregatingMergeTree()
 ORDER BY (`tenant_id`, `user_id`, `meter`, `minute`)
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -4768,8 +4076,7 @@ ORDER BY (`tenant_id`, `user_id`, `meter`, `minute`)
 **create ckom_example_usage_mv**
 
 ```sql
-CREATE MATERIALIZED VIEW `ckom_example_usage_mv` TO `ckom_example_usage_minutes`
-AS SELECT `ckom_example_usage_events`.`tenant_id`, `ckom_example_usage_events`.`user_id`, `ckom_example_usage_events`.`meter`, CAST(toStartOfInterval(`ckom_example_usage_events`.`occurred_at`, INTERVAL 1 MINUTE, 'UTC') AS DateTime64(3, 'UTC')) AS `minute`, sumState(`ckom_example_usage_events`.`units`) AS `usage_state`, countState() AS `events_state` FROM `ckom_example_usage_events` GROUP BY `ckom_example_usage_events`.`tenant_id`, `ckom_example_usage_events`.`user_id`, `ckom_example_usage_events`.`meter`, CAST(toStartOfInterval(`ckom_example_usage_events`.`occurred_at`, INTERVAL 1 MINUTE, 'UTC') AS DateTime64(3, 'UTC'))
+CREATE MATERIALIZED VIEW `ckom_example_usage_mv` TO `ckom_example_usage_minutes` AS SELECT `ckom_example_usage_events`.`tenant_id`, `ckom_example_usage_events`.`user_id`, `ckom_example_usage_events`.`meter`, CAST(toStartOfInterval(`ckom_example_usage_events`.`occurred_at`, INTERVAL 1 Minute, 'UTC') AS DateTime64(3, 'UTC')) AS `minute`, sumState(`ckom_example_usage_events`.`units`) AS `usage_state`, countState() AS `events_state` FROM `ckom_example_usage_events` GROUP BY `ckom_example_usage_events`.`tenant_id`, `ckom_example_usage_events`.`user_id`, `ckom_example_usage_events`.`meter`, CAST(toStartOfInterval(`ckom_example_usage_events`.`occurred_at`, INTERVAL 1 Minute, 'UTC') AS DateTime64(3, 'UTC'))
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -4780,40 +4087,34 @@ AS SELECT `ckom_example_usage_events`.`tenant_id`, `ckom_example_usage_events`.`
 **insert ckom_example_usage_events**
 
 ```sql
-INSERT INTO `ckom_example_usage_events` (`tenant_id`, `user_id`, `meter`, `occurred_at`, `units`) FORMAT Values
+INSERT INTO `ckom_example_usage_events` (`tenant_id`, `user_id`, `meter`, `occurred_at`, `units`) VALUES ('alpha', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 2), ('alpha', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:00:59.999', 3, 'UTC'), 3), ('alpha', 'blair', 'api_tokens', toDateTime64('2026-01-01 00:00:15.000', 3, 'UTC'), 7), ('beta', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:00:20.000', 3, 'UTC'), 11), ('alpha', 'alex', 'storage_bytes', toDateTime64('2026-01-01 00:00:30.000', 3, 'UTC'), 13), ('alpha', 'alex', 'api_tokens', toDateTime64('2025-12-31 23:59:59.999', 3, 'UTC'), 1000)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert ckom_example_usage_events**
 
 ```sql
-INSERT INTO `ckom_example_usage_events` (`tenant_id`, `user_id`, `meter`, `occurred_at`, `units`) FORMAT Values
+INSERT INTO `ckom_example_usage_events` (`tenant_id`, `user_id`, `meter`, `occurred_at`, `units`) VALUES ('alpha', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:00:30.000', 3, 'UTC'), 5), ('alpha', 'blair', 'api_tokens', toDateTime64('2026-01-01 00:01:00.000', 3, 'UTC'), 17), ('beta', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:01:59.999', 3, 'UTC'), 19), ('alpha', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:01:00.000', 3, 'UTC'), 23), ('alpha', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:02:00.000', 3, 'UTC'), 2000)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select ckom_example_usage_minutes**
 
 ```sql
-SELECT `ckom_example_usage_minutes`.`tenant_id`, `ckom_example_usage_minutes`.`user_id`, `ckom_example_usage_minutes`.`minute`, sumMerge(`ckom_example_usage_minutes`.`usage_state`) AS `usage`, countMerge(`ckom_example_usage_minutes`.`events_state`) AS `events` FROM `ckom_example_usage_minutes` WHERE ((`ckom_example_usage_minutes`.`meter` = {orm_param1:String}) AND (`ckom_example_usage_minutes`.`minute` >= {orm_param2:DateTime64(3, 'UTC')}) AND (`ckom_example_usage_minutes`.`minute` < {orm_param3:DateTime64(3, 'UTC')})) GROUP BY `ckom_example_usage_minutes`.`tenant_id`, `ckom_example_usage_minutes`.`user_id`, `ckom_example_usage_minutes`.`minute` ORDER BY `ckom_example_usage_minutes`.`tenant_id` ASC, `ckom_example_usage_minutes`.`user_id` ASC, `ckom_example_usage_minutes`.`minute` ASC
--- param orm_param1 = api_tokens
--- param orm_param2 = 2026-01-01 00:00:00.000
--- param orm_param3 = 2026-01-01 00:02:00.000
+SELECT `ckom_example_usage_minutes`.`tenant_id`, `ckom_example_usage_minutes`.`user_id`, `ckom_example_usage_minutes`.`minute`, sumMerge(`ckom_example_usage_minutes`.`usage_state`) AS `usage`, countMerge(`ckom_example_usage_minutes`.`events_state`) AS `events` FROM `ckom_example_usage_minutes` WHERE (`ckom_example_usage_minutes`.`meter` = {ckp_1:String}) AND (`ckom_example_usage_minutes`.`minute` >= {ckp_2:DateTime64(3, 'UTC')}) AND (`ckom_example_usage_minutes`.`minute` < {ckp_3:DateTime64(3, 'UTC')}) GROUP BY `ckom_example_usage_minutes`.`tenant_id`, `ckom_example_usage_minutes`.`user_id`, `ckom_example_usage_minutes`.`minute` ORDER BY `ckom_example_usage_minutes`.`tenant_id` ASC, `ckom_example_usage_minutes`.`user_id` ASC, `ckom_example_usage_minutes`.`minute` ASC
+-- param ckp_1 = api_tokens
+-- param ckp_2 = 2026-01-01 00:00:00.000
+-- param ckp_3 = 2026-01-01 00:02:00.000
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -4858,7 +4159,7 @@ DROP TABLE IF EXISTS `ckom_example_usage_events` SYNC
 
 #### Request latency
 
-Filter successful requests in a materialized view and merge average and exact quantile states for latency reports. [request-latency](../examples/request-latency/README.md)
+Filter HTTP 2xx requests into a materialized view and merge count, average, and exact quantile states via `expr.Merge`. [request-latency](../examples/request-latency/README.md)
 
 
 [Example source: request-latency](../examples/request-latency/)
@@ -4867,13 +4168,12 @@ Filter successful requests in a materialized view and merge average and exact qu
 
 ```sql
 CREATE TABLE `ckom_example_latency_requests` (
-  `tenant_id` String,
-  `operation` String,
-  `occurred_at` DateTime64(3, 'UTC'),
-  `status` UInt16,
-  `latency_ms` Float64
-)
-ENGINE = MergeTree
+    `tenant_id` String,
+    `operation` String,
+    `occurred_at` DateTime64(3, 'UTC'),
+    `status` UInt16,
+    `latency_ms` Float64
+) ENGINE = MergeTree()
 ORDER BY (`tenant_id`, `operation`, `occurred_at`)
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -4886,14 +4186,13 @@ ORDER BY (`tenant_id`, `operation`, `occurred_at`)
 
 ```sql
 CREATE TABLE `ckom_example_latency_minutes` (
-  `tenant_id` String,
-  `operation` String,
-  `minute` DateTime64(3, 'UTC'),
-  `requests_state` AggregateFunction(count),
-  `average_state` AggregateFunction(avg, Float64),
-  `latency_state` AggregateFunction(quantilesExact(0.95, 0.99), Float64)
-)
-ENGINE = AggregatingMergeTree
+    `tenant_id` String,
+    `operation` String,
+    `minute` DateTime64(3, 'UTC'),
+    `requests_state` AggregateFunction(count),
+    `average_state` AggregateFunction(avg, Float64),
+    `latency_state` AggregateFunction(quantilesExact(0.95, 0.99), Float64)
+) ENGINE = AggregatingMergeTree()
 ORDER BY (`tenant_id`, `operation`, `minute`)
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -4905,8 +4204,7 @@ ORDER BY (`tenant_id`, `operation`, `minute`)
 **create ckom_example_latency_mv**
 
 ```sql
-CREATE MATERIALIZED VIEW `ckom_example_latency_mv` TO `ckom_example_latency_minutes`
-AS SELECT `ckom_example_latency_requests`.`tenant_id`, `ckom_example_latency_requests`.`operation`, CAST(toStartOfInterval(`ckom_example_latency_requests`.`occurred_at`, INTERVAL 1 MINUTE, 'UTC') AS DateTime64(3, 'UTC')) AS `minute`, countState() AS `requests_state`, avgState(`ckom_example_latency_requests`.`latency_ms`) AS `average_state`, quantilesExactState(0.95, 0.99)(`ckom_example_latency_requests`.`latency_ms`) AS `latency_state` FROM `ckom_example_latency_requests` WHERE ((`ckom_example_latency_requests`.`status` >= 200) AND (`ckom_example_latency_requests`.`status` < 300)) GROUP BY `ckom_example_latency_requests`.`tenant_id`, `ckom_example_latency_requests`.`operation`, CAST(toStartOfInterval(`ckom_example_latency_requests`.`occurred_at`, INTERVAL 1 MINUTE, 'UTC') AS DateTime64(3, 'UTC'))
+CREATE MATERIALIZED VIEW `ckom_example_latency_mv` TO `ckom_example_latency_minutes` AS SELECT `ckom_example_latency_requests`.`tenant_id`, `ckom_example_latency_requests`.`operation`, CAST(toStartOfInterval(`ckom_example_latency_requests`.`occurred_at`, INTERVAL 1 Minute, 'UTC') AS DateTime64(3, 'UTC')) AS `minute`, countState() AS `requests_state`, avgState(`ckom_example_latency_requests`.`latency_ms`) AS `average_state`, quantilesExactState(0.95, 0.99)(`ckom_example_latency_requests`.`latency_ms`) AS `latency_state` FROM `ckom_example_latency_requests` WHERE (`ckom_example_latency_requests`.`status` >= 200) AND (`ckom_example_latency_requests`.`status` < 300) GROUP BY `ckom_example_latency_requests`.`tenant_id`, `ckom_example_latency_requests`.`operation`, CAST(toStartOfInterval(`ckom_example_latency_requests`.`occurred_at`, INTERVAL 1 Minute, 'UTC') AS DateTime64(3, 'UTC'))
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -4917,39 +4215,33 @@ AS SELECT `ckom_example_latency_requests`.`tenant_id`, `ckom_example_latency_req
 **insert ckom_example_latency_requests**
 
 ```sql
-INSERT INTO `ckom_example_latency_requests` (`tenant_id`, `operation`, `occurred_at`, `status`, `latency_ms`) FORMAT Values
+INSERT INTO `ckom_example_latency_requests` (`tenant_id`, `operation`, `occurred_at`, `status`, `latency_ms`) VALUES ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 1.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 2.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 3.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 4.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 5.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 6.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 7.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 8.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 9.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 10.0), ('alpha', 'GetUser', toDateTime64('2026-01-01 00:00:15.000', 3, 'UTC'), 200, 100.0), ('beta', 'Search', toDateTime64('2026-01-01 00:00:20.000', 3, 'UTC'), 200, 500.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:01:00.000', 3, 'UTC'), 200, 5.0), ('alpha', 'Search', toDateTime64('2025-12-31 23:59:59.999', 3, 'UTC'), 200, 9999.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:30.000', 3, 'UTC'), 199, 9999.0)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert ckom_example_latency_requests**
 
 ```sql
-INSERT INTO `ckom_example_latency_requests` (`tenant_id`, `operation`, `occurred_at`, `status`, `latency_ms`) FORMAT Values
+INSERT INTO `ckom_example_latency_requests` (`tenant_id`, `operation`, `occurred_at`, `status`, `latency_ms`) VALUES ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 11.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 12.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 13.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 14.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 15.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 16.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 17.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 18.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 19.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 20.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:59.999', 3, 'UTC'), 299, 21.0), ('alpha', 'GetUser', toDateTime64('2026-01-01 00:00:45.000', 3, 'UTC'), 200, 200.0), ('beta', 'Search', toDateTime64('2026-01-01 00:00:50.000', 3, 'UTC'), 200, 700.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:01:59.999', 3, 'UTC'), 200, 15.0), ('beta', 'Search', toDateTime64('2026-01-01 00:01:00.000', 3, 'UTC'), 200, 40.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:02:00.000', 3, 'UTC'), 200, 9999.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:30.000', 3, 'UTC'), 300, 9999.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:30.000', 3, 'UTC'), 500, 9999.0)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select ckom_example_latency_minutes**
 
 ```sql
-SELECT `ckom_example_latency_minutes`.`tenant_id`, `ckom_example_latency_minutes`.`operation`, `ckom_example_latency_minutes`.`minute`, countMerge(`ckom_example_latency_minutes`.`requests_state`) AS `requests`, avgMerge(`ckom_example_latency_minutes`.`average_state`) AS `average_ms`, arrayElement(quantilesExactMerge(0.95, 0.99)(`ckom_example_latency_minutes`.`latency_state`), 1) AS `p95_ms`, arrayElement(quantilesExactMerge(0.95, 0.99)(`ckom_example_latency_minutes`.`latency_state`), 2) AS `p99_ms` FROM `ckom_example_latency_minutes` WHERE ((`ckom_example_latency_minutes`.`minute` >= {orm_param1:DateTime64(3, 'UTC')}) AND (`ckom_example_latency_minutes`.`minute` < {orm_param2:DateTime64(3, 'UTC')})) GROUP BY `ckom_example_latency_minutes`.`tenant_id`, `ckom_example_latency_minutes`.`operation`, `ckom_example_latency_minutes`.`minute` ORDER BY `ckom_example_latency_minutes`.`tenant_id` ASC, `ckom_example_latency_minutes`.`operation` ASC, `ckom_example_latency_minutes`.`minute` ASC
--- param orm_param1 = 2026-01-01 00:00:00.000
--- param orm_param2 = 2026-01-01 00:02:00.000
+SELECT `ckom_example_latency_minutes`.`tenant_id`, `ckom_example_latency_minutes`.`operation`, `ckom_example_latency_minutes`.`minute`, countMerge(`ckom_example_latency_minutes`.`requests_state`) AS `requests`, avgMerge(`ckom_example_latency_minutes`.`average_state`) AS `average_ms`, arrayElement(quantilesExactMerge(0.95, 0.99)(`ckom_example_latency_minutes`.`latency_state`), 1) AS `p95_ms`, arrayElement(quantilesExactMerge(0.95, 0.99)(`ckom_example_latency_minutes`.`latency_state`), 2) AS `p99_ms` FROM `ckom_example_latency_minutes` WHERE (`ckom_example_latency_minutes`.`minute` >= {ckp_1:DateTime64(3, 'UTC')}) AND (`ckom_example_latency_minutes`.`minute` < {ckp_2:DateTime64(3, 'UTC')}) GROUP BY `ckom_example_latency_minutes`.`tenant_id`, `ckom_example_latency_minutes`.`operation`, `ckom_example_latency_minutes`.`minute` ORDER BY `ckom_example_latency_minutes`.`tenant_id` ASC, `ckom_example_latency_minutes`.`operation` ASC, `ckom_example_latency_minutes`.`minute` ASC
+-- param ckp_1 = 2026-01-01 00:00:00.000
+-- param ckp_2 = 2026-01-01 00:02:00.000
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -4996,7 +4288,7 @@ DROP TABLE IF EXISTS `ckom_example_latency_requests` SYNC
 
 #### Query plugins
 
-Record query lifecycle events and correlate structured logs across an HTTP session report. [query-plugins](../examples/query-plugins/README.md)
+Compose a custom `ckexec.QueryPlugin`, `ckexec.NewSlogPlugin`, and `ckotel.NewMetricsPlugin` across an HTTP temporary-table session. [query-plugins](../examples/query-plugins/README.md)
 
 
 [Example source: query-plugins](../examples/query-plugins/)
@@ -5005,10 +4297,9 @@ Record query lifecycle events and correlate structured logs across an HTTP sessi
 
 ```sql
 CREATE TEMPORARY TABLE `readings` (
-  `probe_id` String,
-  `signal` Float64
-)
-ENGINE = Memory
+    `probe_id` String,
+    `signal` Float64
+) ENGINE = Memory
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -5019,16 +4310,13 @@ ENGINE = Memory
 **insert readings**
 
 ```sql
-INSERT INTO `readings` (`probe_id`, `signal`) FORMAT Values
+INSERT INTO `readings` (`probe_id`, `signal`) VALUES ('alpha', 1.5), ('alpha', 2.5), ('beta', 4.0)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select readings**
@@ -5057,7 +4345,7 @@ DROP TEMPORARY TABLE IF EXISTS `readings`
 
 #### OpenTelemetry tracing
 
-Create child spans through the root telemetry adapter, propagate sampled W3C context, and collect latency samples. [otel-tracing](../examples/otel-tracing/README.md)
+Create child spans with `ckexec/ckotel`, propagate W3C `traceparent` headers over HTTP, and correlate `trace_id`/`span_id` in `log/slog` records. [otel-tracing](../examples/otel-tracing/README.md)
 
 
 [Example source: otel-tracing](../examples/otel-tracing/)
@@ -5066,10 +4354,9 @@ Create child spans through the root telemetry adapter, propagate sampled W3C con
 
 ```sql
 CREATE TEMPORARY TABLE `readings` (
-  `probe_id` String,
-  `signal` Float64
-)
-ENGINE = Memory
+    `probe_id` String,
+    `signal` Float64
+) ENGINE = Memory
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -5080,16 +4367,13 @@ ENGINE = Memory
 **insert readings**
 
 ```sql
-INSERT INTO `readings` (`probe_id`, `signal`) FORMAT Values
+INSERT INTO `readings` (`probe_id`, `signal`) VALUES ('alpha', 1.5), ('alpha', 2.5), ('beta', 4.0)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select readings**
@@ -5118,7 +4402,7 @@ DROP TEMPORARY TABLE IF EXISTS `readings`
 
 #### Session temporary table
 
-Join session-local staging rows to a permanent lookup and check temporary table visibility and cleanup. [session-temp-table](../examples/session-temp-table/README.md)
+Stage two temporary tables in `ckexec.RunInSession`, join them through a `query.CTE` to a permanent lookup table, and verify visibility isolation and LIFO cleanup. [session-temp-table](../examples/session-temp-table/README.md)
 
 
 [Example source: session-temp-table](../examples/session-temp-table/)
@@ -5127,10 +4411,9 @@ Join session-local staging rows to a permanent lookup and check temporary table 
 
 ```sql
 CREATE TABLE `ckom_example_session_products` (
-  `product_id` UInt64,
-  `product_name` String
-)
-ENGINE = MergeTree
+    `product_id` UInt64,
+    `product_name` String
+) ENGINE = MergeTree()
 ORDER BY `product_id`
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -5142,26 +4425,36 @@ ORDER BY `product_id`
 **insert products**
 
 ```sql
-INSERT INTO `ckom_example_session_products` (`product_id`, `product_name`) FORMAT Values
+INSERT INTO `ckom_example_session_products` (`product_id`, `product_name`) VALUES (10, 'pencil'), (20, 'eraser')
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **create temporary staging**
 
 ```sql
 CREATE TEMPORARY TABLE `ckom_example_session_staging` (
-  `product_id` UInt64,
-  `units` UInt32
-)
-ENGINE = Memory
+    `product_id` UInt64,
+    `units` UInt32
+) ENGINE = Memory
+-- setting date_time_output_format = iso
+-- setting http_write_exception_in_output_format = 0
+-- setting output_format_json_quote_64bit_integers = 1
+-- setting output_format_json_quote_decimals = 1
+-- setting wait_end_of_query = 1
+```
+
+**create temporary adjustments**
+
+```sql
+CREATE TEMPORARY TABLE `ckom_example_session_adjustments` (
+    `product_id` UInt64,
+    `delta` UInt32
+) ENGINE = Memory
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -5172,16 +4465,25 @@ ENGINE = Memory
 **insert staging rows**
 
 ```sql
-INSERT INTO `ckom_example_session_staging` (`product_id`, `units`) FORMAT Values
+INSERT INTO `ckom_example_session_staging` (`product_id`, `units`) VALUES (10, 3), (20, 1), (99, 5)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
+```
+
+**insert adjustment rows**
+
+```sql
+INSERT INTO `ckom_example_session_adjustments` (`product_id`, `delta`) VALUES (10, 1)
+-- setting async_insert = 0
+-- setting date_time_output_format = iso
+-- setting http_write_exception_in_output_format = 0
+-- setting output_format_json_quote_64bit_integers = 1
+-- setting output_format_json_quote_decimals = 1
+-- setting wait_end_of_query = 1
 ```
 
 **check independent visibility**
@@ -5196,19 +4498,32 @@ EXISTS TEMPORARY TABLE `ckom_example_session_staging`
 -- format = JSON
 ```
 
-**join lookup and staging**
+**join CTE and lookup**
 
 ```sql
-SELECT `p`.`product_name`, `s`.`units` FROM `ckom_example_session_staging` AS `s` INNER JOIN `ckom_example_session_products` AS `p` ON (`s`.`product_id` = `p`.`product_id`) ORDER BY `s`.`product_id` ASC
+WITH `staged_orders` AS (SELECT `s`.`product_id` AS `product_id`, CAST(plus(`s`.`units`, ifNull(`a`.`delta`, {ckp_1:UInt32})) AS UInt32) AS `units` FROM `ckom_example_session_staging` AS `s` LEFT JOIN `ckom_example_session_adjustments` AS `a` ON `s`.`product_id` = `a`.`product_id`) SELECT `p`.`product_name`, `staged_orders`.`units` FROM `staged_orders` INNER JOIN `ckom_example_session_products` AS `p` ON `staged_orders`.`product_id` = `p`.`product_id` ORDER BY `staged_orders`.`product_id` ASC
+-- param ckp_1 = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
+-- setting join_use_nulls = 1
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
-**drop temporary staging**
+**drop temporary adjustments (LIFO)**
+
+```sql
+DROP TEMPORARY TABLE IF EXISTS `ckom_example_session_adjustments`
+-- setting date_time_output_format = iso
+-- setting http_write_exception_in_output_format = 0
+-- setting output_format_json_quote_64bit_integers = 1
+-- setting output_format_json_quote_decimals = 1
+-- setting wait_end_of_query = 1
+```
+
+**drop temporary staging (LIFO)**
 
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `ckom_example_session_staging`
@@ -5234,7 +4549,7 @@ EXISTS TEMPORARY TABLE `ckom_example_session_staging`
 **drop lookup**
 
 ```sql
-DROP TABLE `ckom_example_session_products` SYNC
+DROP TABLE IF EXISTS `ckom_example_session_products` SYNC
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -5245,7 +4560,7 @@ DROP TABLE `ckom_example_session_products` SYNC
 
 #### Pool failover
 
-Use an alternate HTTP endpoint on a pre-send dial failure and choose a healthy endpoint at the application level after a 503. [pool-failover](../examples/pool-failover/README.md)
+Fail over automatically past a closed port with `ckhttp.FailoverInOrder` and route around an HTTP 503 endpoint using `client.Ping`. [pool-failover](../examples/pool-failover/README.md)
 
 
 [Example source: pool-failover](../examples/pool-failover/)
@@ -5264,96 +4579,70 @@ SELECT toUInt8(1) AS ready, hostName() AS node, currentDatabase() AS database
 
 ## Compatibility and benchmarks
 
-go-ckom targets ClickHouse 24.x–26.x with a Native TCP client baseline of revision `54460`. The root module requires Go 1.27 and has zero external module dependencies. Check the server release, transport, and serialization mode for individual features. The earlier E2E verification used ClickHouse `26.3.76.2`, server revision `54583`, from `clickhouse/clickhouse-server:26.3`.
+go-ckom v2 requires Go 1.27+ (with zero external module dependencies in the root `go.mod`) and targets ClickHouse 24.x–26.x at Native TCP client revision `54460`. Feature availability for specific engines, types, serialization modes, and explicit transactions depends on the server release and settings.
 
 ### Protocol compatibility
 
 | Feature | Revision or mode | Behavior |
 | --- | --- | --- |
-| `ClientHello` and `ServerHello` | Client advertises `54460` | Negotiates the lower client/server revision and requires a peer at or above the baseline. The Hello exchange covers client version, database and auth, and returns server version, timezone, display name, and patch at the baseline. |
-| Client Addendum | `54458+` | Sends the connection quota-key string after Hello. |
-| Native data block | Baseline `BlockInfo`, per-column `has_custom_serialization` at `54454+` | `BlockInfo` precedes column and row counts. The codec writes the default serialization marker and rejects unsupported custom layouts. |
-| `Progress` | `54460+` | Includes elapsed nanoseconds. |
-| `query_parameters` | `54459+` | Sends typed query parameters in the Native Query exchange. |
-| TCP packet chunking | `54470` | Above the advertised revision. Native packet exchanges use the baseline framing. |
-| HTTP Native format | Read revision `54460`, write revision `0` | Reads request `client_protocol_version=54460`. Insert blocks omit the TCP packet envelope, `BlockInfo`, and revision-gated serialization marker. |
-| HTTP in-band exceptions | Tagged format in 25.11+ | Verifies the announced tag and frame boundaries. Uses a bounded legacy fallback for older responses. |
+| `ClientHello` and `ServerHello` | Client advertises `54460` | Negotiates `min(peer, client)` and rejects peers below the floor. |
+| Client Addendum | `54458+` | Sends connection quota key after Hello. |
+| Native data block | Baseline `BlockInfo`, `has_custom_serialization` at `54454+` | Writes the default serialization marker and rejects unsupported custom layouts. |
+| `Progress` | `54460+` | Includes elapsed nanoseconds and feeds `ckexec.WithProgress`. |
+| `query_parameters` | `54459+` | Sends pre-formatted FieldDump `NativeText` parameters out of band under `{ckp_N:Type}`. |
+| HTTP Native format | Read revision `54460`, write revision `0` | Reads request `client_protocol_version=54460`; `FORMAT Native` insert bodies omit TCP packet wrapping and `BlockInfo`. |
+| HTTP in-band exceptions | Tagged format in 25.11+ | Verifies `X-ClickHouse-Exception-Tag`, footer tag, and byte length, with a 64 KiB anchored legacy fallback. |
 
 #### Compression frames
 
-A ClickHouse frame uses a 16-byte CityHash128 checksum (`CH128`, low word followed by high word in little-endian order), a method byte, compressed and uncompressed sizes, and the payload. LZ4 uses raw independent blocks. The writer limits each compression frame to 1 MiB of uncompressed input, addressing the large-block interoperability case tracked in ClickHouse #135099. A wire frame includes overhead, and its boundary may split a Native value or packet payload. The reader caps compressed payloads and uncompressed sizes at 128 MiB each by default and verifies checksums and decoded lengths. [ClickHouse issue #135099](https://github.com/ClickHouse/ClickHouse/issues/135099)
+ClickHouse frames carry a 16-byte pure-Go CityHash128 checksum (`CH128`, low word then high word little-endian), 1-byte method (`0x02` none, `0x82` LZ4, `0x90` ZSTD), compressed size, uncompressed size, and payload. Frame writers cap each frame at 1 MiB of uncompressed input ([ClickHouse #135099](https://github.com/ClickHouse/ClickHouse/issues/135099)), and readers enforce a 128 MiB default cap per frame. Supply ZSTD hooks via `WithZSTDCodecs` on `ckexec/native` or `ckexec/ckhttp`. [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)
 
-Configure `Config.ZSTDCompress` and `Config.ZSTDDecompress` for optional ZSTD support. HTTP gzip and deflate content coding use the standard library and are independent of ClickHouse wire compression. Attribution and license details for adapted codecs and fixtures are in the notice inventory. [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)
+### Type, engine, and transaction compatibility
 
-### Type and engine compatibility
-
-Check the server's feature settings as well as its release. For Native output, the column serialization mode can depend on the client revision and output settings. The compatibility contract covers the codec modes listed here. [Architecture](architecture.md)
-
-| Type or engine | Server gate | go-ckom boundary |
+| Feature | Server gate | go-ckom v2 boundary |
 | --- | --- | --- |
-| `BFloat16` | 24.11+ test floor | Preserves the 16-bit representation in binary formats. |
-| `Variant` | Introduced in 24.1, production-ready in 25.3 | Supports Native mode `0` with typed alternatives, their discriminators, and NULL. [ClickHouse 24.1](https://clickhouse.com/blog/clickhouse-release-24-01), [ClickHouse 25.3](https://clickhouse.com/blog/clickhouse-release-25-03) |
-| `Dynamic` | Introduced in 24.5, production-ready in 25.3, flattened Native mode available from 25.6 | Supports legacy mode `1` and flattened mode `3`. Legacy shared-member values are unsupported. V2 mode `2` requires revision `54473` on the server and is outside the client baseline. Use `output_format_native_use_flattened_dynamic_and_json_serialization=1` where available to read flattened output. [ClickHouse 24.5](https://clickhouse.com/blog/clickhouse-release-24-05) |
-| `JSON` | Introduced in 24.8, production-ready in 25.3, flattened Native mode available from 25.6 | Supports legacy object `0`, String `1`, and flattened `3`. Legacy mode with overflow paths is unsupported. V2 object mode `2` is gated at revision `54473` and is outside the client baseline. Where the server supports it, `output_format_native_write_json_as_string=1` selects String mode. RowBinary has independent JSON settings. [ClickHouse 24.8](https://clickhouse.com/blog/clickhouse-release-24-08), [ClickHouse 25.3](https://clickhouse.com/blog/clickhouse-release-25-03) |
-| `QBit` | Experimental in 25.10, production-ready in 26.2 and exercised on 26.3 | Supports two-argument `QBit(T,N)` for `BFloat16`, `Float32`, and `Float64`. Older experimental servers can require `allow_experimental_qbit_type`. Three-argument stride layouts and `Int8` from newer servers are outside the codec baseline. [ClickHouse 25.10](https://presentations.clickhouse.com/2025-release-25.10/), [ClickHouse 26.2](https://clickhouse.com/blog/clickhouse-release-26-02), [ClickHouse 26.7](https://clickhouse.com/blog/clickhouse-release-26-07) |
-| `Time` and `Time64` | Introduced in 25.6 with `enable_time_time64_type` | Require server support for the type and applicable format. The codecs handle clock times, including negative values and scaled `Time64` fractions. [ClickHouse 25.6](https://clickhouse.com/blog/clickhouse-release-25-06) |
-| `FinalizableEngine` | Builder capability determined by the engine | Engines such as `ReplacingMergeTree` and `AggregatingMergeTree` support `FINAL`. Ordinary `MergeTree` supports MergeTree-family query features such as `PREWHERE`, while the builder rejects `FINAL` for it. |
+| `BFloat16` | 24.11+ | Preserves exact 16-bit pattern in binary formats. |
+| `Variant` | 24.1 (GA 25.3) | Native mode `0` with canonical alternative discriminators and NULL. |
+| `Dynamic` | 24.5 (GA 25.3, flattened 25.6+) | Legacy mode `1` and flattened mode `3` (`output_format_native_use_flattened_dynamic_and_json_serialization=1`). |
+| `JSON` | 24.8 (GA 25.3, flattened 25.6+) | Legacy object `0`, String `1`, and flattened `3`; `expr.JSONPath` variadic OTel segments. |
+| `QBit` | Experimental 25.10, GA 26.2+ | `schema.QBit[E](elem, dim, stride...)`; Native bit-plane codec covers 2-arg floating `QBit(T, N)`. |
+| `Time` / `Time64` | 25.6+ (`enable_time_time64_type`) | Exact signed clock values and scaled fractions in `cktype`. |
+| 3-tier `schema.Cap` | Compile-time engine capability | `CapPlain`, `CapMergeTree` (`PREWHERE`/`SAMPLE`), `CapFinalizable` (`FINAL` including `CoalescingMergeTree`, `Shared*MergeTree`, and capability-preserving `Distributed[C]`). |
+| Explicit transactions | Experimental ClickHouse server feature | Scoped strictly to pinned `*ckexec.Session` (`RunInTx`/`BeginTx`); requires server-side transaction enablement and non-replicated MergeTree tables. |
 
-### Verified test and coverage snapshot
+### v2 verification gates
 
-These figures come from the earlier E2E verification run. The live harness probes HTTP and Native capabilities on the test server before seeding data. It covers both protocols, cancellation and recovery, and the industry fixtures and examples. [E2E guide](../e2e/README.md)
-
-| Suite | Recorded result |
-| --- | --- |
-| Root unit and integration | 1,819 passing checks across 19 packages, 96.7% aggregate statement coverage |
-| `contrib/otel` | 16 passing checks, 100.0% coverage |
-| Live E2E, `CKOM_E2E_LOAD=1 bash ./e2e/run.sh` | 1,014 passing assertions (104 top-level and 910 subtests) in 77.75 s |
-| `TestLoadStreamingMillion`, HTTP | 3.94 s, 2.76 MB peak sampled heap growth, 122.77 MB total allocation |
-| `TestLoadStreamingMillion`, Native | 6.68 s, 2.54 MB peak sampled heap growth, 158.03 MB total allocation |
-| Proxy, HTTPS, Native TLS, and mTLS, `bash ./e2e/run-proxy.sh` | 23 passing assertions (4 top-level and 19 subtests) |
+| Check | Command | Enforced invariant |
+| --- | --- | --- |
+| Zero external dependencies | `make check-zerodep` | Zero `require` in root `go.mod`, single module in `GOWORK=off go list -m all`, `CGO_ENABLED=0 go build ./...`. |
+| Strict 4-layer DAG | `make check-dag` | Layers 1–3 (`cktype`, `expr`, `schema`, `query`, `cksql`, `ckadmin`) import zero `net`, `net/http`, `crypto/tls`, `database/sql`, `log/slog`, `ckexec`, or `internal/pool`. |
+| Static analysis & `depguard` | `make lint` | `golangci-lint` v2 rules across the repository with 0 issues. |
+| Offline unit & purego tests | `make test:unit` | `go test -race ./...` and `CGO_ENABLED=0 go test -tags=purego ./...` (verifying zero `unsafe` in `ckexec` under `purego` and pinned API snapshot in `testdata/exported_api.txt`: 1,648 symbols across 12 root-module packages). |
+| Documentation & Go fences | `make docs-check` | `cmd/docgen --check`, `cmd/docgen --check-i18n`, and `go test ./docs/...` (compiling every authored Go fence and checking all relative links). |
+| Live ClickHouse E2E | `make test:e2e` / `make e2e-proxy` | Dual-transport Native TCP and HTTP(S) live suites, TLS/mTLS/proxy routing, and 1M-row streaming memory checks. |
 
 ### Comparative 100,000-row benchmarks
 
-Five-library benchmarks ran on Apple M1 Max with Go `1.27.4` and Docker ClickHouse `26.3.77.6` (revision `54584`). Each operation processes 100,000 rows using the same `Memory` schema and fixture. The table reports the median-time sample from three runs of three iterations. [Benchmark guide and raw samples](../e2e/bench/README.md)
+The five-library benchmark harness lives in the isolated `e2e/bench` module comparing go-ckom against `ch-go`, `clickhouse-go/v2`, `uptrace/go-clickhouse`, and `gorm.io/driver/clickhouse` on a shared 100,000-row `Memory` workload.
 
-#### Write 100,000 rows
+The table below preserves the recorded v1 baseline snapshot from `e2e/bench/README.md` (Apple M1 Max, Go `1.27.4`, ClickHouse `26.3.77.6`, revision `54584`, median of three 3x runs). Note that v2 replaces v1's per-row `RowBinder` (which recorded 504,813 allocs/op) with pre-compiled `ckexec.Bind` + `ReadInto` / zero-copy `ReadBlocks` and replaces `TypedBatch` with reusable `ckexec.InsertBlock`. Run `make bench` to collect fresh v2 measurements on your hardware. [Full benchmark guide and raw v1 baseline samples](../e2e/bench/README.md)
 
-| Case | rows/s | ns/op | B/op | allocs/op |
-| --- | ---: | ---: | ---: | ---: |
-| `go-ckom/Native-TypedBatch` | 1,293,266 | 77,323,625 | 4,626,018 | 188 |
-| `go-ckom/Native-BatchWriter` | 968,686 | 103,232,625 | 29,702,986 | 487,253 |
-| `go-ckom/HTTP-Native` | 985,512 | 101,470,097 | 29,814,770 | 487,492 |
-| `go-ckom/HTTP-JSONEachRow` | 67,439 | 1,482,824,055 | 21,728,152 | 1,800,353 |
-| `go-ckom/sqlcompat-Native-TxBatch` | 817,533 | 122,319,208 | 55,305,138 | 787,294 |
-| `go-ckom/sqlcompat-Values` | 15,388 | 6,498,404,139 | 37,764,237 | 601,382 |
-| `ch-go/Proto` | 1,179,543 | 84,778,583 | 8,992 | 102 |
-| `ch-go/Proto-LZ4` | 1,366,468 | 73,181,361 | 9,304 | 99 |
-| `clickhouse-go-v2/Native-Batch` | 1,100,826 | 90,840,875 | 42,806,192 | 587,340 |
-| `clickhouse-go-v2/AppendStruct` | 964,334 | 103,698,472 | 42,910,298 | 600,408 |
-| `clickhouse-go-v2/OpenDB` | 900,801 | 111,012,305 | 76,406,160 | 987,346 |
-| `uptrace-go-clickhouse/Insert` | 1,153,230 | 86,712,958 | 36,604,064 | 100,189 |
-| `gorm-clickhouse/CreateInBatches` | 701,343 | 142,583,597 | 96,722,370 | 1,100,459 |
-
-Each case warms up with a complete operation. The timer excludes server-side row counts and truncation after each batch. `sqlcompat-Values` builds and executes 100 statements of 1,000 rows each within the timed operation. Both `database/sql` batch adapters submit their inserts at transaction commit. [Inserts and batches](reference/09-inserts-and-batches.md)
-
-#### Read 100,000 rows
-
-| Case | rows/s | ns/op | B/op | allocs/op |
-| --- | ---: | ---: | ---: | ---: |
-| `go-ckom/Native-RowBinder` | 952,239 | 105,015,680 | 367,380,450 | 504,813 |
-| `go-ckom/Native-ScanStructs` | 2,477,912 | 40,356,555 | 64,624,834 | 1,814 |
-| `go-ckom/HTTP-JSON` | 470,970 | 212,327,917 | 424,961,784 | 504,812 |
-| `go-ckom/sqlcompat-Native` | 1,303,808 | 76,698,431 | 61,770,400 | 1,568,986 |
-| `ch-go/Proto` | 4,414,153 | 22,654,403 | 6,856 | 91 |
-| `ch-go/Proto-LZ4` | 9,007,792 | 11,101,500 | 7,672 | 92 |
-| `clickhouse-go-v2/Native-Query` | 3,419,128 | 29,247,222 | 15,448,978 | 200,203 |
-| `clickhouse-go-v2/Native-Select` | 1,980,446 | 50,493,681 | 58,760,781 | 400,233 |
-| `clickhouse-go-v2/OpenDB` | 2,287,352 | 43,718,667 | 28,144,688 | 1,187,139 |
-| `uptrace-go-clickhouse/Select` | 2,711,562 | 36,879,111 | 45,038,984 | 300,195 |
-| `gorm-clickhouse/Find` | 1,146,667 | 87,209,305 | 69,898,386 | 1,787,266 |
-
-All paths read the same prefilled table and validate the number of rows consumed. ch-go decodes into reusable column buffers. Native Query and `database/sql` scan into a reusable row. RowBinder, ScanStructs, Native Select, Uptrace Select, GORM Find, and HTTP JSON materialize a slice of structs.
+| Baseline path (v1 recorded snapshot) | Write rows/s | Read rows/s |
+| --- | ---: | ---: |
+| go-ckom Native columnar batch / ScanStructs | 1,293,266 | 2,477,912 |
+| ch-go Proto (uncompressed) | 1,179,543 | 4,414,153 |
+| clickhouse-go/v2 Native Batch / Select | 1,100,826 | 1,980,446 |
+| Uptrace Insert / Select | 1,153,230 | 2,711,562 |
+| GORM CreateInBatches / Find | 701,343 | 1,146,667 |
 
 ### Reproduce the benchmarks
 
-From the repository root, use `make bench` or `bash ./e2e/bench/run.sh`. The runner starts a dedicated Compose project, checks HTTP and Native endpoints, captures full output and environment metadata, and removes the project on exit. Offline cases run five times and can be run without Docker. Live cases use `-benchtime=3x -count=3`. The separate `e2e/bench` module pins every competitor. [Existing-server mode, image digest, and offline baseline reproduction](../e2e/bench/README.md)
+From the repository root, run:
+
+```sh
+make bench
+# Or directly:
+bash ./e2e/bench/run.sh
+```
+
+The runner starts a disposable ClickHouse container, runs offline and live benchmarks with `-benchmem` and `GOWORK=off`, verifies live row counts, and tears down its resources on exit. [Benchmark guide](../e2e/bench/README.md)

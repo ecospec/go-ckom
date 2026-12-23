@@ -88,6 +88,7 @@ const (
 	IntervalMonth
 	IntervalQuarter
 	IntervalYear
+	Identifier
 )
 
 type typeFlags uint8
@@ -113,7 +114,7 @@ var typeSpecs = [...]typeSpec{
 	Nothing:                 {name: "Nothing", flags: acceptsNull},
 	Null:                    {name: "Null", flags: acceptsNull},
 	Bool:                    {name: "Bool", read: readPrimitive((*wire.Reader).ReadBool)},
-	Int8:                    {name: "Int8", bits: 8, signed: true, flags: qbitElement, read: readPrimitive((*wire.Reader).ReadInt8)},
+	Int8:                    {name: "Int8", bits: 8, signed: true, read: readPrimitive((*wire.Reader).ReadInt8)},
 	Int16:                   {name: "Int16", bits: 16, signed: true, read: readPrimitive((*wire.Reader).ReadInt16)},
 	Int32:                   {name: "Int32", bits: 32, signed: true, read: readPrimitive((*wire.Reader).ReadInt32)},
 	Int64:                   {name: "Int64", bits: 64, signed: true, read: readPrimitive((*wire.Reader).ReadInt64)},
@@ -175,6 +176,7 @@ var typeSpecs = [...]typeSpec{
 	IntervalMonth:           {name: "IntervalMonth", bits: 64, signed: true, read: readInterval(cktype.Month)},
 	IntervalQuarter:         {name: "IntervalQuarter", bits: 64, signed: true, read: readInterval(cktype.Quarter)},
 	IntervalYear:            {name: "IntervalYear", bits: 64, signed: true, read: readInterval(cktype.Year)},
+	Identifier:              {name: "Identifier", flags: noNullable | noLowCardinality},
 }
 
 func (k Kind) has(flags typeFlags) bool { return typeSpecs[k].flags&flags != 0 }
@@ -286,6 +288,7 @@ func (d TypeDesc) node() *typeNode {
 	return d.typeNode
 }
 
+func (d TypeDesc) Valid() bool      { return d.Kind() != Invalid }
 func (d TypeDesc) Kind() Kind       { return d.node().kind }
 func (d TypeDesc) Precision() uint8 { return d.node().precision }
 

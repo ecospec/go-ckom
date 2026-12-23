@@ -7,8 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
 	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/query"
 )
 
 func TestCapture(t *testing.T) {
@@ -42,24 +43,24 @@ func TestCapture(t *testing.T) {
 	requireSQL(t, s[0].SQL, "CREATE TEMPORARY TABLE `orders_cdc`", "ENGINE = ReplacingMergeTree(`_peerdb_version`)", "ORDER BY `order_id`")
 	requireSQL(t, s[1].SQL, "CREATE TEMPORARY TABLE `current_orders`", "ENGINE = Memory")
 	requireSQL(t, s[2].SQL, "CREATE TEMPORARY TABLE `daily_revenue`", "Decimal(38, 2)")
-	for _, insert := range s[3:5] {
-		requireSQL(t, insert.SQL, "INSERT INTO `orders_cdc`", "FORMAT Values")
-		if insert.Format != "Values" || insert.Settings["async_insert"] != "0" || len(insert.Params) != 0 {
-			t.Errorf("seed insert = %+v", insert)
+	for _, ins := range s[3:5] {
+		requireSQL(t, ins.SQL, "INSERT INTO `orders_cdc`", "VALUES ")
+		if ins.Settings["async_insert"] != "0" || len(ins.Params) != 0 {
+			t.Errorf("seed insert = %+v", ins)
 		}
 	}
 	requireSQL(t, s[5].SQL, "INSERT INTO `current_orders`", "toDate(`orders_cdc`.`created_at`, 'UTC')",
-		"FROM `orders_cdc` FINAL WHERE", "`_peerdb_is_deleted` = {orm_param1:Int8}")
-	if s[5].Params["orm_param1"] != "0" || s[5].Settings["optimize_move_to_prewhere_if_final"] != "0" {
+		"FROM `orders_cdc` FINAL WHERE", "`_peerdb_is_deleted` = {ckp_1:Int8}")
+	if s[5].Params["ckp_1"] != "0" || s[5].Settings["optimize_move_to_prewhere_if_final"] != "0" {
 		t.Errorf("CDC filter = %+v", s[5])
 	}
-	requireSQL(t, s[6].SQL, "INSERT INTO `daily_revenue`", "count()", "sum(`current_orders`.`amount`)",
-		"`status` = {orm_param1:String}", "GROUP BY `current_orders`.`day`")
-	if s[6].Params["orm_param1"] != "paid" {
+	requireSQL(t, s[6].SQL, "INSERT INTO `daily_revenue`", "count()", "CAST(sum(`current_orders`.`amount`) AS Decimal(38, 2))",
+		"`status` = {ckp_1:String}", "GROUP BY `current_orders`.`day`")
+	if s[6].Params["ckp_1"] != "paid" {
 		t.Errorf("status filter = %v", s[6].Params)
 	}
 	for _, rollup := range s[5:7] {
-		if rollup.Format != "" || strings.Contains(rollup.SQL, "FORMAT Values") {
+		if rollup.Format != "" || strings.Contains(rollup.SQL, "VALUES ") {
 			t.Errorf("INSERT SELECT must be SQL-only: %+v", rollup)
 		}
 	}
@@ -93,52 +94,33 @@ func Example() {
 	// Output: create orders_cdc
 }
 
-type transportFunc func(context.Context, ckom.TransportRequest) (ckom.TransportResponse, error)
-
-func (f transportFunc) Execute(ctx context.Context, req ckom.TransportRequest) (ckom.TransportResponse, error) {
-	return f(ctx, req)
-}
-
-func openClient(t *testing.T, cfg ckom.Config) *ckom.Client {
-	t.Helper()
-	client, err := ckom.Open(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := client.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-	return client
-}
-
 func TestRun(t *testing.T) {
-	recorder := ckom.NewRecordingTransport(transportFunc(func(_ context.Context, req ckom.TransportRequest) (ckom.TransportResponse, error) {
-		if req.Operation == "SELECT" {
-			return ckom.TransportResponse{Rows: [][]any{
-				{cktype.MustParseDate("2026-02-01"), uint64(1), cktype.MustParseDecimal("120.00")},
-				{cktype.MustParseDate("2026-02-02"), uint64(1), cktype.MustParseDecimal("10.00")},
-			}}, nil
-		}
-		return ckom.TransportResponse{}, nil
-	}))
-	client := openClient(t, ckom.Config{Transport: recorder})
-	if err := run(t.Context(), client); err != nil {
+	drv := &captureDriver{
+		queryBlock: func(query.CompiledPlan) ckexec.ColumnBlock {
+			return &ckexec.MemBlock{
+				RowCount: 2,
+				Cols: []*ckexec.MemColumn{
+					{ColInfo: ckexec.ColumnInfo{Name: "day", Type: "Date"}, Slice: []cktype.Date{cktype.MustParseDate("2026-02-01"), cktype.MustParseDate("2026-02-02")}},
+					{ColInfo: ckexec.ColumnInfo{Name: "orders", Type: "UInt64"}, Slice: []uint64{1, 1}},
+					{ColInfo: ckexec.ColumnInfo{Name: "revenue", Type: "Decimal(38, 2)"}, Slice: []cktype.Decimal{cktype.MustParseDecimal("120.00"), cktype.MustParseDecimal("10.00")}},
+				},
+			}
+		},
+	}
+	if err := run(t.Context(), drv); err != nil {
 		t.Fatal(err)
 	}
-	requests := recorder.Requests()
-	if len(requests) != 11 {
-		t.Fatalf("requests = %d, want 11", len(requests))
+	if len(drv.requests) != 11 {
+		t.Fatalf("requests = %d, want 11", len(drv.requests))
 	}
-	for _, req := range requests {
-		if req.SessionID == "" || req.SessionID != requests[0].SessionID {
+	for _, req := range drv.requests {
+		if req.sessionID == "" || req.sessionID != drv.requests[0].sessionID {
 			t.Fatalf("request outside the session: %+v", req)
 		}
 	}
-	requireSQL(t, requests[3].Body, "'pending'", "120.00", "1770076799999")
-	requireSQL(t, requests[4].Body, "'refunded'", "'paid'", "1770019200000, 1, 2)")
-	if requests[5].Body != "" || requests[6].Body != "" {
-		t.Fatal("INSERT SELECT sent a row body")
+	requireSQL(t, drv.requests[3].plan.Statement, "'pending'", "120.00", "2026-02-02 23:59:59.999")
+	requireSQL(t, drv.requests[4].plan.Statement, "'refunded'", "'paid'", "toDateTime64('2026-02-02 08:00:00.000', 3, 'UTC'), 1, 2)")
+	if strings.Contains(drv.requests[5].plan.Statement, "VALUES ") || strings.Contains(drv.requests[6].plan.Statement, "VALUES ") {
+		t.Fatal("INSERT SELECT unexpectedly contained VALUES")
 	}
 }

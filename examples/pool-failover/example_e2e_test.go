@@ -12,9 +12,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/ckexec/ckhttp"
 	"github.com/ecospec/go-ckom/cksql"
 )
+
+func execDDL(ctx context.Context, exec ckexec.Executor, frag cksql.Fragment) error {
+	plan, err := frag.ToSQL()
+	if err != nil {
+		return err
+	}
+	_, err = ckexec.Run(ctx, exec, plan)
+	return err
+}
 
 func TestPoolFailoverE2E(t *testing.T) {
 	if os.Getenv("CKOM_E2E") != "1" {
@@ -26,19 +36,19 @@ func TestPoolFailoverE2E(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	base := ckom.Config{
+	base := ckhttp.Config{
 		Endpoints: []string{endpoint}, Database: "default", DisableProxy: true,
-		Auth: ckom.Auth{Username: os.Getenv("CKOM_E2E_USER"), Password: os.Getenv("CKOM_E2E_PASSWORD")},
+		Auth: ckhttp.Auth{Username: os.Getenv("CKOM_E2E_USER"), Password: os.Getenv("CKOM_E2E_PASSWORD")},
 	}
 	admin := testClient(t, base)
 	database := fmt.Sprintf("ckom_ex_pool_failover_%d", time.Now().UnixNano())
-	if err := admin.ExecFragment(ctx, cksql.Build("CREATE DATABASE ", cksql.Identifier(database))); err != nil {
+	if err := execDDL(ctx, admin, cksql.SQL("CREATE DATABASE ?", cksql.Ident(database))); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if err := admin.ExecFragment(cleanup, cksql.Build("DROP DATABASE ", cksql.Identifier(database), " SYNC")); err != nil {
+		if err := execDDL(cleanup, admin, cksql.SQL("DROP DATABASE IF EXISTS ? SYNC", cksql.Ident(database))); err != nil {
 			t.Error(err)
 		}
 	})
@@ -49,7 +59,7 @@ func TestPoolFailoverE2E(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cfg := poolConfig(base, ckom.FailoverInOrder)
+		cfg := poolConfig(base, ckhttp.FailoverInOrder)
 		cfg.Endpoints = []string{bad, endpoint}
 		client := testClient(t, cfg)
 		if err := client.Ping(ctx); err != nil {
@@ -66,18 +76,18 @@ func TestPoolFailoverE2E(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		alias := primary.Clone()
+		alias := *primary
 		if primary.Hostname() == "127.0.0.1" {
 			alias.Host = "localhost"
 			if port := primary.Port(); port != "" {
 				alias.Host = net.JoinHostPort("localhost", port)
 			}
 		}
-		cfg := poolConfig(base, ckom.FailoverRoundRobin)
+		cfg := poolConfig(base, ckhttp.FailoverRoundRobin)
 		cfg.Endpoints = []string{endpoint, alias.String()}
 		client := testClient(t, cfg)
 		var first nodeResult
-		for i, want := range []*url.URL{primary, alias} {
+		for i, want := range []*url.URL{primary, &alias} {
 			var attempted []string
 			trace := &httptrace.ClientTrace{GetConn: func(host string) {
 				attempted = append(attempted, host)

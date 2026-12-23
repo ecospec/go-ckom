@@ -5,12 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/query"
 )
 
 func TestCapture(t *testing.T) {
@@ -44,19 +45,19 @@ func TestCapture(t *testing.T) {
 	requireSQL(t, s[0].SQL, "CREATE TABLE `"+requestsName+"`", "ENGINE = MergeTree", "DateTime64(3, 'UTC')")
 	requireSQL(t, s[1].SQL, "CREATE TABLE `"+minutesName+"`", "ENGINE = AggregatingMergeTree", "AggregateFunction(count)", "AggregateFunction(avg, Float64)", "AggregateFunction(quantilesExact(0.95, 0.99), Float64)")
 	requireSQL(t, s[2].SQL, "CREATE MATERIALIZED VIEW `"+viewName+"` TO `"+minutesName+"`",
-		"INTERVAL 1 MINUTE, 'UTC'", "countState()", "GROUP BY", "avgState(", "quantilesExactState(0.95, 0.99)(", "`status` >= 200", "`status` < 300")
+		"INTERVAL 1 Minute, 'UTC'", "countState()", "GROUP BY", "avgState(", "quantilesExactState(0.95, 0.99)(", "`status` >= 200", "`status` < 300")
 	if len(s[2].Params) != 0 {
 		t.Errorf("persisted view parameters = %v", s[2].Params)
 	}
 	for _, insert := range s[3:5] {
-		requireSQL(t, insert.SQL, "INSERT INTO `"+requestsName+"`", "FORMAT Values")
-		if insert.Format != "Values" || insert.Settings["async_insert"] != "0" || len(insert.Params) != 0 {
+		requireSQL(t, insert.SQL, "INSERT INTO `"+requestsName+"`", "VALUES (")
+		if insert.Settings["async_insert"] != "0" || len(insert.Params) != 0 {
 			t.Errorf("seed insert = %+v", insert)
 		}
 	}
 	read := s[5]
-	requireSQL(t, read.SQL, "countMerge(", "GROUP BY", "ORDER BY", "avgMerge(", "arrayElement(quantilesExactMerge(0.95, 0.99)(", "), 1) AS `p95_ms`", "), 2) AS `p99_ms`", "`minute` >= {orm_param1:DateTime64(3, 'UTC')}", "`minute` < {orm_param2:DateTime64(3, 'UTC')}")
-	if read.Format != "JSON" || !reflect.DeepEqual(read.Params, map[string]any{"orm_param1": "2026-01-01 00:00:00.000", "orm_param2": "2026-01-01 00:02:00.000"}) {
+	requireSQL(t, read.SQL, "countMerge(", "GROUP BY", "ORDER BY", "avgMerge(", "arrayElement(quantilesExactMerge(0.95, 0.99)(", "), 1) AS `p95_ms`", "), 2) AS `p99_ms`", "`minute` >= {ckp_1:DateTime64(3, 'UTC')}", "`minute` < {ckp_2:DateTime64(3, 'UTC')}")
+	if read.Format != "JSON" || !maps.Equal(read.Params, map[string]string{"ckp_1": "2026-01-01 00:00:00.000", "ckp_2": "2026-01-01 00:02:00.000"}) {
 		t.Errorf("read = %+v", read)
 	}
 	for i, table := range []string{viewName, minutesName, requestsName} {
@@ -85,62 +86,76 @@ func Example() {
 	// Output: create ckom_example_latency_requests
 }
 
-type transportFunc func(context.Context, ckom.TransportRequest) (ckom.TransportResponse, error)
-
-func (f transportFunc) Execute(ctx context.Context, req ckom.TransportRequest) (ckom.TransportResponse, error) {
-	return f(ctx, req)
+type stubExecutor struct {
+	exec  func(context.Context, query.CompiledPlan, ...ckexec.ExecOption) error
+	query func(context.Context, query.CompiledPlan, ...ckexec.ExecOption) (ckexec.BlockStream, error)
 }
 
-func openClient(t *testing.T, cfg ckom.Config) *ckom.Client {
-	t.Helper()
-	client, err := ckom.Open(cfg)
-	if err != nil {
-		t.Fatal(err)
+func (s *stubExecutor) Capabilities() ckexec.DriverCap     { return ckexec.CapHTTPParams }
+func (s *stubExecutor) CompileTarget() query.CompileTarget { return query.DefaultTarget() }
+func (s *stubExecutor) ExecPlan(ctx context.Context, plan query.CompiledPlan, opts ...ckexec.ExecOption) (ckexec.ExecSummary, error) {
+	if s.exec != nil {
+		return ckexec.ExecSummary{}, s.exec(ctx, plan, opts...)
 	}
-	t.Cleanup(func() {
-		if err := client.Close(); err != nil {
-			t.Error(err)
+	return ckexec.ExecSummary{}, nil
+}
+func (s *stubExecutor) QueryBlocks(ctx context.Context, plan query.CompiledPlan, opts ...ckexec.ExecOption) (ckexec.BlockStream, error) {
+	if s.query != nil {
+		return s.query(ctx, plan, opts...)
+	}
+	return nil, nil
+}
+
+func extractTargetTable(sql string) string {
+	for _, table := range []string{viewName, minutesName, requestsName} {
+		if strings.HasPrefix(sql, "CREATE TABLE `"+table+"`") ||
+			strings.HasPrefix(sql, "CREATE MATERIALIZED VIEW `"+table+"`") ||
+			strings.HasPrefix(sql, "DROP TABLE IF EXISTS `"+table+"`") {
+			return table
 		}
-	})
-	return client
+	}
+	return ""
 }
 
 func TestRunFailureAndCleanup(t *testing.T) {
 	dropFailure := errors.New("view drop failed")
 	var drops []string
+	var inserts []string
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	recorder := ckom.NewRecordingTransport(transportFunc(func(ctx context.Context, req ckom.TransportRequest) (ckom.TransportResponse, error) {
-		switch req.Operation {
-		case "SELECT":
+	drv := &stubExecutor{
+		exec: func(ctx context.Context, plan query.CompiledPlan, _ ...ckexec.ExecOption) error {
+			switch {
+			case strings.HasPrefix(plan.Statement, "INSERT "):
+				inserts = append(inserts, plan.Statement)
+			case strings.HasPrefix(plan.Statement, "DROP "):
+				table := extractTargetTable(plan.Statement)
+				drops = append(drops, table)
+				if ctx.Err() != nil {
+					t.Errorf("drop %s used canceled context", table)
+				}
+				if table == viewName {
+					return dropFailure
+				}
+			}
+			return nil
+		},
+		query: func(ctx context.Context, _ query.CompiledPlan, _ ...ckexec.ExecOption) (ckexec.BlockStream, error) {
 			cancel()
-			return ckom.TransportResponse{}, ctx.Err()
-		case "DROP":
-			drops = append(drops, req.Table)
-			if ctx.Err() != nil {
-				t.Errorf("drop %s used canceled context", req.Table)
-			}
-			if req.Table == viewName {
-				return ckom.TransportResponse{}, dropFailure
-			}
-		}
-		return ckom.TransportResponse{}, nil
-	}))
-	client := openClient(t, ckom.Config{Transport: recorder})
-	if err := run(ctx, client); !errors.Is(err, context.Canceled) || !errors.Is(err, dropFailure) {
+			return nil, ctx.Err()
+		},
+	}
+	if err := run(ctx, drv); !errors.Is(err, context.Canceled) || !errors.Is(err, dropFailure) {
 		t.Fatalf("expected both SELECT and DROP errors, got %v", err)
 	}
 	if want := []string{viewName, minutesName, requestsName}; !slices.Equal(drops, want) {
 		t.Errorf("drops = %v, want %v", drops, want)
 	}
-	seeds := recorder.Requests()[3:5]
-	for i, seed := range seeds {
-		if seed.Body == "" {
-			t.Fatalf("missing seed %d body", i)
-		}
+	if len(inserts) != 2 {
+		t.Fatalf("inserts = %d, want 2", len(inserts))
 	}
-	requireSQL(t, seeds[0].Body, "1767225599999", ", 199, 9999.0)")
-	requireSQL(t, seeds[1].Body, "1767225659999, 299, 21.0)", ", 300, 9999.0)", ", 500, 9999.0)")
+	requireSQL(t, inserts[0], "toDateTime64('2025-12-31 23:59:59.999', 3, 'UTC')", ", 199, 9999.0)")
+	requireSQL(t, inserts[1], "toDateTime64('2026-01-01 00:00:59.999', 3, 'UTC'), 299, 21.0)", ", 300, 9999.0)", ", 500, 9999.0)")
 }
 
 func TestRunPreservesCollisions(t *testing.T) {
@@ -149,20 +164,26 @@ func TestRunPreservesCollisions(t *testing.T) {
 		t.Run(table, func(t *testing.T) {
 			collision := errors.New("already exists")
 			var drops []string
-			client := openClient(t, ckom.Config{Transport: transportFunc(func(_ context.Context, req ckom.TransportRequest) (ckom.TransportResponse, error) {
-				switch req.Operation {
-				case "CREATE":
-					if req.Table == table {
-						return ckom.TransportResponse{}, collision
+			drv := &stubExecutor{
+				exec: func(_ context.Context, plan query.CompiledPlan, _ ...ckexec.ExecOption) error {
+					switch {
+					case strings.HasPrefix(plan.Statement, "CREATE "):
+						if extractTargetTable(plan.Statement) == table {
+							return collision
+						}
+					case strings.HasPrefix(plan.Statement, "DROP "):
+						drops = append(drops, extractTargetTable(plan.Statement))
+					default:
+						t.Errorf("request after CREATE collision: %s", plan.Statement)
 					}
-				case "DROP":
-					drops = append(drops, req.Table)
-				default:
-					t.Errorf("request after CREATE collision: %s", req.SQL)
-				}
-				return ckom.TransportResponse{}, nil
-			})})
-			if err := run(t.Context(), client); !errors.Is(err, collision) {
+					return nil
+				},
+				query: func(_ context.Context, plan query.CompiledPlan, _ ...ckexec.ExecOption) (ckexec.BlockStream, error) {
+					t.Errorf("query after CREATE collision: %s", plan.Statement)
+					return nil, nil
+				},
+			}
+			if err := run(t.Context(), drv); !errors.Is(err, collision) {
 				t.Fatalf("CREATE error = %v", err)
 			}
 			want := slices.Clone(tables[:i])

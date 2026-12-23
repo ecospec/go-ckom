@@ -30,20 +30,37 @@ func unwrapValue(val any) (any, error) {
 			val = rv.Elem().Interface()
 			continue
 		}
-		if opt, ok := val.(interface{ State() cktype.OptionState }); ok &&
-			rv.Type().PkgPath() == optionPackage && strings.HasPrefix(rv.Type().Name(), "Option[") {
+		if opt, ok := val.(interface {
+			State() cktype.OptionState
+			AnyValue() (any, bool)
+		}); ok && rv.Type().PkgPath() == optionPackage && strings.HasPrefix(rv.Type().Name(), "Option[") {
 			switch opt.State() {
 			case cktype.Unset:
 				return nil, errUnset
 			case cktype.NullState:
 				return nil, nil
 			case cktype.Present:
-				val = rv.MethodByName("Get").Call(nil)[0].Interface()
+				inner, _ := opt.AnyValue()
+				val = inner
 				if v := reflect.ValueOf(val); !v.IsValid() || v.Kind() == reflect.Pointer && v.IsNil() {
 					return nil, errors.New("chtype: present Option requires a non-nil value")
 				}
 				continue
 			}
+		}
+		if nul, ok := val.(interface {
+			IsNull() bool
+			AnyValue() (any, bool)
+		}); ok && rv.Type().PkgPath() == optionPackage && strings.HasPrefix(rv.Type().Name(), "Nullable[") {
+			if nul.IsNull() {
+				return nil, nil
+			}
+			inner, _ := nul.AnyValue()
+			val = inner
+			if v := reflect.ValueOf(val); !v.IsValid() || v.Kind() == reflect.Pointer && v.IsNil() {
+				return nil, errors.New("chtype: valid Nullable requires a non-nil value")
+			}
+			continue
 		}
 		return val, nil
 	}
@@ -55,17 +72,19 @@ func valueError(d TypeDesc, val any) error {
 }
 
 func (d TypeDesc) item(i int) TypeDesc {
-	if d.Kind() == Tuple {
+	switch d.Kind() {
+	case Tuple:
 		return d.fields[i].Type
+	case Nested:
+		return d.NestedRecord()
+	default:
+		return d.Elem()
 	}
-	return d.Elem()
 }
 
 func sequence(d TypeDesc, val any) (reflect.Value, error) {
 	if d.Kind() == QBit {
 		switch v := val.(type) {
-		case cktype.QBit[int8]:
-			val = v.Values()
 		case cktype.QBit[float32]:
 			val = v.Values()
 		case cktype.QBit[float64]:
@@ -75,6 +94,16 @@ func sequence(d TypeDesc, val any) (reflect.Value, error) {
 		}
 	}
 	v := reflect.ValueOf(val)
+	if d.Kind() == Tuple && v.Kind() == reflect.Struct {
+		t := v.Type()
+		fields := make([]any, 0, t.NumField())
+		for i := range t.NumField() {
+			if t.Field(i).IsExported() {
+				fields = append(fields, v.Field(i).Interface())
+			}
+		}
+		v = reflect.ValueOf(fields)
+	}
 	if v.Kind() != reflect.Array && v.Kind() != reflect.Slice {
 		return reflect.Value{}, valueError(d, val)
 	}

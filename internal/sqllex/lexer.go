@@ -114,7 +114,7 @@ func (l *lexer) next() token {
 
 func wordEnd(s string, dollar bool) int {
 	for i := range len(s) {
-		if !isWordByte(s[i]) && !(dollar && s[i] == '$') {
+		if !isWordByte(s[i]) && (!dollar || s[i] != '$') {
 			return i
 		}
 	}

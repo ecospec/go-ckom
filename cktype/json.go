@@ -2,7 +2,6 @@ package cktype
 
 import (
 	"bytes"
-	"database/sql/driver"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
@@ -149,8 +148,8 @@ func (d JSONDoc) AppendText(dst []byte) ([]byte, error) { return d.AppendJSON(ds
 // UnmarshalText parses an object encoded as JSON text.
 func (d *JSONDoc) UnmarshalText(raw []byte) error { return d.UnmarshalJSON(raw) }
 
-// Value supplies JSON object text to database/sql.
-func (d JSONDoc) Value() (driver.Value, error) { return d.String(), nil }
+// SQLValue supplies JSON object text for SQL adapters.
+func (d JSONDoc) SQLValue() (any, error) { return d.String(), nil }
 
 // Scan accepts a JSON object as bytes, text, or a JSONDoc.
 func (d *JSONDoc) Scan(src any) error { return scanJSON(d, src, d.UnmarshalJSON, nil) }

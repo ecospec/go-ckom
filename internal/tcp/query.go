@@ -38,41 +38,41 @@ type ClientInfo struct {
 }
 
 func (c ClientInfo) encode(w *wire.Writer, revision uint64) {
-	w.WriteUInt8(1) // Initial query.
-	w.WriteString(c.InitialUser)
-	w.WriteString(c.InitialQueryID)
-	w.WriteString(c.InitialAddress)
+	_ = w.WriteUInt8(1) // Initial query.
+	_ = w.WriteString(c.InitialUser)
+	_ = w.WriteString(c.InitialQueryID)
+	_ = w.WriteString(c.InitialAddress)
 	if revision >= FeatureQueryStartTime {
-		w.WriteInt64(c.InitialTime)
+		_ = w.WriteInt64(c.InitialTime)
 	}
-	w.WriteUInt8(1) // TCP interface.
-	w.WriteString(c.OSUser)
-	w.WriteString(c.ClientHostname)
-	w.WriteString(c.ClientName)
-	w.WriteUVarInt(c.Major)
-	w.WriteUVarInt(c.Minor)
-	w.WriteUVarInt(revision)
+	_ = w.WriteUInt8(1) // TCP interface.
+	_ = w.WriteString(c.OSUser)
+	_ = w.WriteString(c.ClientHostname)
+	_ = w.WriteString(c.ClientName)
+	_ = w.WriteUVarInt(c.Major)
+	_ = w.WriteUVarInt(c.Minor)
+	_ = w.WriteUVarInt(revision)
 
 	if revision >= FeatureQuotaKeyInClientInfo {
-		w.WriteString(c.QuotaKey)
+		_ = w.WriteString(c.QuotaKey)
 	}
 	if revision >= FeatureDistributedDepth {
-		w.WriteUVarInt(c.DistributedDepth)
+		_ = w.WriteUVarInt(c.DistributedDepth)
 	}
 	if revision >= FeatureVersionPatch {
-		w.WriteUVarInt(c.Patch)
+		_ = w.WriteUVarInt(c.Patch)
 	}
 	if revision >= FeatureOpenTelemetry {
 		hasTrace := c.Trace.validIDs()
-		w.WriteBool(hasTrace)
+		_ = w.WriteBool(hasTrace)
 		if hasTrace {
 			slices.Reverse(c.Trace.TraceID[:8])
 			slices.Reverse(c.Trace.TraceID[8:])
 			slices.Reverse(c.Trace.SpanID[:])
-			w.WriteRaw(c.Trace.TraceID[:])
-			w.WriteRaw(c.Trace.SpanID[:])
-			w.WriteString(c.Trace.TraceState)
-			w.WriteUInt8(c.Trace.TraceFlags)
+			_ = w.WriteRaw(c.Trace.TraceID[:])
+			_ = w.WriteRaw(c.Trace.SpanID[:])
+			_ = w.WriteString(c.Trace.TraceState)
+			_ = w.WriteUInt8(c.Trace.TraceFlags)
 		}
 	}
 	if revision >= FeatureParallelReplicas {
@@ -80,9 +80,9 @@ func (c ClientInfo) encode(w *wire.Writer, revision uint64) {
 		if c.CollaborateWithInitiator {
 			collaborate = 1
 		}
-		w.WriteUVarInt(collaborate)
-		w.WriteUVarInt(c.CountParticipatingReplicas)
-		w.WriteUVarInt(c.NumberOfCurrentReplica)
+		_ = w.WriteUVarInt(collaborate)
+		_ = w.WriteUVarInt(c.CountParticipatingReplicas)
+		_ = w.WriteUVarInt(c.NumberOfCurrentReplica)
 	}
 }
 
@@ -120,7 +120,7 @@ type QueryRequest struct {
 }
 
 func needsRawDateTimeTicks(server ServerHello, sql string, settings []Setting) bool {
-	if !(server.Major > 26 || (server.Major == 26 && server.Minor >= 8)) {
+	if server.Major <= 26 && (server.Major != 26 || server.Minor < 8) {
 		return false
 	}
 	if sqllex.ClassifyOperation(sql) != "INSERT" {
@@ -181,31 +181,31 @@ func (c *Client) writeQuery(w *wire.Writer, conn *Conn, req QueryRequest) error 
 	info.QuotaKey = cmp.Or(info.QuotaKey, c.cfg.QuotaKey)
 	v := conn.server.EffectiveRevision
 
-	w.WriteUVarInt(ClientCodeQuery)
-	w.WriteString(id)
+	_ = w.WriteUVarInt(ClientCodeQuery)
+	_ = w.WriteString(id)
 	info.encode(w, v)
 	for _, s := range req.Settings {
 		if s.Name == "" || s.Flags & ^uint64(SettingImportant|SettingCustom|SettingObsolete) != 0 {
 			return errors.New("tcp: invalid setting name or flags")
 		}
-		w.WriteString(s.Name)
-		w.WriteUVarInt(s.Flags)
-		w.WriteString(s.Value)
+		_ = w.WriteString(s.Name)
+		_ = w.WriteUVarInt(s.Flags)
+		_ = w.WriteString(s.Value)
 	}
 	if needsRawDateTimeTicks(conn.ServerInfo(), sql, req.Settings) {
-		w.WriteString("input_format_read_datetime_number_as_raw_value")
-		w.WriteUVarInt(0)
-		w.WriteString("1")
+		_ = w.WriteString("input_format_read_datetime_number_as_raw_value")
+		_ = w.WriteUVarInt(0)
+		_ = w.WriteString("1")
 	}
-	w.WriteString("")
-	w.WriteString(req.InterserverSecret)
-	w.WriteUVarInt(StageComplete)
+	_ = w.WriteString("")
+	_ = w.WriteString(req.InterserverSecret)
+	_ = w.WriteUVarInt(StageComplete)
 	if conn.fw == nil {
-		w.WriteUVarInt(0)
+		_ = w.WriteUVarInt(0)
 	} else {
-		w.WriteUVarInt(1)
+		_ = w.WriteUVarInt(1)
 	}
-	w.WriteString(sql)
+	_ = w.WriteString(sql)
 	if v >= FeatureParameters {
 		for _, name := range slices.Sorted(maps.Keys(req.Params)) {
 			if err := sqllex.ValidateQueryParamKey(name); err != nil {
@@ -216,11 +216,11 @@ func (c *Client) writeQuery(w *wire.Writer, conn *Conn, req QueryRequest) error 
 			if err != nil {
 				return fmt.Errorf("tcp: parameter %q: %w", name, err)
 			}
-			w.WriteString(name)
-			w.WriteUVarInt(SettingCustom)
-			w.WriteString(value)
+			_ = w.WriteString(name)
+			_ = w.WriteUVarInt(SettingCustom)
+			_ = w.WriteString(value)
 		}
-		w.WriteString("")
+		_ = w.WriteString("")
 	}
 	for _, table := range req.ExternalTables {
 		if table.Name == "" || table.Block == nil || len(table.Block.Columns) == 0 {

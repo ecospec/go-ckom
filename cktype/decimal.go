@@ -2,7 +2,6 @@ package cktype
 
 import (
 	"cmp"
-	"database/sql/driver"
 	"encoding/binary"
 	"encoding/json/jsontext"
 	"errors"
@@ -716,8 +715,8 @@ func (d *Decimal) UnmarshalJSON(data []byte) error {
 	return d.parse(string(data))
 }
 
-// Value supplies the exact text to database/sql.
-func (d Decimal) Value() (driver.Value, error) { return d.String(), nil }
+// SQLValue supplies the exact text for SQL adapters.
+func (d Decimal) SQLValue() (any, error) { return d.String(), nil }
 
 // Scan accepts exact integer, decimal, and textual values.
 func (d *Decimal) Scan(src any) error {
@@ -799,7 +798,10 @@ func (s DecimalSpec) appendBinary(dst []byte, v Decimal) ([]byte, error) {
 	return appendLimbs(dst, limbs[:width/8]), nil
 }
 
-// ReadBinary reads one ClickHouse Decimal field and checks its declared precision.
+// ReadBinary reads one ClickHouse Decimal field fitting its storage bit-width.
+// ClickHouse server arithmetic (such as sum(Decimal(38, 18)), addition, or
+// WITH TOTALS) can legitimately return wire values up to the signed storage
+// integer limit (32/64/128/256 bits) exceeding 10^Precision - 1.
 func (s DecimalSpec) ReadBinary(src []byte) (Decimal, int, error) {
 	width, err := s.ByteWidth()
 	if err != nil {
@@ -815,9 +817,6 @@ func (s DecimalSpec) ReadBinary(src []byte) (Decimal, int, error) {
 		} else {
 			n = int64(binary.LittleEndian.Uint64(src))
 		}
-		if magnitude(n) >= uint64(smallPowers[s.Precision]) {
-			return Decimal{}, 0, s.overflow()
-		}
 		return Decimal{i64: n, scale: int32(s.Scale)}, width, nil
 	}
 	var limbs UInt256
@@ -825,9 +824,6 @@ func (s DecimalSpec) ReadBinary(src []byte) (Decimal, int, error) {
 	neg := src[width-1]&0x80 != 0
 	if neg {
 		negateLimbs(limbs[:width/8])
-	}
-	if limbs.Cmp(decimalWirePowers[s.Precision]) >= 0 {
-		return Decimal{}, 0, s.overflow()
 	}
 	if limbs[2]|limbs[3] == 0 {
 		return decimalMagnitude(limbs[1], limbs[0], neg, int32(s.Scale)), width, nil

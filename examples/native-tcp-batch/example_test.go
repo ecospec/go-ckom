@@ -5,12 +5,13 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"maps"
 	"os/exec"
 	"reflect"
 	"testing"
 	"time"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cksql"
 )
 
 func TestNativeCapture(t *testing.T) {
@@ -21,11 +22,11 @@ func TestNativeCapture(t *testing.T) {
 	if payload.Name != "native-tcp-batch" || payload.Transport != "native" || len(payload.Statements) != 6 {
 		t.Fatalf("unexpected payload: %+v", payload)
 	}
-	create, err := ckom.CompileCreateTable(readings)
+	create, err := readings.CreateDDL()
 	if err != nil {
 		t.Fatal(err)
 	}
-	drop, err := ckom.CompileDropTable(readings, ckom.DropOptions{Sync: true})
+	drop, err := cksql.SQL("DROP TABLE IF EXISTS ? SYNC", readings).ToSQL()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,12 +35,18 @@ func TestNativeCapture(t *testing.T) {
 		t.Fatal(err)
 	}
 	const insert = "INSERT INTO `ckom_example_native_readings` (`id`, `units`) FORMAT Native"
-	const stream = "SELECT `ckom_example_native_readings`.`id`, `ckom_example_native_readings`.`units` FROM `ckom_example_native_readings` WHERE (`ckom_example_native_readings`.`id` >= {orm_param1:UInt64}) ORDER BY `ckom_example_native_readings`.`id` ASC"
+	const stream = "SELECT `ckom_example_native_readings`.`id`, `ckom_example_native_readings`.`units` FROM `ckom_example_native_readings` WHERE `ckom_example_native_readings`.`id` >= {ckp_1:UInt64} ORDER BY `ckom_example_native_readings`.`id` ASC"
 	if selectSQL.Statement != stream {
-		t.Fatalf("ScanStructs ToSQL = %q", selectSQL.Statement)
+		t.Fatalf("readingQuery ToSQL = %q", selectSQL.Statement)
 	}
-	for i, want := range []string{create.Statement, insert, insert, stream,
-		"SELECT count(), sum(`ckom_example_native_readings`.`units`) FROM `ckom_example_native_readings`", drop.Statement} {
+	for i, want := range []string{
+		create,
+		insert,
+		insert,
+		stream,
+		"SELECT count(), sum(`ckom_example_native_readings`.`units`) FROM `ckom_example_native_readings`",
+		drop.Statement,
+	} {
 		got := payload.Statements[i]
 		if got.SQL != want {
 			t.Errorf("statement %d = %q, want %q", i, got.SQL, want)
@@ -49,37 +56,26 @@ func TestNativeCapture(t *testing.T) {
 		}
 	}
 	request := payload.Statements[3]
-	if !reflect.DeepEqual(request.Params, selectSQL.Params) || request.Params["orm_param1"] != uint64(1) ||
-		!reflect.DeepEqual(request.Settings, ckom.Settings{"max_block_size": "2"}) {
+	if !maps.Equal(request.Params, map[string]string{"ckp_1": "1"}) ||
+		!maps.Equal(request.Settings, map[string]string{"max_block_size": "2"}) {
 		t.Fatalf("unexpected stream metadata: %+v", request)
 	}
 }
 
 func TestNativeBatchAndStream(t *testing.T) {
-	stub := &stubNativeTransport{}
-	recording := ckom.NewRecordingTransport(stub)
-	client, err := ckom.Open(ckom.Config{Protocol: ckom.ProtocolNative, Transport: recording})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := client.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-	if err := run(t.Context(), client); err != nil {
+	stub := &stubNativeDriver{}
+	if err := run(t.Context(), stub); err != nil {
 		t.Fatal(err)
 	}
 	want := [][]reading{{{1, 10}, {2, 20}}, {{3, 30}, {4, 40}}, {{5, 50}}}
 	if !reflect.DeepEqual(stub.blocks, want) {
 		t.Fatalf("flushed blocks = %v, want %v", stub.blocks, want)
 	}
-	if stub.stream == nil || !stub.stream.closed || stub.stream.next != 5 {
+	if stub.stream == nil || !stub.stream.closed || stub.stream.offset != 5 {
 		t.Fatalf("stream was not fully consumed and closed: %+v", stub.stream)
 	}
-	requests := recording.Requests()
-	if len(requests) != 6 || requests[1].Body == "" || requests[2].Body == "" || requests[3].Mode != "stream" {
-		t.Fatalf("missing Native blocks or stream request: %v", requests)
+	if len(stub.statements) != 6 {
+		t.Fatalf("recorded statements = %d, want 6", len(stub.statements))
 	}
 }
 

@@ -37,28 +37,28 @@ func TestCapture(t *testing.T) {
 
 	requireClauses(t, payload.Statements[0].SQL, "CREATE TEMPORARY TABLE `bluesky`",
 		"`data` JSON(commit.collection LowCardinality(String), commit.operation LowCardinality(String), did String, kind LowCardinality(String), time_us UInt64)")
-	requireClauses(t, payload.Statements[1].SQL, "INSERT INTO `bluesky`", "FORMAT Values\n", "rev-1732206349000167", "bonjour")
+	requireClauses(t, payload.Statements[1].SQL, "INSERT INTO `bluesky`", "VALUES ", "rev-1732206349000167", "bonjour")
 
 	counts, posts := payload.Statements[2], payload.Statements[3]
 	requireClauses(t, counts.SQL, "`bluesky`.`data`.commit.collection AS `collection`",
 		"count() AS `events`", "uniqExact(`bluesky`.`data`.did) AS `users`",
 		"GROUP BY `bluesky`.`data`.commit.collection", "ORDER BY count() DESC, `bluesky`.`data`.commit.collection ASC")
 	requireClauses(t, posts.SQL, "`bluesky`.`data`.time_us AS `time_us`",
-		"`bluesky`.`data`.commit.record.text.:String AS `text`", "`bluesky`.`data`.^commit AS `commit`",
-		"(`bluesky`.`data`.commit.collection = {orm_param3:String})", "ORDER BY `bluesky`.`data`.time_us ASC")
-	for _, query := range []capturedStatement{counts, posts} {
-		requireClauses(t, query.SQL, "(`bluesky`.`data`.kind = {orm_param1:String})",
-			"(`bluesky`.`data`.commit.operation = {orm_param2:String})")
-		want := map[string]string{"orm_param1": "commit", "orm_param2": "create"}
-		if query.Label == posts.Label {
-			want["orm_param3"] = "app.bsky.feed.post"
+		"`bluesky`.`data`.`commit`.`record`.`text`.:String AS `text`", "`bluesky`.`data`.^`commit` AS `commit`",
+		"`bluesky`.`data`.commit.collection = {ckp_3:String}", "ORDER BY `bluesky`.`data`.time_us ASC")
+	for _, q := range []capturedStatement{counts, posts} {
+		requireClauses(t, q.SQL, "`bluesky`.`data`.kind = {ckp_1:String}",
+			"`bluesky`.`data`.commit.operation = {ckp_2:String}")
+		want := map[string]string{"ckp_1": "commit", "ckp_2": "create"}
+		if q.Label == posts.Label {
+			want["ckp_3"] = "app.bsky.feed.post"
 		}
-		if query.Format != "JSON" || !maps.Equal(query.Params, want) {
-			t.Fatalf("unexpected JSON query metadata: %+v, want params %v", query, want)
+		if q.Format != "JSON" || !maps.Equal(q.Params, want) {
+			t.Fatalf("unexpected JSON query metadata: %+v, want params %v", q, want)
 		}
 		for _, literal := range []string{"'commit'", "'create'", "app.bsky.feed.post"} {
-			if strings.Contains(query.SQL, literal) {
-				t.Errorf("filter value %q leaked into SQL: %s", literal, query.SQL)
+			if strings.Contains(q.SQL, literal) {
+				t.Errorf("filter value %q leaked into SQL: %s", literal, q.SQL)
 			}
 		}
 	}

@@ -1,75 +1,116 @@
-# Sessions and temporary tables
+# Sessions, temporary tables, and transactions
 
-Use `RunInSession` when several operations need the same ClickHouse session, such as loading a temporary staging table and joining it to a permanent table. Execute every dependent operation through the callback's `*Session` so it uses the same pinned transport, and let the session drop its registered temporary tables on exit.
+Use `ckexec.RunInSession` whenever operations must stay on the same ClickHouse session — such as populating session-scoped temporary tables, joining them against permanent tables, or executing explicit ClickHouse transactions with `s.RunInTx`. Every dependent call receives `*ckexec.Session` (or `*ckexec.Tx`) as its `ckexec.Executor` and `ckexec.BatchExecutor`, guaranteeing transport affinity and LIFO cleanup on exit.
 
-## Run a scoped workflow
+## Run a scoped temporary-table workflow
 
-`RunInSession[T](ctx, runner, fn, opts...)` takes a `Runner` and a callback of type `func(context.Context, *Session) (T, error)`. It returns the callback's result and any relevant error. By default it generates an ID with `CreateSessionID()`, which returns `ckom_` followed by a UUID with underscores in place of hyphens. Read the active ID through `ID()` or `SessionID()`.
-
-`Session` implements the same `Runner` methods as `Client`, including SQL execution and row queries, persistent DDL, and `Ping`. Pass the session to typed query and insert builders as their runner. `session.WithSettings(settings)` creates a view of the same session with additional defaults. Both handles share the lifetime, transport pin, and temporary-table registry. A session handle is closed when its callback exits.
+`ckexec.RunInSession[T](ctx, drv, fn, opts...)` opens a pinned `SessionHandle` on a `SessionExecutor` (`*native.Client` or `*ckhttp.Client`), runs `fn(ctx, session)`, and closes the session on exit. By default it generates a unique ClickHouse session identifier with `ckexec.CreateSessionID()` (read via `session.ID()`).
 
 ```go id="ch11-session-stage" kind="package"
 package staging
 
 import (
 	"context"
+	"errors"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-func stagedIDs(ctx context.Context, runner ckom.Runner, ids []uint64) ([]uint64, error) {
-	b := ckom.NewTableBuilder("stage_ids", ckom.NewMemory())
-	id := ckom.AddColumn(b, ckom.Column("id", ckom.UInt64()))
-	table := b.Build(ckom.TableOptions{Temporary: true})
-	return ckom.RunInSession(ctx, runner, func(ctx context.Context, session *ckom.Session) ([]uint64, error) {
-		if err := session.CreateTemporaryTable(ctx, table); err != nil {
+type stageIDsTable struct {
+	schema.Table[stageIDsTable, schema.CapPlain]
+	ID schema.Col[uint64]
+}
+
+var stageIDs = schema.DefineTemporary("stage_ids", func(t *stageIDsTable, d *schema.Def[schema.CapPlain]) {
+	t.ID = d.Col("id", schema.UInt64())
+	d.Engine(schema.Memory())
+})
+
+type stageRow struct {
+	ID uint64 `db:"id"`
+}
+
+func StagedIDs(ctx context.Context, drv ckexec.Executor, ids []uint64) ([]stageRow, error) {
+	return ckexec.RunInSession(ctx, drv, func(ctx context.Context, session *ckexec.Session) (rows []stageRow, err error) {
+		if err := session.CreateTemporaryTable(ctx, stageIDs); err != nil {
 			return nil, err
 		}
-		batch, err := ckom.Batch(ctx, session, table, id)
+		spec, err := query.InsertInto(stageIDs).Columns(stageIDs.ID).BatchSpec()
 		if err != nil {
 			return nil, err
 		}
-		defer batch.Abort(ctx)
-		if err := ckom.AppendColumn(batch, id, ids); err != nil {
+		ib, err := ckexec.NewInsertBlock(ctx, session, spec)
+		if err != nil {
 			return nil, err
 		}
-		if err := batch.Send(ctx); err != nil {
+		defer func() { err = errors.Join(err, ib.Close()) }()
+		idW, err := ib.Col(stageIDs.ID)
+		if err != nil {
 			return nil, err
 		}
-		return ckom.From(table).OrderBy(ckom.Asc(id)).Select1(id).All(ctx, session)
+		idW.AppendSlice(ids)
+		if err := ib.Commit(ctx); err != nil {
+			return nil, err
+		}
+		q := query.From(stageIDs).Select(stageIDs.ID).OrderBy(stageIDs.ID.Asc())
+		res, err := ckexec.ScanStructs[stageRow](ctx, session, q)
+		return res.Rows, err
 	})
 }
 ```
 
-`CreateTemporaryTable(ctx, table, opts...)` compiles a temporary CREATE from the schema and registers its name for cleanup. Temporary tables use unqualified names. `Memory` is a common engine for scoped staging. `CreateTemporaryTableRaw(ctx, name, sql, opts...)` takes a name and the complete trusted statement, such as `CREATE TEMPORARY TABLE stage_ids (id UInt64) ENGINE = Memory`. Keep the name and the statement's target in agreement. It validates one statement and requires the owning session. Both helpers register before sending the command so cleanup can still attempt a drop if the outcome is uncertain. If your own command creates a temporary table, call `RegisterTempTable(name)` to include it in cleanup. Re-registering the same name is harmless.
+- `session.CreateTemporaryTable(ctx, tbl, opts...)`: Compiles `CreateTemporaryDDL()` from any `schema.Table`, validates and registers the table name **before** sending DDL, and executes it on the pinned session.
+- `session.CreateTemporaryTableRaw(ctx, name, ddl, opts...)`: Registers `name` before running a single-statement trusted temporary DDL string.
+- `session.RegisterTempTable(name)`: Registers an already-created temporary table for LIFO cleanup (duplicate registrations are deduplicated).
 
 <!-- docgen:example name="session-temp-table" -->
 
 ## Configure a session
 
-| `SessionOption` | Effect |
+| `ckexec.SessionOption` | Effect |
 | --- | --- |
-| `WithSession(id)`, `WithSessionName(id)`, `WithSessionIDOpt(id)` | Equivalent ways to choose an explicit ID. An empty ID generates one. |
-| `WithSessionCheck(check)` | Request an existing HTTP server session with `session_check = 1`. `true` requires an explicit ID and a top-level `RunInSession` call. |
-| `WithSessionTimeout(seconds)` | Set the HTTP server session timeout in seconds. The zero value leaves the server default in effect. |
-| `WithSessionSettings(settings)` | Add ClickHouse settings for this session. |
-| `WithSessionHeaders(headers)` | Add HTTP headers through an `http.Header`. |
-| `WithSessionParams(params)` | Add default named query parameters through a `map[string]any`. |
-| `WithSessionOnCleanupError(func([]error, string))` | Receive all cleanup errors and the session ID. |
-| `WithSessionCleanupTimeout(duration)` | Give cleanup its own deadline. Zero uses the configured request timeout, or 30 seconds if no timeout is configured. |
+| `WithSessionID(id)` | Select an explicit ClickHouse `session_id` (empty generates one via `CreateSessionID`). |
+| `WithSessionCheck(check)` | Enable ClickHouse `session_check = 1` (requires explicit `WithSessionID` on a top-level session). |
+| `WithSessionTimeout(seconds)` | Set ClickHouse `session_timeout` in seconds (zero leaves server default). |
+| `WithSessionSettings(kvs...)` | Attach default `query.SettingKV` values to all statements in the session. |
+| `WithSessionCleanupTimeout(d)` | Independent context deadline for LIFO temporary-table cleanup on exit. |
+| `WithSessionOnCleanupError(fn)` | Hook `func(errs []error, sessionID string)` receiving cleanup and lease-close errors. |
 
-Nested sessions inherit settings, headers, and default parameters. Child options can override the inherited values. A nested session has its own ID, pin, table registry, and per-ID queue entry. It cannot reuse any active ancestor's ID or set `session_check = 1`. The parent session's temporary tables stay with the parent.
+Nested `RunInSession` calls open a distinct child session with its own ID, pin, and temporary-table registry, and reject reuse of ancestor session IDs or nested `session_check = 1`.
 
-## Transport pinning and concurrency
+## Transport pinning, FIFO concurrency, and cleanup
 
-Native TCP pins a physical connection lease for the session. If that connection is lost, temporary state is lost with it. HTTP pins one configured endpoint and sends the session ID on requests to it. HTTP can use different pooled connections to that same endpoint. These pins keep a session workflow on the server that owns its state. A nested Native session needs a separate connection. [Clients and transports](03-clients-and-transports.md)
+- **Native TCP (`ckexec/native`)**: Pins a single physical TCP socket lease for the lifetime of the session. If the physical socket drops or `Retire()` is called, the handle refuses to silently reconnect to a fresh stateless socket because temporary state and active transactions would be lost.
+- **HTTP(S) (`ckexec/ckhttp`)**: Pins one endpoint, attaches `session_id`, and gates overlapping requests through a per-session FIFO `ckexec.SessionQueue` with O(1) doubly-linked-list waiter removal on context cancellation (`SessionMaxConcurrentRequests` defaults to `1`). When a streaming query in a named session is closed early, background recovery issues an out-of-session `KILL QUERY WHERE query_id = {ckp_1:String} SYNC` and polls `SELECT 1` with 10 ms → 250 ms backoff while `SESSION_IS_LOCKED` persists before releasing the queue slot.
+- **LIFO cleanup**: When the callback returns, `RunInSession` closes the session to new operations and issues `DROP TEMPORARY TABLE IF EXISTS` in **reverse registration order (LIFO)** using a fresh context bounded by `WithSessionCleanupTimeout`. Callback errors are always preserved; if the callback succeeded and cleanup failed without an `OnCleanupError` hook, the cleanup errors are returned wrapped in a session error.
 
-The root client maintains a FIFO queue per effective session ID. A client with derived settings and its sessions share the root queue. `Config.SessionMaxConcurrentRequests`, also settable with `WithSessionMaxConcurrentRequests`, defaults to `1`. Cancelling a queued request removes its waiter in O(1). Distinct session IDs use separate entries, and requests without an ID bypass the queue. Keep the default for dependent work within a session. Raising the local limit can still lead to ClickHouse's `SESSION_IS_LOCKED` when requests overlap.
+## Explicit ClickHouse transaction sessions (`RunInTx` and `BeginTx`)
 
-A streaming query holds its slot until it finishes or closes. For an abandoned named-session stream, the runtime attempts `KILL QUERY WHERE query_id = {id:String} SYNC` outside the session. It then probes the original session with `SELECT 1` and retries `SESSION_IS_LOCKED` with exponential backoff from `10 ms` up to `250 ms` per delay. Recovery is best effort and bounded by the request timeout. The slot stays held during recovery so the next queued request waits for the lock to clear. Consume or close rows before starting a dependent operation. [Scanning and streaming](10-scanning-and-streaming.md)
+ClickHouse explicit transactions (`BEGIN TRANSACTION`, `COMMIT`, `ROLLBACK`, `SET TRANSACTION SNAPSHOT`) are **server-experimental, session-scoped, and engine-constrained** (non-replicated MergeTree family; not supported on Distributed tables or mixed engines; requires server-side transaction configuration). go-ckom models this boundary honestly rather than pretending ClickHouse offers general OLTP ACID:
 
-## Cleanup and errors
+- Transaction APIs live strictly on `*ckexec.Session` (`s.RunInTx` and `s.BeginTx`) — never on stateless pooled clients — making it impossible at compile time for `BEGIN` and `COMMIT` to drift onto different connections.
+- `s.RunInTx(ctx, func(ctx context.Context, tx *ckexec.Tx) error, opts...)` executes `BEGIN TRANSACTION` (plus optional `SET TRANSACTION SNAPSHOT` via `ckexec.WithTxSnapshot(csn)` and settings via `ckexec.WithTxSettings(...)`), runs the callback with `*ckexec.Tx` (which implements `Executor`, `BatchExecutor`, and `CreateTemporaryTable`), automatically calls `Rollback` on error or panic, and calls `Commit` when the callback returns `nil`.
+- Server errors (such as transactions disabled or unsupported engine) are propagated verbatim with their ClickHouse error code. If the connection drops or `ctx` cancels mid-commit, the returned error carries `ckexec.ExecutionStateUnknown` and the physical session lease is retired.
 
-On callback exit, `RunInSession` closes the session to normal requests and drops registered names in reverse registration order with `DROP TEMPORARY TABLE IF EXISTS`. Cleanup uses a fresh context with its own timeout, so cancellation of the callback context still allows cleanup to run. It attempts all registered drops and then releases the pin. Only registered temporary tables are managed by this lifecycle. Create and remove persistent objects through the [DDL methods](12-ddl-and-migrations.md).
+```go id="ch11-session-tx" kind="package"
+package txworkflow
 
-If configured, `WithSessionOnCleanupError` receives the collected drop and pin-close errors. A caller can log them or retain them for separate reporting. Without a hook, a successful callback followed by failed cleanup returns a session error wrapping the joined cleanup errors. If the callback already returned an error, that primary error remains the returned error in either case.
+import (
+	"context"
+
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/query"
+)
+
+func ApplyAtomicBatch(ctx context.Context, drv ckexec.Executor, insertPlan query.CompiledPlan) error {
+	_, err := ckexec.RunInSession(ctx, drv, func(ctx context.Context, s *ckexec.Session) (struct{}, error) {
+		return struct{}{}, s.RunInTx(ctx, func(ctx context.Context, tx *ckexec.Tx) error {
+			_, err := ckexec.Run(ctx, tx, insertPlan)
+			return err
+		})
+	})
+	return err
+}
+```

@@ -98,7 +98,7 @@ func TestOptionJSON(t *testing.T) {
 
 func TestOptionSQL(t *testing.T) {
 	for _, o := range []Option[int]{None[int](), Null[int](), Some(7)} {
-		v, err := o.Value()
+		v, err := o.SQLValue()
 		switch o.State() {
 		case Unset:
 			requireError(t, err)
@@ -110,10 +110,10 @@ func TestOptionSQL(t *testing.T) {
 			equalTo(t, v, any(int64(7)))
 		}
 	}
-	requireError(t, errOnly(Some[*int](nil).Value()))
-	requireError(t, errOnly(Some[any](nil).Value()))
-	requireError(t, errOnly(Some(uint64(math.MaxUint64)).Value()))
-	v, err := Some(MustParseDecimal("1.200")).Value()
+	requireError(t, errOnly(Some[*int](nil).SQLValue()))
+	requireError(t, errOnly(Some[any](nil).SQLValue()))
+	requireError(t, errOnly(Some(uint64(math.MaxUint64)).SQLValue()))
+	v, err := Some(MustParseDecimal("1.200")).SQLValue()
 	requireOK(t, err)
 	equalTo(t, v, any("1.200"))
 

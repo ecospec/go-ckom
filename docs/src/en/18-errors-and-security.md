@@ -1,98 +1,82 @@
 # Errors and security
 
-Use the error kind to locate a failure and the execution state to decide whether retrying is safe. Check stream completion even after receiving valid rows. Use bound values, validated identifiers, and bounded error labels at application boundaries.
+Inspect `*ckexec.Error` to classify failures by `ErrorKind` and decide whether retry is safe using the 3-state `ExecutionState` model. Use `ckexec.ClassifyError` for bounded low-cardinality telemetry, keep SQL templates statically checked via `query`/`cksql`/`ckadmin`, and always check terminal stream errors even after valid prefix rows arrive.
 
 ## Inspect typed errors
 
-| API | What it exposes |
+| API in `ckexec` | What it exposes |
 | --- | --- |
-| `*ckom.Error` | Kind, execution state, operation, query and session IDs, HTTP status or ClickHouse code, and underlying cause when available. |
-| `*ckom.DecodeError` | The failed value, row index, column or path, expected type, and cause. It also matches `*ckom.Error`. |
-| `*ckom.ServerException` | ClickHouse code and any available name, message, stack, and nested exceptions. Inspect `ckom.Error.Exception`. |
-| `AsClickHouseError(err)`, `IsClickHouseError(err)` | Find a wrapped `*ckom.Error` with a recognized kind and execution state. Client errors can also match. |
-| `AsDecodeError(err)`, `IsDecodeError(err)` | Find a wrapped decode error. |
+| `*ckexec.Error` | `Kind`, `ExecutionState`, sanitized `Message`, `Operation`, `QueryID`, `SessionID`, `HTTPStatus`, `ClickHouseCode`, `ClickHouseName`, `ResponseText`, `RequestTimeout`, `Exception`, and `Cause`. |
+| `*ckexec.DecodeError` | `Path`, `Column`, `ExpectedType`, `RowIndex`, `CauseValue`, and wrapped cause. |
+| `*ckexec.ServerException` | ClickHouse `Code`, `Name`, `Message`, `Stack`, and `Nested` exceptions on Native TCP (`Error.Exception`). |
+| `AsClickHouseError(err)` / `IsClickHouseError(err)` | Finds a wrapped `*ckexec.Error` with a recognized kind and execution state. |
+| `AsDecodeError(err)` / `IsDecodeError(err)` | Finds a wrapped `*ckexec.DecodeError`. |
+| Sentinel errors | `ErrNoRows`, `ErrMultipleRows`, `ErrMissingCapability`, `ErrTransactionsUnsupported`, `ErrEmbeddedPointerField`. |
 
-`ErrorKind` is closed. Its values are `client_validation`, `session`, `internal`, `decode`, `request_failed`, `timeout`, and `aborted`. Inspect the fields to distinguish a local validation failure, a transport failure, a server rejection, or a decode error after a response arrived.
+`ckexec.ErrorKind` is closed: `client_validation`, `session`, `internal`, `decode`, `request_failed`, `timeout`, and `aborted`. For server rejections, `Error.Message` and `err.Error()` are sanitized to the ClickHouse code/name or HTTP status. Bounded server diagnostics live explicitly in `Error.ResponseText` (cleared on HTTP auth failures) or `Error.Exception` (Native TCP).
 
-For server rejections over HTTP and Native TCP, `Error.Message` and `err.Error()` are sanitized. The rendered error uses the ClickHouse code and name or HTTP status where available. For explicit diagnostic inspection, HTTP retains bounded server text in `Error.ResponseText` and clears it on authentication failures. Native TCP retains bounded exception details in `Error.Exception`. These diagnostic fields can contain SQL or bound values from the server.
+## Decide whether to retry (`ExecutionState`)
 
-## Decide whether to retry
-
-| `ExecutionState` | What it tells you | Caller action |
+| `ckexec.ExecutionState` | Meaning | Caller action |
 | --- | --- | --- |
-| `not_sent` (`ExecutionStateNotSent`) | The operation failed before the request could be sent. | Correct a validation or session problem first. Transient establishment failures may be retried with a fresh context or alternate endpoint. |
-| `rejected` (`ExecutionStateRejected`) | The request failed with a server rejection, or the client rejected a response, for example on decode. | Inspect the code and kind. Fix the failed condition. A decode failure can occur after execution, and a server exception does not establish rollback. |
-| `unknown` (`ExecutionStateUnknown`) | The transport cannot determine the server outcome. | Reconcile writes by query ID or application key before retrying, or use a verified idempotency policy. Account for any rows already consumed before restarting a read. |
+| `ExecutionStateNotSent` (`"not_sent"`) | Failed locally or before request bytes reached the server. | Fix validation/session errors; pre-send transport failures are safe to retry with a fresh context or alternate endpoint. |
+| `ExecutionStateRejected` (`"rejected"`) | Definitive server rejection or local decode rejection. | Inspect `ClickHouseCode` / `HTTPStatus` / `Kind`. Note that a server error on a multi-block insert does not roll back previously acknowledged blocks. |
+| `ExecutionStateUnknown` (`"unknown"`) | Timeout, cancellation, mid-commit disconnect, or truncated exchange left the server outcome uncertain. | **Never automatically replay writes.** Reconcile by `QueryID` or application idempotency key first; account for already-consumed prefix rows before restarting reads. |
 
-A timeout or cancellation can occur before or after sending. Read the execution state instead of inferring it from the error text. Treat an unclassified error conservatively. The built-in failover path only tries another endpoint when it identifies a pre-send establishment failure. [Pooling and failover](16-pooling-and-failover.md#fail-over-before-sending)
+## Use bounded error labels for telemetry
 
-## Use bounded error labels
+`ckexec.ClassifyError(err)` projects any error into a `ckexec.SafeErrorClassification` (`ErrorType`, `Kind`, `ExecutionState`, `StatusCode`, `ClickHouseCode`, `HTTPStatus`) backed by a closed table of **647 ClickHouse error codes** and **64 HTTP status codes**. Unknown codes map safely to `_OTHER` so dynamic server messages never explode metric cardinality or leak bound values.
 
-`ClassifyError(err)` returns a `SafeErrorClassification` for telemetry. The vocabulary includes 647 recognized ClickHouse error codes and 64 assigned HTTP status codes. A recognized ClickHouse code supplies its canonical name and code label. An assigned HTTP status supplies the status label when there is no ClickHouse code. Unrecognized codes are omitted. Unknown kind or state values map to `_OTHER`, and an untyped error gets the generic `Error` type. A nil error yields an empty classification.
-
-Log the classification fields for low-cardinality error reporting. Raw errors can include server messages, stack traces, SQL fragments, or input values. The root OTel plugin redacts recognized credential patterns and bounds diagnostic messages when both diagnostic gates allow them. Explicit unsafe slog options expose the original error. [Plugins and OpenTelemetry](15-plugins-and-otel.md)
+Use `ckexec.RedactDiagnostic(msg, limit)` when explicitly opting in to diagnostic logs (`WithSlogUnsafeErrorDiagnostics`, `ckotel.WithIncludeErrorDiagnostics`); it strips control characters, scrubs credentials/URL userinfo, and bounds UTF-8 length.
 
 ```go id="ch18-safe-error-log" kind="package"
-package example
+package errlog
 
 import (
 	"context"
 	"log/slog"
 
-	ckom "github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
 )
 
 func LogQueryFailure(ctx context.Context, logger *slog.Logger, err error) {
 	if err == nil {
 		return
 	}
-	safe := ckom.ClassifyError(err)
+	safe := ckexec.ClassifyError(err)
 	logger.ErrorContext(ctx, "ClickHouse request failed",
-		"error_type", safe.ErrorType, "error_kind", safe.Kind,
-		"execution_state", safe.ExecutionState, "status_code", safe.StatusCode)
+		"error_type", safe.ErrorType,
+		"error_kind", safe.Kind,
+		"execution_state", safe.ExecutionState,
+		"status_code", safe.StatusCode,
+	)
 }
 ```
 
-## Check the end of a response
+## Mid-stream exceptions and termination
 
-HTTP can send status 200 and valid rows before emitting a ClickHouse exception. On servers with the 25.11+ tagged format, the in-band frame starts with `\r\n__exception__\r\n<tag>\r\n`. The reader checks the announced `X-ClickHouse-Exception-Tag`, the footer tag, and the message byte length. For legacy framing it uses a 64 KiB tail look-behind and an anchored exception check at an eligible boundary. The text `__exception__` alone can be ordinary row data.
+- **HTTP(S)**: ClickHouse can emit HTTP 200 and valid prefix rows before hitting an exception. `ckexec/ckhttp` verifies ClickHouse 25.11+ tagged `\r\n__exception__\r\n<tag>\r\n...` frames against `X-ClickHouse-Exception-Tag` and message byte length, falling back to an anchored 64 KiB legacy look-behind on older releases.
+- **Native TCP**: Exceptions arrive as typed `Exception` packets.
+- Always drain or close streams and check the terminal error from `StreamMapped` or `DynamicCursor.Err()`.
+- To actively cancel a running server query, attach `ckexec.WithQueryID(id)` on the call and execute `ckadmin.KillQuery(id).Sync().ToSQL()` via `ckexec.Run`.
 
-Native TCP reports server exceptions in typed `Exception` packets with code, name, message, stack, and optional nested entries. Both transports can yield valid prefix rows before a terminal failure. Check `Rows.Err()` or the terminal error from `Stream`, and close rows on early exit. [Scanning and streaming](10-scanning-and-streaming.md)
+## Compile-time SQL safety and invariants
 
-## Build and validate SQL safely
+- **Constant & sealed templates**: `cksql.SQL` accepts only compile-time string constants; `cksql.Embed` accepts only compiler-sealed `embed.FS` plus a constant path. Passing runtime strings or arbitrary `fs.FS` fails at compile time.
+- **Mutation `WHERE` guard**: `ckadmin.LightweightDelete`, `AlterDelete`, and `AlterUpdate` reject empty, omitted, or optional-filter-tainted predicates (`expr.Opt`, `expr.OptSlice`, `expr.When`). Use `expr.RequiredSlice` (fail-closed `0 = 1`) for tenant/RBAC authorization lists.
+- **Literal escaping & settings validation**: `expr.Contains` escapes `\`, `%`, and `_` before adding wildcards. `query.ValidateSettings` rejects invalid/reserved keys and duplicate case-insensitive keys.
 
-Bind values through the typed builder or `cksql.SQL`, whose template only accepts a constant. Use `cksql.Identifier` or `cksql.QualifiedIdentifier` for the corresponding identifier roles. `ValidateIdentifier` checks a single identifier. `ValidateSingleStatement` uses a lexer that respects quoted text and comments, accepts one statement with an optional terminal semicolon, and rejects additional statements. This check controls statement boundaries. Callers still choose which SQL operations to authorize.
-
-For literal substring matching, use `ckom.Contains` or `ckom.ContainsIgnoreCase`. They escape `%`, `_`, and backslash in the value before adding wildcard delimiters and binding it. Use `ValidateSettings` for settings assembled from input. The validator rejects invalid or reserved names, case-insensitive duplicates, and unsupported values. Effective settings also enforce acknowledgement when `async_insert` is enabled. [Raw SQL and cksql](13-raw-sql-cksql.md)
-
-### Trusted-only APIs
-
-These APIs send caller text as SQL. Pass constants or text your program controls, and keep request data in bound arguments and checked identifiers.
-
-| API | Trusted input |
+| ID | Security & reliability invariant |
 | --- | --- |
-| `Exec`, `Command`, `ExecRaw`, `QueryRaw`, `RawQuery`, `QueryColumnMetadata` | The `sql` string. Prefer `ExecFragment` and `RawQueryFragment` with `cksql.SQL`. |
-| `Session.CreateTemporaryTableRaw`, `ExplainOptions.RawStatement` | The complete statement. |
-| `ExecCompiled` | `Statement` and `Body`, when a builder did not produce them. |
-| `database/sql` queries through `sqlcompat` | The query text. |
-| `cksql.Raw`, `ckom.RawFragment` | The whole string, including when it is an argument of `cksql.SQL`. |
-| `cksql.Build` | Every plain `string` part. |
-| `cksql.Format` | The template. |
+| `F1` | `Enum8` and `Enum16` validate signed widths and escape labels independently. |
+| `SEC-001` | Raw SQL requires compile-time constants (`cksql.SQL`) or sealed `embed.FS` (`cksql.Embed`); `ckadmin` mutations forbid empty/tainted `WHERE`. |
+| `SEC-002` | One parameter collector assigns `{ckp_N:Type}` with pre-formatted `HTTPText`/`NativeText` and forced settings across CTEs, subqueries, unions, and `INSERT ... SELECT`. |
+| `SEC-003` | `RunInSession` validates and registers temporary table names before creation, drops them in LIFO order under an independent deadline, and preserves callback errors. |
+| `SEC-004` | HTTP detects tagged and legacy in-band exceptions at protocol boundaries while preserving valid prefix rows. |
+| `SEC-005` | Default `slog` and `ckotel` telemetry uses closed classification tables and low-cardinality fields; opt-in diagnostics apply bounded redaction. |
+| `SEC-006` | `ParseDSN` strips URL userinfo from endpoints and returns a fixed diagnostic without credentials on invalid DSNs. |
+| `REL-001` | One normalized session ID drives wire parameters, O(1) FIFO queueing, endpoint affinity, and telemetry. |
+| `REL-002` | Streaming batch writes validate inputs before sending, close idempotently, and preserve primary errors. |
+| `REL-003` | Logger and `QueryPlugin` panics are isolated so query results and remaining finish hooks complete. |
 
-## Security and reliability invariants
-
-| ID | Invariant |
-| --- | --- |
-| `F1` | Enum descriptors validate signed `Enum8` and `Enum16` member bounds and escape labels independently. |
-| `SEC-002` | A single parameter collector assigns `{orm_paramN:Type}` placeholders and preserves types, values, and forced settings across nested and outer plans. |
-| `SEC-003` | Sessions validate temporary table names, register the objects they create, and clean up their objects while preserving the callback error. |
-| `SEC-004` | HTTP exception detection verifies the response boundary and tagged framing when available, or uses the bounded legacy fallback. Valid prefix rows survive terminal failures. |
-| `SEC-005` | Telemetry defaults to safe fields and closed classifications. Opted-in OTel error diagnostics apply bounded redaction. |
-| `SEC-006` | Valid DSNs extract auth and strip URL userinfo from endpoints. Invalid DSNs return the fixed `invalid ClickHouse DSN` diagnostic without echoing credentials. |
-| `REL-001` | One normalized effective session ID drives the wire, limiter, routing, and events. Explicit disable and omission have distinct behavior. |
-| `REL-002` | Upload paths validate before acquiring sources, close each source once, and preserve the primary failure. A close error surfaces when it is the only failure. |
-| `REL-003` | The library isolates logger and hook failures from query completion and other hooks. |
-| `REL-004` | The API validates synchronously. Streamed upload producer failures surface at the operation boundary. |
-| `REL-005` | HTTP canonicalizes names before merging headers. Per-call headers override defaults, and protected transport, session, and routing headers apply last. |
-
-See the protocol and verification details in [Architecture](../../architecture.md).
+See [Architecture](../../architecture.md) for the complete dependency and protocol verification record.

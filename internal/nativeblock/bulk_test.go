@@ -102,7 +102,11 @@ func TestDecimalBoundsMatchWirePrecision(t *testing.T) {
 		for _, bound := range bounds {
 			for _, limb := range []cktype.Int256{bound, {bound[0] - 1, bound[1], bound[2], bound[3]}, {bound[0] + 1, bound[1], bound[2], bound[3]}} {
 				raw, _ := limb.AppendBinary(nil)
-				_, _, want := spec.ReadBinary(raw[:width])
+				val, _, err := spec.ReadBinary(raw[:width])
+				if err != nil {
+					t.Fatalf("precision %d ReadBinary(%s) unexpected error: %v", precision, limb, err)
+				}
+				_, want := spec.AppendBinary(nil, val)
 				var got error
 				switch width {
 				case 4:

@@ -50,14 +50,14 @@ func TestStorageShells(t *testing.T) {
 
 func TestRebindInstantUTC(t *testing.T) {
 	for _, tc := range []struct{ input, whole, fractional string }{
-		{"DateTime", "DateTime('UTC')", "DateTime64(3, 'UTC')"},
-		{"DateTime('Asia/Shanghai')", "DateTime('UTC')", "DateTime64(3, 'UTC')"},
+		{"DateTime", "DateTime('UTC')", "DateTime('UTC')"},
+		{"DateTime('Asia/Shanghai')", "DateTime('UTC')", "DateTime('UTC')"},
 		{"DateTime64(0)", "DateTime64(0, 'UTC')", "DateTime64(3, 'UTC')"},
 		{"DateTime64(2, 'Asia/Shanghai')", "DateTime64(2, 'UTC')", "DateTime64(3, 'UTC')"},
 		{"DateTime64(8)", "DateTime64(8, 'UTC')", "DateTime64(8, 'UTC')"},
-		{"Nullable(LowCardinality(DateTime))", "Nullable(DateTime('UTC'))", "Nullable(DateTime64(3, 'UTC'))"},
-		{"LowCardinality(Nullable(DateTime))", "Nullable(DateTime('UTC'))", "Nullable(DateTime64(3, 'UTC'))"},
-		{"SimpleAggregateFunction(max, Nullable(LowCardinality(DateTime)))", "Nullable(DateTime('UTC'))", "Nullable(DateTime64(3, 'UTC'))"},
+		{"Nullable(LowCardinality(DateTime))", "Nullable(DateTime('UTC'))", "Nullable(DateTime('UTC'))"},
+		{"LowCardinality(Nullable(DateTime))", "Nullable(DateTime('UTC'))", "Nullable(DateTime('UTC'))"},
+		{"SimpleAggregateFunction(max, Nullable(LowCardinality(DateTime)))", "Nullable(DateTime('UTC'))", "Nullable(DateTime('UTC'))"},
 		{"Nullable(SimpleAggregateFunction(max, DateTime64(9, 'Asia/Shanghai')))", "Nullable(DateTime64(9, 'UTC'))", "Nullable(DateTime64(9, 'UTC'))"},
 		{"LowCardinality(UInt8)", "UInt8", "UInt8"},
 	} {
@@ -83,22 +83,23 @@ func TestRebindParameterType(t *testing.T) {
 		want       string
 	}{
 		{"seconds", "DateTime('Asia/Shanghai')", whole, "DateTime('UTC')"},
-		{"subseconds", "DateTime", sub, "DateTime64(3, 'UTC')"},
-		{"submillisecond", "DateTime", time.Unix(1, 1), "DateTime64(3, 'UTC')"},
+		{"subseconds-datetime-preserved", "DateTime", sub, "DateTime('UTC')"},
+		{"submillisecond-datetime-preserved", "DateTime", time.Unix(1, 1), "DateTime('UTC')"},
+		{"subseconds-dt64-promoted", "DateTime64(0)", sub, "DateTime64(3, 'UTC')"},
 		{"wide-precision", "DateTime64(7)", cktype.Some(new(dt)), "DateTime64(7, 'UTC')"},
 		{"datetime64-whole", "DateTime", dtWhole, "DateTime('UTC')"},
 		{"nullable-outside", "Nullable(LowCardinality(DateTime64(2)))", new(sub), "Nullable(DateTime64(3, 'UTC'))"},
-		{"nullable-inside", "SimpleAggregateFunction(max, Nullable(DateTime))", cktype.Some(sub), "Nullable(DateTime64(3, 'UTC'))"},
+		{"nullable-inside", "SimpleAggregateFunction(max, Nullable(DateTime))", cktype.Some(sub), "Nullable(DateTime('UTC'))"},
 		{"null", "LowCardinality(Nullable(DateTime))", cktype.Null[time.Time](), "Nullable(DateTime)"},
 		{"strings", "LowCardinality(DateTime('Asia/Shanghai'))", wall, "DateTime('Asia/Shanghai')"},
 		{"empty", "Array(LowCardinality(DateTime))", []time.Time{}, "Array(DateTime)"},
-		{"array", "Array(LowCardinality(Nullable(DateTime)))", []any{whole, new(sub), cktype.Null[time.Time]()}, "Array(Nullable(DateTime64(3, 'UTC')))"},
-		{"array-of-tuple", "Array(Tuple(a DateTime, b DateTime))", [][]time.Time{{whole, sub}, {whole, whole}}, "Array(Tuple(a DateTime('UTC'), b DateTime64(3, 'UTC')))"},
-		{"array-of-array", "Array(Array(DateTime))", [][]time.Time{{whole}, {sub}}, "Array(Array(DateTime64(3, 'UTC')))"},
-		{"map-independent", "Map(DateTime, DateTime)", map[time.Time]time.Time{whole: sub}, "Map(DateTime('UTC'), DateTime64(3, 'UTC'))"},
-		{"map-key-string", "Map(DateTime('Asia/Shanghai'), DateTime)", map[string]time.Time{wall: sub}, "Map(DateTime('Asia/Shanghai'), DateTime64(3, 'UTC'))"},
+		{"array", "Array(LowCardinality(Nullable(DateTime)))", []any{whole, new(sub), cktype.Null[time.Time]()}, "Array(Nullable(DateTime('UTC')))"},
+		{"array-of-tuple", "Array(Tuple(a DateTime, b DateTime64(0)))", [][]time.Time{{whole, sub}, {whole, whole}}, "Array(Tuple(a DateTime('UTC'), b DateTime64(3, 'UTC')))"},
+		{"array-of-array", "Array(Array(DateTime64(1)))", [][]time.Time{{whole}, {sub}}, "Array(Array(DateTime64(3, 'UTC')))"},
+		{"map-independent", "Map(DateTime, DateTime64(2))", map[time.Time]time.Time{whole: sub}, "Map(DateTime('UTC'), DateTime64(3, 'UTC'))"},
+		{"map-key-string", "Map(DateTime('Asia/Shanghai'), DateTime64(0))", map[string]time.Time{wall: sub}, "Map(DateTime('Asia/Shanghai'), DateTime64(3, 'UTC'))"},
 		{"map-value-string", "Map(DateTime, DateTime('Asia/Shanghai'))", []cktype.MapEntry[time.Time, string]{{Key: whole, Value: wall}}, "Map(DateTime('UTC'), DateTime('Asia/Shanghai'))"},
-		{"tuple-independent", "Tuple(a DateTime, b DateTime, c DateTime('Asia/Shanghai'))", [3]any{whole, sub, wall}, "Tuple(a DateTime('UTC'), b DateTime64(3, 'UTC'), c DateTime('Asia/Shanghai'))"},
+		{"tuple-independent", "Tuple(a DateTime, b DateTime64(0), c DateTime('Asia/Shanghai'))", [3]any{whole, sub, wall}, "Tuple(a DateTime('UTC'), b DateTime64(3, 'UTC'), c DateTime('Asia/Shanghai'))"},
 		{"numeric", "SimpleAggregateFunction(sum, UInt8)", 1, "UInt8"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

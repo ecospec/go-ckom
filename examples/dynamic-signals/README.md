@@ -1,8 +1,8 @@
 # Filtering Map signals
 
-Filter interactions by a named model signal and threshold. The session creates a temporary Memory table with an interaction ID and a `Map(String, Float64)` of scores. Signal names and thresholds are bound query parameters.
+Filter interactions by a named model signal and threshold. The session creates a temporary Memory table via `schema.DefineTemporary` with an interaction ID and a `Map(String, Float64)` of scores. Signal names and thresholds are bound query parameters.
 
-In ClickHouse 26.3, `arrayElement` reads a Map by key and returns `0.0` when the key is absent. `mapContains` checks that the key exists, so a threshold of zero includes real zero scores and excludes absent keys. The default query for `new_model >= 0.8` returns `above` and `boundary`.
+In ClickHouse 26.3, `expr.MapAt` indexes a Map by key (`signals[{ckp:String}]`) and returns `0.0` when the key is absent. `expr.MapContains` checks that the key exists, so a threshold of zero includes real zero scores and excludes absent keys. The default query for `new_model >= 0.8` returns `above` and `boundary`.
 
 From the repository root, run the offline tests or print the recorded HTTP SQL, parameters, and settings. Both use a local HTTP fixture.
 

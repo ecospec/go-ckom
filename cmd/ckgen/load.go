@@ -22,8 +22,13 @@ import (
 	"strconv"
 )
 
-const ckomPath = "github.com/ecospec/go-ckom"
-const cktypePath = ckomPath + "/cktype"
+const (
+	modulePath = "github.com/ecospec/go-ckom"
+	schemaPath = modulePath + "/schema"
+	cktypePath = modulePath + "/cktype"
+	queryPath  = modulePath + "/query"
+	ckexecPath = modulePath + "/ckexec"
+)
 
 type listedPackage struct {
 	Dir, ImportPath, Export                  string
@@ -152,7 +157,7 @@ func load(dir, out, tags string) (*loadedPackage, error) {
 		}
 	}
 	if len(p.files) == 0 {
-		return nil, fmt.Errorf("no ckom.Table declarations found in %s (no schema source files)", dir)
+		return nil, fmt.Errorf("no schema.Table declarations found in %s (no schema source files)", dir)
 	}
 	if compileErr != nil && len(imports) != 0 {
 		var err error

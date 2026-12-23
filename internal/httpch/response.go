@@ -99,7 +99,7 @@ func (t *Transport) openResponse(ctx context.Context, p *requestPlan, res *http.
 	})
 	ok := res.StatusCode >= 200 && res.StatusCode < 300
 	if !ok && up != nil {
-		up.abort()
+		up.stopPipe()
 	}
 	body, closer, err := decodeContent(responseWireReader{res.Body}, meta.Headers.Get("Content-Encoding"))
 	if err != nil {

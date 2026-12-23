@@ -117,7 +117,7 @@ func TestIntervalCodecs(t *testing.T) {
 	equalTo(t, errors.Is(err, io.ErrUnexpectedEOF), true)
 
 	// SQL Valuer & Scanner
-	sqlVal, err := iv.Value()
+	sqlVal, err := iv.SQLValue()
 	requireOK(t, err)
 	equalTo(t, sqlVal, any("-42 Hour"))
 	var scanned Interval
@@ -151,7 +151,7 @@ func TestIntervalCodecs(t *testing.T) {
 	var zero Interval
 	requireError(t, errOnly(zero.MarshalText()))
 	requireError(t, errOnly(zero.MarshalJSON()))
-	requireError(t, errOnly(zero.Value()))
+	requireError(t, errOnly(zero.SQLValue()))
 	requireError(t, errOnly(zero.AppendBinary(nil)))
 	requireError(t, errOnly(zero.ReadBinary(make([]byte, 8))))
 }

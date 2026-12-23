@@ -13,7 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/ckexec/ckhttp"
 )
 
 func mockClickHouse(t *testing.T, node string, status int, hits *atomic.Int32) string {
@@ -35,9 +36,9 @@ func mockClickHouse(t *testing.T, node string, status int, hits *atomic.Int32) s
 	return server.URL
 }
 
-func testClient(t *testing.T, cfg ckom.Config) *ckom.Client {
+func testClient(t *testing.T, cfg ckhttp.Config) *ckhttp.Client {
 	t.Helper()
-	client, err := ckom.Open(cfg)
+	client, err := ckhttp.Open(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +55,7 @@ func TestFailoverClosedEndpoint(t *testing.T) {
 	bad.Close()
 	var hits atomic.Int32
 	good := mockClickHouse(t, "healthy", http.StatusOK, &hits)
-	cfg := poolConfig(ckom.Config{Endpoints: []string{bad.URL, good}, DisableProxy: true}, ckom.FailoverInOrder)
+	cfg := poolConfig(ckhttp.Config{Endpoints: []string{bad.URL, good}, DisableProxy: true}, ckhttp.FailoverInOrder)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	client := testClient(t, cfg)
@@ -71,13 +72,13 @@ func TestRejectedEndpointAndHealthProbe(t *testing.T) {
 	var rejected, healthy atomic.Int32
 	bad := mockClickHouse(t, "", http.StatusServiceUnavailable, &rejected)
 	good := mockClickHouse(t, "healthy", http.StatusOK, &healthy)
-	cfg := poolConfig(ckom.Config{Endpoints: []string{bad, good}, DisableProxy: true}, ckom.FailoverInOrder)
+	cfg := poolConfig(ckhttp.Config{Endpoints: []string{bad, good}, DisableProxy: true}, ckhttp.FailoverInOrder)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
 	_, err := queryNode(ctx, testClient(t, cfg))
-	if detail, ok := ckom.AsClickHouseError(err); !ok || detail.HTTPStatus != http.StatusServiceUnavailable ||
-		detail.ExecutionState != ckom.ExecutionStateRejected || rejected.Load() != 1 || healthy.Load() != 0 {
+	if detail, ok := ckexec.AsClickHouseError(err); !ok || detail.HTTPStatus != http.StatusServiceUnavailable ||
+		detail.ExecutionState != ckexec.ExecutionStateRejected || rejected.Load() != 1 || healthy.Load() != 0 {
 		t.Fatalf("query error=%v, rejected hits=%d, healthy hits=%d", err, rejected.Load(), healthy.Load())
 	}
 
@@ -102,7 +103,7 @@ func TestRoundRobin(t *testing.T) {
 	var one, two atomic.Int32
 	first := mockClickHouse(t, "first", http.StatusOK, &one)
 	second := mockClickHouse(t, "second", http.StatusOK, &two)
-	cfg := poolConfig(ckom.Config{Endpoints: []string{first, second}, DisableProxy: true}, ckom.FailoverRoundRobin)
+	cfg := poolConfig(ckhttp.Config{Endpoints: []string{first, second}, DisableProxy: true}, ckhttp.FailoverRoundRobin)
 	client := testClient(t, cfg)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

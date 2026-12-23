@@ -1,1035 +1,1796 @@
-const AuthAuto
-const AuthBasic
-const AuthBearer
-const AuthHeaders
-const AuthMTLS
-const CompressionDeflate
-const CompressionGzip
-const CompressionLZ4
-const CompressionNone
-const CompressionZSTD
-const ConstraintAssume
-const ConstraintCheck
-const ErrorKindAborted
-const ErrorKindClientValidation
-const ErrorKindDecode
-const ErrorKindInternal
-const ErrorKindRequestFailed
-const ErrorKindSession
-const ErrorKindTimeout
-const ExecutionStateNotSent
-const ExecutionStateRejected
-const ExecutionStateUnknown
-const FailoverInOrder
-const FailoverRandom
-const FailoverRoundRobin
-const ProtocolHTTP
-const ProtocolNative
-const RefreshAfter
-const RefreshEvery
-const WindowCurrentRow
-const WindowFollowing
-const WindowGroups
-const WindowPreceding
-const WindowRange
-const WindowRows
-const WindowUnboundedFollowing
-const WindowUnboundedPreceding
-func AddColumn
-func AggFilter
-func AggregateFunction
-func Alias
-func All
-func AllApply
-func AllExcept
-func AllReplace
-func And
-func Anti
-func Any
-func AppendColumn
-func AppendDefaultColumn
-func AppendEphemeralColumn
-func Array
-func ArrayJoinElem
-func ArrayLiteral
-func ArrayLiteralAny
-func As
-func AsAny
-func AsClickHouseError
-func AsDecodeError
-func AsSubquery
-func Asc
-func AscNullsFirst
-func AscNullsLast
-func AsofJoin
-func AsofJoinScoped
-func AsofLeftJoin
-func AsofLeftJoinScoped
-func AssumeConstraint
-func BFloat16
-func Batch
-func Between
-func BetweenExpr
-func BinaryExpr
-func BindBatchColumn
-func BindBatchEphemeralColumn
-func BindComputed
-func BindEphemeral
-func BindWritable
-func Bool
-func Case
-func CaseValue
-func Cast
-func CastToTypeInfo
-func CastWindow
-func CheckConstraint
-func ClassifyError
-func CodecDelta
-func CodecDoubleDelta
-func CodecGorilla
-func CodecLZ4
-func CodecLZ4HC
-func CodecNone
-func CodecT64
-func CodecZSTD
-func ColFrom
-func Column
-func ColumnsMatch
-func CompactStatement
-func CompileCreateMaterializedView
-func CompileCreateTable
-func CompileCreateTemporaryTable
-func CompileDropTable
-func CompileDropTableName
-func Contains
-func ContainsIgnoreCase
-func ContainsIgnoreCaseOpt
-func ContainsOpt
-func CreateSessionID
-func CrossJoin
-func CrossJoinScoped
-func CurrentDate
-func CurrentRow
-func CurrentTimestamp
-func CurrentUser
-func DataTypeFromInfo
-func Date
-func Date32
-func DateTime
-func DateTime32
-func DateTime64
-func Decimal
-func Decimal128
-func Decimal256
-func Decimal32
-func Decimal64
-func DefaultValue
-func DerivedCol
-func DerivedColByName
-func Desc
-func DescNullsFirst
-func DescNullsLast
-func DistinctFuncExpr
-func DistinctWindowExpr
-func Div
-func Dynamic
-func EndsWith
-func EndsWithIgnoreCase
-func EndsWithIgnoreCaseOpt
-func EndsWithOpt
-func Enum16
-func Enum16As
-func Enum8
-func Enum8As
-func EphemeralDefaultValue
-func EphemeralValue
-func Eq
-func EqAll
-func EqAny
-func EqExpr
-func EqOpt
-func Exists
-func ExportDDL
-func ExportSchemaSQL
-func ExprFragment
-func ExprTypeInfo
-func Extract
-func FetchRowsNext
-func FetchWithTies
-func Field
-func FillFrom
-func FillStaleness
-func FillStep
-func FillTo
-func Filter
-func Final
-func FinalSource
-func FixedString
-func Float32
-func Float64
-func Following
-func From
-func FromCTE
-func FromSubquery
-func FromTableFn
-func FullJoin
-func FullJoinScoped
-func FuncExpr
-func FuncWindowExpr
-func Geometry
-func Global
-func GlobalIn
-func GlobalInExprs
-func GlobalInOpt
-func GlobalInSubquery
-func GlobalNotIn
-func GlobalNotInExprs
-func GlobalNotInOpt
-func GlobalNotInSubquery
-func Groups
-func GroupsBetween
-func Gt
-func GtAll
-func GtAny
-func GtExpr
-func GtOpt
-func Gte
-func GteAll
-func GteAny
-func GteExpr
-func GteOpt
-func Has
-func HasAll
-func HasAllExpr
-func HasAny
-func HasAnyExpr
-func HasExpr
-func HasSubstr
-func HasSubstrExpr
-func ILike
-func ILikeExpr
-func ILikeOpt
-func IPv4
-func IPv6
-func IdentifierFragment
-func IgnoreNulls
-func In
-func InExprs
-func InOpt
-func InSubquery
-func Index
-func IndexExpr
-func InnerJoin
-func InnerJoinScoped
-func Insert
-func InsertFromSelect
-func InsertJSONEachRow
-func InsertJSONEachRowSeq
-func InsertJSONEachRowStream
-func Int128
-func Int16
-func Int256
-func Int32
-func Int64
-func Int8
-func InterpolateAs
-func IntervalDay
-func IntervalExpr
-func IntervalHour
-func IntervalLit
-func IntervalMicrosecond
-func IntervalMillisecond
-func IntervalMinute
-func IntervalMonth
-func IntervalNanosecond
-func IntervalQuarter
-func IntervalSecond
-func IntervalWeek
-func IntervalYear
-func IsClickHouseError
-func IsDecodeError
-func IsDistinctFrom
-func IsDistinctFromExpr
-func IsFalse
-func IsNotDistinctFrom
-func IsNotDistinctFromExpr
-func IsNotFalse
-func IsNotNull
-func IsNotTrue
-func IsNotUnknown
-func IsNull
-func IsTrue
-func IsUnknown
-func JSON
-func JSONArrayExpr
-func JSONDynamicCastExpr
-func JSONHintCastExpr
-func JSONHintPath
-func JSONMergedExpr
-func JSONPathExpr
-func JSONSubobjectExpr
-func JoinFragments
-func JoinUsing
-func JoinedNullable
-func JoinedNullablePass
-func JoinedPtr
-func Lambda
-func LeftAntiJoin
-func LeftAntiJoinScoped
-func LeftJoin
-func LeftJoinScoped
-func LeftSemiJoin
-func LeftSemiJoinScoped
-func LiftNullable
-func Like
-func LikeExpr
-func LikeOpt
-func LineString
-func Literal
-func LiteralAny
-func LogLevelValue
-func LowCardinality
-func Lt
-func LtAll
-func LtAny
-func LtExpr
-func LtOpt
-func Lte
-func LteAll
-func LteAny
-func LteExpr
-func LteOpt
-func Map
-func MaxDynamicPaths
-func MaxDynamicTypes
-func MergeSettings
-func Mod
-func MultiLineString
-func MultiPoint
-func MultiPolygon
-func Natural
-func Neq
-func NeqAll
-func NeqAny
-func NeqExpr
-func NeqOpt
-func Nested
-func NewAggregatingMergeTree
-func NewAnonymousCTE
-func NewBuffer
-func NewCTE
-func NewCoalescingMergeTree
-func NewCodec
-func NewCollapsingMergeTree
-func NewCustomEngine
-func NewDistributed
-func NewGraphiteMergeTree
-func NewHTTPTransport
-func NewLog
-func NewMaterializedView
-func NewMaterializedViewIn
-func NewMemory
-func NewMergeTree
-func NewNativeTransport
-func NewNullEngine
-func NewRecordingTransport
-func NewRecursiveCTE
-func NewReplacingMergeTree
-func NewReplicatedAggregatingMergeTree
-func NewReplicatedCoalescingMergeTree
-func NewReplicatedCollapsingMergeTree
-func NewReplicatedGraphiteMergeTree
-func NewReplicatedMergeTree
-func NewReplicatedReplacingMergeTree
-func NewReplicatedSummingMergeTree
-func NewReplicatedVersionedCollapsingMergeTree
-func NewScalarCTE
-func NewSchema
-func NewSlogPlugin
-func NewStripeLog
-func NewSummingMergeTree
-func NewTable
-func NewTableBuilder
-func NewTableBuilderIn
-func NewTableFn
-func NewTableIn
-func NewTinyLog
-func NewTypedBatch
-func NewVersionedCollapsingMergeTree
-func NormalizeAggregateSignature
-func Not
-func NotBetween
-func NotBetweenExpr
-func NotExists
-func NotILike
-func NotILikeExpr
-func NotILikeOpt
-func NotIn
-func NotInExprs
-func NotInOpt
-func NotInSubquery
-func NotLike
-func NotLikeExpr
-func NotLikeOpt
-func NotRegexp
-func NotRegexpExpr
-func NotRegexpOpt
-func NotSimilarTo
-func NotSimilarToExpr
-func NotSimilarToOpt
-func NullLiteral
-func NullSafeEq
-func NullSafeEqExpr
-func Nullable
-func Open
-func OpenDSN
-func Or
-func OrderAllAsc
-func OrderAllDesc
-func OrderAllNullsFirst
-func OrderAllNullsLast
-func Param
-func ParamAny
-func ParamFragment
-func ParametricFuncExpr
-func ParametricWindowExpr
-func ParseDSN
-func ParseTraceContext
-func ParseTypeInfo
-func PassNullable
-func PasteJoin
-func PasteJoinScoped
-func Point
-func Polygon
-func Preceding
-func PrettySQL
-func Prewhere
-func QBit
-func QualifiedIdentifierFragment
-func Range
-func RangeBetween
-func RawExpr
-func RawExprWithTypeInfo
-func RawFragment
-func RefreshAfterInterval
-func RefreshEveryInterval
-func Regexp
-func RegexpExpr
-func RegexpOpt
-func RespectNulls
-func RightAntiJoin
-func RightAntiJoinScoped
-func RightJoin
-func RightJoinScoped
-func RightSemiJoin
-func RightSemiJoinScoped
-func Ring
-func Rows
-func RowsBetween
-func RunInSession
-func Sample
-func SampleExpr
-func SampleSource
-func SampleSourceExpr
-func Scope
-func Select
-func Semi
-func SettingExpr
-func SettingKV
-func SimilarTo
-func SimilarToExpr
-func SimilarToOpt
-func SimpleAggregateFunction
-func SkipPath
-func SkipRegexp
-func Star
-func StartsWith
-func StartsWithIgnoreCase
-func StartsWithIgnoreCaseOpt
-func StartsWithOpt
-func StatementFingerprintHash
-func String
-func SubqueryExpr
-func SubqueryFragment
-func Time
-func Time64
-func TraceContextFromContext
-func TryCast
-func TryCastToTypeInfo
-func Tuple2
-func Tuple3
-func Tuple4
-func Tuple5
-func TupleExpr
-func TypedFuncExpr
-func TypedParamFragment
-func UInt128
-func UInt16
-func UInt256
-func UInt32
-func UInt64
-func UInt8
-func UUID
-func UnaryExpr
-func UnboundedFollowing
-func UnboundedPreceding
-func ValidateIdentifier
-func ValidateSettings
-func ValidateSingleStatement
-func Value
-func Variant
-func WindowOver
-func WithApplication
-func WithAuth
-func WithCompilerSettings
-func WithCompression
-func WithDefaultHTTPFormat
-func WithDialContext
-func WithExecAuth
-func WithExecCompression
-func WithExecDisableSession
-func WithExecFormat
-func WithExecHeaders
-func WithExecParams
-func WithExecReplicaTag
-func WithExecRequestCompression
-func WithExecRoles
-func WithExecSessionCheck
-func WithExecSessionID
-func WithExecSessionTimeout
-func WithExecSettings
-func WithExecTimeout
-func WithExecTrace
-func WithExprType
-func WithFailover
-func WithHeaders
-func WithIgnoreErrorResponse
-func WithLogLevel
-func WithLogger
-func WithMatchMarker
-func WithMaxASTDepth
-func WithMaxParamBytes
-func WithMaxParams
-func WithPlugins
-func WithPool
-func WithProtocol
-func WithQueryID
-func WithQuotaKey
-func WithRequestCompression
-func WithRequestTimeout
-func WithRoles
-func WithRoundTripper
-func WithSession
-func WithSessionCheck
-func WithSessionCleanupTimeout
-func WithSessionHeaders
-func WithSessionID
-func WithSessionIDOpt
-func WithSessionMaxConcurrentRequests
-func WithSessionName
-func WithSessionOnCleanupError
-func WithSessionParams
-func WithSessionSettings
-func WithSessionTimeout
-func WithSettings
-func WithSlogLevel
-func WithSlogUnsafeErrorDiagnostics
-func WithSlogUnsafeStatement
-func WithSourceCloser
-func WithTLS
-func WithTraceContext
-func WithTransport
-func WithTypedExecParam
-func WithWindowType
-func WrapBatch
-method AliasedTable.Name
-method AliasedTable.Ref
-method BatchColumn.Append
-method BatchColumn.AppendSlice
-method BatchWriter.Abort
-method BatchWriter.AppendRow
-method BatchWriter.Flush
-method BatchWriter.Rows
-method BatchWriter.Send
-method CTE.As
-method CaseBranch.Then
-method CaseBranch.ThenAny
-method CaseBuilder.Else
-method CaseBuilder.ElseAny
-method CaseBuilder.End
-method CaseBuilder.When
-method CaseValueBranch.Then
-method CaseValueBranch.ThenAny
-method CaseValueBuilder.Else
-method CaseValueBuilder.ElseAny
-method CaseValueBuilder.End
-method CaseValueBuilder.When
-method Client.Close
-method Client.Command
-method Client.CommandFragment
-method Client.CreateMaterializedView
-method Client.CreateTable
-method Client.DropTable
-method Client.DropTableRef
-method Client.Exec
-method Client.ExecCompiled
-method Client.ExecFragment
-method Client.ExecRaw
-method Client.HealthCheck
-method Client.Ping
-method Client.PrepareNativeBatch
-method Client.QueryColumnMetadata
-method Client.QueryRaw
-method Client.RawQuery
-method Client.RawQueryFragment
-method Client.SupportsNativeBatch
-method Client.WithSettings
-method Col.Name
-method Col.TypeInfo
-method ColumnsExpr.Apply
-method ColumnsExpr.Except
-method ColumnsExpr.Replace
-method ComputedCol.Codec
-method ComputedCol.Comment
-method ComputedCol.Key
-method ComputedCol.TTL
-method DataType.String
-method DataType.TypeInfo
-method DecodeError.As
-method DecodeError.Error
-method DecodeError.Unwrap
-method EphemeralCol.Codec
-method EphemeralCol.Comment
-method EphemeralCol.Key
-method EphemeralCol.Name
-method EphemeralCol.Ref
-method EphemeralCol.RequiredOnInsert
-method EphemeralCol.TTL
-method EphemeralCol.TypeInfo
-method Error.Error
-method Error.Unwrap
-method InsertBuilder.Columns
-method InsertBuilder.Exec
-method InsertBuilder.Settings
-method InsertBuilder.ToSQL
-method InsertBuilder.Values
-method InsertBuilder.ValuesRows
-method InsertSelectBuilder.Exec
-method InsertSelectBuilder.Settings
-method InsertSelectBuilder.TargetMap
-method InsertSelectBuilder.ToSQL
-method JoinScope.IsMatched
-method JoinScope.MatchMarker
-method MaterializedView.Ref
-method Order.Collate
-method Order.NullsFirst
-method Order.NullsLast
-method Order.WithFill
-method Query.ArrayJoin
-method Query.AsofJoin
-method Query.AsofJoinScoped
-method Query.AsofLeftJoin
-method Query.AsofLeftJoinScoped
-method Query.CountQuery
-method Query.CountRows
-method Query.CrossJoin
-method Query.CrossJoinScoped
-method Query.Distinct
-method Query.DistinctOn
-method Query.Except
-method Query.ExceptAll
-method Query.ExceptDistinct
-method Query.ExecRaw
-method Query.FetchFirst
-method Query.FetchFirstExpr
-method Query.FetchNext
-method Query.FetchNextExpr
-method Query.Format
-method Query.FullJoin
-method Query.FullJoinScoped
-method Query.FullJoinUsing
-method Query.GroupBy
-method Query.GroupByAll
-method Query.GroupByCube
-method Query.GroupByGroupingSets
-method Query.GroupByRollup
-method Query.Having
-method Query.InnerJoin
-method Query.InnerJoinScoped
-method Query.InnerJoinUsing
-method Query.Interpolate
-method Query.Intersect
-method Query.IntersectAll
-method Query.IntersectDistinct
-method Query.LeftAntiJoin
-method Query.LeftAntiJoinScoped
-method Query.LeftArrayJoin
-method Query.LeftJoin
-method Query.LeftJoinScoped
-method Query.LeftJoinUsing
-method Query.LeftSemiJoin
-method Query.LeftSemiJoinScoped
-method Query.Limit
-method Query.LimitBy
-method Query.LimitByExpr
-method Query.LimitByOffset
-method Query.LimitByOffsetExpr
-method Query.LimitExpr
-method Query.LimitExprWithTies
-method Query.LimitWithTies
-method Query.Offset
-method Query.OffsetExpr
-method Query.OrderBy
-method Query.OrderByAll
-method Query.PasteJoin
-method Query.PasteJoinScoped
-method Query.Qualify
-method Query.RightAntiJoin
-method Query.RightAntiJoinScoped
-method Query.RightJoin
-method Query.RightJoinScoped
-method Query.RightJoinUsing
-method Query.RightSemiJoin
-method Query.RightSemiJoinScoped
-method Query.ScanStructs
-method Query.Select
-method Query.Select1
-method Query.Select2
-method Query.Select3
-method Query.Select4
-method Query.Select5
-method Query.SelectRow
-method Query.Settings
-method Query.ToSQL
-method Query.Union
-method Query.UnionAll
-method Query.UnionDistinct
-method Query.Where
-method Query.Window
-method Query.With
-method Query.WithCube
-method Query.WithExpr
-method Query.WithRecursive
-method Query.WithRollup
-method Query.WithTotals
-method QueryRows.All
-method QueryRows.AllWithTotals
-method QueryRows.One
-method QueryRows.Stream
-method QueryRows.ToSQL
-method RawRows.Close
-method RawRows.Columns
-method RawRows.Err
-method RawRows.Extremes
-method RawRows.Next
-method RawRows.Row
-method RawRows.ScanRow
-method RawRows.Statistics
-method RawRows.Totals
-method RecordingTransport.Close
-method RecordingTransport.Execute
-method RecordingTransport.Requests
-method RowBinder.Bind
-method Schema.MustRegisterMaterializedView
-method Schema.MustRegisterTable
-method Schema.RegisterMaterializedView
-method Schema.RegisterTable
-method ServerException.Error
-method Session.Command
-method Session.CommandFragment
-method Session.CreateMaterializedView
-method Session.CreateTable
-method Session.CreateTemporaryTable
-method Session.CreateTemporaryTableRaw
-method Session.DropTable
-method Session.DropTableRef
-method Session.Exec
-method Session.ExecCompiled
-method Session.ExecFragment
-method Session.ExecRaw
-method Session.HealthCheck
-method Session.ID
-method Session.Ping
-method Session.QueryColumnMetadata
-method Session.QueryRaw
-method Session.RawQuery
-method Session.RawQueryFragment
-method Session.RegisterTempTable
-method Session.SessionID
-method Session.WithSettings
-method Settings.Clone
-method StarExpr.Apply
-method StarExpr.Except
-method StarExpr.From
-method StarExpr.Replace
-method Subquery.As
-method Table.As
-method Table.Database
-method Table.Name
-method Table.Ref
-method Table.WithOptions
-method TableBuilder.Build
-method TableFunction.As
-method TraceContext.IsSampled
-method TraceContext.Traceparent
-method TraceContext.Tracestate
-method TraceContext.Valid
-method TypeInfo.AggArgs
-method TypeInfo.AggFunc
-method TypeInfo.ConvertNativeParameter
-method TypeInfo.Elem
-method TypeInfo.Equal
-method TypeInfo.FixedLen
-method TypeInfo.IsNullable
-method TypeInfo.IsNumeric
-method TypeInfo.Key
-method TypeInfo.Kind
-method TypeInfo.Precision
-method TypeInfo.QBitDim
-method TypeInfo.Scale
-method TypeInfo.String
-method TypeInfo.Timezone
-method TypeInfo.TupleFields
-method TypeInfo.UnwrapStorage
-method TypeInfo.UnwrapValue
-method TypeInfo.Valid
-method TypeInfo.Value
-method TypeInfo.Variants
-method TypedBatch.Abort
-method TypedBatch.Checkpoint
-method TypedBatch.CommitRow
-method TypedBatch.Flush
-method TypedBatch.Rollback
-method TypedBatch.Rows
-method TypedBatch.Send
-method WritableCol.Alias
-method WritableCol.Codec
-method WritableCol.Comment
-method WritableCol.Default
-method WritableCol.DefaultExpr
-method WritableCol.Ephemeral
-method WritableCol.Key
-method WritableCol.Materialized
-method WritableCol.RequiredOnInsert
-method WritableCol.TTL
-method blockRows.Close
-method blockRows.Columns
-method blockRows.Err
-method blockRows.Next
-method blockRows.Row
-method httpTransport.Close
-method httpTransport.Execute
-method jsonEnvelopeRows.Close
-method jsonEnvelopeRows.Columns
-method jsonEnvelopeRows.Err
-method jsonEnvelopeRows.Next
-method jsonEnvelopeRows.Row
-method jsonRows.Close
-method jsonRows.Columns
-method jsonRows.Err
-method jsonRows.Next
-method jsonRows.Row
-method lazyInsertBody.Read
-method nativeTransport.Close
-method nativeTransport.Execute
-method observerContext.Value
-method pinnedConn.Close
-method recordReader.Close
-method recordReader.Read
-method recordingPin.Execute
-method rootLowerer.Column
-method rootLowerer.Constraint
-method rootLowerer.Engine
-method rootLowerer.Expr
-method rootLowerer.Plan
-method rootLowerer.Query
-method rootLowerer.Settings
-method rootLowerer.Source
-method rootLowerer.Type
-method rootLowerer.Value
-method runtimeAPI.Command
-method runtimeAPI.CommandFragment
-method runtimeAPI.CreateMaterializedView
-method runtimeAPI.CreateTable
-method runtimeAPI.DropTable
-method runtimeAPI.DropTableRef
-method runtimeAPI.Exec
-method runtimeAPI.ExecFragment
-method runtimeAPI.ExecRaw
-method runtimeAPI.HealthCheck
-method runtimeAPI.Ping
-method runtimeAPI.QueryColumnMetadata
-method runtimeAPI.QueryRaw
-method runtimeAPI.RawQuery
-method runtimeAPI.RawQueryFragment
-method slogPlugin.Start
-method zstdHTTP.Close
-method zstdHTTP.CloseIdleConnections
-method zstdHTTP.RoundTrip
-method zstdRequestBody.Read
-type AggregatingMergeTree
-type AliasedTable
-type AlterableEngine
-type AnyColumn
-type AnyDataType
-type AnyExpr
-type AnyQuery
-type AnyTable
-type Assignment
-type Auth
-type AuthMode
-type BatchCheckpoint
-type BatchColumn
-type BatchWriter
-type BindableColumn
-type BoolExpr
-type Buffer
-type CTE
-type CaseBranch
-type CaseBuilder
-type CaseValueBranch
-type CaseValueBuilder
-type Client
-type CoalescingMergeTree
-type CodecSpec
-type Col
-type ColExpr
-type CollapsingMergeTree
-type ColumnInfo
-type ColumnMeta
-type ColumnsExpr
-type CompiledDDL
-type CompiledQuery
-type Compression
-type ComputedCol
-type Config
-type Constraint
-type ConstraintKind
-type CustomEngine
-type DataType
-type DecodeError
-type Distributed
-type DropOptions
-type Engine
-type EnumMember
-type EphemeralCol
-type Error
-type ErrorKind
-type ExecOption
-type ExecResult
-type ExecutionState
-type ExportOptions
-type Expr
-type FailoverStrategy
-type FetchOption
-type FillOption
-type FinalizableEngine
-type Fragment
-type GraphiteMergeTree
-type IndexDef
-type InsertBuilder
-type InsertSelectBuilder
-type InsertTarget
-type Instant
-type InterpolateItem
-type JSONOption
-type JoinInfo
-type JoinOption
-type JoinScope
-type Log
-type Logger
-type MaterializedView
-type MaterializedViewOptions
-type MaterializedViewTarget
-type Memory
-type MergeTree
-type MergeTreeFamily
-type ModifiedTable
-type NestedField
-type NullEngine
-type NullableExpr
-type Numeric
-type Option
-type Order
-type OrderAllOption
-type Pair
-type PoolConfig
-type ProjectionDef
-type ProjectionInfo
-type Protocol
-type Quad
-type Query
-type QueryEnd
-type QueryMetadata
-type QueryPlugin
-type QueryRows
-type QueryScope
-type QueryStart
-type QueryStatistics
-type Quint
-type RawRows
-type RecordedRequest
-type RecordingTransport
-type RefreshMode
-type RefreshOptions
-type Relation
-type ReplacingMergeTree
-type ReplicatedAggregatingMergeTree
-type ReplicatedCoalescingMergeTree
-type ReplicatedCollapsingMergeTree
-type ReplicatedEngine
-type ReplicatedGraphiteMergeTree
-type ReplicatedMergeTree
-type ReplicatedReplacingMergeTree
-type ReplicatedSummingMergeTree
-type ReplicatedVersionedCollapsingMergeTree
-type Row2
-type Row3
-type Row4
-type Row5
-type RowBinder
-type Runner
-type SafeErrorClassification
-type Schema
-type ServerException
-type Session
-type SessionOption
-type Setting
-type Settings
-type SlogOption
-type StarExpr
-type StripeLog
-type Subquery
-type SummingMergeTree
-type TLSConfig
-type Table
-type TableBuilder
-type TableFunction
-type TableOptions
-type TableRef
-type TableSource
-type TinyLog
-type ToSQLOption
-type TotalsResult
-type TraceContext
-type Transport
-type TransportBatch
-type TransportColumn
-type TransportRequest
-type TransportResponse
-type TransportStream
-type Triple
-type TypeField
-type TypeInfo
-type TypedBatch
-type VersionedCollapsingMergeTree
-type WindowBound
-type WindowBoundKind
-type WindowExpr
-type WindowFrame
-type WindowFrameMode
-type WindowSpec
-type WritableCol
-type WriteColumn
-var ErrMultipleRows
-var ErrNoRows
+ckadmin: func AlterDelete
+ckadmin: func AlterUpdate
+ckadmin: func AttachPartition
+ckadmin: func BeginTransaction
+ckadmin: func Commit
+ckadmin: func DetachPartition
+ckadmin: func DropPartition
+ckadmin: func DropView
+ckadmin: func ExistsTable
+ckadmin: func ExistsTemporaryTable
+ckadmin: func KillQuery
+ckadmin: func LightweightDelete
+ckadmin: func Optimize
+ckadmin: func ReplacePartition
+ckadmin: func Rollback
+ckadmin: func SetTransactionSnapshot
+ckadmin: method DropViewStmt.Database
+ckadmin: method DropViewStmt.OnCluster
+ckadmin: method DropViewStmt.Settings
+ckadmin: method DropViewStmt.Sync
+ckadmin: method DropViewStmt.ToSQL
+ckadmin: method ExistsStmt.Database
+ckadmin: method ExistsStmt.Settings
+ckadmin: method ExistsStmt.ToSQL
+ckadmin: method KillQueryStmt.Async
+ckadmin: method KillQueryStmt.OnCluster
+ckadmin: method KillQueryStmt.Settings
+ckadmin: method KillQueryStmt.Sync
+ckadmin: method KillQueryStmt.Test
+ckadmin: method KillQueryStmt.ToSQL
+ckadmin: method Mutation.InPartitionExpr
+ckadmin: method Mutation.InPartitionID
+ckadmin: method Mutation.LightweightDeletesSync
+ckadmin: method Mutation.MutationsSync
+ckadmin: method Mutation.OnCluster
+ckadmin: method Mutation.Settings
+ckadmin: method Mutation.ToSQL
+ckadmin: method OptimizeStmt.Settings
+ckadmin: method OptimizeStmt.ToSQL
+ckadmin: method PartitionStmt.OnCluster
+ckadmin: method PartitionStmt.Settings
+ckadmin: method PartitionStmt.Sync
+ckadmin: method PartitionStmt.ToSQL
+ckadmin: method Statement.Settings
+ckadmin: method Statement.ToSQL
+ckadmin: type DropViewStmt
+ckadmin: type ExistsStmt
+ckadmin: type KillQueryStmt
+ckadmin: type Mutation
+ckadmin: type OptimizeOptions
+ckadmin: type OptimizeStmt
+ckadmin: type PartitionStmt
+ckadmin: type Statement
+ckexec/ckhttp: const AuthAuto
+ckexec/ckhttp: const AuthBasic
+ckexec/ckhttp: const AuthBearer
+ckexec/ckhttp: const AuthHeaders
+ckexec/ckhttp: const AuthMTLS
+ckexec/ckhttp: const CompressionDeflate
+ckexec/ckhttp: const CompressionGzip
+ckexec/ckhttp: const CompressionLZ4
+ckexec/ckhttp: const CompressionNone
+ckexec/ckhttp: const CompressionZSTD
+ckexec/ckhttp: const FailoverInOrder
+ckexec/ckhttp: const FailoverRandom
+ckexec/ckhttp: const FailoverRoundRobin
+ckexec/ckhttp: func Open
+ckexec/ckhttp: func OpenDSN
+ckexec/ckhttp: func ParseDSN
+ckexec/ckhttp: func WithApplication
+ckexec/ckhttp: func WithAuth
+ckexec/ckhttp: func WithCompression
+ckexec/ckhttp: func WithDefaultFormat
+ckexec/ckhttp: func WithDialContext
+ckexec/ckhttp: func WithDisableProxy
+ckexec/ckhttp: func WithFailover
+ckexec/ckhttp: func WithHeaders
+ckexec/ckhttp: func WithLogger
+ckexec/ckhttp: func WithPlugins
+ckexec/ckhttp: func WithProxyURL
+ckexec/ckhttp: func WithQuotaKey
+ckexec/ckhttp: func WithRequestCompression
+ckexec/ckhttp: func WithRequestTimeout
+ckexec/ckhttp: func WithRoles
+ckexec/ckhttp: func WithRoundTripper
+ckexec/ckhttp: func WithSessionID
+ckexec/ckhttp: func WithSessionMaxConcurrentRequests
+ckexec/ckhttp: func WithSettings
+ckexec/ckhttp: func WithTLS
+ckexec/ckhttp: func WithZSTDCodecs
+ckexec/ckhttp: method Client.Capabilities
+ckexec/ckhttp: method Client.Close
+ckexec/ckhttp: method Client.CompileTarget
+ckexec/ckhttp: method Client.ExecPlan
+ckexec/ckhttp: method Client.InsertJSONEachRowStream
+ckexec/ckhttp: method Client.OpenInsert
+ckexec/ckhttp: method Client.OpenSession
+ckexec/ckhttp: method Client.Ping
+ckexec/ckhttp: method Client.QueryBlocks
+ckexec/ckhttp: method httpInsertSink.Abort
+ckexec/ckhttp: method httpInsertSink.AppendColumnBytes
+ckexec/ckhttp: method httpInsertSink.AppendColumnSlice
+ckexec/ckhttp: method httpInsertSink.AppendColumnTicks
+ckexec/ckhttp: method httpInsertSink.Close
+ckexec/ckhttp: method httpInsertSink.Commit
+ckexec/ckhttp: method httpInsertSink.Flush
+ckexec/ckhttp: method httpInsertSink.Reset
+ckexec/ckhttp: method httpJSONEachRowStream.Close
+ckexec/ckhttp: method httpJSONEachRowStream.CloseWithError
+ckexec/ckhttp: method httpJSONEachRowStream.Extremes
+ckexec/ckhttp: method httpJSONEachRowStream.NextBlock
+ckexec/ckhttp: method httpJSONEachRowStream.Stats
+ckexec/ckhttp: method httpJSONEachRowStream.Totals
+ckexec/ckhttp: method httpNativeStream.Close
+ckexec/ckhttp: method httpNativeStream.CloseWithError
+ckexec/ckhttp: method httpNativeStream.Extremes
+ckexec/ckhttp: method httpNativeStream.NextBlock
+ckexec/ckhttp: method httpNativeStream.Stats
+ckexec/ckhttp: method httpNativeStream.Totals
+ckexec/ckhttp: method httpRowBinaryStream.Close
+ckexec/ckhttp: method httpRowBinaryStream.CloseWithError
+ckexec/ckhttp: method httpRowBinaryStream.Extremes
+ckexec/ckhttp: method httpRowBinaryStream.NextBlock
+ckexec/ckhttp: method httpRowBinaryStream.Stats
+ckexec/ckhttp: method httpRowBinaryStream.Totals
+ckexec/ckhttp: method httpSession.Capabilities
+ckexec/ckhttp: method httpSession.Close
+ckexec/ckhttp: method httpSession.CompileTarget
+ckexec/ckhttp: method httpSession.ExecPlan
+ckexec/ckhttp: method httpSession.InsertJSONEachRowStream
+ckexec/ckhttp: method httpSession.OpenInsert
+ckexec/ckhttp: method httpSession.QueryBlocks
+ckexec/ckhttp: method httpSession.Retire
+ckexec/ckhttp: method httpSession.SessionID
+ckexec/ckhttp: method staticBlockStream.Close
+ckexec/ckhttp: method staticBlockStream.CloseWithError
+ckexec/ckhttp: method staticBlockStream.Extremes
+ckexec/ckhttp: method staticBlockStream.NextBlock
+ckexec/ckhttp: method staticBlockStream.Stats
+ckexec/ckhttp: method staticBlockStream.Totals
+ckexec/ckhttp: method zstdHTTP.Close
+ckexec/ckhttp: method zstdHTTP.CloseIdleConnections
+ckexec/ckhttp: method zstdHTTP.RoundTrip
+ckexec/ckhttp: method zstdRequestBody.Read
+ckexec/ckhttp: type Auth
+ckexec/ckhttp: type AuthMode
+ckexec/ckhttp: type Client
+ckexec/ckhttp: type Compression
+ckexec/ckhttp: type Config
+ckexec/ckhttp: type FailoverStrategy
+ckexec/ckhttp: type Option
+ckexec/ckhttp: type TLSConfig
+ckexec/ckotel: const AttrBool
+ckexec/ckotel: const AttrDBNamespace
+ckexec/ckotel: const AttrDBOperationName
+ckexec/ckotel: const AttrDBQuerySummary
+ckexec/ckotel: const AttrDBQueryText
+ckexec/ckotel: const AttrDBResponseReturnedRows
+ckexec/ckotel: const AttrDBResponseStatusCode
+ckexec/ckotel: const AttrDBSystemName
+ckexec/ckotel: const AttrErrorType
+ckexec/ckotel: const AttrFloat64
+ckexec/ckotel: const AttrInt64
+ckexec/ckotel: const AttrNetworkPeerAddress
+ckexec/ckotel: const AttrNetworkPeerPort
+ckexec/ckotel: const AttrString
+ckexec/ckotel: const DBSystemClickHouse
+ckexec/ckotel: const SpanKindClient
+ckexec/ckotel: const SpanKindConsumer
+ckexec/ckotel: const SpanKindInternal
+ckexec/ckotel: const SpanKindProducer
+ckexec/ckotel: const SpanKindServer
+ckexec/ckotel: const SpanKindUnspecified
+ckexec/ckotel: const StatusError
+ckexec/ckotel: const StatusOK
+ckexec/ckotel: const StatusUnset
+ckexec/ckotel: func BoolAttr
+ckexec/ckotel: func ContextWithTrace
+ckexec/ckotel: func Float64Attr
+ckexec/ckotel: func FormatTraceparent
+ckexec/ckotel: func Int64Attr
+ckexec/ckotel: func IntAttr
+ckexec/ckotel: func NewMetricsPlugin
+ckexec/ckotel: func NewTracingPlugin
+ckexec/ckotel: func ParseTraceparent
+ckexec/ckotel: func StringAttr
+ckexec/ckotel: func TraceFromContext
+ckexec/ckotel: func WithIncludeErrorDiagnostics
+ckexec/ckotel: func WithIncludeStatement
+ckexec/ckotel: func WithMaxDiagnosticBytes
+ckexec/ckotel: func WithMetricsAttributes
+ckexec/ckotel: func WithPropagateTraceContext
+ckexec/ckotel: func WithTracingAttributes
+ckexec/ckotel: method Attribute.Valid
+ckexec/ckotel: method Attribute.Value
+ckexec/ckotel: method SpanKind.String
+ckexec/ckotel: method SpanStatus.String
+ckexec/ckotel: method metricsPlugin.Start
+ckexec/ckotel: method tracingPlugin.IncludeUnsafeDiagnostics
+ckexec/ckotel: method tracingPlugin.IncludeUnsafeStatement
+ckexec/ckotel: method tracingPlugin.Start
+ckexec/ckotel: type Attribute
+ckexec/ckotel: type AttributeKind
+ckexec/ckotel: type MetricObservation
+ckexec/ckotel: type MetricsOption
+ckexec/ckotel: type MetricsRecorder
+ckexec/ckotel: type Span
+ckexec/ckotel: type SpanKind
+ckexec/ckotel: type SpanResult
+ckexec/ckotel: type SpanStart
+ckexec/ckotel: type SpanStatus
+ckexec/ckotel: type TraceContext
+ckexec/ckotel: type Tracer
+ckexec/ckotel: type TracingOption
+ckexec/native: const CompressionLZ4
+ckexec/native: const CompressionNone
+ckexec/native: const CompressionZSTD
+ckexec/native: const FailoverInOrder
+ckexec/native: const FailoverRandom
+ckexec/native: const FailoverRoundRobin
+ckexec/native: func Open
+ckexec/native: func OpenDSN
+ckexec/native: func ParseDSN
+ckexec/native: func WithClientName
+ckexec/native: func WithCompression
+ckexec/native: func WithDialContext
+ckexec/native: func WithFailover
+ckexec/native: func WithLogger
+ckexec/native: func WithPlugins
+ckexec/native: func WithPoolLimits
+ckexec/native: func WithQuotaKey
+ckexec/native: func WithRequestTimeout
+ckexec/native: func WithRoles
+ckexec/native: func WithSettings
+ckexec/native: func WithTLS
+ckexec/native: func WithZSTDCodecs
+ckexec/native: method Client.Capabilities
+ckexec/native: method Client.Close
+ckexec/native: method Client.CompileTarget
+ckexec/native: method Client.ExecPlan
+ckexec/native: method Client.InsertJSONEachRowStream
+ckexec/native: method Client.OpenInsert
+ckexec/native: method Client.OpenSession
+ckexec/native: method Client.Ping
+ckexec/native: method Client.QueryBlocks
+ckexec/native: method nativeBlockStream.Close
+ckexec/native: method nativeBlockStream.CloseWithError
+ckexec/native: method nativeBlockStream.Extremes
+ckexec/native: method nativeBlockStream.NextBlock
+ckexec/native: method nativeBlockStream.Stats
+ckexec/native: method nativeBlockStream.Totals
+ckexec/native: method nativeInsertSink.Abort
+ckexec/native: method nativeInsertSink.AppendColumnBytes
+ckexec/native: method nativeInsertSink.AppendColumnSlice
+ckexec/native: method nativeInsertSink.AppendColumnTicks
+ckexec/native: method nativeInsertSink.Close
+ckexec/native: method nativeInsertSink.Commit
+ckexec/native: method nativeInsertSink.Flush
+ckexec/native: method nativeInsertSink.Reset
+ckexec/native: method nativeSession.Capabilities
+ckexec/native: method nativeSession.Close
+ckexec/native: method nativeSession.CompileTarget
+ckexec/native: method nativeSession.ExecPlan
+ckexec/native: method nativeSession.InsertJSONEachRowStream
+ckexec/native: method nativeSession.OpenInsert
+ckexec/native: method nativeSession.QueryBlocks
+ckexec/native: method nativeSession.Retire
+ckexec/native: method nativeSession.SessionID
+ckexec/native: method pinnedConn.Close
+ckexec/native: type Client
+ckexec/native: type Compression
+ckexec/native: type Config
+ckexec/native: type FailoverStrategy
+ckexec/native: type Option
+ckexec/native: type TLSConfig
+ckexec/stdsql: func Compile
+ckexec/stdsql: func NewConnector
+ckexec/stdsql: func OpenDB
+ckexec/stdsql: func Target
+ckexec/stdsql: func WithBlockSize
+ckexec/stdsql: func WithCapabilities
+ckexec/stdsql: func WithCloseExecutor
+ckexec/stdsql: func WithExecOptions
+ckexec/stdsql: func WithPositional
+ckexec/stdsql: func WithSessionTransactions
+ckexec/stdsql: func WithUInt64OverflowError
+ckexec/stdsql: func Wrap
+ckexec/stdsql: method Wrapper.Capabilities
+ckexec/stdsql: method Wrapper.CompileTarget
+ckexec/stdsql: method Wrapper.ExecPlan
+ckexec/stdsql: method Wrapper.OpenInsert
+ckexec/stdsql: method Wrapper.QueryBlocks
+ckexec/stdsql: method batchRowResult.LastInsertId
+ckexec/stdsql: method batchRowResult.RowsAffected
+ckexec/stdsql: method connector.Close
+ckexec/stdsql: method connector.Connect
+ckexec/stdsql: method connector.Driver
+ckexec/stdsql: method driverBatchTx.Commit
+ckexec/stdsql: method driverBatchTx.Rollback
+ckexec/stdsql: method driverExecResult.LastInsertId
+ckexec/stdsql: method driverExecResult.RowsAffected
+ckexec/stdsql: method driverRows.Close
+ckexec/stdsql: method driverRows.ColumnTypeDatabaseTypeName
+ckexec/stdsql: method driverRows.ColumnTypeLength
+ckexec/stdsql: method driverRows.ColumnTypeNullable
+ckexec/stdsql: method driverRows.ColumnTypePrecisionScale
+ckexec/stdsql: method driverRows.ColumnTypeScanType
+ckexec/stdsql: method driverRows.Columns
+ckexec/stdsql: method driverRows.HasNextResultSet
+ckexec/stdsql: method driverRows.Next
+ckexec/stdsql: method driverRows.NextResultSet
+ckexec/stdsql: method driverSessionTx.Commit
+ckexec/stdsql: method driverSessionTx.Rollback
+ckexec/stdsql: method noRetryError.As
+ckexec/stdsql: method noRetryError.Error
+ckexec/stdsql: method noRetryError.Is
+ckexec/stdsql: method noopDriver.Open
+ckexec/stdsql: method sqlBatchSink.Abort
+ckexec/stdsql: method sqlBatchSink.AppendColumnBytes
+ckexec/stdsql: method sqlBatchSink.AppendColumnSlice
+ckexec/stdsql: method sqlBatchSink.AppendColumnTicks
+ckexec/stdsql: method sqlBatchSink.Close
+ckexec/stdsql: method sqlBatchSink.Commit
+ckexec/stdsql: method sqlBatchSink.Flush
+ckexec/stdsql: method sqlBatchSink.Reset
+ckexec/stdsql: method sqlConn.Begin
+ckexec/stdsql: method sqlConn.BeginTx
+ckexec/stdsql: method sqlConn.CheckNamedValue
+ckexec/stdsql: method sqlConn.Close
+ckexec/stdsql: method sqlConn.ExecContext
+ckexec/stdsql: method sqlConn.IsValid
+ckexec/stdsql: method sqlConn.Ping
+ckexec/stdsql: method sqlConn.Prepare
+ckexec/stdsql: method sqlConn.PrepareContext
+ckexec/stdsql: method sqlConn.QueryContext
+ckexec/stdsql: method sqlConn.ResetSession
+ckexec/stdsql: method sqlStmt.CheckNamedValue
+ckexec/stdsql: method sqlStmt.Close
+ckexec/stdsql: method sqlStmt.Exec
+ckexec/stdsql: method sqlStmt.ExecContext
+ckexec/stdsql: method sqlStmt.NumInput
+ckexec/stdsql: method sqlStmt.Query
+ckexec/stdsql: method sqlStmt.QueryContext
+ckexec/stdsql: method staticValuer.Value
+ckexec/stdsql: method typedParamVal.Value
+ckexec/stdsql: method wrappedBlockStream.Close
+ckexec/stdsql: method wrappedBlockStream.Extremes
+ckexec/stdsql: method wrappedBlockStream.NextBlock
+ckexec/stdsql: method wrappedBlockStream.Stats
+ckexec/stdsql: method wrappedBlockStream.Totals
+ckexec/stdsql: type Call
+ckexec/stdsql: type DBTX
+ckexec/stdsql: type DriverOption
+ckexec/stdsql: type WrapOption
+ckexec/stdsql: type Wrapper
+ckexec/stdsql: var ErrClosed
+ckexec/stdsql: var ErrNilExecutor
+ckexec/stdsql: var ErrUnsupportedValue
+ckexec: const CapColumnarBatch
+ckexec: const CapDynamic
+ckexec: const CapExternalTables
+ckexec: const CapExtremes
+ckexec: const CapHTTPParams
+ckexec: const CapJSON
+ckexec: const CapNativeParams
+ckexec: const CapProgress
+ckexec: const CapQBit
+ckexec: const CapSessions
+ckexec: const CapStreaming
+ckexec: const CapTotals
+ckexec: const CapTransactions
+ckexec: const CapVariant
+ckexec: const ErrorKindAborted
+ckexec: const ErrorKindClientValidation
+ckexec: const ErrorKindDecode
+ckexec: const ErrorKindInternal
+ckexec: const ErrorKindRequestFailed
+ckexec: const ErrorKindSession
+ckexec: const ErrorKindTimeout
+ckexec: const ExecutionStateNotSent
+ckexec: const ExecutionStateRejected
+ckexec: const ExecutionStateUnknown
+ckexec: func AppendBytes
+ckexec: func AppendTicks
+ckexec: func AsClickHouseError
+ckexec: func AsDecodeError
+ckexec: func Bind
+ckexec: func CheckCapabilities
+ckexec: func CheckDriverCaps
+ckexec: func ClassifyError
+ckexec: func ColBytes
+ckexec: func ColSlice
+ckexec: func ColSliceAt
+ckexec: func ColTicks
+ckexec: func CompactStatement
+ckexec: func ContextWithTrace
+ckexec: func CreateSessionID
+ckexec: func FormatTraceparent
+ckexec: func InsertStructs
+ckexec: func IsClickHouseError
+ckexec: func IsDecodeError
+ckexec: func NewDecodeError
+ckexec: func NewError
+ckexec: func NewInsertBlock
+ckexec: func NewSlogPlugin
+ckexec: func NewStringColumn
+ckexec: func Observe
+ckexec: func PackStrings
+ckexec: func ParseTraceparent
+ckexec: func QueryDynamic
+ckexec: func QueryMapped
+ckexec: func QueryPlanDynamic
+ckexec: func QueryPlanMapped
+ckexec: func ReadBlocks
+ckexec: func ReadInto
+ckexec: func ReadPlanBlocks
+ckexec: func ReadPlanInto
+ckexec: func RedactDiagnostic
+ckexec: func ResolveExecOptions
+ckexec: func Run
+ckexec: func RunInSession
+ckexec: func Scalar
+ckexec: func ScalarPlan
+ckexec: func ScanPlan
+ckexec: func ScanPlanStructs
+ckexec: func ScanStructs
+ckexec: func StatementFingerprintHash
+ckexec: func StreamMapped
+ckexec: func StreamPlanMapped
+ckexec: func StructuralFingerprint
+ckexec: func TraceFromContext
+ckexec: func WithFormat
+ckexec: func WithLogs
+ckexec: func WithProfileEvents
+ckexec: func WithProfileInfo
+ckexec: func WithProgress
+ckexec: func WithQueryID
+ckexec: func WithQuotaKey
+ckexec: func WithRoles
+ckexec: func WithSessionCheck
+ckexec: func WithSessionCleanupTimeout
+ckexec: func WithSessionID
+ckexec: func WithSessionOnCleanupError
+ckexec: func WithSessionSettings
+ckexec: func WithSessionTimeout
+ckexec: func WithSettings
+ckexec: func WithSettingsMap
+ckexec: func WithSlogLevel
+ckexec: func WithSlogMaxDiagnosticBytes
+ckexec: func WithSlogUnsafeErrorDiagnostics
+ckexec: func WithSlogUnsafeStatement
+ckexec: func WithTimeout
+ckexec: func WithTxSettings
+ckexec: func WithTxSnapshot
+ckexec: method Binder.Bind
+ckexec: method Binder.BindAt
+ckexec: method Binder.BindName
+ckexec: method ColWriter.Append
+ckexec: method ColWriter.AppendSlice
+ckexec: method ColWriter.Len
+ckexec: method DecodeError.As
+ckexec: method DecodeError.Error
+ckexec: method DecodeError.Unwrap
+ckexec: method DriverCap.Has
+ckexec: method DynamicCursor.Close
+ckexec: method DynamicCursor.Columns
+ckexec: method DynamicCursor.Err
+ckexec: method DynamicCursor.Extremes
+ckexec: method DynamicCursor.Get
+ckexec: method DynamicCursor.Next
+ckexec: method DynamicCursor.Row
+ckexec: method DynamicCursor.Stats
+ckexec: method DynamicCursor.Totals
+ckexec: method Error.Error
+ckexec: method Error.Unwrap
+ckexec: method InsertBlock.Abort
+ckexec: method InsertBlock.Bytes
+ckexec: method InsertBlock.Close
+ckexec: method InsertBlock.Col
+ckexec: method InsertBlock.Commit
+ckexec: method InsertBlock.Flush
+ckexec: method InsertBlock.Reset
+ckexec: method InsertBlock.Rows
+ckexec: method MemBlock.Column
+ckexec: method MemBlock.Columns
+ckexec: method MemBlock.Rows
+ckexec: method MemColumn.Cell
+ckexec: method MemColumn.Info
+ckexec: method MemColumn.Len
+ckexec: method MemColumn.MaterializeSlice
+ckexec: method MemColumn.RawBytes
+ckexec: method MemColumn.RawSlice
+ckexec: method MemColumn.RawTicks
+ckexec: method Observation.Finish
+ckexec: method RowPlan.Err
+ckexec: method ServerException.Error
+ckexec: method Session.BeginTx
+ckexec: method Session.Capabilities
+ckexec: method Session.CompileTarget
+ckexec: method Session.CreateTemporaryTable
+ckexec: method Session.CreateTemporaryTableRaw
+ckexec: method Session.ExecPlan
+ckexec: method Session.ID
+ckexec: method Session.InsertJSONEachRowStream
+ckexec: method Session.OpenInsert
+ckexec: method Session.OpenSession
+ckexec: method Session.QueryBlocks
+ckexec: method Session.RegisterTempTable
+ckexec: method Session.RunInTx
+ckexec: method SessionQueue.Acquire
+ckexec: method TraceContext.IsSampled
+ckexec: method TraceContext.SpanIDHex
+ckexec: method TraceContext.TraceIDHex
+ckexec: method TraceContext.Traceparent
+ckexec: method TraceContext.Tracestate
+ckexec: method TraceContext.Valid
+ckexec: method Tx.Capabilities
+ckexec: method Tx.Commit
+ckexec: method Tx.CompileTarget
+ckexec: method Tx.CreateTemporaryTable
+ckexec: method Tx.CreateTemporaryTableRaw
+ckexec: method Tx.ExecPlan
+ckexec: method Tx.InsertJSONEachRowStream
+ckexec: method Tx.OpenInsert
+ckexec: method Tx.QueryBlocks
+ckexec: method Tx.Rollback
+ckexec: method Tx.SetSnapshot
+ckexec: method observerContext.Value
+ckexec: method slogPlugin.IncludeUnsafeDiagnostics
+ckexec: method slogPlugin.IncludeUnsafeStatement
+ckexec: method slogPlugin.Start
+ckexec: type BatchExecutor
+ckexec: type Binder
+ckexec: type BlockStream
+ckexec: type ColWriter
+ckexec: type ColumnBlock
+ckexec: type ColumnData
+ckexec: type ColumnInfo
+ckexec: type ColumnSliceSink
+ckexec: type DecodeError
+ckexec: type DriverCap
+ckexec: type DynamicCursor
+ckexec: type Error
+ckexec: type ErrorKind
+ckexec: type ExecConfig
+ckexec: type ExecOption
+ckexec: type ExecSummary
+ckexec: type ExecutionState
+ckexec: type Executor
+ckexec: type InsertBlock
+ckexec: type JSONStreamExecutor
+ckexec: type MemBlock
+ckexec: type MemColumn
+ckexec: type Observation
+ckexec: type ProfileInfo
+ckexec: type Progress
+ckexec: type QueryFinishEvent
+ckexec: type QueryPlugin
+ckexec: type QueryScope
+ckexec: type QueryStartEvent
+ckexec: type QueryStats
+ckexec: type Result
+ckexec: type RowPlan
+ckexec: type SafeErrorClassification
+ckexec: type ServerException
+ckexec: type Session
+ckexec: type SessionConfig
+ckexec: type SessionExecutor
+ckexec: type SessionHandle
+ckexec: type SessionOption
+ckexec: type SessionQueue
+ckexec: type SlogOption
+ckexec: type TempTableDDLSource
+ckexec: type TraceContext
+ckexec: type Tx
+ckexec: type TxOption
+ckexec: type UnsafeDiagnosticPlugin
+ckexec: var ErrEmbeddedPointerField
+ckexec: var ErrMissingCapability
+ckexec: var ErrMultipleRows
+ckexec: var ErrNoRows
+ckexec: var ErrTransactionsUnsupported
+ckom: const Version
+cksql: func AllKeywords
+cksql: func Bool
+cksql: func Embed
+cksql: func Expr
+cksql: func Ident
+cksql: func IdentParam
+cksql: func IsKeyword
+cksql: func Join
+cksql: func Keyword
+cksql: func Param
+cksql: func RawParam
+cksql: func SQL
+cksql: func WindowExpr
+cksql: method Fragment.ToSQL
+cksql: type Fragment
+cktype: const Day
+cktype: const DefaultMaxJSONDocBytes
+cktype: const DefaultMaxJSONDocDepth
+cktype: const Hour
+cktype: const MapCollisionError
+cktype: const MapCollisionKeepFirst
+cktype: const MapCollisionKeepLast
+cktype: const MaxDecimalDigits
+cktype: const MaxDecimalInput
+cktype: const MaxDecimalScale
+cktype: const Microsecond
+cktype: const Millisecond
+cktype: const Minute
+cktype: const Month
+cktype: const Nanosecond
+cktype: const NullState
+cktype: const PortableDateRange
+cktype: const Present
+cktype: const Quarter
+cktype: const RoundCeil
+cktype: const RoundExact
+cktype: const RoundFloor
+cktype: const RoundHalfAwayFromZero
+cktype: const RoundHalfEven
+cktype: const RoundTowardZero
+cktype: const Second
+cktype: const Unset
+cktype: const Week
+cktype: const WideDateRange
+cktype: const Year
+cktype: func BFloat16FromBits
+cktype: func BFloat16FromFloat32
+cktype: func Date32FromTime
+cktype: func DateFromTime
+cktype: func DateTime64FromTicks
+cktype: func DecimalFromBigInt
+cktype: func DecimalFromUnscaledBigInt
+cktype: func DecimalFromUnscaledInt128
+cktype: func DecimalFromUnscaledInt64
+cktype: func DynamicAs
+cktype: func EntriesToMap
+cktype: func FormatTime64Param
+cktype: func GeometryAs
+cktype: func Int128FromBigInt
+cktype: func Int128FromInt64
+cktype: func Int256FromBigInt
+cktype: func Int256FromInt64
+cktype: func JSONAs
+cktype: func MapToEntries
+cktype: func MustDecimalStrict
+cktype: func MustNewInterval
+cktype: func MustNewQBit
+cktype: func MustParseDate
+cktype: func MustParseDate32
+cktype: func MustParseDateTime64
+cktype: func MustParseDecimal
+cktype: func MustParseInt128
+cktype: func MustParseInt256
+cktype: func MustParseJSONDoc
+cktype: func MustParseTime
+cktype: func MustParseTime64
+cktype: func MustParseUInt128
+cktype: func MustParseUInt256
+cktype: func MustParseUUID
+cktype: func NewAggState
+cktype: func NewDate
+cktype: func NewDate32
+cktype: func NewDateTime64
+cktype: func NewDecimal
+cktype: func NewDecimalSpec
+cktype: func NewDynamic
+cktype: func NewGeometry
+cktype: func NewInterval
+cktype: func NewPoint
+cktype: func NewQBit
+cktype: func NewTime
+cktype: func NewTime64
+cktype: func NewType
+cktype: func NewUUID
+cktype: func NewUUIDv7
+cktype: func NewVariant
+cktype: func None
+cktype: func Null
+cktype: func NullDynamic
+cktype: func NullGeometry
+cktype: func NullValue
+cktype: func NullVariant
+cktype: func NullableFromPtr
+cktype: func OptFromPtr
+cktype: func ParseDate
+cktype: func ParseDate32
+cktype: func ParseDateTime64
+cktype: func ParseDecimal
+cktype: func ParseDecimalStrict
+cktype: func ParseInt128
+cktype: func ParseInt256
+cktype: func ParseIntervalUnit
+cktype: func ParseJSONDoc
+cktype: func ParseTime
+cktype: func ParseTime64
+cktype: func ParseUInt128
+cktype: func ParseUInt256
+cktype: func ParseUUID
+cktype: func ReadDate32Binary
+cktype: func ReadInt128Binary
+cktype: func ReadInt256Binary
+cktype: func ReadUInt128Binary
+cktype: func ReadUInt256Binary
+cktype: func ReadUUIDClickHouseBinary
+cktype: func Some
+cktype: func SomeNullable
+cktype: func Ticks64FromTime
+cktype: func UInt128FromBigInt
+cktype: func UInt128FromUint64
+cktype: func UInt256FromBigInt
+cktype: func UInt256FromUint64
+cktype: func UUIDFromBytes
+cktype: func ValidateDateTime64Time
+cktype: func VariantAs
+cktype: func WithExactSubseconds
+cktype: func WithLocation
+cktype: func WithMaxJSONBytes
+cktype: func WithMaxJSONDepth
+cktype: func WithWideDateRange
+cktype: func WithWideRange
+cktype: method AggState.AppendPayload
+cktype: method AggState.Equal
+cktype: method AggState.IsZero
+cktype: method AggState.Len
+cktype: method AggState.MarshalJSON
+cktype: method AggState.Payload
+cktype: method AggState.Signature
+cktype: method AggState.String
+cktype: method AggState.UnmarshalJSON
+cktype: method BFloat16.AppendBinary
+cktype: method BFloat16.AppendText
+cktype: method BFloat16.Bits
+cktype: method BFloat16.Float32
+cktype: method BFloat16.IsInf
+cktype: method BFloat16.IsNaN
+cktype: method BFloat16.MarshalJSON
+cktype: method BFloat16.MarshalText
+cktype: method BFloat16.ReadBinary
+cktype: method BFloat16.SQLValue
+cktype: method BFloat16.Scan
+cktype: method BFloat16.String
+cktype: method BFloat16.UnmarshalJSON
+cktype: method BFloat16.UnmarshalText
+cktype: method Date.AppendBinary
+cktype: method Date.AppendText
+cktype: method Date.Days
+cktype: method Date.MarshalJSON
+cktype: method Date.MarshalText
+cktype: method Date.ReadBinary
+cktype: method Date.SQLValue
+cktype: method Date.Scan
+cktype: method Date.String
+cktype: method Date.Time
+cktype: method Date.UnmarshalJSON
+cktype: method Date.UnmarshalText
+cktype: method Date32.AppendBinary
+cktype: method Date32.AppendText
+cktype: method Date32.Days
+cktype: method Date32.MarshalJSON
+cktype: method Date32.MarshalText
+cktype: method Date32.ReadBinary
+cktype: method Date32.SQLValue
+cktype: method Date32.Scan
+cktype: method Date32.String
+cktype: method Date32.Time
+cktype: method Date32.UnmarshalJSON
+cktype: method Date32.UnmarshalText
+cktype: method DateTime64.AppendText
+cktype: method DateTime64.Equal
+cktype: method DateTime64.In
+cktype: method DateTime64.Location
+cktype: method DateTime64.MarshalJSON
+cktype: method DateTime64.MarshalText
+cktype: method DateTime64.Precision
+cktype: method DateTime64.SQLValue
+cktype: method DateTime64.Scan
+cktype: method DateTime64.String
+cktype: method DateTime64.Ticks
+cktype: method DateTime64.Time
+cktype: method DateTime64.UnmarshalJSON
+cktype: method DateTime64.UnmarshalText
+cktype: method DateTime64Spec.AppendBinary
+cktype: method DateTime64Spec.ReadBinary
+cktype: method Decimal.Abs
+cktype: method Decimal.Add
+cktype: method Decimal.AppendText
+cktype: method Decimal.Cmp
+cktype: method Decimal.Coefficient
+cktype: method Decimal.Equal
+cktype: method Decimal.IsZero
+cktype: method Decimal.MarshalJSON
+cktype: method Decimal.MarshalText
+cktype: method Decimal.Mul
+cktype: method Decimal.Neg
+cktype: method Decimal.Normalize
+cktype: method Decimal.Quantize
+cktype: method Decimal.Quo
+cktype: method Decimal.SQLValue
+cktype: method Decimal.Scale
+cktype: method Decimal.Scan
+cktype: method Decimal.Sign
+cktype: method Decimal.String
+cktype: method Decimal.Sub
+cktype: method Decimal.UnmarshalJSON
+cktype: method Decimal.UnmarshalText
+cktype: method DecimalSpec.AppendBinary
+cktype: method DecimalSpec.ByteWidth
+cktype: method DecimalSpec.ReadBinary
+cktype: method DecimalSpec.Validate
+cktype: method Dynamic.IsNull
+cktype: method Dynamic.MarshalJSON
+cktype: method Dynamic.SQLValue
+cktype: method Dynamic.Scan
+cktype: method Dynamic.String
+cktype: method Dynamic.Type
+cktype: method Dynamic.UnmarshalJSON
+cktype: method Dynamic.Value
+cktype: method Geometry.IsNull
+cktype: method Geometry.MarshalJSON
+cktype: method Geometry.String
+cktype: method Geometry.Type
+cktype: method Geometry.UnmarshalJSON
+cktype: method Geometry.Validate
+cktype: method Geometry.Value
+cktype: method Int128.AppendBinary
+cktype: method Int128.AppendText
+cktype: method Int128.BigInt
+cktype: method Int128.Cmp
+cktype: method Int128.IsZero
+cktype: method Int128.MarshalBinary
+cktype: method Int128.MarshalJSON
+cktype: method Int128.MarshalText
+cktype: method Int128.ReadBinary
+cktype: method Int128.SQLValue
+cktype: method Int128.Scan
+cktype: method Int128.Sign
+cktype: method Int128.String
+cktype: method Int128.UnmarshalBinary
+cktype: method Int128.UnmarshalJSON
+cktype: method Int128.UnmarshalText
+cktype: method Int256.AppendBinary
+cktype: method Int256.AppendText
+cktype: method Int256.BigInt
+cktype: method Int256.Cmp
+cktype: method Int256.IsZero
+cktype: method Int256.MarshalBinary
+cktype: method Int256.MarshalJSON
+cktype: method Int256.MarshalText
+cktype: method Int256.ReadBinary
+cktype: method Int256.SQLValue
+cktype: method Int256.Scan
+cktype: method Int256.Sign
+cktype: method Int256.String
+cktype: method Int256.UnmarshalBinary
+cktype: method Int256.UnmarshalJSON
+cktype: method Int256.UnmarshalText
+cktype: method Interval.AppendBinary
+cktype: method Interval.AppendText
+cktype: method Interval.Int64
+cktype: method Interval.IsZero
+cktype: method Interval.MarshalJSON
+cktype: method Interval.MarshalText
+cktype: method Interval.ReadBinary
+cktype: method Interval.SQLValue
+cktype: method Interval.Scan
+cktype: method Interval.String
+cktype: method Interval.Unit
+cktype: method Interval.UnmarshalJSON
+cktype: method Interval.UnmarshalText
+cktype: method Interval.Validate
+cktype: method IntervalUnit.ClickHouseType
+cktype: method IntervalUnit.SQLUnit
+cktype: method IntervalUnit.String
+cktype: method IntervalUnit.Valid
+cktype: method JSONDoc.AppendJSON
+cktype: method JSONDoc.AppendText
+cktype: method JSONDoc.Bytes
+cktype: method JSONDoc.IsZero
+cktype: method JSONDoc.MarshalJSON
+cktype: method JSONDoc.MarshalText
+cktype: method JSONDoc.Path
+cktype: method JSONDoc.SQLValue
+cktype: method JSONDoc.Scan
+cktype: method JSONDoc.String
+cktype: method JSONDoc.UnmarshalJSON
+cktype: method JSONDoc.UnmarshalText
+cktype: method LineString.MarshalJSON
+cktype: method LineString.SQLValue
+cktype: method LineString.Scan
+cktype: method LineString.UnmarshalJSON
+cktype: method LineString.Validate
+cktype: method MultiLineString.MarshalJSON
+cktype: method MultiLineString.SQLValue
+cktype: method MultiLineString.Scan
+cktype: method MultiLineString.UnmarshalJSON
+cktype: method MultiLineString.Validate
+cktype: method MultiPoint.MarshalJSON
+cktype: method MultiPoint.SQLValue
+cktype: method MultiPoint.Scan
+cktype: method MultiPoint.UnmarshalJSON
+cktype: method MultiPoint.Validate
+cktype: method MultiPolygon.MarshalJSON
+cktype: method MultiPolygon.SQLValue
+cktype: method MultiPolygon.Scan
+cktype: method MultiPolygon.UnmarshalJSON
+cktype: method MultiPolygon.Validate
+cktype: method Nullable.AnyValue
+cktype: method Nullable.Get
+cktype: method Nullable.IsNull
+cktype: method Nullable.MarshalJSON
+cktype: method Nullable.MarshalJSONTo
+cktype: method Nullable.Optional
+cktype: method Nullable.Or
+cktype: method Nullable.Ptr
+cktype: method Nullable.SQLValue
+cktype: method Nullable.Scan
+cktype: method Nullable.UnmarshalJSON
+cktype: method Nullable.UnmarshalJSONFrom
+cktype: method Option.AnyValue
+cktype: method Option.Get
+cktype: method Option.IsNull
+cktype: method Option.IsPresent
+cktype: method Option.IsUnset
+cktype: method Option.IsZero
+cktype: method Option.MarshalJSON
+cktype: method Option.MarshalJSONTo
+cktype: method Option.SQLValue
+cktype: method Option.Scan
+cktype: method Option.State
+cktype: method Option.UnmarshalJSON
+cktype: method Option.UnmarshalJSONFrom
+cktype: method Point.AppendBinary
+cktype: method Point.AppendText
+cktype: method Point.IsFinite
+cktype: method Point.MarshalJSON
+cktype: method Point.MarshalText
+cktype: method Point.ReadBinary
+cktype: method Point.SQLValue
+cktype: method Point.Scan
+cktype: method Point.UnmarshalJSON
+cktype: method Point.UnmarshalText
+cktype: method Point.Validate
+cktype: method Point.X
+cktype: method Point.Y
+cktype: method Polygon.MarshalJSON
+cktype: method Polygon.SQLValue
+cktype: method Polygon.Scan
+cktype: method Polygon.UnmarshalJSON
+cktype: method Polygon.Validate
+cktype: method QBit.At
+cktype: method QBit.Dim
+cktype: method QBit.ElementBits
+cktype: method QBit.Equal
+cktype: method QBit.IsZero
+cktype: method QBit.MarshalJSON
+cktype: method QBit.SQLValue
+cktype: method QBit.Scan
+cktype: method QBit.String
+cktype: method QBit.UnmarshalJSON
+cktype: method QBit.Values
+cktype: method Ring.MarshalJSON
+cktype: method Ring.SQLValue
+cktype: method Ring.Scan
+cktype: method Ring.UnmarshalJSON
+cktype: method Ring.Validate
+cktype: method RoundingMode.String
+cktype: method RoundingMode.Validate
+cktype: method Ticks64.SQLValue
+cktype: method Ticks64.Scan
+cktype: method Ticks64.Time
+cktype: method Time.AppendBinary
+cktype: method Time.AppendText
+cktype: method Time.MarshalJSON
+cktype: method Time.MarshalText
+cktype: method Time.ReadBinary
+cktype: method Time.SQLValue
+cktype: method Time.Scan
+cktype: method Time.Seconds
+cktype: method Time.String
+cktype: method Time.UnmarshalJSON
+cktype: method Time.UnmarshalText
+cktype: method Time64.AppendText
+cktype: method Time64.IsZero
+cktype: method Time64.MarshalJSON
+cktype: method Time64.MarshalText
+cktype: method Time64.Precision
+cktype: method Time64.SQLValue
+cktype: method Time64.Scan
+cktype: method Time64.String
+cktype: method Time64.Ticks
+cktype: method Time64.UnmarshalJSON
+cktype: method Time64.UnmarshalText
+cktype: method Time64Spec.AppendBinary
+cktype: method Time64Spec.ReadBinary
+cktype: method Type.SQL
+cktype: method Type.String
+cktype: method Type.Valid
+cktype: method UInt128.AppendBinary
+cktype: method UInt128.AppendText
+cktype: method UInt128.BigInt
+cktype: method UInt128.Cmp
+cktype: method UInt128.IsZero
+cktype: method UInt128.MarshalBinary
+cktype: method UInt128.MarshalJSON
+cktype: method UInt128.MarshalText
+cktype: method UInt128.ReadBinary
+cktype: method UInt128.SQLValue
+cktype: method UInt128.Scan
+cktype: method UInt128.Sign
+cktype: method UInt128.String
+cktype: method UInt128.UnmarshalBinary
+cktype: method UInt128.UnmarshalJSON
+cktype: method UInt128.UnmarshalText
+cktype: method UInt256.AppendBinary
+cktype: method UInt256.AppendText
+cktype: method UInt256.BigInt
+cktype: method UInt256.Cmp
+cktype: method UInt256.IsZero
+cktype: method UInt256.MarshalBinary
+cktype: method UInt256.MarshalJSON
+cktype: method UInt256.MarshalText
+cktype: method UInt256.ReadBinary
+cktype: method UInt256.SQLValue
+cktype: method UInt256.Scan
+cktype: method UInt256.Sign
+cktype: method UInt256.String
+cktype: method UInt256.UnmarshalBinary
+cktype: method UInt256.UnmarshalJSON
+cktype: method UInt256.UnmarshalText
+cktype: method UUID.AppendClickHouseBinary
+cktype: method UUID.AppendText
+cktype: method UUID.Bytes
+cktype: method UUID.Compare
+cktype: method UUID.IsZero
+cktype: method UUID.MarshalJSON
+cktype: method UUID.MarshalText
+cktype: method UUID.ReadClickHouseBinary
+cktype: method UUID.SQLValue
+cktype: method UUID.Scan
+cktype: method UUID.String
+cktype: method UUID.UnmarshalJSON
+cktype: method UUID.UnmarshalText
+cktype: method Variant.IsNull
+cktype: method Variant.MarshalJSON
+cktype: method Variant.SQLValue
+cktype: method Variant.Scan
+cktype: method Variant.String
+cktype: method Variant.Type
+cktype: method Variant.UnmarshalJSON
+cktype: method Variant.Value
+cktype: type AggState
+cktype: type AnyType
+cktype: type BFloat16
+cktype: type Date
+cktype: type Date32
+cktype: type DateOption
+cktype: type DateRangeMode
+cktype: type DateTime64
+cktype: type DateTime64Option
+cktype: type DateTime64Spec
+cktype: type Decimal
+cktype: type DecimalSpec
+cktype: type Dynamic
+cktype: type Geometry
+cktype: type Int128
+cktype: type Int256
+cktype: type Interval
+cktype: type IntervalUnit
+cktype: type JSONDoc
+cktype: type JSONDocOption
+cktype: type LineString
+cktype: type MapCollisionPolicy
+cktype: type MapEntry
+cktype: type MultiLineString
+cktype: type MultiPoint
+cktype: type MultiPolygon
+cktype: type Nullable
+cktype: type Option
+cktype: type OptionState
+cktype: type Optional
+cktype: type Point
+cktype: type Polygon
+cktype: type QBit
+cktype: type QBitElement
+cktype: type Ring
+cktype: type RoundingMode
+cktype: type Ticks64
+cktype: type Time
+cktype: type Time64
+cktype: type Time64Spec
+cktype: type Type
+cktype: type UInt128
+cktype: type UInt256
+cktype: type UUID
+cktype: type Variant
+cktype: var ErrDecimalBudget
+cktype: var ErrDecimalInexact
+cktype: var ErrDecimalSyntax
+expr: const FunnelAllowReentry
+expr: const FunnelStrict
+expr: const FunnelStrictDeduplication
+expr: const FunnelStrictIncrease
+expr: const FunnelStrictOnce
+expr: const FunnelStrictOrder
+expr: func Abs
+expr: func AbsDecimal
+expr: func Add
+expr: func AddDecimal
+expr: func AddDecimalOpt
+expr: func AddInterval
+expr: func AggCall
+expr: func And
+expr: func ArgMax
+expr: func ArgMaxMerge
+expr: func ArgMin
+expr: func ArrayAt
+expr: func ArrayConcat
+expr: func ArrayDistinct
+expr: func ArrayFilter
+expr: func ArrayFold
+expr: func ArrayIntersect
+expr: func ArrayMap
+expr: func ArrayReverseSort
+expr: func ArraySort
+expr: func Avg
+expr: func AvgDecimal
+expr: func AvgOpt
+expr: func BoolFromAST
+expr: func Call
+expr: func CallBool
+expr: func Case
+expr: func Coalesce
+expr: func CoalesceOpt
+expr: func Contains
+expr: func CosineDistance
+expr: func CosineDistanceTransposed
+expr: func Count
+expr: func CountCol
+expr: func CurrentRow
+expr: func DateDiff
+expr: func DenseRank
+expr: func Div
+expr: func DivideDecimal
+expr: func DivideDecimalOpt
+expr: func DotProduct
+expr: func EndsWith
+expr: func ExtractType
+expr: func False
+expr: func FillFrom
+expr: func FillStaleness
+expr: func FillStep
+expr: func FillTo
+expr: func FirstValue
+expr: func Following
+expr: func FollowingInterval
+expr: func FromAST
+expr: func GeoDistance
+expr: func GreatCircleDistance
+expr: func Grouping
+expr: func Has
+expr: func HasAll
+expr: func HasAllTokens
+expr: func HasAny
+expr: func HasAnyTokens
+expr: func HasExpr
+expr: func HasToken
+expr: func HasTokenCaseInsensitive
+expr: func ILike
+expr: func ILikeOpt
+expr: func IPv4NumToString
+expr: func IPv6NumToString
+expr: func IfNull
+expr: func IfNullExpr
+expr: func IfNullOpt
+expr: func IfNullOptExpr
+expr: func Interval
+expr: func IntervalTZ
+expr: func IsIPAddressInRange
+expr: func JSONPath
+expr: func JSONSubobject
+expr: func KeysetCursor
+expr: func KeysetGt2
+expr: func KeysetLt2
+expr: func L1Distance
+expr: func L2Distance
+expr: func L2DistanceTransposed
+expr: func L2SquaredDistance
+expr: func LagInFrame
+expr: func LagInFrameDefault
+expr: func Lambda1
+expr: func Lambda2
+expr: func LambdaParam
+expr: func LastValue
+expr: func LeadInFrame
+expr: func LeadInFrameDefault
+expr: func Like
+expr: func LikeOpt
+expr: func Lit
+expr: func Lower
+expr: func LowerOpt
+expr: func MapAt
+expr: func MapContains
+expr: func Max
+expr: func MaxOpt
+expr: func Merge
+expr: func Min
+expr: func MinOpt
+expr: func Mul
+expr: func MultiSearchAnyCaseInsensitive
+expr: func MultiplyDecimal
+expr: func MultiplyDecimalOpt
+expr: func NewGroupItem
+expr: func Not
+expr: func Now
+expr: func Now64
+expr: func NthValue
+expr: func Ntile
+expr: func NullIf
+expr: func NullIfExpr
+expr: func Nullable
+expr: func Omitted
+expr: func Opt
+expr: func OptSlice
+expr: func Or
+expr: func Origin
+expr: func OriginTime
+expr: func Param
+expr: func ParametricAgg
+expr: func PointInPolygon
+expr: func Preceding
+expr: func PrecedingInterval
+expr: func Quantile
+expr: func QuantileExact
+expr: func QuantileExactExclusive
+expr: func QuantileExactInclusive
+expr: func QuantileExactWeighted
+expr: func QuantileTDigest
+expr: func QuantileTDigestMerge
+expr: func Quantiles
+expr: func QuantilesExact
+expr: func QuantilesTDigest
+expr: func Rank
+expr: func Regexp
+expr: func RequiredSlice
+expr: func Retention
+expr: func RowNumber
+expr: func SafeDiv
+expr: func SafeDivideDecimal
+expr: func Sqrt
+expr: func StartsWith
+expr: func StddevPop
+expr: func StddevSamp
+expr: func Sub
+expr: func SubDecimal
+expr: func SubDecimalOpt
+expr: func SubInterval
+expr: func Sum
+expr: func SumArray
+expr: func SumFloat64
+expr: func SumIfMerge
+expr: func SumInt64
+expr: func SumMerge
+expr: func SumOpt
+expr: func SumUInt64
+expr: func ToDate
+expr: func ToDateTime
+expr: func ToDateTime64
+expr: func ToDecimal128
+expr: func ToDecimal256
+expr: func ToIPv4
+expr: func ToIPv6
+expr: func ToStartOfFiveMinutes
+expr: func ToStartOfInterval
+expr: func ToYYYYMM
+expr: func TopK
+expr: func TopKWeighted
+expr: func True
+expr: func Tuple
+expr: func TupleElement
+expr: func TupleField
+expr: func TypedLit
+expr: func UnboundedFollowing
+expr: func UnboundedPreceding
+expr: func UniqCombined
+expr: func UniqExact
+expr: func Upper
+expr: func UpperOpt
+expr: func VarPop
+expr: func VarSamp
+expr: func When
+expr: func WindowCall
+expr: func WindowDef
+expr: func WindowFromAST
+expr: func WindowFunnel
+expr: method Agg.Distinct
+expr: method Agg.Filter
+expr: method Agg.If
+expr: method Agg.OrDefault
+expr: method Agg.OrNull
+expr: method Agg.Over
+expr: method Agg.OverNamed
+expr: method Agg.State
+expr: method Agg.StateIf
+expr: method Bool.AliasName
+expr: method Bool.And
+expr: method Bool.As
+expr: method Bool.ExprAST
+expr: method Bool.IsOmitted
+expr: method Bool.IsTainted
+expr: method Bool.Not
+expr: method Bool.Or
+expr: method Bool.TypeDesc
+expr: method CaseBuilder.Else
+expr: method CaseBuilder.End
+expr: method CaseBuilder.EndNullable
+expr: method CaseBuilder.When
+expr: method Expr.AliasName
+expr: method Expr.As
+expr: method Expr.Asc
+expr: method Expr.Between
+expr: method Expr.BetweenExpr
+expr: method Expr.Cast
+expr: method Expr.Desc
+expr: method Expr.Eq
+expr: method Expr.EqExpr
+expr: method Expr.ExprAST
+expr: method Expr.GlobalIn
+expr: method Expr.GlobalInSubquery
+expr: method Expr.GlobalNotIn
+expr: method Expr.GlobalNotInSubquery
+expr: method Expr.Gt
+expr: method Expr.GtExpr
+expr: method Expr.Gte
+expr: method Expr.GteExpr
+expr: method Expr.In
+expr: method Expr.InSubquery
+expr: method Expr.IsNotNull
+expr: method Expr.IsNull
+expr: method Expr.Lt
+expr: method Expr.LtExpr
+expr: method Expr.Lte
+expr: method Expr.LteExpr
+expr: method Expr.Neq
+expr: method Expr.NeqExpr
+expr: method Expr.NotIn
+expr: method Expr.NotInSubquery
+expr: method Expr.ResultName
+expr: method Expr.TryCast
+expr: method Expr.TypeDesc
+expr: method FunnelAgg.Modes
+expr: method Lambda.AliasName
+expr: method Lambda.ExprAST
+expr: method Lambda.LambdaAST
+expr: method Lambda.TypeDesc
+expr: method Order.Collate
+expr: method Order.NullsFirst
+expr: method Order.NullsLast
+expr: method Order.OrderAST
+expr: method Order.WithFill
+expr: method Window.IgnoreNulls
+expr: method Window.Over
+expr: method Window.OverNamed
+expr: method Window.RespectNulls
+expr: method WindowSpec.GroupsBetween
+expr: method WindowSpec.OrderBy
+expr: method WindowSpec.PartitionBy
+expr: method WindowSpec.RangeBetween
+expr: method WindowSpec.Ref
+expr: method WindowSpec.RowsBetween
+expr: method WindowSpec.SpecAST
+expr: method groupItemBox.AliasName
+expr: method groupItemBox.ExprAST
+expr: method groupItemBox.TypeDesc
+expr: type Agg
+expr: type AnyExpr
+expr: type Bool
+expr: type CaseBuilder
+expr: type Cursor2
+expr: type DecimalLike
+expr: type DynamicLike
+expr: type Expr
+expr: type FillOption
+expr: type Filter
+expr: type Float
+expr: type FunnelAgg
+expr: type FunnelMode
+expr: type GroupItem
+expr: type Integer
+expr: type IntervalOpt
+expr: type Lambda
+expr: type Number
+expr: type Order
+expr: type Ordered
+expr: type SelectItem
+expr: type Signed
+expr: type Summable
+expr: type Temporal
+expr: type TypedExpr
+expr: type Unsigned
+expr: type Vector
+expr: type Window
+expr: type WindowBound
+expr: type WindowSpec
+query: const CapBatch
+query: const CapDynamic
+query: const CapExternalTables
+query: const CapJSON
+query: const CapNativeParams
+query: const CapQBit
+query: const CapStreaming
+query: const CapTotals
+query: const CapVariant
+query: const ParamClickHouseHTTP
+query: const ParamClickHouseNamedStd
+query: const ParamClickHouseNative
+query: const ParamInlineLiteral
+query: const ParamPositionalQMark
+query: const SettingsInlineAll
+query: const SettingsInlineForced
+query: const SettingsWireOutOfBand
+query: func All
+query: func Anti
+query: func Any
+query: func AppendInlineSettings
+query: func ArrayElem
+query: func CTE
+query: func Carry
+query: func ConvertParams
+query: func CreateMaterializedView
+query: func Cube
+query: func DefaultTarget
+query: func ExternalCol
+query: func ExternalTableFromSchema
+query: func Final
+query: func FormatSettingValue
+query: func From
+query: func FromCTE
+query: func FromExternalTable
+query: func FromSubquery
+query: func FromTableFunc
+query: func Global
+query: func GroupingSets
+query: func HTTPTarget
+query: func InsertInto
+query: func InterpolateAs
+query: func Limit
+query: func Local
+query: func MaterializedCTE
+query: func NewExternalTable
+query: func NotMaterializedCTE
+query: func Offset
+query: func OrderBy
+query: func Prewhere
+query: func RecursiveCTE
+query: func ResolveTarget
+query: func Rollup
+query: func Sample
+query: func ScalarCTE
+query: func ScalarSubquery
+query: func Semi
+query: func Setting
+query: func Settings
+query: func StdSQLTarget
+query: func Subquery
+query: func Using
+query: func ValidateSettings
+query: func Where
+query: func WithParamDialect
+query: func WithParamPrefix
+query: func WithSettingsMode
+query: func WithTarget
+query: method Builder.ClearPagination
+query: method Builder.Distinct
+query: method Builder.DistinctOn
+query: method Builder.ExternalTables
+query: method Builder.GroupBy
+query: method Builder.GroupByAll
+query: method Builder.Having
+query: method Builder.JoinUseDefaults
+query: method Builder.Limit
+query: method Builder.LimitBy
+query: method Builder.Offset
+query: method Builder.OrderBy
+query: method Builder.Qualify
+query: method Builder.ReplaceSelect
+query: method Builder.Select
+query: method Builder.Settings
+query: method Builder.Where
+query: method Builder.WithTotals
+query: method CompiledPlan.EffectiveSettings
+query: method ExternalTableSpec.Col
+query: method ExternalTableSpec.ColByName
+query: method ExternalTableSpec.RelationAST
+query: method InsertBuilder.BatchSpec
+query: method InsertBuilder.Columns
+query: method InsertBuilder.FromSelect
+query: method InsertBuilder.Row
+query: method InsertBuilder.Settings
+query: method InsertBuilder.ToSQL
+query: method MaterializedViewStmt.CreateDDL
+query: method MaterializedViewStmt.Database
+query: method MaterializedViewStmt.DropDDL
+query: method MaterializedViewStmt.IfNotExists
+query: method MaterializedViewStmt.OnCluster
+query: method MaterializedViewStmt.OrReplace
+query: method MaterializedViewStmt.Populate
+query: method MaterializedViewStmt.Settings
+query: method MaterializedViewStmt.To
+query: method MaterializedViewStmt.ToSQL
+query: method Query.Apply
+query: method Query.ArrayJoin
+query: method Query.AsofJoin
+query: method Query.AsofLeftJoin
+query: method Query.ClearPagination
+query: method Query.CrossJoin
+query: method Query.Distinct
+query: method Query.DistinctOn
+query: method Query.ExternalTables
+query: method Query.Format
+query: method Query.FullJoin
+query: method Query.GroupBy
+query: method Query.GroupByAll
+query: method Query.Having
+query: method Query.InnerJoin
+query: method Query.Interpolate
+query: method Query.JoinUseDefaults
+query: method Query.LeftAntiJoin
+query: method Query.LeftArrayJoin
+query: method Query.LeftJoin
+query: method Query.LeftSemiJoin
+query: method Query.Limit
+query: method Query.LimitBy
+query: method Query.LimitByOffset
+query: method Query.Offset
+query: method Query.OrderBy
+query: method Query.OrderByAll
+query: method Query.PasteJoin
+query: method Query.Pipe
+query: method Query.PipeWhen
+query: method Query.ProjectionCount
+query: method Query.Qualify
+query: method Query.RenderQuery
+query: method Query.ReplaceSelect
+query: method Query.RightJoin
+query: method Query.Select
+query: method Query.Settings
+query: method Query.ToSQL
+query: method Query.UnionAll
+query: method Query.UnionDistinct
+query: method Query.Where
+query: method Query.Window
+query: method Query.With
+query: method Query.WithTotals
+query: method RecursiveDef.Col
+query: method RecursiveTable.RelationAST
+query: method SubqueryRef.Col
+query: method SubqueryRef.RelationAST
+query: method TableCTE.Col
+query: method TableCTE.ColByName
+query: method TableCTE.RelationAST
+query: method groupModExpr.Render
+query: method groupModExpr.TypeDesc
+query: method groupModExpr.Walk
+query: type AnyQuery
+query: type ArrayJoinItem
+query: type BoundParam
+query: type Builder
+query: type CTEDef
+query: type CompileOption
+query: type CompileTarget
+query: type CompiledPlan
+query: type DriverCapabilities
+query: type ExternalTableColumn
+query: type ExternalTableSpec
+query: type InsertBuilder
+query: type InsertColSpec
+query: type InsertSpec
+query: type InterpolateItem
+query: type JoinOption
+query: type MaterializedViewStmt
+query: type Mod
+query: type ParamDialect
+query: type ProjectionMeta
+query: type Query
+query: type RecursiveDef
+query: type RecursiveTable
+query: type ScalarRef
+query: type SettingKV
+query: type SettingsMode
+query: type SubqueryRef
+query: type TableCTE
+schema: const RoleAlias
+schema: const RoleEphemeral
+schema: const RoleMaterialized
+schema: const RoleWritable
+schema: func AggregateFunction
+schema: func AggregatingMergeTree
+schema: func Array
+schema: func BFloat16
+schema: func Bool
+schema: func CoalescingMergeTree
+schema: func Codec
+schema: func CollapsingMergeTree
+schema: func CustomCodec
+schema: func CustomEngine
+schema: func Date
+schema: func Date32
+schema: func DateTime
+schema: func DateTime64
+schema: func DateTime64Ticks
+schema: func Decimal
+schema: func Decimal128
+schema: func Decimal256
+schema: func Decimal32
+schema: func Decimal64
+schema: func Default
+schema: func Define
+schema: func DefineIn
+schema: func DefineTemporary
+schema: func Distributed
+schema: func Dynamic
+schema: func Enum16
+schema: func Enum8
+schema: func Final
+schema: func FixedString
+schema: func Float32
+schema: func Float64
+schema: func Geometry
+schema: func IPv4
+schema: func IPv6
+schema: func Int128
+schema: func Int16
+schema: func Int256
+schema: func Int32
+schema: func Int64
+schema: func Int8
+schema: func JSON
+schema: func LineString
+schema: func LogEngine
+schema: func LowCardinality
+schema: func Map
+schema: func Memory
+schema: func MergeTree
+schema: func MultiLineString
+schema: func MultiPoint
+schema: func MultiPolygon
+schema: func NamedTuple
+schema: func NamedTupleType
+schema: func Nested
+schema: func NestedType
+schema: func NullEngine
+schema: func Nullable
+schema: func PartOffset
+schema: func Point
+schema: func Polygon
+schema: func Projection
+schema: func QBit
+schema: func ReplacingMergeTree
+schema: func ReplicatedAggregatingMergeTree
+schema: func ReplicatedCoalescingMergeTree
+schema: func ReplicatedCollapsingMergeTree
+schema: func ReplicatedMergeTree
+schema: func ReplicatedReplacingMergeTree
+schema: func ReplicatedSummingMergeTree
+schema: func ReplicatedVersionedCollapsingMergeTree
+schema: func Ring
+schema: func Sample
+schema: func SampleFactor
+schema: func Setting
+schema: func SharedAggregatingMergeTree
+schema: func SharedCoalescingMergeTree
+schema: func SharedCollapsingMergeTree
+schema: func SharedMergeTree
+schema: func SharedReplacingMergeTree
+schema: func SharedSummingMergeTree
+schema: func SharedVersionedCollapsingMergeTree
+schema: func SimpleAggregateFunction
+schema: func SkipIndex
+schema: func String
+schema: func StripeLog
+schema: func SummingMergeTree
+schema: func TTLDelete
+schema: func TTLRecompress
+schema: func TTLToDisk
+schema: func TTLToVolume
+schema: func TextIndex
+schema: func TinyLog
+schema: func Tuple
+schema: func TupleType
+schema: func UInt128
+schema: func UInt16
+schema: func UInt256
+schema: func UInt32
+schema: func UInt64
+schema: func UInt8
+schema: func UUID
+schema: func Variant
+schema: func VectorIndex
+schema: func VersionedCollapsingMergeTree
+schema: func View
+schema: func ZSTD
+schema: method Col.ColumnName
+schema: method Col.Role
+schema: method Col.Set
+schema: method Col.SetDefault
+schema: method Col.SetExpr
+schema: method Col.SetOptional
+schema: method Col.Type
+schema: method Col.TypeDesc
+schema: method ComputedCol.ColumnName
+schema: method ComputedCol.Role
+schema: method ComputedCol.Type
+schema: method ComputedCol.TypeDesc
+schema: method Def.Alias
+schema: method Def.Col
+schema: method Def.Engine
+schema: method Def.Ephemeral
+schema: method Def.EphemeralRef
+schema: method Def.Index
+schema: method Def.Materialized
+schema: method Def.OrderBy
+schema: method Def.PartitionBy
+schema: method Def.PrimaryKey
+schema: method Def.Projection
+schema: method Def.SampleBy
+schema: method Def.Settings
+schema: method Def.TTL
+schema: method Engine.EngineSQL
+schema: method EphemeralCol.ColumnName
+schema: method EphemeralCol.Role
+schema: method EphemeralCol.Set
+schema: method EphemeralCol.SetDefault
+schema: method EphemeralCol.SetOptional
+schema: method EphemeralCol.Type
+schema: method EphemeralCol.TypeDesc
+schema: method ModifiedTable.RelationAST
+schema: method ModifiedTable.TableMetaInfo
+schema: method ModifiedTable.Validate
+schema: method ProjectionDef.GroupBy
+schema: method ProjectionDef.OrderBy
+schema: method Table.AliasName
+schema: method Table.As
+schema: method Table.Columns
+schema: method Table.CreateDDL
+schema: method Table.CreateTemporaryDDL
+schema: method Table.Database
+schema: method Table.DropDDL
+schema: method Table.RelationAST
+schema: method Table.SourceID
+schema: method Table.TableMetaInfo
+schema: method Table.TableName
+schema: method Table.Temporary
+schema: method Table.Validate
+schema: type Assignment
+schema: type Cap
+schema: type CapFinalizable
+schema: type CapMergeTree
+schema: type CapPlain
+schema: type CodecSpec
+schema: type Col
+schema: type ColOption
+schema: type ColumnMeta
+schema: type ColumnRole
+schema: type ComputedCol
+schema: type Def
+schema: type DistConfig
+schema: type Engine
+schema: type EngineColRef
+schema: type EnumMember
+schema: type EphemeralCol
+schema: type FinalizableCap
+schema: type IndexArg
+schema: type IndexDef
+schema: type InsertCol
+schema: type InsertColumn
+schema: type MergeTreeCap
+schema: type ModifiedTable
+schema: type ProjectionDef
+schema: type SettingKV
+schema: type TTLRule
+schema: type Table
+schema: type TableInfo
+schema: type TableSource
+schema: type TextIndexConfig
+schema: type TupleFieldSpec
+schema: type VectorIndexConfig
+schema: var Delta
+schema: var DoubleDelta
+schema: var FPC
+schema: var Gorilla
+schema: var LZ4
+schema: var LZ4HC
+schema: var T64

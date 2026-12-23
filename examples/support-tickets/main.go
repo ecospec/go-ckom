@@ -9,16 +9,20 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/mail"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/ckexec/ckhttp"
+	"github.com/ecospec/go-ckom/cksql"
 	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
 const (
@@ -26,21 +30,31 @@ const (
 	exampleTitle = "Support ticket queue with typed validation"
 )
 
+type ticketsTable struct {
+	schema.Table[ticketsTable, schema.CapPlain]
+	TicketID       schema.Col[uint32]
+	Status         schema.Col[string]
+	Priority       schema.Col[string]
+	RequesterEmail schema.Col[string]
+	Account        schema.Col[cktype.JSONDoc]
+}
+
 var (
-	ticketSchema = ckom.NewTableBuilder("tickets", ckom.NewMemory())
-	ticketID     = ckom.AddColumn(ticketSchema, ckom.Column("ticket_id", ckom.UInt32()))
-	status       = ckom.AddColumn(ticketSchema, ckom.Column("status", ckom.Enum8(
-		ckom.EnumMember{Label: "new", Value: 1}, ckom.EnumMember{Label: "open", Value: 2},
-		ckom.EnumMember{Label: "pending", Value: 3}, ckom.EnumMember{Label: "hold", Value: 4},
-		ckom.EnumMember{Label: "solved", Value: 5}, ckom.EnumMember{Label: "closed", Value: 6},
-	)))
-	priority = ckom.AddColumn(ticketSchema, ckom.Column("priority", ckom.Enum8(
-		ckom.EnumMember{Label: "low", Value: 1}, ckom.EnumMember{Label: "normal", Value: 2},
-		ckom.EnumMember{Label: "high", Value: 3}, ckom.EnumMember{Label: "urgent", Value: 4},
-	)))
-	requesterEmail  = ckom.AddColumn(ticketSchema, ckom.Column("requester_email", ckom.String()))
-	account         = ckom.AddColumn(ticketSchema, ckom.Column("account", ckom.JSON(ckom.JSONHintPath("plan", ckom.String()))))
-	tickets         = ticketSchema.Build()
+	tickets = schema.DefineTemporary("tickets", func(t *ticketsTable, d *schema.Def[schema.CapPlain]) {
+		d.Engine(schema.Memory())
+		t.TicketID = d.Col("ticket_id", schema.UInt32())
+		t.Status = d.Col("status", schema.Enum8(
+			schema.EnumMember{Name: "new", Value: 1}, schema.EnumMember{Name: "open", Value: 2},
+			schema.EnumMember{Name: "pending", Value: 3}, schema.EnumMember{Name: "hold", Value: 4},
+			schema.EnumMember{Name: "solved", Value: 5}, schema.EnumMember{Name: "closed", Value: 6},
+		))
+		t.Priority = d.Col("priority", schema.Enum8(
+			schema.EnumMember{Name: "low", Value: 1}, schema.EnumMember{Name: "normal", Value: 2},
+			schema.EnumMember{Name: "high", Value: 3}, schema.EnumMember{Name: "urgent", Value: 4},
+		))
+		t.RequesterEmail = d.Col("requester_email", schema.String())
+		t.Account = d.Col("account", schema.JSON("plan String"))
+	})
 	errInvalidEmail = errors.New("expected an email address")
 )
 
@@ -57,8 +71,8 @@ type queueRow struct {
 	Plan     string `db:"plan" json:"plan"`
 }
 
-func insertTickets(ctx context.Context, runner ckom.Runner, rows ...ticketInput) error {
-	insert := ckom.Insert(tickets)
+func insertTickets(ctx context.Context, exec ckexec.Executor, rows ...ticketInput) error {
+	ins := query.InsertInto(tickets)
 	for _, row := range rows {
 		email := strings.ToLower(strings.TrimSpace(row.Email))
 		address, err := mail.ParseAddress(email)
@@ -69,22 +83,35 @@ func insertTickets(ctx context.Context, runner ckom.Runner, rows ...ticketInput)
 		if err != nil {
 			return fmt.Errorf("ticket %d account: %w", row.ID, err)
 		}
-		insert = insert.Values(ckom.Value(ticketID, row.ID), ckom.Value(status, row.Status),
-			ckom.Value(priority, row.Priority), ckom.Value(requesterEmail, email), ckom.Value(account, doc))
+		ins = ins.Row(
+			tickets.TicketID.Set(row.ID),
+			tickets.Status.Set(row.Status),
+			tickets.Priority.Set(row.Priority),
+			tickets.RequesterEmail.Set(email),
+			tickets.Account.Set(doc),
+		)
 	}
-	return insert.Exec(ctx, runner)
+	plan, err := ins.ToSQL(query.WithParamDialect(query.ParamInlineLiteral))
+	if err != nil {
+		return err
+	}
+	_, err = ckexec.Run(ctx, exec, plan)
+	return err
 }
 
-func queryTickets(ctx context.Context, runner ckom.Runner, statuses []string) ([]queueRow, error) {
-	plan := ckom.As(ckom.JSONPathExpr[string](account, "plan"), "plan")
-	return ckom.From(tickets).Where(ckom.In(status, statuses)).
-		OrderBy(ckom.Desc(priority), ckom.Asc(ticketID)).
-		ScanStructs[queueRow](ticketID, status, priority, requesterEmail, plan).All(ctx, runner)
+func queryTickets(ctx context.Context, exec ckexec.Executor, statuses []string) ([]queueRow, error) {
+	plan := cksql.Expr(cksql.SQL("?.plan", tickets.Account), schema.String()).As("plan")
+	q := query.From(tickets).
+		Select(tickets.TicketID, tickets.Status, tickets.Priority, tickets.RequesterEmail, plan).
+		Where(tickets.Status.In(statuses...)).
+		OrderBy(tickets.Priority.Desc(), tickets.TicketID.Asc())
+	res, err := ckexec.ScanStructs[queueRow](ctx, exec, q)
+	return res.Rows, err
 }
 
-func withTickets(ctx context.Context, client *ckom.Client, use func(context.Context, *ckom.Session) error) error {
+func withTickets(ctx context.Context, drv ckexec.Executor, use func(context.Context, *ckexec.Session) error) error {
 	var cleanupErr error
-	_, err := ckom.RunInSession(ctx, client, func(ctx context.Context, session *ckom.Session) (struct{}, error) {
+	_, err := ckexec.RunInSession(ctx, drv, func(ctx context.Context, session *ckexec.Session) (struct{}, error) {
 		if err := session.CreateTemporaryTable(ctx, tickets); err != nil {
 			return struct{}{}, err
 		}
@@ -98,16 +125,16 @@ func withTickets(ctx context.Context, client *ckom.Client, use func(context.Cont
 			return struct{}{}, err
 		}
 		return struct{}{}, use(ctx, session)
-	}, ckom.WithSessionOnCleanupError(func(errs []error, _ string) { cleanupErr = errors.Join(errs...) }))
+	}, ckexec.WithSessionOnCleanupError(func(errs []error, _ string) { cleanupErr = errors.Join(errs...) }))
 	return errors.Join(err, cleanupErr)
 }
 
-func run(ctx context.Context, client *ckom.Client) error {
+func run(ctx context.Context, drv ckexec.Executor) error {
 	var result struct {
 		Queue    []queueRow `json:"queue"`
 		Rejected string     `json:"rejected"`
 	}
-	err := withTickets(ctx, client, func(ctx context.Context, session *ckom.Session) (err error) {
+	err := withTickets(ctx, drv, func(ctx context.Context, session *ckexec.Session) (err error) {
 		rejected := insertTickets(ctx, session, ticketInput{106, "new", "low", "not-an-email", `{"plan":"free","seats":1}`})
 		if rejected == nil {
 			return errors.New("invalid email was accepted")
@@ -128,15 +155,26 @@ func run(ctx context.Context, client *ckom.Client) error {
 	return nil
 }
 
-func exampleSettings() ckom.Settings {
-	return ckom.Settings{"async_insert": 0, "allow_experimental_json_type": 1}
+func exampleSettings() []query.SettingKV {
+	return []query.SettingKV{
+		query.Setting("async_insert", 0),
+		query.Setting("allow_experimental_json_type", 1),
+	}
 }
 
-func statementLabel(req ckom.RecordedRequest) string {
-	if req.Operation == "SELECT" {
+func statementLabel(sql string) string {
+	switch {
+	case strings.HasPrefix(sql, "SELECT "):
 		return "query_ticket_queue"
+	case strings.HasPrefix(sql, "CREATE "):
+		return "create_tickets"
+	case strings.HasPrefix(sql, "INSERT "):
+		return "insert_tickets"
+	case strings.HasPrefix(sql, "DROP "):
+		return "drop_tickets"
+	default:
+		return "statement"
 	}
-	return strings.ToLower(req.Operation) + "_tickets"
 }
 
 const capturedRows = `{
@@ -175,81 +213,122 @@ func printJSON(w io.Writer, value any) error {
 }
 
 func capture(ctx context.Context) (payload capturePayload, err error) {
-	server := httptest.NewServer(http.HandlerFunc(captureResponse))
+	var (
+		mu         sync.Mutex
+		statements []captureStatement
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stmt, ok := serveCapture(w, r)
+		if !ok {
+			return
+		}
+		mu.Lock()
+		statements = append(statements, stmt)
+		mu.Unlock()
+	}))
 	defer server.Close()
 
-	cfg := ckom.Config{Host: server.URL, DisableProxy: true, RequestTimeout: 30 * time.Second, Settings: exampleSettings()}
-	transport, err := ckom.NewHTTPTransport(cfg)
+	client, err := ckhttp.Open(ckhttp.Config{
+		Endpoints:      []string{server.URL},
+		DisableProxy:   true,
+		DefaultFormat:  "JSON",
+		RequestTimeout: 30 * time.Second,
+		Settings:       exampleSettings(),
+	})
 	if err != nil {
 		return payload, err
-	}
-	recorder := ckom.NewRecordingTransport(transport)
-	cfg.Transport = recorder
-	client, err := ckom.Open(cfg)
-	if err != nil {
-		return payload, errors.Join(err, recorder.Close())
 	}
 	defer func() { err = errors.Join(err, client.Close()) }()
 
 	if err := run(ctx, client); err != nil {
 		return payload, err
 	}
-	payload = capturePayload{Name: exampleName, Title: exampleTitle, Transport: "http"}
-	for _, req := range recorder.Requests() {
-		statement := captureStatement{
-			Label: statementLabel(req), SQL: req.SQL, Format: req.Format,
-			Params: map[string]string{}, Settings: map[string]string{},
-		}
-		maps.Copy(statement.Params, req.HTTPParams)
-		for key, value := range req.Settings {
-			statement.Settings[key] = fmt.Sprint(value)
-		}
-		if req.Body != "" {
-			statement.SQL += "\n" + req.Body
-		}
-		payload.Statements = append(payload.Statements, statement)
-	}
-	return payload, nil
+	return capturePayload{
+		Name:       exampleName,
+		Title:      exampleTitle,
+		Transport:  "http",
+		Statements: statements,
+	}, nil
 }
 
-func captureResponse(w http.ResponseWriter, r *http.Request) {
-	sql := r.URL.Query().Get("query")
-	if sql == "" {
-		if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data;") {
-			if err := r.ParseMultipartForm(1 << 20); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
+func serveCapture(w http.ResponseWriter, r *http.Request) (captureStatement, bool) {
+	queryParams := r.URL.Query()
+	sql := queryParams.Get("query")
+	params := map[string]string{}
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data;") {
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return captureStatement{}, false
+		}
+		if sql == "" {
 			sql = r.PostForm.Get("query")
-		} else {
-			body, err := io.ReadAll(r.Body)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
+		}
+		for key, values := range r.PostForm {
+			if name, ok := strings.CutPrefix(key, "param_"); ok && len(values) > 0 {
+				params[name] = values[0]
 			}
-			sql = string(body)
+		}
+	} else if sql == "" {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return captureStatement{}, false
+		}
+		sql = string(body)
+	}
+
+	settings := map[string]string{}
+	for key, values := range queryParams {
+		if len(values) == 0 {
+			continue
+		}
+		if name, ok := strings.CutPrefix(key, "param_"); ok {
+			params[name] = values[0]
+			continue
+		}
+		switch key {
+		case "query", "query_id", "session_id", "session_check", "session_timeout", "database", "default_format":
+		default:
+			settings[key] = values[0]
 		}
 	}
+
+	format := ""
 	response := "Ok."
 	switch {
-	case strings.HasPrefix(sql, "SELECT ") && strings.HasSuffix(sql, "FORMAT JSON"):
+	case strings.HasPrefix(sql, "SELECT "):
+		format = cmp.Or(queryParams.Get("default_format"), "JSON")
+		if trimmed, ok := strings.CutSuffix(sql, "\nFORMAT JSON"); ok {
+			sql = trimmed
+			format = "JSON"
+		} else if trimmed, ok := strings.CutSuffix(sql, " FORMAT JSON"); ok {
+			sql = trimmed
+			format = "JSON"
+		}
 		response = capturedRows
 		w.Header().Set("Content-Type", "application/json")
 	case strings.HasPrefix(sql, "CREATE TEMPORARY TABLE "), strings.HasPrefix(sql, "INSERT INTO "),
 		strings.HasPrefix(sql, "DROP TEMPORARY TABLE "):
 	default:
 		http.Error(w, "unexpected ClickHouse statement", http.StatusBadRequest)
-		return
+		return captureStatement{}, false
 	}
 	if _, err := io.WriteString(w, response); err != nil {
 		log.Printf("write capture response: %v", err)
 	}
+	return captureStatement{
+		Label:    statementLabel(sql),
+		SQL:      sql,
+		Params:   params,
+		Settings: settings,
+		Format:   format,
+	}, true
 }
 
 func connectAndRun(ctx context.Context) (err error) {
-	client, err := ckom.Open(ckom.Config{
-		Host: cmp.Or(os.Getenv("CKOM_URL"), "http://127.0.0.1:8123"),
-		Auth: ckom.Auth{
+	client, err := ckhttp.Open(ckhttp.Config{
+		Endpoints: []string{cmp.Or(os.Getenv("CKOM_URL"), "http://127.0.0.1:8123")},
+		Auth: ckhttp.Auth{
 			Username: cmp.Or(os.Getenv("CKOM_USER"), "default"),
 			Password: os.Getenv("CKOM_PASSWORD"),
 		},
@@ -264,23 +343,23 @@ func connectAndRun(ctx context.Context) (err error) {
 	return run(context.WithValue(ctx, outputKey{}, os.Stdout), client)
 }
 
+func execute(captureJSON bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if captureJSON {
+		payload, err := capture(ctx)
+		if err != nil {
+			return err
+		}
+		return printJSON(os.Stdout, payload)
+	}
+	return connectAndRun(ctx)
+}
+
 func main() {
 	captureJSON := flag.Bool("capture-json", false, "print recorded ClickHouse requests without a database")
 	flag.Parse()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	var err error
-	if *captureJSON {
-		var payload capturePayload
-		payload, err = capture(ctx)
-		if err == nil {
-			err = printJSON(os.Stdout, payload)
-		}
-	} else {
-		err = connectAndRun(ctx)
-	}
-	if err != nil {
+	if err := execute(*captureJSON); err != nil {
 		log.Print(err)
 		os.Exit(1)
 	}

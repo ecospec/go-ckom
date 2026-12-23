@@ -37,21 +37,21 @@ func TestCapture(t *testing.T) {
 
 	requireClauses(t, payload.Statements[0].SQL, "CREATE TEMPORARY TABLE `interactions`",
 		"`interaction_id` String", "`signals` Map(String, Float64)", "ENGINE = Memory")
-	requireClauses(t, payload.Statements[1].SQL, "INSERT INTO `interactions`", "FORMAT Values\n",
+	requireClauses(t, payload.Statements[1].SQL, "INSERT INTO `interactions`", "VALUES ",
 		"('zero', {'new_model':0.0})", "('empty', {})")
 
-	query := payload.Statements[2]
-	requireClauses(t, query.SQL,
-		"arrayElement(`interactions`.`signals`, {orm_param1:String}) AS `score`",
-		"mapContains(`interactions`.`signals`, {orm_param2:String})",
-		"(arrayElement(`interactions`.`signals`, {orm_param3:String}) >= {orm_param4:Float64})",
+	q := payload.Statements[2]
+	requireClauses(t, q.SQL,
+		"`interactions`.`signals`[{ckp_1:String}] AS `score`",
+		"mapContains(`interactions`.`signals`, {ckp_2:String})",
+		"`interactions`.`signals`[{ckp_3:String}] >= {ckp_4:Float64}",
 		"ORDER BY `interactions`.`interaction_id` ASC")
-	want := map[string]string{"orm_param1": "new_model", "orm_param2": "new_model", "orm_param3": "new_model", "orm_param4": "0.8"}
-	if query.Format != "JSON" || !maps.Equal(query.Params, want) {
-		t.Fatalf("unexpected signal query metadata: %+v, want params %v", query, want)
+	want := map[string]string{"ckp_1": "new_model", "ckp_2": "new_model", "ckp_3": "new_model", "ckp_4": "0.8"}
+	if q.Format != "JSON" || !maps.Equal(q.Params, want) {
+		t.Fatalf("unexpected signal query metadata: %+v, want params %v", q, want)
 	}
-	if strings.Contains(query.SQL, "new_model") || strings.Contains(query.SQL, "0.8") {
-		t.Fatalf("signal filter values leaked into SQL: %s", query.SQL)
+	if strings.Contains(q.SQL, "new_model") || strings.Contains(q.SQL, "0.8") {
+		t.Fatalf("signal filter values leaked into SQL: %s", q.SQL)
 	}
 	requireClauses(t, payload.Statements[3].SQL, "DROP TEMPORARY TABLE IF EXISTS `interactions`")
 }

@@ -75,6 +75,9 @@ func (c *ColNullable) DecodeColumn(r *wire.Reader, rows int) error {
 		}
 	}
 	c.Nulls = append(c.Nulls[:0], nulls...)
+	if mc, ok := c.Inner.(maskedColumn); ok {
+		return mc.decodeColumnMasked(r, rows, c.Nulls)
+	}
 	return c.Inner.DecodeColumn(r, rows)
 }
 func (c *ColNullable) encodeState(w output) error { return encodeStates(w, c.Inner) }

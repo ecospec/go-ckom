@@ -10,14 +10,21 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/ckexec/ckhttp"
+	"github.com/ecospec/go-ckom/cksql"
 	"github.com/ecospec/go-ckom/cktype"
-	"github.com/ecospec/go-ckom/fn"
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
 const (
@@ -31,102 +38,185 @@ const (
 	viewName    = "ckom_example_usage_mv"
 )
 
-type usageTotal struct {
-	Tenant string            `db:"tenant_id" json:"tenant_id"`
-	User   string            `db:"user_id" json:"user_id"`
-	Minute cktype.DateTime64 `db:"minute" json:"minute"`
-	Usage  uint64            `db:"usage" json:"usage"`
-	Events uint64            `db:"events" json:"events"`
+type eventsTable struct {
+	schema.Table[eventsTable, schema.CapMergeTree]
+	TenantID   schema.Col[string]
+	UserID     schema.Col[string]
+	Meter      schema.Col[string]
+	OccurredAt schema.Col[time.Time]
+	Units      schema.Col[uint64]
 }
 
-func fetchRows(ctx context.Context, client *ckom.Client) (_ []usageTotal, err error) {
-	stamp := ckom.DateTime64(3, "UTC")
-	source := ckom.NewTableBuilder(eventsName, ckom.NewMergeTree())
-	tenant := ckom.AddColumn(source, ckom.Column("tenant_id", ckom.String()))
-	user := ckom.AddColumn(source, ckom.Column("user_id", ckom.String()))
-	meter := ckom.AddColumn(source, ckom.Column("meter", ckom.String()))
-	occurredAt := ckom.AddColumn(source, ckom.Column("occurred_at", stamp))
-	units := ckom.AddColumn(source, ckom.Column("units", ckom.UInt64()))
-	events := source.Build(ckom.TableOptions{OrderBy: []ckom.AnyExpr{tenant, user, meter, occurredAt}})
+type minutesTable struct {
+	schema.Table[minutesTable, schema.CapFinalizable]
+	TenantID    schema.Col[string]
+	UserID      schema.Col[string]
+	Meter       schema.Col[string]
+	Minute      schema.Col[time.Time]
+	UsageState  schema.Col[cktype.AggState[uint64]]
+	EventsState schema.Col[cktype.AggState[uint64]]
+}
 
-	target := ckom.NewTableBuilder(minutesName, ckom.NewAggregatingMergeTree())
-	minuteTenant := ckom.AddColumn(target, ckom.Column("tenant_id", ckom.String()))
-	minuteUser := ckom.AddColumn(target, ckom.Column("user_id", ckom.String()))
-	minuteMeter := ckom.AddColumn(target, ckom.Column("meter", ckom.String()))
-	minute := ckom.AddColumn(target, ckom.Column("minute", stamp))
-	usageState := ckom.AddColumn(target, ckom.Column("usage_state", ckom.AggregateFunction[uint64]("sum", ckom.UInt64())))
-	eventsState := ckom.AddColumn(target, ckom.Column("events_state", ckom.AggregateFunction[uint64]("count")))
-	minutes := target.Build(ckom.TableOptions{OrderBy: []ckom.AnyExpr{minuteTenant, minuteUser, minuteMeter, minute}})
+var (
+	stamp = schema.DateTime64(3, "UTC")
 
-	bucket := ckom.Cast(fn.ToStartOfInterval(occurredAt, fn.NewInterval(1, fn.UnitMinute), "UTC"), stamp)
-	view := ckom.NewMaterializedView(viewName, ckom.MaterializedViewOptions{
-		To: minutes,
-		Select: ckom.From(events).GroupBy(tenant, user, meter, bucket).
-			Select(tenant, user, meter, ckom.As(bucket, "minute"),
-				ckom.As(fn.SumState[uint64](units), "usage_state"), ckom.As(fn.CountState(), "events_state")),
+	events = schema.Define(eventsName, func(t *eventsTable, d *schema.Def[schema.CapMergeTree]) {
+		d.Engine(schema.MergeTree())
+		t.TenantID = d.Col("tenant_id", schema.String())
+		t.UserID = d.Col("user_id", schema.String())
+		t.Meter = d.Col("meter", schema.String())
+		t.OccurredAt = d.Col("occurred_at", stamp)
+		t.Units = d.Col("units", schema.UInt64())
+		d.OrderBy(t.TenantID, t.UserID, t.Meter, t.OccurredAt)
 	})
+	minutes = schema.Define(minutesName, func(t *minutesTable, d *schema.Def[schema.CapFinalizable]) {
+		d.Engine(schema.AggregatingMergeTree())
+		t.TenantID = d.Col("tenant_id", schema.String())
+		t.UserID = d.Col("user_id", schema.String())
+		t.Meter = d.Col("meter", schema.String())
+		t.Minute = d.Col("minute", stamp)
+		t.UsageState = d.Col("usage_state", schema.AggregateFunction[uint64]("sum", nil, schema.UInt64()))
+		t.EventsState = d.Col("events_state", schema.AggregateFunction[uint64]("count", nil))
+		d.OrderBy(t.TenantID, t.UserID, t.Meter, t.Minute)
+	})
+)
 
-	var created []ckom.TableRef
+type usageTotal struct {
+	Tenant string    `db:"tenant_id" json:"tenant_id"`
+	User   string    `db:"user_id" json:"user_id"`
+	Minute time.Time `db:"minute" json:"minute"`
+	Usage  uint64    `db:"usage" json:"usage"`
+	Events uint64    `db:"events" json:"events"`
+}
+
+func mustParseUTC(raw string) time.Time {
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		panic(err)
+	}
+	return t.UTC()
+}
+
+func compileMaterializedView() (query.CompiledPlan, error) {
+	bucket := expr.ToStartOfInterval(events.OccurredAt, cktype.MustNewInterval(1, cktype.Minute), expr.IntervalTZ("UTC")).Cast(stamp)
+	mvSelect := query.From(events).
+		GroupBy(events.TenantID, events.UserID, events.Meter, bucket).
+		Select(
+			events.TenantID,
+			events.UserID,
+			events.Meter,
+			bucket.As("minute"),
+			expr.Sum(events.Units).State().As("usage_state"),
+			expr.Count().State().As("events_state"),
+		)
+	hdr, err := cksql.SQL("CREATE MATERIALIZED VIEW ? TO ?", cksql.Ident(viewName), minutes).ToSQL()
+	if err != nil {
+		return query.CompiledPlan{}, err
+	}
+	sel, err := mvSelect.ToSQL(query.WithParamDialect(query.ParamInlineLiteral))
+	if err != nil {
+		return query.CompiledPlan{}, err
+	}
+	return query.CompiledPlan{Statement: hdr.Statement + " AS " + sel.Statement}, nil
+}
+
+func fetchRows(ctx context.Context, drv ckexec.Executor) (_ []usageTotal, err error) {
+	eventsDDL, err := events.CreateDDL()
+	if err != nil {
+		return nil, err
+	}
+	minutesDDL, err := minutes.CreateDDL()
+	if err != nil {
+		return nil, err
+	}
+	viewPlan, err := compileMaterializedView()
+	if err != nil {
+		return nil, err
+	}
+
+	var created []string
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		for _, table := range slices.Backward(created) {
-			if dropErr := client.DropTableRef(cleanup, table, ckom.DropOptions{IfExists: true, Sync: true}); dropErr != nil {
-				err = errors.Join(err, fmt.Errorf("drop %s: %w", table.Name, dropErr))
+			dropPlan, dropErr := cksql.SQL("DROP TABLE IF EXISTS ? SYNC", cksql.Ident(table)).ToSQL()
+			if dropErr == nil {
+				_, dropErr = ckexec.Run(cleanup, drv, dropPlan)
+			}
+			if dropErr != nil {
+				err = errors.Join(err, fmt.Errorf("drop %s: %w", table, dropErr))
 			}
 		}
 	}()
-	if err := client.CreateTable(ctx, events); err != nil {
-		return nil, err
-	}
-	created = append(created, events.Ref())
-	if err := client.CreateTable(ctx, minutes); err != nil {
-		return nil, err
-	}
-	created = append(created, minutes.Ref())
-	if err := client.CreateMaterializedView(ctx, view); err != nil {
-		return nil, err
-	}
-	created = append(created, view.Ref())
 
-	event := func(tenantID, userID, meterName, at string, n uint64) []ckom.Assignment {
-		return []ckom.Assignment{
-			ckom.Value(tenant, tenantID), ckom.Value(user, userID), ckom.Value(meter, meterName),
-			ckom.Value(occurredAt, cktype.MustParseDateTime64(at, 3)), ckom.Value(units, n),
+	if _, err := ckexec.Run(ctx, drv, query.CompiledPlan{Statement: eventsDDL}); err != nil {
+		return nil, err
+	}
+	created = append(created, eventsName)
+	if _, err := ckexec.Run(ctx, drv, query.CompiledPlan{Statement: minutesDDL}); err != nil {
+		return nil, err
+	}
+	created = append(created, minutesName)
+	if _, err := ckexec.Run(ctx, drv, viewPlan); err != nil {
+		return nil, err
+	}
+	created = append(created, viewName)
+
+	eventRow := func(tenantID, userID, meterName, at string, n uint64) []schema.Assignment {
+		return []schema.Assignment{
+			events.TenantID.Set(tenantID),
+			events.UserID.Set(userID),
+			events.Meter.Set(meterName),
+			events.OccurredAt.Set(mustParseUTC(at)),
+			events.Units.Set(n),
 		}
 	}
-	syncInsert := ckom.WithExecSettings(ckom.Settings{"async_insert": 0})
-	if err := ckom.Insert(events).ValuesRows(
-		event("alpha", "alex", "api_tokens", "2026-01-01T00:00:00Z", 2),
-		event("alpha", "alex", "api_tokens", "2026-01-01T00:00:59.999Z", 3),
-		event("alpha", "blair", "api_tokens", "2026-01-01T00:00:15Z", 7),
-		event("beta", "alex", "api_tokens", "2026-01-01T00:00:20Z", 11),
-		event("alpha", "alex", "storage_bytes", "2026-01-01T00:00:30Z", 13),
-		event("alpha", "alex", "api_tokens", "2025-12-31T23:59:59.999Z", 1000),
-	).Exec(ctx, client, syncInsert); err != nil {
-		return nil, err
-	}
-	if err := ckom.Insert(events).ValuesRows(
-		event("alpha", "alex", "api_tokens", "2026-01-01T00:00:30Z", 5),
-		event("alpha", "blair", "api_tokens", "2026-01-01T00:01:00Z", 17),
-		event("beta", "alex", "api_tokens", "2026-01-01T00:01:59.999Z", 19),
-		event("alpha", "alex", "api_tokens", "2026-01-01T00:01:00Z", 23),
-		event("alpha", "alex", "api_tokens", "2026-01-01T00:02:00Z", 2000),
-	).Exec(ctx, client, syncInsert); err != nil {
-		return nil, err
+
+	first := query.InsertInto(events).
+		Row(eventRow("alpha", "alex", "api_tokens", "2026-01-01T00:00:00Z", 2)...).
+		Row(eventRow("alpha", "alex", "api_tokens", "2026-01-01T00:00:59.999Z", 3)...).
+		Row(eventRow("alpha", "blair", "api_tokens", "2026-01-01T00:00:15Z", 7)...).
+		Row(eventRow("beta", "alex", "api_tokens", "2026-01-01T00:00:20Z", 11)...).
+		Row(eventRow("alpha", "alex", "storage_bytes", "2026-01-01T00:00:30Z", 13)...).
+		Row(eventRow("alpha", "alex", "api_tokens", "2025-12-31T23:59:59.999Z", 1000)...)
+
+	second := query.InsertInto(events).
+		Row(eventRow("alpha", "alex", "api_tokens", "2026-01-01T00:00:30Z", 5)...).
+		Row(eventRow("alpha", "blair", "api_tokens", "2026-01-01T00:01:00Z", 17)...).
+		Row(eventRow("beta", "alex", "api_tokens", "2026-01-01T00:01:59.999Z", 19)...).
+		Row(eventRow("alpha", "alex", "api_tokens", "2026-01-01T00:01:00Z", 23)...).
+		Row(eventRow("alpha", "alex", "api_tokens", "2026-01-01T00:02:00Z", 2000)...)
+
+	syncInsert := ckexec.WithSettings(query.Setting("async_insert", 0))
+	for _, batch := range []query.InsertBuilder[schema.CapMergeTree]{first, second} {
+		plan, err := batch.ToSQL(query.WithParamDialect(query.ParamInlineLiteral))
+		if err != nil {
+			return nil, err
+		}
+		if _, err := ckexec.Run(ctx, drv, plan, syncInsert); err != nil {
+			return nil, err
+		}
 	}
 
-	from := cktype.MustParseDateTime64("2026-01-01T00:00:00Z", 3)
-	to := cktype.MustParseDateTime64("2026-01-01T00:02:00Z", 3)
-	return ckom.From(minutes).Where(ckom.Eq(minuteMeter, "api_tokens"), ckom.Gte(minute, from), ckom.Lt(minute, to)).
-		GroupBy(minuteTenant, minuteUser, minute).
-		OrderBy(ckom.Asc(minuteTenant), ckom.Asc(minuteUser), ckom.Asc(minute)).
-		ScanStructs[usageTotal](minuteTenant, minuteUser, minute,
-		ckom.As(fn.SumMerge(usageState), "usage"), ckom.As(fn.CountMerge(eventsState), "events")).All(ctx, client)
+	from := mustParseUTC("2026-01-01T00:00:00Z")
+	to := mustParseUTC("2026-01-01T00:02:00Z")
+	q := query.From(minutes).
+		Where(minutes.Meter.Eq("api_tokens"), minutes.Minute.Gte(from), minutes.Minute.Lt(to)).
+		GroupBy(minutes.TenantID, minutes.UserID, minutes.Minute).
+		OrderBy(minutes.TenantID.Asc(), minutes.UserID.Asc(), minutes.Minute.Asc()).
+		Select(
+			minutes.TenantID,
+			minutes.UserID,
+			minutes.Minute,
+			expr.SumMerge(minutes.UsageState).As("usage"),
+			expr.Merge(minutes.EventsState).As("events"),
+		)
+	res, err := ckexec.ScanStructs[usageTotal](ctx, drv, q)
+	return res.Rows, err
 }
 
-func run(ctx context.Context, client *ckom.Client) error {
-	rows, err := fetchRows(ctx, client)
+func run(ctx context.Context, drv ckexec.Executor) error {
+	rows, err := fetchRows(ctx, drv)
 	if err != nil {
 		return err
 	}
@@ -141,18 +231,114 @@ type capturePayload struct {
 }
 
 type capturedStatement struct {
-	Label    string         `json:"label"`
-	SQL      string         `json:"sql"`
-	Params   map[string]any `json:"params"`
-	Settings ckom.Settings  `json:"settings"`
-	Format   string         `json:"format"`
+	Label    string            `json:"label"`
+	SQL      string            `json:"sql"`
+	Params   map[string]string `json:"params"`
+	Settings map[string]string `json:"settings"`
+	Format   string            `json:"format"`
+}
+
+func statementLabel(sql string) string {
+	switch {
+	case strings.HasPrefix(sql, "CREATE TABLE `"+eventsName+"`"):
+		return "create " + eventsName
+	case strings.HasPrefix(sql, "CREATE TABLE `"+minutesName+"`"):
+		return "create " + minutesName
+	case strings.HasPrefix(sql, "CREATE MATERIALIZED VIEW `"+viewName+"`"):
+		return "create " + viewName
+	case strings.HasPrefix(sql, "INSERT INTO `"+eventsName+"`"):
+		return "insert " + eventsName
+	case strings.HasPrefix(sql, "SELECT "):
+		return "select " + minutesName
+	case strings.HasPrefix(sql, "DROP TABLE IF EXISTS `"+viewName+"`"):
+		return "drop " + viewName
+	case strings.HasPrefix(sql, "DROP TABLE IF EXISTS `"+minutesName+"`"):
+		return "drop " + minutesName
+	case strings.HasPrefix(sql, "DROP TABLE IF EXISTS `"+eventsName+"`"):
+		return "drop " + eventsName
+	default:
+		return "statement"
+	}
 }
 
 func capture(ctx context.Context) (_ capturePayload, err error) {
-	recorder := ckom.NewRecordingTransport(nil)
-	cfg := ckom.Config{Protocol: ckom.ProtocolHTTP, Transport: recorder}
+	const emptyJSON = `{"meta":[{"name":"tenant_id","type":"String"},{"name":"user_id","type":"String"},{"name":"minute","type":"DateTime64(3, 'UTC')"},{"name":"usage","type":"UInt64"},{"name":"events","type":"UInt64"}],"data":[],"rows":0}`
+	var (
+		mu         sync.Mutex
+		statements []capturedStatement
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queryParams := r.URL.Query()
+		sql := queryParams.Get("query")
+		params := map[string]string{}
+		if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data;") {
+			if err := r.ParseMultipartForm(1 << 20); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if sql == "" {
+				sql = r.PostForm.Get("query")
+			}
+			for key, values := range r.PostForm {
+				if pName, ok := strings.CutPrefix(key, "param_"); ok && len(values) > 0 {
+					params[pName] = values[0]
+				}
+			}
+		} else if sql == "" {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			sql = string(body)
+		}
+		format := ""
+		response := "Ok."
+		if strings.HasPrefix(sql, "SELECT ") {
+			format = cmp.Or(queryParams.Get("default_format"), "JSON")
+			if trimmed, ok := strings.CutSuffix(sql, "\nFORMAT JSON"); ok {
+				sql = trimmed
+				format = "JSON"
+			} else if trimmed, ok := strings.CutSuffix(sql, " FORMAT JSON"); ok {
+				sql = trimmed
+				format = "JSON"
+			}
+			response = emptyJSON
+			w.Header().Set("Content-Type", "application/json")
+		}
+		settings := map[string]string{}
+		for key, values := range queryParams {
+			if len(values) == 0 {
+				continue
+			}
+			if pName, ok := strings.CutPrefix(key, "param_"); ok {
+				params[pName] = values[0]
+				continue
+			}
+			switch key {
+			case "query", "query_id", "session_id", "session_check", "session_timeout", "database", "default_format":
+			default:
+				settings[key] = values[0]
+			}
+		}
+		mu.Lock()
+		statements = append(statements, capturedStatement{
+			Label:    statementLabel(sql),
+			SQL:      sql,
+			Params:   params,
+			Settings: settings,
+			Format:   format,
+		})
+		mu.Unlock()
+		_, _ = io.WriteString(w, response)
+	}))
+	defer server.Close()
 
-	client, err := ckom.Open(cfg)
+	client, err := ckhttp.Open(ckhttp.Config{
+		Endpoints:     []string{server.URL},
+		DisableProxy:  true,
+		DefaultFormat: "JSON",
+	})
 	if err != nil {
 		return capturePayload{}, err
 	}
@@ -161,30 +347,12 @@ func capture(ctx context.Context) (_ capturePayload, err error) {
 	if _, err := fetchRows(ctx, client); err != nil {
 		return capturePayload{}, err
 	}
-
-	requests := recorder.Requests()
-	payload := capturePayload{Name: name, Title: title, Transport: "http",
-		Statements: make([]capturedStatement, 0, len(requests))}
-	for _, req := range requests {
-		label := strings.ToLower(req.Operation)
-		if req.Table != "" {
-			label += " " + req.Table
-		}
-		// The statement contains FORMAT Values for seed inserts. The row body is separate.
-		params := make(map[string]any, len(req.HTTPParams))
-		for key, value := range req.HTTPParams {
-			params[key] = value
-		}
-		settings := req.Settings
-		if settings == nil {
-			settings = ckom.Settings{}
-		}
-		payload.Statements = append(payload.Statements, capturedStatement{
-			Label: label, SQL: req.SQL, Params: params,
-			Settings: settings, Format: req.Format,
-		})
-	}
-	return payload, nil
+	return capturePayload{
+		Name:       name,
+		Title:      title,
+		Transport:  "http",
+		Statements: statements,
+	}, nil
 }
 
 func writeJSON(out io.Writer, value any) error {
@@ -204,18 +372,15 @@ func execute(ctx context.Context, captureJSON bool) (err error) {
 		}
 		return writeJSON(os.Stdout, payload)
 	}
-	cfg := ckom.Config{
-		Protocol: ckom.ProtocolHTTP,
-		Host:     cmp.Or(os.Getenv("CKOM_URL"), "http://127.0.0.1:8123"),
-		Database: cmp.Or(os.Getenv("CKOM_DATABASE"), "default"),
-		Auth: ckom.Auth{
+	client, err := ckhttp.Open(ckhttp.Config{
+		Endpoints: []string{cmp.Or(os.Getenv("CKOM_URL"), "http://127.0.0.1:8123")},
+		Database:  cmp.Or(os.Getenv("CKOM_DATABASE"), "default"),
+		Auth: ckhttp.Auth{
 			Username: cmp.Or(os.Getenv("CKOM_USER"), "default"),
 			Password: os.Getenv("CKOM_PASSWORD"),
 		},
 		RequestTimeout: 30 * time.Second,
-	}
-
-	client, err := ckom.Open(cfg)
+	})
 	if err != nil {
 		return err
 	}

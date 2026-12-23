@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ecospec/go-ckom/internal/bufpool"
 	"github.com/ecospec/go-ckom/internal/chframe"
 	"github.com/ecospec/go-ckom/internal/wire"
 )
@@ -215,7 +216,7 @@ func onSocket(ctx context.Context, raw net.Conn, run func() error) error {
 	if err := raw.SetDeadline(at); err != nil {
 		return ContextError(ctx, err)
 	}
-	stop := AfterFuncWait(ctx, func() { raw.SetDeadline(time.Now()) })
+	stop := AfterFuncWait(ctx, func() { _ = raw.SetDeadline(time.Now()) })
 	err := run()
 	stop()
 	err = ContextError(ctx, err)
@@ -275,7 +276,7 @@ func (p *ConnPool) connect(ctx context.Context, addr string) (*socket, error) {
 	raw, err := p.cfg.DialContext(ctx, "tcp", addr)
 	if err := ContextError(ctx, err); err != nil {
 		if raw != nil {
-			raw.Close()
+			_ = raw.Close()
 		}
 		return nil, err
 	}
@@ -308,9 +309,9 @@ func (p *ConnPool) connect(ctx context.Context, addr string) (*socket, error) {
 	})
 	if err != nil {
 		if conn != nil {
-			conn.Close()
+			_ = conn.Close()
 		} else {
-			raw.Close()
+			_ = raw.Close()
 		}
 		return nil, ContextError(ctx, err)
 	}
@@ -325,7 +326,7 @@ func (p *ConnPool) free() {
 }
 
 func (p *ConnPool) discard(s *socket) {
-	s.conn.Close()
+	_ = s.conn.Close()
 	p.free()
 }
 
@@ -405,58 +406,16 @@ func (p *Pool[T]) PutClean(v T, clean func(T)) {
 	p.Put(v)
 }
 
-const retainBytes = 64 << 10
+var frames = NewPool(8, func() *chframe.FrameReader { return chframe.NewFrameReader(nil) })
 
-var (
-	buffers     = NewPool(8, func() *bytes.Buffer { return new(bytes.Buffer) })
-	wireReaders = NewPool(8, func() *wire.Reader { return wire.NewReader(nil) })
-	readers     = NewPool(8, func() *bufio.Reader { return bufio.NewReaderSize(nil, 16<<10) })
-	frames      = NewPool(8, func() *chframe.FrameReader { return chframe.NewFrameReader(nil) })
-	writers     = NewPool(8, func() *wire.Writer { return wire.NewWriter(nil) })
-)
-
-func Buffer() *bytes.Buffer { return buffers.Get() }
-func PutBuffer(b *bytes.Buffer) {
-	if b.Cap() <= retainBytes {
-		buffers.PutClean(b, func(b *bytes.Buffer) {
-			b.Reset()
-			clear(b.AvailableBuffer()[:b.Cap()])
-		})
-	}
-}
-
-func BufferedReader(src io.Reader) *bufio.Reader {
-	r := readers.Get()
-	r.Reset(src)
-	return r
-}
-func PutBufferedReader(r *bufio.Reader) {
-	readers.PutClean(r, func(r *bufio.Reader) { r.Reset(nil) })
-}
-
-func WireWriter(dst io.Writer) *wire.Writer {
-	w := writers.Get()
-	w.Reset(dst)
-	return w
-}
-func PutWireWriter(w *wire.Writer) {
-	if cap(w.Bytes()) <= retainBytes {
-		writers.PutClean(w, func(w *wire.Writer) {
-			buf := w.Bytes()
-			clear(buf[:cap(buf)])
-			w.Reset(nil)
-		})
-	}
-}
-
-func WireReader(src io.Reader) *wire.Reader {
-	r := wireReaders.Get()
-	r.Reset(src)
-	return r
-}
-func PutWireReader(r *wire.Reader) {
-	wireReaders.PutClean(r, func(r *wire.Reader) { r.Recycle(retainBytes) })
-}
+func Buffer() *bytes.Buffer                   { return bufpool.Buffer() }
+func PutBuffer(b *bytes.Buffer)               { bufpool.PutBuffer(b) }
+func BufferedReader(src io.Reader) *bufio.Reader { return bufpool.BufferedReader(src) }
+func PutBufferedReader(r *bufio.Reader)       { bufpool.PutBufferedReader(r) }
+func WireWriter(dst io.Writer) *wire.Writer   { return bufpool.WireWriter(dst) }
+func PutWireWriter(w *wire.Writer)            { bufpool.PutWireWriter(w) }
+func WireReader(src io.Reader) *wire.Reader   { return bufpool.WireReader(src) }
+func PutWireReader(r *wire.Reader)            { bufpool.PutWireReader(r) }
 
 // FrameReader borrows a reader with the default limits plus the supplied options.
 func FrameReader(src io.Reader, opts ...chframe.ReaderOption) *chframe.FrameReader {

@@ -3,14 +3,15 @@ package cktype
 
 import (
 	"bytes"
-	"database/sql/driver"
 	"encoding/binary"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"fmt"
 	"io"
+	"math"
 	"reflect"
 	"strconv"
+	"time"
 )
 
 func digit(c byte) bool { return c >= '0' && c <= '9' }
@@ -86,12 +87,12 @@ func unmarshalString(data []byte, parse func(string) error) error {
 
 func exactScanValue[T any](src any) (T, bool) {
 	switch v := src.(type) {
-	case T:
-		return v, true
 	case *T:
 		if v != nil {
 			return *v, true
 		}
+	case T:
+		return v, true
 	}
 	var zero T
 	return zero, false
@@ -126,12 +127,80 @@ func scanJSON[T any](dst *T, src any, parse func([]byte) error, check func(T) er
 	return scanWith(dst, src, func(s string) error { return parse([]byte(s)) }, parse, check)
 }
 
-func jsonSQLValue(g jsonv2.Marshaler) (driver.Value, error) {
+func jsonSQLValue(g jsonv2.Marshaler) (any, error) {
 	raw, err := g.MarshalJSON()
 	if err != nil {
 		return nil, err
 	}
 	return string(raw), nil
+}
+
+// convertSQLValue converts a Go value into a scalar SQL value (nil, int64,
+// float64, bool, []byte, string, or time.Time) without importing database/sql.
+func convertSQLValue(v any) (any, error) {
+	if v == nil {
+		return nil, nil
+	}
+	if sv, ok := v.(interface{ SQLValue() (any, error) }); ok {
+		return sv.SQLValue()
+	}
+	switch x := v.(type) {
+	case bool, int64, float64, string, []byte, time.Time:
+		return x, nil
+	case int:
+		return int64(x), nil
+	case int8:
+		return int64(x), nil
+	case int16:
+		return int64(x), nil
+	case int32:
+		return int64(x), nil
+	case uint:
+		if uint64(x) > math.MaxInt64 {
+			return nil, fmt.Errorf("cktype: unsigned integer %d overflows int64", x)
+		}
+		return int64(x), nil
+	case uint8:
+		return int64(x), nil
+	case uint16:
+		return int64(x), nil
+	case uint32:
+		return int64(x), nil
+	case uint64:
+		if x > math.MaxInt64 {
+			return nil, fmt.Errorf("cktype: unsigned integer %d overflows int64", x)
+		}
+		return int64(x), nil
+	case float32:
+		return float64(x), nil
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer:
+		if rv.IsNil() {
+			return nil, nil
+		}
+		return convertSQLValue(rv.Elem().Interface())
+	case reflect.Bool:
+		return rv.Bool(), nil
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return rv.Int(), nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		u := rv.Uint()
+		if u > math.MaxInt64 {
+			return nil, fmt.Errorf("cktype: unsigned integer %d overflows int64", u)
+		}
+		return int64(u), nil
+	case reflect.Float32, reflect.Float64:
+		return rv.Float(), nil
+	case reflect.String:
+		return rv.String(), nil
+	case reflect.Slice:
+		if rv.Type().Elem().Kind() == reflect.Uint8 {
+			return rv.Bytes(), nil
+		}
+	}
+	return nil, fmt.Errorf("cktype: unsupported SQL value type %T", v)
 }
 
 func integerText(src any) (string, bool) {

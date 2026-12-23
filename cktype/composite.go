@@ -3,7 +3,6 @@ package cktype
 import (
 	"bytes"
 	"cmp"
-	"database/sql/driver"
 	"encoding/binary"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
@@ -140,6 +139,39 @@ func (v *Variant) UnmarshalJSON(data []byte) error {
 	return setDecoded(v, Variant(out), err)
 }
 
+// SQLValue supplies nil for null or tagged JSON text for SQL adapters.
+func (v Variant) SQLValue() (any, error) {
+	if v.IsNull() {
+		return nil, nil
+	}
+	return jsonSQLValue(v)
+}
+
+// Scan accepts nil, Variant, or tagged JSON text/bytes.
+func (v *Variant) Scan(src any) error {
+	switch x := src.(type) {
+	case nil:
+		*v = NullVariant()
+		return nil
+	case Variant:
+		*v = Variant{typeName: x.typeName, value: cloneTagged(x.value)}
+		return nil
+	case *Variant:
+		if x == nil {
+			*v = NullVariant()
+			return nil
+		}
+		*v = Variant{typeName: x.typeName, value: cloneTagged(x.value)}
+		return nil
+	case string:
+		return v.UnmarshalJSON([]byte(x))
+	case []byte:
+		return v.UnmarshalJSON(x)
+	default:
+		return fmt.Errorf("cktype: cannot scan %T into *Variant", src)
+	}
+}
+
 // Dynamic represents a value and its runtime ClickHouse type.
 // Its zero value represents null. JSON uses a type/value object to retain the type tag.
 type Dynamic taggedValue
@@ -179,6 +211,39 @@ func (v Dynamic) MarshalJSON() ([]byte, error) { return taggedValue(v).marshal()
 func (v *Dynamic) UnmarshalJSON(data []byte) error {
 	out, err := parseTagged(data)
 	return setDecoded(v, Dynamic(out), err)
+}
+
+// SQLValue supplies nil for null or tagged JSON text for SQL adapters.
+func (v Dynamic) SQLValue() (any, error) {
+	if v.IsNull() {
+		return nil, nil
+	}
+	return jsonSQLValue(v)
+}
+
+// Scan accepts nil, Dynamic, or tagged JSON text/bytes.
+func (v *Dynamic) Scan(src any) error {
+	switch x := src.(type) {
+	case nil:
+		*v = NullDynamic()
+		return nil
+	case Dynamic:
+		*v = Dynamic{typeName: x.typeName, value: cloneTagged(x.value)}
+		return nil
+	case *Dynamic:
+		if x == nil {
+			*v = NullDynamic()
+			return nil
+		}
+		*v = Dynamic{typeName: x.typeName, value: cloneTagged(x.value)}
+		return nil
+	case string:
+		return v.UnmarshalJSON([]byte(x))
+	case []byte:
+		return v.UnmarshalJSON(x)
+	default:
+		return fmt.Errorf("cktype: cannot scan %T into *Dynamic", src)
+	}
 }
 
 // AggState owns an opaque ClickHouse aggregate state. T is its finalized Go type.
@@ -385,8 +450,8 @@ func (p Point) MarshalText() ([]byte, error) { return p.MarshalJSON() }
 // UnmarshalText parses a JSON coordinate array.
 func (p *Point) UnmarshalText(data []byte) error { return p.UnmarshalJSON(data) }
 
-// Value supplies a JSON coordinate array to database/sql.
-func (p Point) Value() (driver.Value, error) { return jsonSQLValue(p) }
+// SQLValue supplies a JSON coordinate array for SQL adapters.
+func (p Point) SQLValue() (any, error) { return jsonSQLValue(p) }
 
 // Scan accepts a Point or JSON coordinate array.
 func (p *Point) Scan(src any) error { return scanJSON(p, src, p.UnmarshalJSON, Point.Validate) }
@@ -418,8 +483,8 @@ func (g Ring) MarshalJSON() ([]byte, error) { return jsonv2.Marshal([]Point(g)) 
 // UnmarshalJSON decodes an array of geometry elements.
 func (g *Ring) UnmarshalJSON(raw []byte) error { return decodeGeometry(g, raw) }
 
-// Value supplies the JSON array to database/sql.
-func (g Ring) Value() (driver.Value, error) { return jsonSQLValue(g) }
+// SQLValue supplies the JSON array for SQL adapters.
+func (g Ring) SQLValue() (any, error) { return jsonSQLValue(g) }
 
 // Scan accepts a Ring or a JSON geometry array.
 func (g *Ring) Scan(src any) error { return scanJSON(g, src, g.UnmarshalJSON, Ring.Validate) }
@@ -436,8 +501,8 @@ func (g LineString) MarshalJSON() ([]byte, error) { return jsonv2.Marshal([]Poin
 // UnmarshalJSON decodes an array of geometry elements.
 func (g *LineString) UnmarshalJSON(raw []byte) error { return decodeGeometry(g, raw) }
 
-// Value supplies the JSON array to database/sql.
-func (g LineString) Value() (driver.Value, error) { return jsonSQLValue(g) }
+// SQLValue supplies the JSON array for SQL adapters.
+func (g LineString) SQLValue() (any, error) { return jsonSQLValue(g) }
 
 // Scan accepts a LineString or a JSON geometry array.
 func (g *LineString) Scan(src any) error {
@@ -456,8 +521,8 @@ func (g MultiLineString) MarshalJSON() ([]byte, error) { return jsonv2.Marshal([
 // UnmarshalJSON decodes an array of geometry elements.
 func (g *MultiLineString) UnmarshalJSON(raw []byte) error { return decodeGeometry(g, raw) }
 
-// Value supplies the JSON array to database/sql.
-func (g MultiLineString) Value() (driver.Value, error) { return jsonSQLValue(g) }
+// SQLValue supplies the JSON array for SQL adapters.
+func (g MultiLineString) SQLValue() (any, error) { return jsonSQLValue(g) }
 
 // Scan accepts a MultiLineString or a JSON geometry array.
 func (g *MultiLineString) Scan(src any) error {
@@ -476,8 +541,8 @@ func (g Polygon) MarshalJSON() ([]byte, error) { return jsonv2.Marshal([]Ring(g)
 // UnmarshalJSON decodes an array of geometry elements.
 func (g *Polygon) UnmarshalJSON(raw []byte) error { return decodeGeometry(g, raw) }
 
-// Value supplies the JSON array to database/sql.
-func (g Polygon) Value() (driver.Value, error) { return jsonSQLValue(g) }
+// SQLValue supplies the JSON array for SQL adapters.
+func (g Polygon) SQLValue() (any, error) { return jsonSQLValue(g) }
 
 // Scan accepts a Polygon or a JSON geometry array.
 func (g *Polygon) Scan(src any) error { return scanJSON(g, src, g.UnmarshalJSON, Polygon.Validate) }
@@ -494,8 +559,8 @@ func (g MultiPolygon) MarshalJSON() ([]byte, error) { return jsonv2.Marshal([]Po
 // UnmarshalJSON decodes an array of geometry elements.
 func (g *MultiPolygon) UnmarshalJSON(raw []byte) error { return decodeGeometry(g, raw) }
 
-// Value supplies the JSON array to database/sql.
-func (g MultiPolygon) Value() (driver.Value, error) { return jsonSQLValue(g) }
+// SQLValue supplies the JSON array for SQL adapters.
+func (g MultiPolygon) SQLValue() (any, error) { return jsonSQLValue(g) }
 
 // Scan accepts a MultiPolygon or a JSON geometry array.
 func (g *MultiPolygon) Scan(src any) error {
@@ -514,8 +579,8 @@ func (g MultiPoint) MarshalJSON() ([]byte, error) { return jsonv2.Marshal([]Poin
 // UnmarshalJSON decodes an array of geometry elements.
 func (g *MultiPoint) UnmarshalJSON(raw []byte) error { return decodeGeometry(g, raw) }
 
-// Value supplies the JSON array to database/sql.
-func (g MultiPoint) Value() (driver.Value, error) { return jsonSQLValue(g) }
+// SQLValue supplies the JSON array for SQL adapters.
+func (g MultiPoint) SQLValue() (any, error) { return jsonSQLValue(g) }
 
 // Scan accepts a MultiPoint or a JSON geometry array.
 func (g *MultiPoint) Scan(src any) error {
@@ -853,7 +918,7 @@ func geoArrayDepthBounded(raw jsontext.Value, level int) (int, error) {
 
 // QBitElement is one of ClickHouse's supported QBit element types.
 type QBitElement interface {
-	int8 | BFloat16 | float32 | float64
+	BFloat16 | float32 | float64
 }
 
 // QBit owns a fixed-dimensional vector. The zero value is an empty,
@@ -887,8 +952,6 @@ func (q QBit[T]) IsZero() bool { return q.Dim() == 0 }
 
 func qbitBits[T QBitElement](v T) uint64 {
 	switch v := any(v).(type) {
-	case int8:
-		return uint64(uint8(v))
 	case BFloat16:
 		return uint64(v.Bits())
 	case float32:
@@ -939,14 +1002,64 @@ func (q *QBit[T]) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
-// Value supplies JSON vector text to database/sql.
-func (q QBit[T]) Value() (driver.Value, error) { return jsonSQLValue(q) }
+// SQLValue supplies JSON vector text for SQL adapters.
+func (q QBit[T]) SQLValue() (any, error) { return jsonSQLValue(q) }
 
-// Scan accepts JSON vector text, a QBit, or copies a slice of its element type.
+// Scan accepts JSON vector text, a QBit, a slice of its element type, or []any
+// containing coercible floating-point elements.
 func (q *QBit[T]) Scan(src any) error {
-	if values, ok := src.([]T); ok {
-		v, err := NewQBit(values)
+	switch x := src.(type) {
+	case []T:
+		v, err := NewQBit(x)
 		return setDecoded(q, v, err)
+	case []any:
+		if len(x) == 0 {
+			return fmt.Errorf("cktype: QBit requires at least one element")
+		}
+		out := make([]T, len(x))
+		for i, item := range x {
+			el, err := coerceQBitElement[T](item)
+			if err != nil {
+				return fmt.Errorf("cktype: QBit element %d: %w", i, err)
+			}
+			out[i] = el
+		}
+		*q = QBit[T]{values: out}
+		return nil
 	}
 	return scanJSON(q, src, q.UnmarshalJSON, nil)
+}
+
+func coerceQBitElement[T QBitElement](v any) (T, error) {
+	var zero T
+	if x, ok := v.(T); ok {
+		return x, nil
+	}
+	var f float64
+	switch x := v.(type) {
+	case float64:
+		f = x
+	case float32:
+		f = float64(x)
+	case BFloat16:
+		f = float64(x.Float32())
+	default:
+		return zero, fmt.Errorf("cannot convert %T to %T", v, zero)
+	}
+	switch any(zero).(type) {
+	case BFloat16:
+		var bf BFloat16
+		if err := bf.scanFloat(f); err != nil {
+			return zero, err
+		}
+		return any(bf).(T), nil
+	case float32:
+		out := float32(f)
+		if !math.IsInf(f, 0) && math.IsInf(float64(out), 0) {
+			return zero, fmt.Errorf("value %g overflows float32", f)
+		}
+		return any(out).(T), nil
+	default:
+		return any(f).(T), nil
+	}
 }

@@ -1,8 +1,8 @@
 # Latest quote with ASOF JOIN
 
-Match eight trades to the latest quote for the same symbol at or before the trade time. The session creates two temporary Memory tables. `trades` holds the trade ID, symbol, and time. `quotes` holds the symbol, quote time, and `Decimal(20, 5)` price. Both times use `DateTime64(3, 'UTC')`.
+Match eight trades to the latest quote for the same symbol at or before the trade time. The session creates two temporary Memory tables via `schema.DefineTemporary`. `trades` holds the trade ID, symbol, and time. `quotes` holds the symbol, quote time, and `Decimal(20, 5)` price. Both times use `DateTime64(3, 'UTC')` bound to Go `time.Time`.
 
-ClickHouse 26.3 evaluates the symbol equality and timestamp inequality (`trade_time >= quote_time`) in an `ASOF LEFT JOIN`. The builder emits `LEFT ASOF JOIN` and applies `join_use_nulls = 1`. `JoinedNullable` preserves a NULL price for DOGEUSD and the BTCUSD trade before its first quote. `WithMatchMarker` projects whether a quote matched. Prices print as exact decimal strings.
+ClickHouse 26.3 evaluates the symbol equality and timestamp inequality (`trade_time >= quote_time`) in an `ASOF LEFT JOIN`. `query.From(trades).AsofLeftJoin(...)` enforces `join_use_nulls = 1` automatically. `expr.Nullable(quotes.Price)` lifts the right-side decimal column to 2-state `cktype.Nullable[cktype.Decimal]`, preserving a SQL NULL for DOGEUSD and the BTCUSD trade before its first quote, while `quotes.Symbol.IsNotNull()` projects whether a quote matched.
 
 From the repository root, run the offline tests or print the recorded HTTP SQL, parameters, and settings. Both use a local HTTP fixture.
 

@@ -6,19 +6,22 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
-	"fmt"
 	"io"
 	"log"
-	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/ckexec/ckhttp"
 	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
 const (
@@ -26,33 +29,44 @@ const (
 	exampleTitle = "Trace list with filters and a total"
 )
 
-var (
-	traceSchema = ckom.NewTableBuilder("traces", ckom.NewMemory())
-	projectID   = ckom.AddColumn(traceSchema, ckom.Column("project_id", ckom.String()))
-	traceID     = ckom.AddColumn(traceSchema, ckom.Column("trace_id", ckom.String()))
-	traceName   = ckom.AddColumn(traceSchema, ckom.Column("name", ckom.String()))
-	traceUser   = ckom.AddColumn(traceSchema, ckom.Column("user_id", ckom.String()))
-	traceTags   = ckom.AddColumn(traceSchema, ckom.Column("tags", ckom.Array(ckom.String())))
-	latencyMS   = ckom.AddColumn(traceSchema, ckom.Column("latency_ms", ckom.Float64()))
-	totalCost   = ckom.AddColumn(traceSchema, ckom.Column("total_cost", ckom.Decimal(18, 6)))
-	timestamp   = ckom.AddColumn(traceSchema, ckom.Column("timestamp", ckom.DateTime64(3, "UTC")))
-	traces      = traceSchema.Build()
-)
+type tracesTable struct {
+	schema.Table[tracesTable, schema.CapPlain]
+	ProjectID schema.Col[string]
+	TraceID   schema.Col[string]
+	Name      schema.Col[string]
+	UserID    schema.Col[string]
+	Tags      schema.Col[[]string]
+	LatencyMS schema.Col[float64]
+	TotalCost schema.Col[cktype.Decimal]
+	Timestamp schema.Col[time.Time]
+}
+
+var traces = schema.DefineTemporary("traces", func(t *tracesTable, d *schema.Def[schema.CapPlain]) {
+	d.Engine(schema.Memory())
+	t.ProjectID = d.Col("project_id", schema.String())
+	t.TraceID = d.Col("trace_id", schema.String())
+	t.Name = d.Col("name", schema.String())
+	t.UserID = d.Col("user_id", schema.String())
+	t.Tags = d.Col("tags", schema.Array(schema.String()))
+	t.LatencyMS = d.Col("latency_ms", schema.Float64())
+	t.TotalCost = d.Col("total_cost", schema.Decimal(18, 6))
+	t.Timestamp = d.Col("timestamp", schema.DateTime64(3, "UTC"))
+})
 
 type traceFilters struct {
 	Name, UserID, Tag *string
 	MinLatencyMS      *float64
-	From, To          *cktype.DateTime64
+	From, To          *time.Time
 	Page, PageSize    uint64
 }
 
 type traceRow struct {
-	TraceID   string            `db:"trace_id" json:"trace_id"`
-	Name      string            `db:"name" json:"name"`
-	UserID    string            `db:"user_id" json:"user_id"`
-	LatencyMS float64           `db:"latency_ms" json:"latency_ms"`
-	TotalCost cktype.Decimal    `db:"total_cost" json:"total_cost"`
-	Timestamp cktype.DateTime64 `db:"timestamp" json:"timestamp"`
+	TraceID   string         `db:"trace_id" json:"trace_id"`
+	Name      string         `db:"name" json:"name"`
+	UserID    string         `db:"user_id" json:"user_id"`
+	LatencyMS float64        `db:"latency_ms" json:"latency_ms"`
+	TotalCost cktype.Decimal `db:"total_cost" json:"total_cost"`
+	Timestamp time.Time      `db:"timestamp" json:"timestamp"`
 }
 
 type tracePage struct {
@@ -60,12 +74,12 @@ type tracePage struct {
 	Rows  []traceRow `json:"rows"`
 }
 
-func traceTime(minute int) (cktype.DateTime64, error) {
-	return cktype.NewDateTime64(time.Date(2026, time.March, 1, 10, minute, 0, 0, time.UTC), 3)
+func traceTime(minute int) time.Time {
+	return time.Date(2026, time.March, 1, 10, minute, 0, 0, time.UTC)
 }
 
-func seedTraces(ctx context.Context, runner ckom.Runner) error {
-	insert := ckom.Insert(traces)
+func seedTraces(ctx context.Context, exec ckexec.Executor) error {
+	ins := query.InsertInto(traces)
 	for _, row := range []struct {
 		project, id, name, user, cost string
 		tags                          []string
@@ -79,57 +93,65 @@ func seedTraces(ctx context.Context, runner ckom.Runner) error {
 		{"acme", "t5", "chat", "carol", "0.000700", []string{}, 450, 15},
 		{"other", "x1", "chat", "alice", "0.100000", []string{"prod"}, 9000, 20},
 	} {
-		at, err := traceTime(row.minute)
-		if err != nil {
-			return err
-		}
 		cost, err := cktype.ParseDecimal(row.cost)
 		if err != nil {
 			return err
 		}
-		insert = insert.Values(
-			ckom.Value(projectID, row.project), ckom.Value(traceID, row.id),
-			ckom.Value(traceName, row.name), ckom.Value(traceUser, row.user),
-			ckom.Value(traceTags, row.tags), ckom.Value(latencyMS, row.latency),
-			ckom.Value(totalCost, cost), ckom.Value(timestamp, at),
+		ins = ins.Row(
+			traces.ProjectID.Set(row.project),
+			traces.TraceID.Set(row.id),
+			traces.Name.Set(row.name),
+			traces.UserID.Set(row.user),
+			traces.Tags.Set(row.tags),
+			traces.LatencyMS.Set(row.latency),
+			traces.TotalCost.Set(cost),
+			traces.Timestamp.Set(traceTime(row.minute)),
 		)
 	}
-	return insert.Exec(ctx, runner)
+	plan, err := ins.ToSQL(query.WithParamDialect(query.ParamInlineLiteral))
+	if err != nil {
+		return err
+	}
+	_, err = ckexec.Run(ctx, exec, plan)
+	return err
 }
 
-func listTraces(ctx context.Context, runner ckom.Runner, filters traceFilters) (tracePage, error) {
+func listTraces(ctx context.Context, exec ckexec.Executor, filters traceFilters) (tracePage, error) {
 	page, size := cmp.Or(filters.Page, 1), cmp.Or(filters.PageSize, 2)
 	if page-1 > math.MaxUint64/size {
 		return tracePage{}, errors.New("trace page offset exceeds UInt64")
 	}
-	predicates := []ckom.BoolExpr{
-		ckom.Eq(projectID, "acme"), ckom.EqOpt(traceName, filters.Name), ckom.EqOpt(traceUser, filters.UserID),
-	}
-	if filters.Tag != nil {
-		predicates = append(predicates, ckom.Has(traceTags, *filters.Tag))
-	}
-	predicates = append(predicates, ckom.GteOpt(latencyMS, filters.MinLatencyMS),
-		ckom.GteOpt(timestamp, filters.From), ckom.LtOpt(timestamp, filters.To))
-
-	query := ckom.From(traces).Where(predicates...).
-		OrderBy(ckom.Desc(timestamp), ckom.Asc(traceID)).Limit(size).Offset((page - 1) * size)
-	rows, err := query.ScanStructs[traceRow](traceID, traceName, traceUser, latencyMS, totalCost, timestamp).All(ctx, runner)
+	base := query.From(traces).Where(
+		traces.ProjectID.Eq("acme"),
+		expr.Opt(filters.Name, traces.Name.Eq),
+		expr.Opt(filters.UserID, traces.UserID.Eq),
+		expr.Opt(filters.Tag, func(tag string) expr.Bool { return expr.Has(traces.Tags, tag) }),
+		expr.Opt(filters.MinLatencyMS, traces.LatencyMS.Gte),
+		expr.Opt(filters.From, traces.Timestamp.Gte),
+		expr.Opt(filters.To, traces.Timestamp.Lt),
+	)
+	pageQuery := base.
+		Select(traces.TraceID, traces.Name, traces.UserID, traces.LatencyMS, traces.TotalCost, traces.Timestamp).
+		OrderBy(traces.Timestamp.Desc(), traces.TraceID.Asc()).
+		Limit(size).Offset((page - 1) * size)
+	res, err := ckexec.ScanStructs[traceRow](ctx, exec, pageQuery)
 	if err != nil {
 		return tracePage{}, err
 	}
-	total, err := query.CountRows().One(ctx, runner)
+	total, err := ckexec.Scalar[uint64](ctx, exec, base.Select(expr.Count().As("count")))
 	if err != nil {
 		return tracePage{}, err
 	}
+	rows := res.Rows
 	if rows == nil {
 		rows = []traceRow{}
 	}
 	return tracePage{Total: total, Rows: rows}, nil
 }
 
-func withTraces(ctx context.Context, client *ckom.Client, use func(context.Context, *ckom.Session) error) error {
+func withTraces(ctx context.Context, drv ckexec.Executor, use func(context.Context, *ckexec.Session) error) error {
 	var cleanupErr error
-	_, err := ckom.RunInSession(ctx, client, func(ctx context.Context, session *ckom.Session) (struct{}, error) {
+	_, err := ckexec.RunInSession(ctx, drv, func(ctx context.Context, session *ckexec.Session) (struct{}, error) {
 		if err := session.CreateTemporaryTable(ctx, traces); err != nil {
 			return struct{}{}, err
 		}
@@ -137,13 +159,13 @@ func withTraces(ctx context.Context, client *ckom.Client, use func(context.Conte
 			return struct{}{}, err
 		}
 		return struct{}{}, use(ctx, session)
-	}, ckom.WithSessionOnCleanupError(func(errs []error, _ string) { cleanupErr = errors.Join(errs...) }))
+	}, ckexec.WithSessionOnCleanupError(func(errs []error, _ string) { cleanupErr = errors.Join(errs...) }))
 	return errors.Join(err, cleanupErr)
 }
 
-func run(ctx context.Context, client *ckom.Client) error {
+func run(ctx context.Context, drv ckexec.Executor) error {
 	var result tracePage
-	err := withTraces(ctx, client, func(ctx context.Context, session *ckom.Session) (err error) {
+	err := withTraces(ctx, drv, func(ctx context.Context, session *ckexec.Session) (err error) {
 		result, err = listTraces(ctx, session, traceFilters{})
 		return err
 	})
@@ -156,19 +178,24 @@ func run(ctx context.Context, client *ckom.Client) error {
 	return nil
 }
 
-func exampleSettings() ckom.Settings {
-	return ckom.Settings{"async_insert": 0}
+func exampleSettings() []query.SettingKV {
+	return []query.SettingKV{query.Setting("async_insert", 0)}
 }
 
-func statementLabel(req ckom.RecordedRequest) string {
-	switch req.Operation {
-	case "SELECT":
-		if strings.HasPrefix(req.SQL, "SELECT count()") {
-			return "count_traces"
-		}
+func statementLabel(sql string) string {
+	switch {
+	case strings.HasPrefix(sql, "SELECT count()"):
+		return "count_traces"
+	case strings.HasPrefix(sql, "SELECT "):
 		return "list_traces"
+	case strings.HasPrefix(sql, "CREATE "):
+		return "create_traces"
+	case strings.HasPrefix(sql, "INSERT "):
+		return "insert_traces"
+	case strings.HasPrefix(sql, "DROP "):
+		return "drop_traces"
 	default:
-		return strings.ToLower(req.Operation) + "_traces"
+		return "statement"
 	}
 }
 
@@ -209,82 +236,123 @@ func capture(ctx context.Context) (capturePayload, error) {
 	return captureWith(ctx, run)
 }
 
-func captureWith(ctx context.Context, execute func(context.Context, *ckom.Client) error) (payload capturePayload, err error) {
-	server := httptest.NewServer(http.HandlerFunc(captureResponse))
+func captureWith(ctx context.Context, execute func(context.Context, ckexec.Executor) error) (payload capturePayload, err error) {
+	var (
+		mu         sync.Mutex
+		statements []captureStatement
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stmt, ok := serveCapture(w, r)
+		if !ok {
+			return
+		}
+		mu.Lock()
+		statements = append(statements, stmt)
+		mu.Unlock()
+	}))
 	defer server.Close()
 
-	cfg := ckom.Config{Host: server.URL, DisableProxy: true, RequestTimeout: 30 * time.Second, Settings: exampleSettings()}
-	transport, err := ckom.NewHTTPTransport(cfg)
+	client, err := ckhttp.Open(ckhttp.Config{
+		Endpoints:      []string{server.URL},
+		DisableProxy:   true,
+		DefaultFormat:  "JSON",
+		RequestTimeout: 30 * time.Second,
+		Settings:       exampleSettings(),
+	})
 	if err != nil {
 		return payload, err
-	}
-	recorder := ckom.NewRecordingTransport(transport)
-	cfg.Transport = recorder
-	client, err := ckom.Open(cfg)
-	if err != nil {
-		return payload, errors.Join(err, recorder.Close())
 	}
 	defer func() { err = errors.Join(err, client.Close()) }()
 
 	if err := execute(ctx, client); err != nil {
 		return payload, err
 	}
-	payload = capturePayload{Name: exampleName, Title: exampleTitle, Transport: "http"}
-	for _, req := range recorder.Requests() {
-		statement := captureStatement{
-			Label: statementLabel(req), SQL: req.SQL, Format: req.Format,
-			Params: map[string]string{}, Settings: map[string]string{},
-		}
-		maps.Copy(statement.Params, req.HTTPParams)
-		for key, value := range req.Settings {
-			statement.Settings[key] = fmt.Sprint(value)
-		}
-		if req.Body != "" {
-			statement.SQL += "\n" + req.Body
-		}
-		payload.Statements = append(payload.Statements, statement)
-	}
-	return payload, nil
+	return capturePayload{
+		Name:       exampleName,
+		Title:      exampleTitle,
+		Transport:  "http",
+		Statements: statements,
+	}, nil
 }
 
-func captureResponse(w http.ResponseWriter, r *http.Request) {
-	sql := r.URL.Query().Get("query")
-	if sql == "" {
-		if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data;") {
-			if err := r.ParseMultipartForm(1 << 20); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
+func serveCapture(w http.ResponseWriter, r *http.Request) (captureStatement, bool) {
+	queryParams := r.URL.Query()
+	sql := queryParams.Get("query")
+	params := map[string]string{}
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data;") {
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return captureStatement{}, false
+		}
+		if sql == "" {
 			sql = r.PostForm.Get("query")
-		} else {
-			body, err := io.ReadAll(r.Body)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
+		}
+		for key, values := range r.PostForm {
+			if name, ok := strings.CutPrefix(key, "param_"); ok && len(values) > 0 {
+				params[name] = values[0]
 			}
-			sql = string(body)
+		}
+	} else if sql == "" {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return captureStatement{}, false
+		}
+		sql = string(body)
+	}
+
+	settings := map[string]string{}
+	for key, values := range queryParams {
+		if len(values) == 0 {
+			continue
+		}
+		if name, ok := strings.CutPrefix(key, "param_"); ok {
+			params[name] = values[0]
+			continue
+		}
+		switch key {
+		case "query", "query_id", "session_id", "session_check", "session_timeout", "database", "default_format":
+		default:
+			settings[key] = values[0]
 		}
 	}
+
+	format := ""
 	response := "Ok."
 	switch {
-	case strings.HasPrefix(sql, "SELECT ") && strings.HasSuffix(sql, "FORMAT JSON"):
+	case strings.HasPrefix(sql, "SELECT "):
+		format = cmp.Or(queryParams.Get("default_format"), "JSON")
+		if trimmed, ok := strings.CutSuffix(sql, "\nFORMAT JSON"); ok {
+			sql = trimmed
+			format = "JSON"
+		} else if trimmed, ok := strings.CutSuffix(sql, " FORMAT JSON"); ok {
+			sql = trimmed
+			format = "JSON"
+		}
 		response = capturedRows(sql)
 		w.Header().Set("Content-Type", "application/json")
 	case strings.HasPrefix(sql, "CREATE TEMPORARY TABLE "), strings.HasPrefix(sql, "INSERT INTO "),
 		strings.HasPrefix(sql, "DROP TEMPORARY TABLE "):
 	default:
 		http.Error(w, "unexpected ClickHouse statement", http.StatusBadRequest)
-		return
+		return captureStatement{}, false
 	}
 	if _, err := io.WriteString(w, response); err != nil {
 		log.Printf("write capture response: %v", err)
 	}
+	return captureStatement{
+		Label:    statementLabel(sql),
+		SQL:      sql,
+		Params:   params,
+		Settings: settings,
+		Format:   format,
+	}, true
 }
 
 func connectAndRun(ctx context.Context) (err error) {
-	client, err := ckom.Open(ckom.Config{
-		Host: cmp.Or(os.Getenv("CKOM_URL"), "http://127.0.0.1:8123"),
-		Auth: ckom.Auth{
+	client, err := ckhttp.Open(ckhttp.Config{
+		Endpoints: []string{cmp.Or(os.Getenv("CKOM_URL"), "http://127.0.0.1:8123")},
+		Auth: ckhttp.Auth{
 			Username: cmp.Or(os.Getenv("CKOM_USER"), "default"),
 			Password: os.Getenv("CKOM_PASSWORD"),
 		},
@@ -299,23 +367,23 @@ func connectAndRun(ctx context.Context) (err error) {
 	return run(context.WithValue(ctx, outputKey{}, os.Stdout), client)
 }
 
+func execute(captureJSON bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if captureJSON {
+		payload, err := capture(ctx)
+		if err != nil {
+			return err
+		}
+		return printJSON(os.Stdout, payload)
+	}
+	return connectAndRun(ctx)
+}
+
 func main() {
 	captureJSON := flag.Bool("capture-json", false, "print recorded ClickHouse requests without a database")
 	flag.Parse()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	var err error
-	if *captureJSON {
-		var payload capturePayload
-		payload, err = capture(ctx)
-		if err == nil {
-			err = printJSON(os.Stdout, payload)
-		}
-	} else {
-		err = connectAndRun(ctx)
-	}
-	if err != nil {
+	if err := execute(*captureJSON); err != nil {
 		log.Print(err)
 		os.Exit(1)
 	}

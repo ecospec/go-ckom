@@ -2,8 +2,6 @@ package cktype
 
 import (
 	"bytes"
-	"database/sql"
-	"database/sql/driver"
 	"encoding"
 	"errors"
 	"io"
@@ -19,7 +17,7 @@ type wideValue[T any] interface {
 	encoding.TextMarshaler
 	encoding.BinaryAppender
 	encoding.BinaryMarshaler
-	driver.Valuer
+	SQLValue() (any, error)
 	MarshalJSON() ([]byte, error)
 	BigInt() *big.Int
 	String() string
@@ -31,7 +29,7 @@ type wideValue[T any] interface {
 type wideDestination interface {
 	encoding.TextUnmarshaler
 	encoding.BinaryUnmarshaler
-	sql.Scanner
+	Scan(any) error
 	UnmarshalJSON([]byte) error
 	ReadBinary([]byte) (int, error)
 }
@@ -83,7 +81,7 @@ func checkWide[T wideValue[T]](t *testing.T, width int, signed bool, parse func(
 		equalTo(t, out, x)
 		requireOK(t, scan.UnmarshalJSON([]byte(want)))
 		equalTo(t, out, x)
-		val, err := x.Value()
+		val, err := x.SQLValue()
 		requireOK(t, err)
 		equalTo(t, val, any(want))
 		for _, src := range []any{val, []byte(want), x, &x} {

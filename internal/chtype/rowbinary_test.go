@@ -21,6 +21,14 @@ func rowReader(data []byte, options ...wire.ReaderOption) *wire.Reader {
 	return wire.NewReader(bytes.NewReader(data), options...)
 }
 
+func mustVariant(typeName string, val any) cktype.Variant {
+	v, err := cktype.NewVariant(typeName, val)
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
 type binaryFixture struct {
 	decl, golden string
 	in, out      any
@@ -144,10 +152,16 @@ func TestRowBinaryContainers(t *testing.T) {
 		{"Map(String, Tuple(UInt8, String))", "020161010178017a020179",
 			map[string][2]any{"z": {2, "y"}, "a": {1, "x"}},
 			[]anyEntry{{Key: "a", Value: []any{uint8(1), "x"}}, {Key: "z", Value: []any{uint8(2), "y"}}}},
-		{"QBit(Int8, 2)", "02fd7f", cktype.MustNewQBit([]int8{-3, 127}), []any{int8(-3), int8(127)}},
-		{"QBit(Float32, 1)", "010000a03f", []float32{1.25}, []any{float32(1.25)}},
-		{"QBit(Float64, 2)", "02010000000000f03f0000000000000080", cktype.MustNewQBit([]float64{1.0000000000000002, negZero}), []any{1.0000000000000002, negZero}},
-		{"QBit(BFloat16, 2)", "02c03f0080", []cktype.BFloat16{0x3fc0, 0x8000}, []any{cktype.BFloat16(0x3fc0), cktype.BFloat16(0x8000)}},
+		{"QBit(Float32, 1)", "010000a03f", []float32{1.25}, cktype.MustNewQBit([]float32{1.25})},
+		{"QBit(Float64, 2)", "02010000000000f03f0000000000000080", cktype.MustNewQBit([]float64{1.0000000000000002, negZero}), cktype.MustNewQBit([]float64{1.0000000000000002, negZero})},
+		{"QBit(BFloat16, 2)", "02c03f0080", []cktype.BFloat16{0x3fc0, 0x8000}, cktype.MustNewQBit([]cktype.BFloat16{0x3fc0, 0x8000})},
+		{"Nested(a UInt8, b String)", "02010178020179", []struct {
+			A uint8
+			B string
+		}{{A: 1, B: "x"}, {A: 2, B: "y"}}, []any{[]any{uint8(1), "x"}, []any{uint8(2), "y"}}},
+		{"Variant(String, UInt8)", "ff", cktype.NullVariant(), cktype.NullVariant()},
+		{"Variant(String, UInt8)", "00026869", mustVariant("String", "hi"), mustVariant("String", "hi")},
+		{"Variant(String, UInt8)", "012a", mustVariant("UInt8", uint8(42)), mustVariant("UInt8", uint8(42))},
 	} {
 		t.Run(tc.decl, func(t *testing.T) {
 			checkBinaryFixture(t, tc)
@@ -244,7 +258,7 @@ func TestRowBinaryRejectsInvalidWrite(t *testing.T) {
 		{"Map(String, UInt8)", []int{}}, {"Map(UInt8, String)", map[string]string{"x": "v"}},
 		{"Map(UInt8, String)", map[uint8]int{1: 1}},
 		{"Map(UInt8, String)", []cktype.MapEntry[int, int]{{Key: 1, Value: 1}}},
-		{"JSON", cktype.JSONDoc{}}, {"Variant(UInt8)", nil}, {"AggregateFunction(sum, UInt64)", 1},
+		{"JSON", cktype.JSONDoc{}}, {"Variant(UInt8)", 1}, {"Variant(UInt8)", mustVariant("String", "x")}, {"AggregateFunction(sum, UInt64)", 1},
 	} {
 		t.Run(tc.decl, func(t *testing.T) {
 			d := MustParse(tc.decl)
@@ -273,7 +287,6 @@ func TestRowBinaryRejectsMalformedRead(t *testing.T) {
 		{"Bool", []byte{2}, nil},
 		{"Nullable(String)", []byte{2}, nil},
 		{"Nullable(Nothing)", []byte{0}, nil},
-		{"Decimal(2, 0)", []byte{100, 0, 0, 0}, nil},
 		{"Enum8('yes'=1)", []byte{2}, nil},
 		{"Enum16('yes'=1)", []byte{2, 0}, nil},
 		{"Date32", wire.AppendInt32(nil, math.MaxInt32), nil},
@@ -290,6 +303,7 @@ func TestRowBinaryRejectsMalformedRead(t *testing.T) {
 		{"Array(UInt8)", append(bytes.Repeat([]byte{0x80}, 9), 0x02), nil},
 		{"Map(String, UInt8)", wire.AppendUVarInt(nil, maxCollectionItems+1), nil},
 		{"QBit(Float64, 2)", []byte{1}, nil},
+		{"Variant(UInt8)", []byte{1}, nil},
 		{"JSON", []byte{0}, nil},
 	} {
 		if got, err := ReadRowBinaryValue(rowReader(tc.src, tc.opts...), MustParse(tc.desc)); err == nil || got != nil {

@@ -83,19 +83,22 @@ func TestCapture(t *testing.T) {
 	statements := checkCapture(t, 7).Statements
 	requireSQL(t, statements[0], "CREATE TEMPORARY TABLE `probes`", "`probe_id` String", "ENGINE = Memory")
 	requireSQL(t, statements[1], "CREATE TEMPORARY TABLE `missions`", "`name` String", "ENGINE = Memory")
-	requireSQL(t, statements[2], "INSERT INTO `probes`", "FORMAT Values\n", "'alpha'", "'beta'", "'gamma'")
-	requireSQL(t, statements[3], "INSERT INTO `missions`", "FORMAT Values\n", "'Voyager'", "'gamma'")
-	query := statements[4]
-	requireSQL(t, query, "`missions`.`name` AS `mission`", "`missions`.`matched`",
-		"LEFT JOIN (SELECT *, toUInt8(1) AS `matched` FROM `missions`) AS `missions`",
-		"ON (`probes`.`probe_id` = `missions`.`probe_id`)", "ORDER BY `probes`.`probe_id` ASC", "LIMIT 10")
-	if query.Format != "JSON" || len(query.Params) != 0 || query.Settings["join_use_nulls"] != "1" {
-		t.Errorf("SELECT format = %q, params = %v, settings = %v", query.Format, query.Params, query.Settings)
+	requireSQL(t, statements[2], "INSERT INTO `probes`", "VALUES ", "'alpha'", "'beta'", "'gamma'")
+	requireSQL(t, statements[3], "INSERT INTO `missions`", "VALUES ", "'Voyager'", "'gamma'")
+	q := statements[4]
+	requireSQL(t, q,
+		"`missions`.`name` AS `mission`",
+		"`missions`.`probe_id` IS NOT NULL AS `matched`",
+		"LEFT JOIN `missions` ON `probes`.`probe_id` = `missions`.`probe_id`",
+		"ORDER BY `probes`.`probe_id` ASC",
+		"LIMIT 10")
+	if q.Format != "JSON" || len(q.Params) != 0 || q.Settings["join_use_nulls"] != "1" {
+		t.Errorf("SELECT format = %q, params = %v, settings = %v", q.Format, q.Params, q.Settings)
 	}
 	requireSQL(t, statements[5], "DROP TEMPORARY TABLE IF EXISTS `missions`")
 	requireSQL(t, statements[6], "DROP TEMPORARY TABLE IF EXISTS `probes`")
 }
 
 func TestRunOutput(t *testing.T) {
-	checkRunOutput(t, `[{"probe_id":"alpha","mission":"Voyager","matched":1},{"probe_id":"beta","mission":null,"matched":null},{"probe_id":"gamma","mission":"","matched":1}]`)
+	checkRunOutput(t, `[{"probe_id":"alpha","mission":"Voyager","matched":true},{"probe_id":"beta","mission":null,"matched":false},{"probe_id":"gamma","mission":"","matched":true}]`)
 }

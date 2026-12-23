@@ -8,62 +8,68 @@
 - [快速上手](#快速上手)
 - [客户端与传输](#客户端与传输)
 - [模式与引擎](#模式与引擎)
-- [类型和值](#类型和值)
+- [类型与值](#类型与值)
 - [查询构建器](#查询构建器)
 - [表达式与函数](#表达式与函数)
-- [连接与 NULL 处理](#连接与-null-处理)
+- [连接与可空性](#连接与可空性)
 - [插入与批量写入](#插入与批量写入)
 - [扫描与流式读取](#扫描与流式读取)
-- [会话与临时表](#会话与临时表)
-- [DDL 与迁移](#ddl-与迁移)
-- [用 cksql 编写原始 SQL](#用-cksql-编写原始-sql)
-- [用 ckgen 生成代码](#用-ckgen-生成代码)
-- [插件与 OpenTelemetry](#插件与-opentelemetry)
+- [会话、临时表与事务](#会话临时表与事务)
+- [DDL、迁移与 `ckadmin`](#ddl迁移与-ckadmin)
+- [用 `cksql` 编写原始 SQL](#用-cksql-编写原始-sql)
+- [用 `ckgen` 生成代码](#用-ckgen-生成代码)
+- [插件、`log/slog` 与 OpenTelemetry](#插件logslog-与-opentelemetry)
 - [连接池与故障转移](#连接池与故障转移)
-- [sqlcompat 与 database/sql](#sqlcompat-与-databasesql)
+- [`ckexec/stdsql` 与外部驱动](#ckexecstdsql-与外部驱动)
 - [错误与安全](#错误与安全)
 - [示例指南](#示例指南)
 - [兼容性与基准测试](#兼容性与基准测试)
 
 ## 安装
 
-在 Go 模块里加入 go-ckom，就可以定义 ClickHouse 模式、编译类型化查询，并用 HTTP 或 Native TCP 执行。连接服务器前，可以先编译一条查询来验证安装。
+在 Go 1.27+ 模块中添加 go-ckom v2，即可定义 ClickHouse 表模式、零传输依赖地编译参数化 SQL 计划，并通过 Native TCP、HTTP(S)、`database/sql` 或第三方 ClickHouse 驱动执行。连接服务器前，可以先离线编译一条查询来验证安装。
 
 
 ### 环境要求
 
-使用 Go 1.27 或更高版本。ClickHouse 兼容性契约覆盖 24.x–26.x，Native 客户端修订号为 `54460`。实测记录对应 ClickHouse `26.3.76.2`，服务器修订号为 `54583`。要确认所用的引擎、类型和格式是否受支持，请查看服务器版本和设置。[兼容性与基准测试](../src/zh-hans/20-compatibility-and-benchmarks.md)
+使用 Go 1.27 或更高版本。go-ckom v2 依赖 Go 1.27 具体类型泛型方法（`Query[C].Pipe[A any]`、`Expr[T].Cast[U any]`、`(*Def[C]).Col[T any]`、`(*InsertBlock).Col[T any]`、`(*Binder[R]).Bind[T any]`）以及 `iter.Seq2`。ClickHouse 兼容性契约覆盖 ClickHouse 24.x–26.x，Native TCP 客户端协议修订号为 `54460`。具体引擎、类型、事务与序列化模式的支持情况取决于服务器版本与配置。[兼容性与基准测试](../src/zh-hans/20-compatibility-and-benchmarks.md)
 
-根模块的 `go.mod` 没有外部依赖，库可以在 `CGO_ENABLED=0` 下构建。在源码目录运行 `make check-zerodep`，会用 `GOWORK=off` 检查模块依赖图，并禁用 CGO 构建根模块。[架构](../architecture.md) · [第三方声明](../../THIRD_PARTY_NOTICES.md)
+根模块 `go.mod` 零外部依赖（`go 1.27`，零条 `require` 指令），且支持 `CGO_ENABLED=0` 全量构建。在源码工作区中运行 `make check-zerodep` 和 `make check-dag` 可校验这两项约束。[架构文档](../architecture.md) · [第三方声明](../../THIRD_PARTY_NOTICES.md)
 
-### 添加模块依赖
+### 添加模块
 
-在要导入 go-ckom 的 Go 模块中运行下面的命令。如果从空目录开始，先用 `go mod init example.com/telemetry` 创建模块。
+在需要导入 go-ckom 的模块目录中运行（若在空目录起步，先执行 `go mod init example.com/telemetry`）：
 
 ```sh
 go get github.com/ecospec/go-ckom
 ```
 
-### 包与命令
+### 包总览
 
-以下路径都相对于 `github.com/ecospec/go-ckom`。
+以下所有包均位于 `github.com/ecospec/go-ckom` 下，遵循严格 4 层单向 DAG：
 
-| 包或命令 | 用途 |
-| --- | --- |
-| 根包 `ckom` | 客户端、模式、类型化表达式、查询和插入构建器，以及语句执行 |
-| `cktype` | Decimal、宽位整数、UUID、可为 NULL 的值等 ClickHouse 数据的 Go 表示 |
-| `fn` | 类型化 SQL 函数、聚合函数、窗口函数和表函数 |
-| `cksql` | SQL 片段、标识符和参数绑定 |
-| `otel` | 零依赖的查询追踪插件及其追踪接口 |
-| `sqlcompat` | `database/sql` 兼容适配器 |
-| `ckadmin` | 管理类语句编译器，覆盖 `ALTER TABLE`、`DELETE`、授权和备份等语句 |
-| `cmd/ckgen` | 模式与批处理代码生成命令 |
+| 层级 | 包或命令 | 职责 |
+| --- | --- | --- |
+| 根锚点 | `.`（`ckom`） | 零导入根锚点，仅导出 `Version` |
+| Layer 1 | `cktype` | ClickHouse 精确 Go 值类型（`Decimal`、`Int128/256`、`UInt128/256`、`Date`/`Date32`、`Ticks64`、`UUID`、2 态 `Nullable[T]`、3 态 `Optional[T]`、`JSONDoc`、`Variant`、`Dynamic`、`QBit[T]`、`AggState[T]`） |
+| Layer 2a | `expr` | 不可变 `Expr[T]`、`Bool`、`Agg[T]`、`Window[T]`、种类约束函数、组合式聚合、`JSONPath`、Keyset 分页与懒求值动态过滤 |
+| Layer 2b | `schema` | 指针提升自动绑定的 `Define`/`DefineIn`/`DefineTemporary`、3 档开放 `Engine[C]`、列读写角色（`Col`、`ComputedCol`、`EphemeralCol`）、ClickHouse 类型描述符与 DDL 编译器 |
+| Layer 3a | `query` | 不可变 `Query[C]`、`Pipe[A any]`/`PipeWhen`/`Apply`、CTE、`InsertInto`/`BatchSpec` 与驱动无关的 `CompiledPlan` |
+| Layer 3b | `cksql` | 编译期常量 `SQL` 与编译器密封 `Embed(embed.FS, ...)` 模板，直接生成 `query.CompiledPlan` |
+| Layer 3c | `ckadmin` | 纯编译 `LightweightDelete`、`AlterDelete`、`AlterUpdate`、`Optimize`、`DropPartition`、`ReplacePartition`、`KillQuery` 与显式事务语句 |
+| Layer 4 | `ckexec` | 开放 `Executor`/`BatchExecutor`/`SessionExecutor`、5 级读栈、`InsertBlock`、`InsertStructs`、固定 `Session` + `RunInTx`、`QueryPlugin` 与 `NewSlogPlugin` |
+| Layer 4 | `ckexec/native`、`ckexec/ckhttp`、`ckexec/stdsql`、`ckexec/ckotel` | 内置零依赖 Native TCP 与 HTTP(S) 驱动、全仓唯一 `database/sql` 适配器、零依赖 W3C/OTel 遥测契约 |
+| 工具 | `cmd/ckgen` | 可选模式行类型与类型化 `InsertBlock` 代码生成器 |
 
-使用 SDK 的适配器位于独立的 Go 模块 `github.com/ecospec/go-ckom/contrib/otel` 中。这个模块负责引入 OpenTelemetry 依赖，因此应用导入根模块或其中的 `otel` 包时，依赖图中仍然只有标准库。[插件与 OpenTelemetry](../src/zh-hans/15-plugins-and-otel.md)
+第三方适配器隔离在 `contrib/` 独立 Go 模块中，保证根模块用户不会引入任何外部依赖：
 
-### 无需服务器即可验证安装
+- `github.com/ecospec/go-ckom/contrib/otel`：OpenTelemetry Go SDK 追踪与指标插件。[插件、`log/slog` 与 OpenTelemetry](../src/zh-hans/15-plugins-and-otel.md)
+- `github.com/ecospec/go-ckom/contrib/clickhousev2`：`clickhouse-go/v2` `driver.Conn` 与 `BuildWireCall` 适配模块。[`ckexec/stdsql` 与外部驱动](../src/zh-hans/17-stdsql-and-external-drivers.md)
+- `github.com/ecospec/go-ckom/contrib/chgo`：`ch-go` `*ch.Client` / `*chpool.Pool` 与 `BuildProtoQuery` 适配模块。[`ckexec/stdsql` 与外部驱动](../src/zh-hans/17-stdsql-and-external-drivers.md)
 
-把下面的程序保存为 `main.go`，再运行 `go run .`。`ToSQL` 会把构建好的查询编译成 SQL 语句，用带类型的占位符表示查询条件中的值。
+### 离线验证
+
+将下面代码保存为 `main.go` 并执行 `go run .`。Layers 1–3 不导入任何网络传输包即可完成离线编译，输出携带 `{ckp_1:String}` 占位符的参数化 ClickHouse SQL。
 
 ```go
 package main
@@ -72,37 +78,47 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-func main() {
-	builder := ckom.NewTableBuilder("probes", ckom.NewMemory())
-	id := ckom.AddColumn(builder, ckom.Column("probe_id", ckom.String()))
-	probes := builder.Build()
+type probesTable struct {
+	schema.Table[probesTable, schema.CapPlain]
+	ProbeID schema.Col[string]
+}
 
-	query, err := ckom.From(probes).Where(ckom.Eq(id, "alpha")).Select1(id).ToSQL()
+var probes = schema.Define("probes", func(t *probesTable, d *schema.Def[schema.CapPlain]) {
+	t.ProbeID = d.Col("probe_id", schema.String())
+	d.Engine(schema.Memory())
+})
+
+func main() {
+	plan, err := query.From(probes).
+		Select(probes.ProbeID).
+		Where(probes.ProbeID.Eq("alpha")).
+		ToSQL()
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Println(query.Statement)
+	fmt.Println(plan.Statement)
 }
 ```
 
-按[快速上手](../src/zh-hans/02-quickstart.md)连接 ClickHouse，执行第一条插入语句和查询。
+继续前往[快速上手](../src/zh-hans/02-quickstart.md)，连接 ClickHouse 并执行首次写入与查询。
 
 ## 快速上手
 
-创建一张 ClickHouse 临时表，插入两条测量记录，再读取精确的十进制合计值。程序会先打印编译出的 SQL，再发送查询。建表、插入和查询都在同一个会话里完成。
+用 Go 结构体定义一张 ClickHouse 临时表，在同一个固定会话中写入两条十进制测量记录并查询精确 `Decimal` 合计值。程序会在访问 ClickHouse 前打印参数化 SQL，并在会话退出时自动按逆序清理临时表。
 
 
 ### 运行示例
 
-把程序保存为[安装](../src/zh-hans/01-installation.md)时创建的模块中的 `main.go`，再运行 `go run .`。默认 URL 是 `http://127.0.0.1:8123`。如果要换 ClickHouse 连接地址或凭据，设置 `CKOM_DSN`。所用账号需要有创建和删除临时表、读写表中数据的权限。
+将程序保存为[安装](../src/zh-hans/01-installation.md)一节所建模块中的 `main.go` 并执行 `go run .`。默认地址为 `http://127.0.0.1:8123`，可设置 `CKOM_DSN` 切换 ClickHouse HTTP(S) 端点或凭据。所用账号需具备创建和删除临时表的权限。
 
-1. 定义一张 `Memory` 表，用 `NewTableBuilder` 创建构建器，再用 `AddColumn` 添加列。用绑定到表的列句柄构建插入语句和查询。表中的测量值用 `Decimal(20, 5)` 存储，时间戳用 `DateTime64(3, 'UTC')` 存储。
-2. 用 `OpenDSN` 创建客户端。如果想用结构化字段配置本地连接，等价的写法是 `ckom.Open(ckom.Config{Host: "http://127.0.0.1:8123"})`。两种写法都返回客户端和错误。[客户端与传输](../src/zh-hans/03-clients-and-transports.md)
-3. 用 `RunInSession` 创建临时表，在同一会话中执行 `Insert(...).Values(...).Exec(...)`。`Value` 把可写列与类型匹配的 Go 值配对。
-4. 筛选行并分组，用 `fn.SumDecimal` 求和，再用 `Select2` 选出一对带类型的值。先离线查看 `ToSQL` 的输出，再在表所属的会话里执行 `All`。
+1. 声明内嵌 `schema.Table[measurementsTable, schema.CapPlain]` 的结构体并通过 `schema.DefineTemporary` 完成绑定。列类型描述符（`schema.String()`、`schema.Decimal(20, 5)`、`schema.DateTime64(3, "UTC")`）统一收归 `schema`；`DateTime64` 直接绑定 Go `time.Time`。
+2. 用 `ckhttp.OpenDSN` 打开内置 HTTP(S) 客户端（结构化配置可用 `ckhttp.Open(ckhttp.Config{...})`，Native TCP 可用 `native.OpenDSN`）。[客户端与传输](../src/zh-hans/03-clients-and-transports.md)
+3. 使用 `query.From(measurements)` 和 `expr.Sum(measurements.Signal).As("total")` 构建不可变查询。语境感知别名渲染会自动在 `ORDER BY` 中输出 `` `total` ``，无需 `.Ref()` 样板。调用 `ToSQL()` 可离线检查 `plan.Statement`。
+4. 在 `ckexec.RunInSession` 内执行临时表流程：用 `session.CreateTemporaryTable` 建表，用 `ckexec.Run` 执行 `query.InsertInto(...).Row(...).ToSQL(...)`，再用 `ckexec.ScanStructs` 解码结果。
 
 ```go
 package main
@@ -116,61 +132,82 @@ import (
 	"os"
 	"time"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/ckexec/ckhttp"
 	"github.com/ecospec/go-ckom/cktype"
-	"github.com/ecospec/go-ckom/fn"
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
+
+type measurementsTable struct {
+	schema.Table[measurementsTable, schema.CapPlain]
+	ProbeID    schema.Col[string]
+	Signal     schema.Col[cktype.Decimal]
+	RecordedAt schema.Col[time.Time]
+}
+
+var measurements = schema.DefineTemporary("quickstart_measurements", func(t *measurementsTable, d *schema.Def[schema.CapPlain]) {
+	t.ProbeID = d.Col("probe_id", schema.String())
+	t.Signal = d.Col("signal", schema.Decimal(20, 5))
+	t.RecordedAt = d.Col("recorded_at", schema.DateTime64(3, "UTC"))
+	d.Engine(schema.Memory())
+})
+
+type probeTotal struct {
+	ProbeID string         `db:"probe_id"`
+	Total   cktype.Decimal `db:"total"`
+}
 
 func run() (err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	builder := ckom.NewTableBuilder("quickstart_measurements", ckom.NewMemory())
-	probe := ckom.AddColumn(builder, ckom.Column("probe_id", ckom.String()))
-	signal := ckom.AddColumn(builder, ckom.Column("signal", ckom.Decimal(20, 5)))
-	recordedAt := ckom.AddColumn(builder, ckom.Column("recorded_at", ckom.DateTime64(3, "UTC")))
-	measurements := builder.Build(ckom.TableOptions{Temporary: true})
-
-	client, err := ckom.OpenDSN(cmp.Or(os.Getenv("CKOM_DSN"), "http://127.0.0.1:8123"))
+	client, err := ckhttp.OpenDSN(cmp.Or(os.Getenv("CKOM_DSN"), "http://127.0.0.1:8123"))
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, client.Close()) }()
 
-	start := cktype.MustParseDateTime64("2026-01-01T00:00:00.000Z", 3)
-	total := ckom.As(fn.SumDecimal(signal), "total")
-	query := ckom.From(measurements).
-		Where(ckom.Gte(recordedAt, start)).
-		GroupBy(probe).
-		OrderBy(ckom.Asc(probe)).
-		Select2(probe, total)
-	compiled, err := query.ToSQL()
+	start := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	total := expr.Sum(measurements.Signal).As("total")
+	q := query.From(measurements).
+		Select(measurements.ProbeID, total).
+		Where(measurements.RecordedAt.Gte(start)).
+		GroupBy(measurements.ProbeID).
+		OrderBy(total.Desc(), measurements.ProbeID.Asc())
+
+	plan, err := q.ToSQL()
 	if err != nil {
 		return err
 	}
-	fmt.Println(compiled.Statement)
+	fmt.Println(plan.Statement)
 
-	type result = ckom.Row2[string, cktype.Decimal]
 	var cleanupErr error
-	rows, err := ckom.RunInSession(ctx, client, func(ctx context.Context, session *ckom.Session) ([]result, error) {
+	rows, err := ckexec.RunInSession(ctx, client, func(ctx context.Context, session *ckexec.Session) ([]probeTotal, error) {
 		if err := session.CreateTemporaryTable(ctx, measurements); err != nil {
 			return nil, err
 		}
-		insert := ckom.Insert(measurements).
-			Values(ckom.Value(probe, "alpha"), ckom.Value(signal, cktype.MustParseDecimal("1.10001")), ckom.Value(recordedAt, start)).
-			Values(ckom.Value(probe, "alpha"), ckom.Value(signal, cktype.MustParseDecimal("2.20002")), ckom.Value(recordedAt, start))
-		if err := insert.Exec(ctx, session); err != nil {
+		insPlan, err := query.InsertInto(measurements).
+			Row(measurements.ProbeID.Set("alpha"), measurements.Signal.Set(cktype.MustParseDecimal("1.10001")), measurements.RecordedAt.Set(start)).
+			Row(measurements.ProbeID.Set("alpha"), measurements.Signal.Set(cktype.MustParseDecimal("2.20002")), measurements.RecordedAt.Set(start)).
+			ToSQL(query.WithParamDialect(query.ParamInlineLiteral))
+		if err != nil {
 			return nil, err
 		}
-		return query.All(ctx, session)
-	}, ckom.WithSessionOnCleanupError(func(errs []error, _ string) {
+		if _, err := ckexec.Run(ctx, session, insPlan); err != nil {
+			return nil, err
+		}
+		res, err := ckexec.ScanStructs[probeTotal](ctx, session, q)
+		return res.Rows, err
+	}, ckexec.WithSessionOnCleanupError(func(errs []error, _ string) {
 		cleanupErr = errors.Join(errs...)
 	}))
 	if err := errors.Join(err, cleanupErr); err != nil {
 		return err
 	}
 	for _, row := range rows {
-		fmt.Println(row.V1, row.V2.String())
+		fmt.Println(row.ProbeID, row.Total.String())
 	}
 	return nil
 }
@@ -182,13 +219,13 @@ func main() {
 }
 ```
 
-程序先打印 SQL，绑定的时间戳在语句中用占位符表示。接着，程序打印下面的结果。
+打印出携带 `{ckp_1:DateTime64(3, 'UTC')}` 占位符的参数化语句后，程序会输出：
 
 ```text
 alpha 3.30003
 ```
 
-仓库中的示例还会查询聚合结果的 ClickHouse 类型。示例的捕获记录列出了建表、插入、查询和清理请求。[Decimal 求和示例](../../examples/decimal-sum/README.md)
+仓库示例还会额外投影 `toTypeName(total)`，下面捕获记录了建表、插入、查询和清理四条语句。[Decimal 合计示例](../../examples/decimal-sum/README.md)
 
 
 [Example source: decimal-sum](../../examples/decimal-sum/)
@@ -197,46 +234,26 @@ alpha 3.30003
 
 ```sql
 CREATE TEMPORARY TABLE `probes` (
-  `probe_id` String,
-  `signal` Decimal(20, 5),
-  `status` Int16
-)
-ENGINE = Memory
+    `probe_id` String,
+    `signal` Decimal(20, 5),
+    `status` Int16
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert probes**
 
 ```sql
-INSERT INTO `probes` (`probe_id`, `signal`, `status`) FORMAT Values
-('alpha', 1.10001, 1), ('alpha', 2.20002, 1), ('beta', 9.99999, 0)
+INSERT INTO `probes` (`probe_id`, `signal`, `status`) VALUES ('alpha', CAST('1.10001' AS Decimal(20, 5)), 1), ('alpha', CAST('2.20002' AS Decimal(20, 5)), 1), ('beta', CAST('9.99999' AS Decimal(20, 5)), 0)
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select probes**
 
 ```sql
-SELECT `probes`.`probe_id`, CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) AS `total`, toTypeName(CAST(sum(`probes`.`signal`) AS Decimal(38, 5))) AS `total_type` FROM `probes` WHERE (`probes`.`status` = {orm_param1:Int16}) GROUP BY `probes`.`probe_id` ORDER BY CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) DESC, `probes`.`probe_id` ASC LIMIT 20
--- param orm_param1 = 1
+SELECT `probes`.`probe_id`, CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) AS `total`, toTypeName(CAST(sum(`probes`.`signal`) AS Decimal(38, 5))) AS `total_type` FROM `probes` WHERE `probes`.`status` = {ckp_1:Int16} GROUP BY `probes`.`probe_id` ORDER BY CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) DESC, `probes`.`probe_id` ASC LIMIT 20
+-- param ckp_1 = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -245,128 +262,109 @@ SELECT `probes`.`probe_id`, CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) AS `t
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `probes`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
-### 心智模型
+### 核心心智模型
 
-- 模式定义描述表和列，独立于客户端。表名没有数据库前缀时，使用当前数据库。查询需要访问指定数据库时，在定义中带上数据库名。
-- 用构建器构建类型化投影、条件和插入语句。需要构建器未覆盖的语法时，用 `cksql` 组合 SQL 片段并绑定值。[用 cksql 编写原始 SQL](../src/zh-hans/13-raw-sql-cksql.md)
-- `RunInSession` 让操作都在同一个 ClickHouse 会话里执行，并跟踪临时表以便清理。SQL 事务的回滚等语义不适用于回调。[会话与临时表](../src/zh-hans/11-sessions-and-temp-tables.md)
-- 左连接的右侧可能没有匹配值。类型化连接辅助函数默认使用 SQL 风格的 NULL 语义。用 `JoinedNullable` 将右侧的值投影为 `cktype.Option[T]`，也可以用 `JoinedPtr` 扫描到指针中。[连接与 NULL 处理](../src/zh-hans/08-joins-and-nullability.md)
-- 有些值转成浮点数会丢失精度，解码时会保留这些值的精度。Decimal 结果用 `cktype.Decimal` 表示，宽位整数有专用值类型，类型化扫描遇到不兼容的转换会报错。[类型与值](../src/zh-hans/05-types-and-values.md)
+- **构建层与执行层严格分离**：`schema`、`expr` 和 `query` 不持有任何客户端、连接池或上下文。离线编译为 `query.CompiledPlan`，执行时再传入 `ctx` 与任意 Layer 4 `ckexec.Executor`（`*native.Client`、`*ckhttp.Client`、`*ckexec.Session`、`*ckexec.Tx`、`*stdsql.Wrapper` 或 `contrib/` 驱动）。
+- **零代码生成的编译期安全**：表结构体内嵌 `schema.Table[Self, C]`，能力标记 `C`（`CapPlain`、`CapMergeTree`、`CapFinalizable`）在编译期门控 `Pipe(query.Final)`、`Pipe(query.Prewhere, ...)` 与 `Pipe(query.Sample, ...)`；列角色（`Col`、`ComputedCol`、`EphemeralCol`）在编译期阻止写入计算列或读取临时写入列。
+- **原始 SQL 仍受静态约束**：超出构建器范围的 ClickHouse 语法使用 `cksql.SQL`（编译期字符串常量）或 `cksql.Embed(embed.FS, ...)`（编译器密封嵌入文件）。[用 `cksql` 编写原始 SQL](../src/zh-hans/13-raw-sql-cksql.md)
+- **会话与事务边界显式可控**：`ckexec.RunInSession` 固定传输亲和性并按 LIFO 逆序清理临时表；ClickHouse 显式事务（`s.RunInTx` / `s.BeginTx`）严格挂在 `*ckexec.Session` 之下，忠实遵循 ClickHouse 实验性事务约束而非伪装通用 OLTP ACID。[会话、临时表与事务](../src/zh-hans/11-sessions-and-temp-tables.md)
+- **外连接可空性显式审计**：`LeftJoin`、`RightJoin`、`FullJoin` 和 `AsofLeftJoin` 默认强制 `join_use_nulls = 1` 并全树审计未处理的可空投影。使用 `expr.Nullable(col)`（2 态 `cktype.Nullable[T]`）或一次调用屏障 `expr.IfNull(col, fallback)` 处理，也可调用 `.JoinUseDefaults()` 显式切回 ClickHouse 默认值模式。[连接与可空性](../src/zh-hans/08-joins-and-nullability.md)
+- **默认保留精确精度**：`cktype.Decimal`、`Int128/256`、`UInt128/256`、`Date`/`Date32`、`Ticks64` 与 `UUID` 避免浮点精度丢失。[类型与值](../src/zh-hans/05-types-and-values.md)
 
 ## 客户端与传输
 
-创建客户端时选择连接 ClickHouse 的传输方式。在 `Config` 中配置端点、认证、TLS 和连接默认值，再用执行选项设置单次请求。
+Layer 4 将执行契约（`ckexec`）与具体传输驱动彻底解耦：Native TCP 使用 `ckexec/native`，HTTP(S) 使用 `ckexec/ckhttp`，`database/sql` 使用 `ckexec/stdsql`，第三方驱动使用独立 `contrib/` 子模块（`contrib/clickhousev2`、`contrib/chgo`）。将端点、认证、TLS、连接池与默认设置写入驱动 `Config`，单次调用的覆盖项通过 `ckexec.ExecOption` 传入。
 
 
-### 创建客户端
+### 打开客户端
 
-使用结构化配置时调用 `Open(cfg Config) (*Client, error)`，已有连接字符串时调用 `OpenDSN(dsn string, opts ...Option) (*Client, error)`。两者都会验证配置并创建传输对象。调用 `Ping` 检查连接是否可达。
+两个内置驱动都提供结构化 `Open` 与基于 DSN 的 `OpenDSN` 构造器，并同时实现 `ckexec.Executor`、`ckexec.BatchExecutor` 和 `ckexec.SessionExecutor`：
 
-| 结构化配置 | 行为 |
-| --- | --- |
-| `Protocol: ProtocolHTTP` | 填写 `Host`，可选填 `Pathname`，也可以在 `Endpoints` 中列出各自带路径的端点。默认地址是 `http://localhost:8123`。 |
-| `Protocol: ProtocolNative` | 在 `Addrs` 中列出 `host:port` 地址。使用结构化配置时，默认地址是 `localhost:9000`。 |
-| `Protocol` 为空 | 默认使用 HTTP。如果提供了 `Addrs` 列表，且没有配置 HTTP 端点或自定义 `RoundTripper`，则选用 Native 传输。 |
-| `Database` | 默认为 `default`。在表定义中带上数据库名，就可以访问指定的数据库。 |
-| `DatabaseURL` | 用 `Open` 打开 DSN，`Host`、`Pathname`、`Endpoints`、`Addrs`、`Database` 和 `Auth` 都留空。显式指定的协议必须与 DSN 一致。 |
+| 驱动包 | 构造器 | 协议方案与默认端口 |
+| --- | --- | --- |
+| `ckexec/native` | `native.Open(ctx, native.Config{...})` · `native.OpenDSN(ctx, dsn, opts...)` | `clickhouse://`（`9000`） · `clickhouses://`（`9440`，TLS） |
+| `ckexec/ckhttp` | `ckhttp.Open(ckhttp.Config{...})` · `ckhttp.OpenDSN(dsn, opts...)` | `http://`（`8123`） · `https://`（`8443` 或显式端口） |
 
 #### DSN 语法
 
-| URL 协议 | 传输方式 |
-| --- | --- |
-| `http://`、`https://` | 分别使用 HTTP 和 HTTPS。如果 ClickHouse 的端口与对应协议的标准端口不同，就在 URL 中写明端口。 |
-| `clickhouse://`、`clickhouses://` | 分别使用 Native TCP 和启用 TLS 的 Native TCP。这两种 DSN 的默认端口分别是 `9000` 和 `9440`。 |
+多个主机以逗号分隔，前面可附带一组可选 userinfo，路径部分为 `/database`，查询参数作为默认 ClickHouse 设置：
 
-例如，`clickhouses://reader@ch-a:9440,ch-b:9440/telemetry?max_threads=4` 指定了 2 个地址、共用的用户名、`telemetry` 数据库和一项查询设置。主机之间用逗号分隔。需要提供用户信息时，只在列表开头写一次。凭据中的保留字符要做 URL 编码。DSN 的路径用来指定数据库名。需要指定 HTTP 代理路径时，使用结构化端点配置。
+```text
+clickhouses://reader@ch-a:9440,ch-b:9440/telemetry?max_threads=4
+https://reader:secret@ch-a:8443,ch-b:8443/telemetry?max_threads=4
+```
 
-`ParseDSN(dsn string) (Config, error)` 把 URL 中的用户信息提取到 `Auth`，从 HTTP `Endpoints` 中移除这些信息，返回值也不保留原始的 `DatabaseURL`。返回的 `Config` 仍可能包含凭据，要按敏感信息处理。解析失败时，函数会返回通用的验证错误。用 `Open` 打开 `DatabaseURL` 时，DSN 设置会与显式指定的 `Config.Settings` 合并，显式设置优先。`OpenDSN` 会先将每个 `Option` 应用到解析出的配置，再打开客户端。其中，构造选项 `WithSettings` 会替换解析出的整个设置映射。
+`native.ParseDSN(dsn)` 和 `ckhttp.ParseDSN(dsn)` 会将凭据提取进 `Config` 并从端点 URL 中剥离 userinfo；若解析失败，返回固定的 `invalid ClickHouse DSN` 诊断而不回显凭据（`SEC-006`）。返回的 `Config` 仍含敏感凭据，需妥善保管。`OpenDSN` 会在解析结果上叠加函数式 `Option`（`WithSettings`、`WithCompression`、`WithTLS`、`WithRoles`、`WithPlugins`、`WithLogger` 等）。
 
-### 选择传输方式和格式
+### 选择传输方式与数据格式
 
-HTTP 可以连接 HTTP 端点和代理。用 Native TCP 建立 Native 协议连接或批量写入列式数据。HTTP 也能传输 `Native` 格式的结果。`ProtocolNative` 选择传输方式，而作为格式名称的 `Native` 指结果的编码方式。[插入与批处理](../src/zh-hans/09-inserts-and-batches.md) · [扫描与流式读取](../src/zh-hans/10-scanning-and-streaming.md)
+- **`ckexec/native`**：所有查询读取和列式 `InsertBlock` 写入均走 ClickHouse Native TCP（客户端修订号 `54460`），并支持有界分块的 `InsertJSONEachRowStream`。会话独占一条物理 TCP 套接字租约。
+- **`ckexec/ckhttp`**：默认使用 `DefaultFormat: "Native"`（读路径发送 `client_protocol_version=54460`，写路径发送修订号 `0` 的 `FORMAT Native` 块），同时支持 `"JSON"`、`"JSONEachRow"` 与 `"RowBinaryWithNamesAndTypes"`。天然适配 HTTP 代理与反向网关。会话绑定单个端点并由 FIFO 并发队列调度（`SessionMaxConcurrentRequests` 默认为 `1`）。
 
-| 字段 | 行为 |
-| --- | --- |
-| `DefaultHTTPFormat` | 默认为 `JSON`。可选值为 `JSON`、`JSONEachRow` 和 `Native`。默认值为 `JSON` 且没有显式指定其他格式时，流式读取使用 `JSONEachRow`。Native TCP 的查询结果使用 `Native`。 |
-| `Application` | 设置默认的 HTTP `User-Agent` 或 Native 客户端名称。 |
-| `QuotaKey` | 为 HTTP 或 Native 传输提供 ClickHouse 配额键。 |
-| `Roles` | 为 HTTP 和 Native TCP 语句设置默认角色。用 DSN 打开客户端时，可用 `WithRoles` 设置。 |
-| `Headers` | 用 `http.Header` 提供默认的 HTTP 请求头。传输层负责管理的请求头和认证有各自的配置项。 |
-| `RequestTimeout` | 设置单次请求的超时时长。设为 0 时，客户端不设置请求超时。Go 上下文的截止时间也可以限制等待会话名额的时长。 |
-| `Pool`、`Failover` | 设置连接池上限、传输超时和端点选择策略。[连接池与故障转移](../src/zh-hans/16-pooling-and-failover.md) |
+| 通用客户端项 | `native.Config` / `native.Option` | `ckhttp.Config` / `ckhttp.Option` |
+| --- | --- | --- |
+| 客户端标识 | `ClientName` / `WithClientName` | `Application` / `WithApplication` |
+| 配额键 | `QuotaKey` / `WithQuotaKey` | `QuotaKey` / `WithQuotaKey` |
+| 默认 RBAC 角色 | `Roles` / `WithRoles` | `Roles` / `WithRoles` |
+| 默认查询设置 | `Settings []query.SettingKV` / `WithSettings` | `Settings []query.SettingKV` / `WithSettings` |
+| 单请求超时 | `RequestTimeout` / `WithRequestTimeout` | `RequestTimeout` / `WithRequestTimeout` |
+| 插件与 `slog` | `Plugins`、`Logger` / `WithPlugins`、`WithLogger` | `Plugins`、`Logger` / `WithPlugins`、`WithLogger` |
+| 故障转移与连接池 | `Addrs`、`Failover`、连接池上限 | `Endpoints`、`Failover`、连接池上限、`ProxyURL`、`RoundTripper` |
+
+[连接池与故障转移](../src/zh-hans/16-pooling-and-failover.md)
 
 ### 认证与 TLS
 
-在 `Config.Auth` 中设置凭据。根据要连接的服务器或网关选择认证模式。
+在 `ckexec/ckhttp` 中通过 `ckhttp.Config.Auth` 与 `AuthMode` 配置认证：
 
-| 模式 | HTTP 行为 | Native TCP 行为 |
-| --- | --- | --- |
-| `AuthAuto` | 提供令牌或令牌提供函数时，使用 Bearer 认证。如果没有令牌或提供函数，但提供了用户名或密码，就用 Basic 认证。都未提供时，保留现有认证头。 | 握手时使用用户名和密码，也可使用提供的 JWT 凭据。 |
-| `AuthBasic` | 发送 HTTP Basic 凭据。 | 在 Native 握手时发送用户名和密码。 |
-| `AuthHeaders` | 发送 `X-ClickHouse-User` 和 `X-ClickHouse-Key`。 | 拒绝这种模式。 |
-| `AuthBearer` | 用 `Authorization: Bearer` 发送令牌。 | 使用 ClickHouse 的 JWT 握手。 |
-| `AuthMTLS` | 使用 HTTPS，并在 ClickHouse 的证书认证请求头中填写用户名。 | 需要 TLS。客户端证书取自 TLS 配置。 |
+| `ckhttp.AuthMode` | 行为 |
+| --- | --- |
+| `AuthAuto` | 提供 `BearerToken`/`GetJWT` 时用 Bearer，提供 `Username`/`Password` 时用 Basic，否则不附加认证头。 |
+| `AuthBasic` | 发送 HTTP Basic 凭据。 |
+| `AuthHeaders` | 发送 `X-ClickHouse-User` 与 `X-ClickHouse-Key`。 |
+| `AuthBearer` | 发送 `Authorization: Bearer <token>`（若提供 `GetJWT(ctx)` 则按请求刷新）。 |
+| `AuthMTLS` | 使用 HTTPS 客户端证书认证并携带用户名头。 |
 
-在 `BearerToken string` 和 `GetJWT func(context.Context) (string, error)` 中选一项设置。令牌需要轮换时，用 `GetJWT`。HTTP 传输在准备请求时调用它，Native 传输在建立连接时调用它。连接池中的 Native 连接在整个生命周期内沿用认证时的身份。经网络发送凭据时使用 TLS。
+在 `ckexec/native` 中配置 `Username`/`Password`、`JWT` 或 `GetJWT func(context.Context) (string, error)`（建连时调用），以及 `TLS`（客户端证书认证使用 TLS 客户端证书）。
 
-将 `Config.TLS` 设为一个 `TLSConfig`。使用安全协议的 DSN 会自动启用 TLS。使用结构化配置连接 Native TLS 地址，或需要将结构化配置中的 HTTP 端点升级为 HTTPS 时，设置 `Enabled`。
-
-- `CAFile` 或 `CAPEM` 将根 CA 证书加入配置的根证书池或系统根证书池。
-- 用 `CertFile` 或 `CertPEM` 提供客户端证书，用 `KeyFile` 或 `KeyPEM` 提供与证书匹配的私钥。证书和私钥各选一种输入形式。
-- `ServerName` 指定 TLS 要验证的服务器身份。`Config *tls.Config` 提供基础配置，客户端会复制这份配置。库创建的默认配置最低使用 TLS 1.2。
-- `InsecureSkipVerify` 会关闭服务器证书和主机名验证。依赖 TLS 验证服务器身份时，保持这个选项为 false。
+两个驱动共享 `TLSConfig`（`Enabled`、`CAFile`/`CAPEM`、`CertFile`/`CertPEM`、`KeyFile`/`KeyPEM`、`ServerName`、`Config *tls.Config`、`InsecureSkipVerify`）。安全 DSN 方案（`clickhouses://`、`https://`）会自动启用 TLS，默认最低 TLS 1.2。
 
 ### 压缩
 
-使用 HTTP 时，`Compression` 选择响应压缩方式，`RequestCompression` 选择请求压缩方式。两者均默认为 `CompressionNone`。
-
-| 值 | HTTP | Native TCP |
+| 模式 | `ckexec/ckhttp` | `ckexec/native` |
 | --- | --- | --- |
-| `CompressionNone` | 不请求压缩。 | 两个方向都未设置压缩方式时，往返数据都不压缩。 |
-| `CompressionGzip`、`CompressionDeflate` | 使用 HTTP 内容编码。客户端用 `Accept-Encoding` 指定可接受的响应编码，用 `Content-Encoding` 标明请求体的编码。 | 不支持。 |
-| `CompressionLZ4` | 使用 ClickHouse 帧格式，由 URL 中的 `compress` 和 `decompress` 参数控制。 | 使用 ClickHouse 压缩块。 |
-| `CompressionZSTD` | 使用 ZSTD 压缩的 ClickHouse 帧。 | 使用 ZSTD 压缩的 ClickHouse 块。 |
+| `CompressionNone` | 不压缩（默认）。 | 不压缩（默认）。 |
+| `CompressionGzip`、`CompressionDeflate` | HTTP `Accept-Encoding` / `Content-Encoding`（标准库）。 | 不适用。 |
+| `CompressionLZ4` | ClickHouse 校验和帧压缩（`compress=1` / `decompress=1`）。 | ClickHouse 校验和 Native 压缩块。 |
+| `CompressionZSTD` | 带 ZSTD 钩子的 ClickHouse 帧压缩。 | 带 ZSTD 钩子的 ClickHouse Native 块。 |
 
-使用 ZSTD 时，同时提供 `ZSTDCompress func(dst, src []byte) ([]byte, error)` 和 `ZSTDDecompress func(dst, src []byte, uncompressedSize int) ([]byte, error)`。ClickHouse 的帧写入器默认将未压缩的数据切分成不超过 1 MiB 的块。这个大小限制适用于 ClickHouse 帧。Native TCP 在两个传输方向上使用同一种压缩方式。只需设置其中一个方向，也可以将两个方向设为同一种压缩方式。绑定到固定连接的 Native 会话不能为单次操作更换压缩方式或认证。
+使用 ZSTD 需通过 `WithZSTDCodecs` 同时提供 `ZSTDCompress` 与 `ZSTDDecompress` 钩子。ClickHouse 帧写入器每帧限制最多 1 MiB 未压缩输入，读取器校验 16 字节 `CH128` 校验和与有界长度（默认上限 128 MiB）。`ckhttp.Config` 区分响应 `Compression` 与请求 `RequestCompression`。
 
 ### 设置与执行选项
 
-`Settings` 的类型是 `map[string]any`。值可以是字符串、布尔值、整数或有限浮点数。`MergeSettings(layers ...Settings) (Settings, error)` 把键统一转为小写，把值统一转为字符串。后面的设置层覆盖前面的同名设置。`ValidateSettings(settings Settings) error` 验证单个映射。
+用 `query.Setting(key, value)` 构造 `query.SettingKV`。`query.ValidateSettings` 会拒绝非法键或保留键（`query`、`query_id`、`database`、`session_id`、`session_timeout`、`session_check`、`role`、`default_format`、`user`、`username`、`password` 及 `param_*`）。启用 `async_insert` 时，驱动强制注入 `wait_for_async_insert = 1` 并拒绝显式置为 false。
 
-保留键 `query`、`query_id`、`database`、`session_id`、`session_timeout`、`session_check`、`role`、`default_format`、`user`、`username`、`password` 及以 `param_` 开头的键都要用专用 API 设置。同一层中，仅大小写不同的键视为重复。启用 `async_insert` 后，库会自动加入 `wait_for_async_insert=1`，并拒绝显式指定的 false 值。
+单次调用通过 `ckexec.ExecOption` 覆盖：
 
-`client.WithSettings(settings)` 返回一个与父客户端共用传输对象的派生客户端。经派生客户端发出的每个新请求都会应用这些默认设置。如果设置无效，下次执行时会报错。执行时按顺序合并编译后的默认设置、连接默认设置、会话默认设置、派生客户端的默认设置、单次调用的设置，以及编译器要求的设置。
-
-| 执行选项 | 用途 |
+| `ckexec.ExecOption` | 用途 |
 | --- | --- |
-| `WithExecSettings(Settings)` | 为单次执行应用设置。 |
-| `WithQueryID(string)` | 指定 ClickHouse 查询 ID，方便关联或取消查询。 |
-| `WithExecTimeout(time.Duration)` | 传入正的时长可覆盖已配置的超时。设为 0 时沿用客户端默认值。 |
-| `WithExecFormat(string)` | 请求传输方式和执行方法都支持的结果格式。 |
-| `WithExecHeaders(http.Header)` | 覆盖或补充本次请求的 HTTP 请求头。 |
-| `WithExecRoles(...string)` | 覆盖单次 HTTP 或 Native TCP 执行的默认角色。 |
-| `WithExecAuth(Auth)` | 覆盖凭据。如果凭据来自 DSN，客户端会拒绝覆盖。 |
-| `WithExecCompression(Compression)`、`WithExecRequestCompression(Compression)` | 覆盖响应或请求的压缩方式。传入 `CompressionNone` 可显式清除默认的压缩设置。 |
-| `WithExecTrace(TraceContext)` | 显式设置追踪上下文。运行时默认从 Go 上下文查找追踪信息。 |
-| `WithIgnoreErrorResponse(...bool)` | 省略参数时取 true。如果 HTTP 命令被拒绝，且归类为请求失败，`ExecRaw` 会在 `ExecResult` 中返回响应体和状态。先检查状态，再判断命令是否成功。 |
+| `WithQueryID(id)` | 绑定显式 ClickHouse `query_id`，用于关联日志或 `ckadmin.KillQuery(id)`。 |
+| `WithSettings(kvs...)` / `WithSettingsMap(m)` | 合并单次调用的 ClickHouse 设置。 |
+| `WithTimeout(d)` | 设置单次操作超时。 |
+| `WithFormat(format)` | 在多格式驱动（如 `ckhttp`）上覆盖响应格式。 |
+| `WithRoles(roles...)` | 覆盖本次调用的 RBAC 角色。传零参数时 Native TCP 显式执行 `SET ROLE NONE`（HTTP 查询参数无法表达 `NONE`，发送前即报校验错误）。 |
+| `WithQuotaKey(key)` | 覆盖本次调用的 ClickHouse 配额键。 |
+| `WithProgress(fn)` | 接收 Native TCP 增量 `ckexec.Progress` 进度包。 |
+| `WithProfileInfo(fn)` | 接收 Native TCP `ckexec.ProfileInfo` 包。 |
+| `WithProfileEvents(fn)` | 接收 Native TCP `ProfileEvents` `ColumnBlock`。 |
+| `WithLogs(fn)` | 接收 Native TCP 服务端日志 `ColumnBlock`。 |
 
-不带参数调用 `WithRoles()` 或 `WithExecRoles()`，或者把 `Config.Roles` 设为 `[]string{}`，都会显式选择空角色列表。Native TCP 会执行 `SET ROLE NONE`。HTTP 通过查询参数发送角色名，这些参数无法表达 `SET ROLE NONE`，因此语句使用空角色列表时，客户端会在发送请求前返回验证错误。仍然可以创建 HTTP 客户端、调用 `Ping`，或用 `WithExecRoles("analyst")` 为单次执行覆盖空的默认角色列表。
+### 探活与关闭客户端
 
-Native TCP 会在查询或批处理开始前，在租用的套接字上应用请求指定的角色。如果后续执行未指定角色，Native 会用 `SET ROLE DEFAULT` 清除缓存的客户端角色设置。手动执行 `SET ROLE` 或 `SET DEFAULT ROLE` 会使该缓存失效。在 `RunInSession` 的固定连接中，下一次指定了客户端角色的执行会重新应用这些角色。没有此类角色覆盖时，手动执行的 `SET ROLE` 会在固定连接中继续生效。在固定会话之外，传输层会在上述任一手动角色语句执行后关闭该套接字。
-
-### 检查并关闭客户端
-
-`Client.Ping(ctx)` 调用 HTTP 的 ping 端点，或用 Native 协议收发 ping 和 pong 数据包。`Client.HealthCheck(ctx)` 是 `Ping` 的别名，已弃用。检查成功说明传输可达。要验证能否访问数据库或表，执行一条查询。
-
-`Client.Close() error` 会取消尚未完成的操作，关闭实现了 `io.Closer` 的传输对象，并等待已跟踪的操作结束。这个方法是幂等的。等所有调用方都用完共享客户端，再关闭它。关闭派生客户端也会关闭父客户端和其他派生客户端。
+调用 `client.Ping(ctx)` 检查端点连通性（HTTP 调用 `GET /ping`，Native TCP 交换 `Ping`/`Pong`）。使用完毕务必调用 `Close()`：`Close` 是幂等的，会取消后台任务、释放连接池并等待在途 HTTP 会话恢复协程退出。
 
 ```go
 package main
@@ -377,21 +375,22 @@ import (
 	"log"
 	"time"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec/ckhttp"
+	"github.com/ecospec/go-ckom/query"
 )
 
 func check() (err error) {
-	client, err := ckom.Open(ckom.Config{
-		Protocol:       ckom.ProtocolHTTP,
-		Host:           "http://127.0.0.1:8123",
+	client, err := ckhttp.Open(ckhttp.Config{
+		Endpoints:      []string{"http://127.0.0.1:8123"},
 		Application:    "telemetry-worker",
 		RequestTimeout: 5 * time.Second,
-		Settings:       ckom.Settings{"max_threads": 4},
+		Settings:       []query.SettingKV{query.Setting("max_threads", 4)},
 	})
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, client.Close()) }()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return client.Ping(ctx)
@@ -406,12 +405,14 @@ func main() {
 
 ## 模式与引擎
 
-每张 ClickHouse 表只定义一次，就能在 DDL、查询和插入中复用带类型的列句柄。表引擎的类型决定 Go 允许调用哪些查询方法，列的角色决定这列能用在哪里。
+Layer 2b（`schema`）用普通 Go 结构体以零反射方式定义 ClickHouse 表，提供编译期列读写角色门控、统一的 ClickHouse 类型描述符、3 档开放引擎能力以及确定性 `CREATE` / `DROP` DDL 编译器。`schema` 不导入 `query`、`ckexec`、网络包或 `database/sql`。
 
 
 ### 定义表
 
-用 `NewTableBuilder(name, engine)` 或 `NewTableBuilderIn(database, name, engine)` 创建表构建器。对每一列调用 `AddColumn(builder, column)`，并保留返回的已绑定列句柄。向 `builder.Build` 最多传入 1 个 `TableOptions` 值。返回的 `Table[E]` 带有引擎类型 `E`，可以传给 `From`、`Insert` 或 DDL 辅助函数。
+在 Go 结构体中内嵌 `schema.Table[Self, C]` 并声明类型化列字段，再调用 `schema.Define`、`schema.DefineIn` 或 `schema.DefineTemporary` 完成初始化。指针方法提升会自动绑定内嵌的 `Table`——无需手写 `d.Build()`，若遗漏内嵌 `schema.Table` 将在编译期直接报错。
+
+初始化回调中的 `*schema.Def[C]` 提供 Go 1.27 具体类型泛型方法（`Col[T any]`、`Materialized[T any]`、`Alias[T any]`、`Ephemeral[T any]`），直接从 `schema` 类型描述符推导 `T`。
 
 ```go
 package main
@@ -420,181 +421,153 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/ecospec/go-ckom"
-	"github.com/ecospec/go-ckom/fn"
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-func main() {
-	builder := ckom.NewTableBuilderIn("telemetry", "probes",
-		ckom.NewReplacingMergeTree("version", ""))
-	id := ckom.AddColumn(builder, ckom.Column("probe_id", ckom.String()))
-	ckom.AddColumn(builder, ckom.Column("version", ckom.UInt64()))
-	source := ckom.AddColumn(builder, ckom.Column("source", ckom.String()).Ephemeral())
-	ckom.AddColumn(builder, ckom.Column("normalized_source", ckom.String()).
-		Materialized(fn.Lower(source.Ref())))
+type probesTable struct {
+	schema.Table[probesTable, schema.CapFinalizable]
+	ProbeID          schema.Col[string]
+	Version          schema.Col[uint64]
+	Source           schema.EphemeralCol[string]
+	NormalizedSource schema.ComputedCol[string]
+}
 
-	probes := builder.Build(ckom.TableOptions{OrderBy: []ckom.AnyExpr{id}})
-	schema := ckom.NewSchema()
-	if err := schema.RegisterTable(probes); err != nil {
-		log.Fatal(err)
-	}
-	ddl, err := ckom.ExportDDL(schema, ckom.ExportOptions{})
+var probes = schema.DefineIn("telemetry", "probes", func(t *probesTable, d *schema.Def[schema.CapFinalizable]) {
+	t.ProbeID = d.Col("probe_id", schema.LowCardinality(schema.String()))
+	t.Version = d.Col("version", schema.UInt64())
+	t.Source = d.Ephemeral("source", schema.String())
+	t.NormalizedSource = d.Materialized("normalized_source", schema.String(), expr.Lower(t.ProbeID))
+	d.Engine(schema.ReplacingMergeTree(t.Version))
+	d.OrderBy(t.ProbeID)
+})
+
+func main() {
+	ddl, err := probes.CreateDDL(true)
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Print(string(ddl))
+	fmt.Println(ddl)
 }
 ```
 
-`NewTable(name, engine, opts ...TableOptions)` 和 `NewTableIn(database, name, engine, opts ...TableOptions)` 可以直接构造表。用 `TableOptions.Columns` 提供列声明。如果列句柄不是从 `AddColumn` 取得的，用 `ColFrom(table, col)` 绑定它。`BindWritable`、`BindComputed` 和 `BindEphemeral` 分别对应 `ColFrom` 在不同列角色下的用法。
+同一张表在查询中出现多次（例如自连接）时，调用 `t.As("alias")`。它会以零反射方式返回全新 `Self`，自动将所有列字段重绑到 `"alias"` 并分配独立 `SourceID`。[连接与可空性](../src/zh-hans/08-joins-and-nullability.md)
 
-`table.WithOptions(opts)` 返回一个表标识相同、选项已替换的表。`opts.Columns` 为 nil 时保留现有列。编译 DDL、注册模式等使用表定义的操作会报告验证错误。创建或导出定义都不会改动现有表。[DDL 与迁移](../src/zh-hans/12-ddl-and-migrations.md)
+### 列角色与修饰符
 
-同一张表在查询中出现多次时，用 `Alias(table, name)` 或 `table.As(name)` 设置别名。要引用带别名的表，先用 `ColFrom(alias, col)` 将原来的列绑定到它。绑定到一张表的列不能重新绑定到无关的表。[连接与 NULL 处理](../src/zh-hans/08-joins-and-nullability.md)
-
-### 列的角色与修饰符
-
-| Go 类型 | 声明方式 | 用途 |
+| Go 类型 | 声明方式（`*schema.Def[C]`） | 编译期权限 |
 | --- | --- | --- |
-| `WritableCol[T]` | 先用 `Column(name, DataType[T])` 声明列。用 `.Default(v T)` 指定字面量默认值，或用 `.DefaultExpr(e Expr[T])` 指定默认值表达式。 | 可以查询，也可以传给插入辅助函数。 |
-| `ComputedCol[T]` | 在可写列声明上调用 `.Materialized(e Expr[T])` 或 `.Alias(e Expr[T])`。 | 可以查询。插入列接口在编译时就会拒绝这类列。 |
-| `EphemeralCol[T]` | 调用 `.Ephemeral()`，或用 `.Ephemeral(e Expr[T])` 传入 1 个默认值表达式。 | 插入时可以提供这类列的值。其他列的 DDL 表达式可用 `.Ref()` 引用它，但不能把它用作查询投影来读取。 |
+| `schema.Col[T]` | `d.Col[T any](name, typ, opts...)` | 可读（内嵌 `expr.Expr[T]`：`.Eq`、`.Gt`、`.As`、`.Asc`、`.Cast[U]`）且可写（实现 `schema.InsertCol[T]`，提供 `.Set`、`.SetDefault`、`.SetOptional`）。 |
+| `schema.ComputedCol[T]` | `d.Materialized[T any](name, typ, ex, opts...)` · `d.Alias[T any](name, typ, ex, opts...)` | 只读（内嵌 `expr.Expr[T]`）。不实现 `schema.InsertColumn` 且无 `.Set`——编译期拦截 `InsertInto` 与 `InsertBlock.Col` 写入。 |
+| `schema.EphemeralCol[T]` | `d.Ephemeral[T any](name, typ)` | 只写（实现 `schema.InsertCol[T]`，提供 `.Set`、`.SetDefault`、`.SetOptional`）。不内嵌 `expr.Expr[T]` 也不实现 `expr.AnyExpr`——编译期拦截 `Select`、`Where` 与 `OrderBy` 读取。 |
 
-`Insert(...).Values` 和 `InsertFromSelect` 要求提供所有未声明默认值的普通列。`DEFAULT` 值或表达式让列变为可选，并定义省略这列时 ClickHouse 会填入什么值。`.RequiredOnInsert()` 把有默认值的列、`Nested` 列或临时输入列也设为必填，拒绝显式的 `DEFAULT`，并要求批次投影必须包含这列。[插入与批处理](../src/zh-hans/09-inserts-and-batches.md)
+列级 DDL 修饰符通过 `schema.ColOption` 附加：
 
-`.Key(key string)` 设置投影的逻辑键，保留 ClickHouse 的物理列名。`.TTL(expr AnyExpr)` 和 `.Comment(text string)` 为列附加 DDL 元数据。`.Codec(codecs ...CodecSpec)` 按使用顺序声明存储用的编解码器链。用 `CodecDelta`、`CodecDoubleDelta` 或 `CodecGorilla` 时，可以指定整数宽度。用 `CodecLZ4HC` 或 `CodecZSTD` 时，可以指定压缩级别。`CodecLZ4()`、`CodecNone()` 和 `CodecT64()` 不接收参数。要显式指定编解码器名称和 DDL 参数，用 `NewCodec(name string, args ...AnyExpr)`。ClickHouse 决定哪些编解码器与列的组合受支持。
+- `schema.Default(expr.AnyExpr)`：声明列 `DEFAULT` 表达式（DDL 常量使用 `expr.Lit`）。
+- `schema.Codec(codecs...)`：声明压缩编解码链，支持 `schema.DoubleDelta`、`Delta`、`Gorilla`、`FPC`、`T64`、`LZ4`、`LZ4HC`、`ZSTD(level...)` 与 `CustomCodec(name, args...)`。
 
-### 引擎支持的操作
+### 引擎与 3 档开放能力模型
 
-在 `Table[E]` 和 `Query[E]` 中保留具体的引擎类型，让 Go 检查哪些方法可用。
+`schema` 不再把几十种具体引擎硬编码进 `Query` 泛型参数，而是收敛为 3 个实现 `schema.Cap` 的开放能力标记：
 
-| 接口 | 支持的操作或含义 |
+| 能力标记 | 约束接口 | 允许的查询修饰符 | 代表引擎 |
+| --- | --- | --- | --- |
+| `schema.CapPlain` | `Cap` | 仅标准 SQL（编译期拒绝 `PREWHERE`、`SAMPLE`、`FINAL`） | `Memory()`、`View()`、`LogEngine()`、`TinyLog()`、`StripeLog()`、`NullEngine()` |
+| `schema.CapMergeTree` | `MergeTreeCap` | `Pipe(query.Prewhere, ...)` 与 `Pipe(query.Sample, ...)`（编译期拒绝 `FINAL`） | `MergeTree()`、`ReplicatedMergeTree(zkPath, replica)`、`SharedMergeTree()`、`Distributed(MergeTree(), cfg)` |
+| `schema.CapFinalizable` | `MergeTreeCap` 与 `FinalizableCap` | `Pipe(query.Prewhere, ...)`、`Pipe(query.Sample, ...)` 以及 `Pipe(query.Final)` | `ReplacingMergeTree`、`SummingMergeTree`、`AggregatingMergeTree`、`CollapsingMergeTree`、`VersionedCollapsingMergeTree`、`CoalescingMergeTree`（含 `Replicated*`、`Shared*` 与 `Distributed[CapFinalizable]`） |
+
+#### 能力透传的 `Distributed` 与开放 `CustomEngine`
+
+- **`schema.Distributed[C Cap](local Engine[C], cfg DistConfig) Engine[C]`**：精确透传底层本地引擎的能力标记 `C`。本地开发使用的 `ReplacingMergeTree()` 与生产集群使用的 `Distributed(SharedReplacingMergeTree(), cfg)` 拥有完全一致的 Go 类型 `schema.Table[MyTable, schema.CapFinalizable]`。
+- **`schema.CustomEngine[C Cap](engineSQL string, colRefs ...EngineColRef) Engine[C]`**：向任意定制或未来新增的 ClickHouse 引擎开放能力模型，同时保留 `C` 能力门控与引擎列引用校验。
+
+按源修饰符 `schema.Final(tbl)`（要求 `FinalizableCap`）与 `schema.Sample(tbl, ratio, offset...)`（要求 `MergeTreeCap`）返回 `schema.ModifiedTable[C]`，在 `JOIN` 和 `cksql` 模板中零反射保留 `FINAL`/`SAMPLE`。
+
+### 表子句、索引、投影与 TTL
+
+在 `schema.Define` 回调中通过 `*schema.Def[C]` 配置表级子句：
+
+| `*schema.Def[C]` 方法 | ClickHouse DDL 子句 |
 | --- | --- |
-| `Engine` | 表示受支持的表引擎。 |
-| `MergeTreeFamily` | 支持 `Prewhere`，也支持 `Sample` 或 `SampleExpr`。采样仍需要在服务器端定义采样键。 |
-| `FinalizableEngine` | 为受支持的 Replacing、Summing、Aggregating、Collapsing 和 VersionedCollapsing 引擎及其复制版本提供 `Final` 方法。 |
-| `AlterableEngine` | 标记支持修改列的 MergeTree 系列引擎。 |
-| `ReplicatedEngine` | 标记 MergeTree 系列的复制引擎。 |
+| `d.Engine(e Engine[C])` | `ENGINE = ...`（校验引擎引用的列归属与类型） |
+| `d.OrderBy(cols...)` | `ORDER BY ...` |
+| `d.PartitionBy(ex)` | `PARTITION BY ...` |
+| `d.PrimaryKey(cols...)` | `PRIMARY KEY ...` |
+| `d.SampleBy(ex)` | `SAMPLE BY ...` |
+| `d.Index(idx IndexDef)` | `INDEX ...`，支持 `schema.SkipIndex(...)`、`schema.TextIndex(name, col, TextIndexConfig{...})`（ClickHouse 26.x 原生 `TYPE text`）与 `schema.VectorIndex(name, col, VectorIndexConfig{...})`（`TYPE vector_similarity`） |
+| `d.Projection(p ProjectionDef)` | `PROJECTION name (SELECT ... [GROUP BY ...] [ORDER BY ...])`，由 `schema.Projection(name, exprs...)` 构造（支持虚拟列 `schema.PartOffset()` `_part_offset`） |
+| `d.TTL(rules...)` | `TTL ...`，支持 `schema.TTLDelete`、`TTLToDisk`、`TTLToVolume`、`TTLRecompress` |
+| `d.Settings(kvs...)` | `SETTINGS ...`，由 `schema.Setting(key, val)` 构造 |
 
-#### MergeTree 系列
+### `Table` 上的 DDL 方法
 
-| 引擎 | 构造函数与用途 |
-| --- | --- |
-| `MergeTree` | `NewMergeTree()` 存储已排序的数据片段。 |
-| `ReplacingMergeTree` | `NewReplacingMergeTree(versionColumn, isDeletedColumn)` 支持按排序键替换行。两个参数都传空字符串即可省略。使用删除标记时，必须指定版本列。参数使用物理列名。如果删除标记列名为 `is_deleted`，就传入这个名字。 |
-| `SummingMergeTree` | `NewSummingMergeTree(columns ...string)` 可指定合并时要对哪些列求和。 |
-| `AggregatingMergeTree` | `NewAggregatingMergeTree()` 合并聚合状态列。 |
-| `CollapsingMergeTree` | `NewCollapsingMergeTree(signColumn)` 用符号列折叠行。 |
-| `VersionedCollapsingMergeTree` | `NewVersionedCollapsingMergeTree(signColumn, versionColumn)` 在折叠规则中加入版本列。 |
-| `CoalescingMergeTree` | `NewCoalescingMergeTree(columns ...string)` 可指定合并数据片段时要归并哪些列的值。先确认服务器是否支持。 |
-| `GraphiteMergeTree` | `NewGraphiteMergeTree(configName)` 指定服务器端的 Graphite 汇总配置名称。 |
+每张内嵌 `schema.Table[Self, C]` 的表结构体均继承以下方法：
 
-每个复制引擎的构造函数都先接收 `zooKeeperPath, replicaName string`，之后再接收对应引擎的参数。复制引擎的类型包括 `ReplicatedMergeTree`、`ReplicatedReplacingMergeTree`、`ReplicatedSummingMergeTree`、`ReplicatedAggregatingMergeTree`、`ReplicatedCollapsingMergeTree`、`ReplicatedVersionedCollapsingMergeTree`、`ReplicatedCoalescingMergeTree` 和 `ReplicatedGraphiteMergeTree`。DDL 编译器要求协调服务路径和副本名均非空。
+- `CreateDDL(ifNotExists ...bool) (string, error)`
+- `CreateTemporaryDDL(ifNotExists ...bool) (string, error)`（拒绝带数据库前缀的表，因 ClickHouse 临时表属于会话作用域）
+- `DropDDL(ifExists ...bool) (string, error)`
+- `Validate() error`、`Columns() []ColumnMeta`、`TableName()`、`Database()`、`AliasName()`、`Temporary()`、`SourceID()`
 
-#### 其他引擎
+通过 `ckexec.Run(ctx, drv, query.CompiledPlan{Statement: ddl})` 执行编译后的 DDL，或直接将临时表交给 `session.CreateTemporaryTable(ctx, tbl)` 实现自动 LIFO 清理。[DDL、迁移与 `ckadmin`](../src/zh-hans/12-ddl-and-migrations.md)
 
-| 引擎 | 构造函数与用途 |
-| --- | --- |
-| `Memory` | `NewMemory()` 将数据行保存在内存中。[快速上手](../src/zh-hans/02-quickstart.md)中的临时表用的就是这个引擎。 |
-| `Log`、`TinyLog`、`StripeLog` | `NewLog()`、`NewTinyLog()` 和 `NewStripeLog()` 分别选择对应的日志系列存储引擎。 |
-| `Buffer` | `NewBuffer(database, table, numLayers, minTime, maxTime, minRows, maxRows, minBytes, maxBytes)` 为写往目标表的数据提供缓冲。缓冲层数和所有阈值的类型都是 `uint64`。 |
-| `Distributed` | `NewDistributed(cluster, database, table, shardingKey, policy)` 指向集群中的表。分片键的类型是 `AnyExpr`。传入 `nil` 和空策略即可同时省略两项。指定策略时必须提供分片键。 |
-| `NullEngine` | `NewNullEngine()` 生成 ClickHouse 的 `Null` 引擎定义。这个引擎会丢弃写入的行。 |
+## 类型与值
 
-### 表选项
-
-| 字段 | 类型与用途 |
-| --- | --- |
-| `Columns` | `[]AnyColumn` 提供列声明。`Build` 会把用 `AddColumn` 注册的列排在前面。 |
-| `OrderBy`、`PartitionBy`、`PrimaryKey` | 用 `[]AnyExpr` 指定 MergeTree 的排序键、分区键和主键表达式。`OrderBy` 是非 nil 的空切片时，生成 `ORDER BY tuple()`。排序键和主键都未指定时，编译器也会生成这个子句。 |
-| `SampleBy` | 用 `AnyExpr` 定义 MergeTree 的采样键。 |
-| `TTL` | 用 `[]AnyExpr` 指定 MergeTree 的表级 TTL 规则。 |
-| `Settings` | 用 `[]Setting` 提供引擎设置。用 `SettingKV` 或 `SettingExpr` 构造设置项。 |
-| `OnCluster` | 用 `string` 指定执行表 DDL 的集群。 |
-| `Indices` | 用 `[]IndexDef` 声明数据跳过索引。调用 `Index(name, expr, kind, granularity, args...)`。粒度的类型是 `uint64`，额外参数的类型是 `AnyExpr`。 |
-| `Projections` | 用 `[]ProjectionDef` 声明持久化投影。每个投影都有一个 `Name string` 和一个查询本表列的 `Select AnyQuery`。 |
-| `Comment` | 用 `string` 给表添加注释。 |
-| `Temporary` | 用 `bool` 标记表只在当前会话中可用。表名不带数据库前缀，并选用支持临时表的引擎。 |
-| `DependsOn` | 用 `[]TableRef` 记录显式依赖，供导出模式时排序。 |
-
-### 模式注册与视图
-
-用 `NewSchema()` 创建注册表。`RegisterTable(AnyTable) error` 和 `RegisterMaterializedView(MaterializedView) error` 注册定义。同一个数据库名与对象名的组合不能重复注册。注册失败时，`MustRegisterTable` 和 `MustRegisterMaterializedView` 会触发 panic。用 `ExportDDL` 或 `ExportSchemaSQL` 导出注册的定义。[DDL 与迁移](../src/zh-hans/12-ddl-and-migrations.md)
-
-用 `NewMaterializedView(name, opts)` 或 `NewMaterializedViewIn(database, name, opts)` 定义物化视图。提供 `Select AnyQuery`，再选一种存储方式。设置 `To MaterializedViewTarget`（表或 `TableRef`）可写入目标表，设置 `Engine Engine` 则由视图自行存储。只有视图自行存储时才能设置 `Populate`。`MaterializedViewOptions` 还接受 `IfNotExists bool`、`OnCluster string`、`Settings []Setting` 和 `Comment string`。使用 `To` 时，为 SELECT 中每个计算表达式设置别名，别名须与目标表的物理列名一致。
-
-创建普通 ClickHouse 视图时，用命令执行 `CREATE VIEW`。要在 SELECT 查询中读取视图，用 `NewTable` 或 `NewTableIn` 描述它的可读列。视图的 DDL 仍用命令执行。类型化视图构造函数和注册入口适用于 `MaterializedView`。[用 cksql 编写原始 SQL](../src/zh-hans/13-raw-sql-cksql.md)
-
-## 类型和值
-
-为每一列或每个带类型的参数选一个 `ckom.DataType[T]`。它描述 ClickHouse 的类型声明，并指定写入和带类型读取时用的 Go 值类型 `T`。需要保留精度、显式区分 NULL 或表示 ClickHouse 专有结构时，可以用 `cktype` 包提供的值类型。
+ClickHouse 列与参数的类型描述符（`cktype.Type[T]`）统一由 `schema` 构造（`schema.String()`、`schema.Decimal(20, 5)`、`schema.DateTime64(3, "UTC")`），彻底消除 `*Type` 后缀口吃。精确 Go 值表示位于 Layer 1（`cktype`），独立于 SQL AST、网络传输与 `database/sql`。所有 `cktype` 值类型均通过鸭子类型实现 `Scan(any) error` 与 `SQLValue() (any, error)`。
 
 
 ### 标量类型
 
-| `ckom` 中的构造函数 | Go 值 |
+| `schema` 描述符 | Go 值类型 `T` |
 | --- | --- |
 | `Int8()`、`Int16()`、`Int32()`、`Int64()` | `int8`、`int16`、`int32`、`int64` |
 | `UInt8()`、`UInt16()`、`UInt32()`、`UInt64()` | `uint8`、`uint16`、`uint32`、`uint64` |
 | `Int128()`、`Int256()`、`UInt128()`、`UInt256()` | `cktype.Int128`、`cktype.Int256`、`cktype.UInt128`、`cktype.UInt256` |
 | `Float32()`、`Float64()` | `float32`、`float64` |
-| `BFloat16()` | `cktype.BFloat16` 存储 16 位表示。用 `BFloat16FromBits` 或 `BFloat16FromFloat32` 构造，用 `.Bits()` 或 `.Float32()` 读取。 |
+| `BFloat16()` | `cktype.BFloat16`（`BFloat16FromBits`、`BFloat16FromFloat32`、`.Bits()`、`.Float32()`） |
 | `Bool()` | `bool` |
-| `String()`、`FixedString(length int)` | `string`。固定宽度按字节计。二进制编码器用零字节补齐不足的值，并拒绝超出宽度的值。 |
-| `UUID()` | `cktype.UUID` |
-| `IPv4()`、`IPv6()` | `netip.Addr`。地址族要和列类型一致。 |
+| `String()`、`FixedString(n int)` | `string`（固定宽度按字节计；二进制写入时不足补零、超长报错） |
+| `UUID()` | `cktype.UUID`（`NewUUID`、`NewUUIDv7`、`ParseUUID`、`MustParseUUID`；Go 内存中为 RFC 字节序，ClickHouse 线协议中按 64 位字翻转） |
+| `IPv4()`、`IPv6()` | `netip.Addr` |
 
-宽整数由 2 个或 4 个 `uint64` 字组成，最低有效字排在最前面。有符号值采用二进制补码。二进制格式按小端字节序编码每个字。用 `BigInt()` 转换为大整数，也可以用带范围检查的 `*FromBigInt` 系列构造函数，或用 `ParseInt128`、`ParseInt256`、`ParseUInt128` 和 `ParseUInt256` 解析。JSON 编码将精确的整数值写成字符串。解码接受带引号的整数或直接写出的 JSON 整数，两种输入都会检查范围。
+宽整数以最低有效位在前的 2 个或 4 个 `uint64` limb 存储（有符号值采用补码），提供带边界检查的 `*FromBigInt`、`*FromInt64`/`*FromUint64` 与 `Parse*` 构造器。
 
-`cktype.NewUUID()` 生成 v4 UUID，`NewUUIDv7()` 生成 v7 UUID，`ParseUUID` 解析文本。`Bytes()` 和 `UUIDFromBytes` 使用 RFC 规定的字节序。`AppendClickHouseBinary` 和 `ReadUUIDClickHouseBinary` 使用 ClickHouse 协议的字节序，将每个 64 位分组内的字节反向排列。
+### 精确十进制（Decimal）
 
-### 精确小数
+`schema.Decimal(p, s)`、`Decimal32(s)`、`Decimal64(s)`、`Decimal128(s)` 与 `Decimal256(s)` 均绑定到 `cktype.Decimal`。精度须在 `1..76` 之间，小数位须在 `0..p` 之间。
 
-`Decimal(precision, scale uint8)`、`Decimal32(scale uint8)`、`Decimal64(scale uint8)`、`Decimal128(scale uint8)` 和 `Decimal256(scale uint8)` 都使用 `cktype.Decimal`。精度必须在 1 到 76 之间，小数位数可以是 0 到精度值之间的任意整数。按位宽区分的 4 个构造函数的精度依次为 9、18、38 和 76。可以用 `cktype.ParseDecimal` 从文本构造，用 `NewDecimal` 或 `DecimalFromBigInt` 从系数构造，也可以对 Decimal 值做精确运算来得到结果。JSON 编码将十进制值写成字符串，解码接受字符串或 JSON 数字。
+`cktype.Decimal` 内部采用三档表示——内联 `int64`、内联双 limb `Int128` 与自有 `*big.Int`——使 `Decimal(20, 5)` 和 `Decimal128` 在列切片中保持零堆分配。常用构造方式：
 
-`cktype.NewDecimalSpec(precision, scale uint8)` 验证二进制小数的类型声明。`DecimalSpec` 提供 `Validate`、`ByteWidth`、`AppendBinary` 和 `ReadBinary`。编码时，值必须能无损转换到列的小数位数。系数超出声明的精度时，编码器会拒绝写入。应用需要舍入时，调用 `Quantize` 或 `Quo`，并显式指定 `RoundingMode`。
+- `cktype.ParseDecimal(s)` / `MustParseDecimal(s)`
+- `cktype.ParseDecimalStrict(text, prec, scale)` / `MustDecimalStrict(text, prec, scale)`（按声明精度与小数位严格校验）
+- `cktype.DecimalFromUnscaledInt64(unscaled, prec, scale)`、`DecimalFromUnscaledInt128`、`DecimalFromUnscaledBigInt`（显式无缩放整数命名，避免量级歧义并严格检查溢出）
+- `cktype.NewDecimal(coef, scale)` / `DecimalFromBigInt(coef, scale)`
 
-| `cktype.RoundingMode` | 规则 |
-| --- | --- |
-| `RoundHalfAwayFromZero` | 舍入到最近的值，等距时取离 0 较远的值。 |
-| `RoundHalfEven` | 舍入到最近的值，等距时取系数为偶数的值。 |
-| `RoundTowardZero` | 向 0 截断。 |
-| `RoundFloor` | 向负无穷舍入。 |
-| `RoundCeil` | 向正无穷舍入。 |
-| `RoundExact` | 减少小数位数会丢掉非零数字时，返回错误。 |
+`cktype.NewDecimalSpec(precision, scale)` 负责二进制存储边界校验，默认要求无损缩放；需要舍入时显式调用 `Quantize` 或 `Quo` 并指定 `cktype.RoundingMode`（`RoundHalfAwayFromZero`、`RoundHalfEven`、`RoundTowardZero`、`RoundFloor`、`RoundCeil`、`RoundExact`）。
 
-`fn.SumDecimal` 读取输入的 Decimal 元数据，将 SQL 结果转换为小数位数相同的 Decimal，并将精度扩到至少 38，最高为 76。例如，对 `Decimal(20, 5)` 求和得到 `Decimal(38, 5)`，并解码为 `cktype.Decimal`。输入是自定义表达式时，需要提供类型元数据。[快速上手](../src/zh-hans/02-quickstart.md)
+### 日期、时间戳与时钟值
 
-### 日期、时间点和时钟值
-
-| `ckom` 中的构造函数 | Go 值及其含义 |
-| --- | --- |
-| `Date()` | `cktype.Date` 用 16 位无符号整数记录从 1970-01-01 起经过的天数。用 `NewDate`、`ParseDate` 或 `DateFromTime` 创建。 |
-| `Date32()` | `cktype.Date32` 用 32 位有符号整数记录天数。为了兼容不同环境，构造和读取默认将日期限制在 1900–2299 年。要使用完整的有符号天数范围，把 `WithWideDateRange()` 传给值构造函数或 `ReadDate32Binary`。另行确认服务器是否支持。 |
-| `DateTime(tz ...string)` | 精确到秒的 `time.Time`。列声明最多接收 1 个时区名称。 |
-| `DateTime64(precision uint8, tz ...string)` | `cktype.DateTime64` 存储相对于纪元的有符号刻度数、0 到 9 的精度和用于显示的时区。列声明最多接收 1 个时区名称。 |
-| `Time()` | `cktype.Time` 按秒存储带符号的时钟值或时长，范围为 ±999:59:59。用 `NewTime` 或 `ParseTime` 创建。 |
-| `Time64(precision uint8)` | `cktype.Time64` 按 0 到 9 的精度存储有符号的刻度数。用 `NewTime64` 或 `ParseTime64` 创建。`Time64Spec{Precision: p}` 在读写二进制值时无损转换刻度精度。 |
-
-给 `cktype.NewDateTime64` 传入 `time.Time`，给 `ParseDateTime64` 传入文本，或给 `DateTime64FromTicks` 传入刻度数。`WithLocation(loc)` 指定显示时区，也用这个时区解释未带时区偏移量的输入。默认时区是 UTC。默认会丢弃不到一个刻度的精度，向较早的时间点截断。`WithExactSubseconds()` 会拒绝需要截断的值。`WithWideRange()` 允许使用指定精度下的完整有符号刻度范围。`DateTime64Spec` 为二进制读写提供 `Precision`、`Location` 和 `WideRange`。编码器要求刻度精度转换无损。
-
-`Time` 和 `Time64` 的值不带时区。使用对应的 ClickHouse 列类型前，先确认服务器支持情况和设置。[兼容性与基准测试](../src/zh-hans/20-compatibility-and-benchmarks.md)
-
-### 可为 NULL 的值和枚举
-
-`Nullable(inner)` 返回 `DataType[cktype.Option[T]]`。用 `State()` 区分省略输入和显式 SQL NULL。`Get()` 返回值，并指明是否有值。类型解析器不允许用 `Nullable` 包裹 Array、Map、Tuple、Nested、Variant、Dynamic 或另一层 Nullable。要让数组元素可为 NULL，把 `Nullable` 用在元素类型上。
-
-| 状态 | 构造方式 | 含义 |
+| `schema` 描述符 | Go 值类型 `T` | 说明 |
 | --- | --- | --- |
-| `Unset` | `cktype.None[T]()` 或 Go 零值 | 省略输入。支持默认值的插入方式可以据此请求列的默认值。 |
-| `NullState` | `cktype.Null[T]()` | 显式 NULL。 |
-| `Present` | `cktype.Some(v)` | 有值，也可以是 `0` 或 `""` 等零值。 |
+| `Date()` | `cktype.Date` | 自 `1970-01-01` 起的无符号 16 位天数（`NewDate`、`ParseDate`、`DateFromTime`）。 |
+| `Date32()` | `cktype.Date32` | 有符号 32 位天数（默认可移植范围 `1900–2299`；传 `cktype.WithWideDateRange()` 启用宽范围）。 |
+| `DateTime(tz ...string)` | `time.Time` | 秒级精度，支持可选 IANA 时区。 |
+| `DateTime64(p uint8, tz ...string)` | `time.Time` | 亚秒级精度 `0..9`。线协议参数格式化（`cktype.FormatTime64Param`）禁用 `time.Time.UnixNano()` 防止溢出，并校验 `[1900-01-01, 2299-12-31]`。 |
+| `DateTime64Ticks(p uint8, tz ...string)` | `cktype.Ticks64` | 零 GC 原始 int64 tick 值（`cktype.Ticks64FromTime`），适合零拷贝 `ColTicks` / `AppendTicks`。 |
 
-`OptFromPtr(p)` 将 nil 指针映射为显式 NULL，并从非 nil 指针复制它指向的值。给要编码为 JSON 的结构体字段加上 `json:"assignee,omitzero"` 这样的标签。这样会省略未设置的选项，保留显式空值和已设置的值。直接编码未设置的选项会返回错误。[插入与批量写入](../src/zh-hans/09-inserts-and-batches.md)
+`cktype` 同样保留独立的 `cktype.DateTime64`、`cktype.Time` 与 `cktype.Time64` 值类型及其二进制规格（`DateTime64Spec`、`Time64Spec`），供底层编解码使用。
 
-`LowCardinality(inner)` 保留内部类型声明对应的 Go 值类型。字符串标签用 `Enum8` 或 `Enum16`。带名称的字符串类型用 `Enum8As[S]` 或 `Enum16As[S]`。用 `EnumMember{Label: "open", Value: 2}` 声明成员。标签必须非空且唯一，数值也必须唯一，并且要落在对应位宽的有符号范围内。`Enum8` 的范围是 −128 到 127，`Enum16` 的范围是 −32768 到 32767。Go 值用标签表示，写入时要使用已声明的标签。
+### 2 态 `Nullable` vs 3 态 `Optional` 与枚举
 
-工单队列示例用 `Enum8` 表示状态和优先级，在接收输入时验证电子邮件地址，并投影 JSON 中带类型的套餐字段。[支持工单示例](../../examples/support-tickets/README.md)
+go-ckom v2 明确区分 SQL 可空值与写入端 3 态省略语义：
+
+| 类型 | 状态 | 构造器 | 适用场景 |
+| --- | --- | --- | --- |
+| `cktype.Nullable[T]`（2 态） | `Valid == false`（NULL） · `Valid == true`（`Val`） | `cktype.SomeNullable(v)`、`cktype.NullValue[T]()`、`cktype.NullableFromPtr(p)` | 用于 `schema.Nullable(inner)`、`expr.Nullable(col)`、`expr.JSONPath`、`expr.NullIf`、`expr.SafeDivideDecimal`、`expr.TryCast[U]`。彻底消除未设置与 NULL 的混淆。 |
+| `cktype.Optional[T]` / `cktype.Option[T]`（3 态） | `Unset` · `NullState` · `Present` | `cktype.None[T]()`、`cktype.Null[T]()`、`cktype.Some(v)`、`cktype.OptFromPtr(p)` | 配合 `col.SetOptional(opt)` 以及 JSON/生成的写入结构体（`json:"qty,omitzero"`），明确区分省略列（`DEFAULT`）、显式 SQL `NULL` 与零值。 |
+
+`schema.LowCardinality(inner)` 保持内部 Go 类型 `T` 不变。`schema.Enum8(members...)` 与 `schema.Enum16(members...)` 绑定到 `string`，成员用 `schema.EnumMember{Name: "open", Value: 2}` 声明，自动校验有符号位宽（`-128..127` / `-32768..32767`）并独立转义标签。
+
+工单队列示例展示了 `Enum8` 列与类型化 `JSONPath` 提取。[工单示例](../../examples/support-tickets/README.md)
 
 
 [Example source: support-tickets](../../examples/support-tickets/)
@@ -603,13 +576,12 @@ func main() {
 
 ```sql
 CREATE TEMPORARY TABLE `tickets` (
-  `ticket_id` UInt32,
-  `status` Enum8('new' = 1, 'open' = 2, 'pending' = 3, 'hold' = 4, 'solved' = 5, 'closed' = 6),
-  `priority` Enum8('low' = 1, 'normal' = 2, 'high' = 3, 'urgent' = 4),
-  `requester_email` String,
-  `account` JSON(plan String)
-)
-ENGINE = Memory
+    `ticket_id` UInt32,
+    `status` Enum8('new' = 1, 'open' = 2, 'pending' = 3, 'hold' = 4, 'solved' = 5, 'closed' = 6),
+    `priority` Enum8('low' = 1, 'normal' = 2, 'high' = 3, 'urgent' = 4),
+    `requester_email` String,
+    `account` JSON(plan String)
+) ENGINE = Memory
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
@@ -622,25 +594,21 @@ ENGINE = Memory
 **insert_tickets**
 
 ```sql
-INSERT INTO `tickets` (`ticket_id`, `status`, `priority`, `requester_email`, `account`) FORMAT Values
-(101, 'open', 'normal', 'ana@example.com', '{"plan":"team","seats":12}'), (102, 'new', 'urgent', 'ben@example.com', '{"plan":"enterprise","seats":400}'), (103, 'pending', 'high', 'cy@example.com', '{"plan":"free","seats":1}'), (104, 'solved', 'urgent', 'dee@example.com', '{"plan":"team","seats":5}'), (105, 'open', 'urgent', 'eve@example.com', '{"plan":"free","seats":2}')
+INSERT INTO `tickets` (`ticket_id`, `status`, `priority`, `requester_email`, `account`) VALUES (101, 'open', 'normal', 'ana@example.com', '{"plan":"team","seats":12}'), (102, 'new', 'urgent', 'ben@example.com', '{"plan":"enterprise","seats":400}'), (103, 'pending', 'high', 'cy@example.com', '{"plan":"free","seats":1}'), (104, 'solved', 'urgent', 'dee@example.com', '{"plan":"team","seats":5}'), (105, 'open', 'urgent', 'eve@example.com', '{"plan":"free","seats":2}')
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **query_ticket_queue**
 
 ```sql
-SELECT `tickets`.`ticket_id`, `tickets`.`status`, `tickets`.`priority`, `tickets`.`requester_email`, `tickets`.`account`.plan AS `plan` FROM `tickets` WHERE (`tickets`.`status` IN {orm_param1:Array(Enum8('new' = 1, 'open' = 2, 'pending' = 3, 'hold' = 4, 'solved' = 5, 'closed' = 6))}) ORDER BY `tickets`.`priority` DESC, `tickets`.`ticket_id` ASC
--- param orm_param1 = ['new','open']
+SELECT `tickets`.`ticket_id`, `tickets`.`status`, `tickets`.`priority`, `tickets`.`requester_email`, `tickets`.`account`.plan AS `plan` FROM `tickets` WHERE `tickets`.`status` IN {ckp_1:Array(Enum8('new' = 1, 'open' = 2, 'pending' = 3, 'hold' = 4, 'solved' = 5, 'closed' = 6))} ORDER BY `tickets`.`priority` DESC, `tickets`.`ticket_id` ASC
+-- param ckp_1 = ['new','open']
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
@@ -665,28 +633,20 @@ DROP TEMPORARY TABLE IF EXISTS `tickets`
 ```
 
 
-### JSON 列和路径
+### JSON 列与路径
 
-`JSON(opts ...JSONOption)` 将 ClickHouse 的 JSON 类型映射为 `cktype.JSONDoc`。用 `cktype.ParseJSONDoc(raw)` 构造文档。它验证并复制单个顶层对象，拒绝重复的键和无效的 UTF-8，并保留原始字节和数字的原始写法。零值表示 `{}`。默认限制为 16 MiB 和 128 层，可以用 `WithMaxJSONBytes` 和 `WithMaxJSONDepth` 调整。用 `doc.Path("commit", "collection")` 在本地读取原始 JSON 值，或用 `cktype.JSONAs[T](doc)` 调用标准 JSON v2 解码器，将文档解码为 Go 类型。
+`schema.JSON(opts...)` 将 ClickHouse 原生 `JSON` 类型映射为 `cktype.JSONDoc`。使用 `cktype.ParseJSONDoc(raw, opts...)`（`WithMaxJSONBytes`、`WithMaxJSONDepth`；默认上限 16 MiB 与 128 层）构造文档，使用 `cktype.JSONAs[T](doc)` 本地解码。
 
-| 声明选项 | 用途 |
-| --- | --- |
-| `JSONHintPath(path, typ)` | 声明带类型的路径，例如 `JSONHintPath("commit.collection", LowCardinality(String()))`。 |
-| `MaxDynamicPaths(n int)`、`MaxDynamicTypes(n int)` | 分别设置 ClickHouse 的动态路径数量上限和每条路径的类型数量上限。 |
-| `SkipPath(path string)`、`SkipRegexp(pattern string)` | 声明要跳过的路径或匹配模式。 |
+SQL 投影使用变参 `expr.JSONPath[U](doc, targetType, segments...)`，返回 `Expr[cktype.Nullable[U]]`。变参段可清晰区分嵌套对象与带点键（如 OpenTelemetry 属性）：
 
-用下面的构建器为静态路径创建表达式。构建器会检查每段路径是否为合法的标识符。要将表达式用作具名输出字段，给它加上别名。
+```text
+expr.JSONPath(payload, schema.Int64(), "attributes", "http.response.status_code")
+  => `payload`.`attributes`.`http.response.status_code`.:Int64
+```
 
-| 表达式 | SQL 操作 |
-| --- | --- |
-| `JSONPathExpr[T](col, path, typ ...DataType[T])` | 选择原生 JSON 路径。未显式传入类型时，如果列上有与路径完全匹配的类型提示，就用它提供类型元数据。 |
-| `JSONDynamicCastExpr(col, path, target)` | 用 ClickHouse 的 `.:Type` 语法选择 Dynamic 的子类型。选择能适当处理值缺失或类型不匹配的结果类型。 |
-| `JSONHintCastExpr(col, path, target)` | 对原生 JSON 路径应用 SQL `CAST`。 |
-| `JSONSubobjectExpr(col, path)` | 用 `^` 前缀选择 JSON 子对象。结果为 `Expr[cktype.JSONDoc]`。 |
-| `JSONMergedExpr[T](col, path, typ ...DataType[T])` | 用 `@` 前缀选择合并路径。 |
-| `JSONArrayExpr[T](col, path, elemTyp ...DataType[T])` | 加上遍历数组的 `[]` 后缀，返回 `Expr[[]T]`。 |
+使用 `expr.JSONSubobject(doc, segments...)` 提取嵌套子对象（``doc.^`seg` ``）为 `Expr[cktype.JSONDoc]`。
 
-Bluesky 示例用类型提示声明事件元数据，从帖子记录中选择 Dynamic 的字符串子类型，并在读取标量字段的同时读取完整的提交子对象。[Bluesky 事件示例](../../examples/bluesky-events/README.md)
+Bluesky 示例展示了提示路径、`expr.JSONPath` 动态字符串子类型以及 `expr.JSONSubobject` 完整子对象提取。[Bluesky 事件示例](../../examples/bluesky-events/README.md)
 
 
 [Example source: bluesky-events](../../examples/bluesky-events/)
@@ -695,69 +655,44 @@ Bluesky 示例用类型提示声明事件元数据，从帖子记录中选择 Dy
 
 ```sql
 CREATE TEMPORARY TABLE `bluesky` (
-  `data` JSON(commit.collection LowCardinality(String), commit.operation LowCardinality(String), did String, kind LowCardinality(String), time_us UInt64)
-)
-ENGINE = Memory
+    `data` JSON(commit.collection LowCardinality(String), commit.operation LowCardinality(String), did String, kind LowCardinality(String), time_us UInt64)
+) ENGINE = Memory
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert events**
 
 ```sql
-INSERT INTO `bluesky` (`data`) FORMAT Values
-('{"commit":{"collection":"app.bsky.feed.post","operation":"create","record":{"langs":["en"],"text":"hello"},"rev":"rev-1732206349000167"},"did":"did:plc:alice","kind":"commit","time_us":1732206349000167}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"create","record":{"subject":"at://did:plc:alice/app.bsky.feed.post/1"},"rev":"rev-1732206350000000"},"did":"did:plc:bob","kind":"commit","time_us":1732206350000000}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"create","record":{"subject":"at://did:plc:carol/app.bsky.feed.post/2"},"rev":"rev-1732206351000000"},"did":"did:plc:alice","kind":"commit","time_us":1732206351000000}'), ('{"commit":{"collection":"app.bsky.feed.post","operation":"create","record":{"langs":["fr"],"text":"bonjour"},"rev":"rev-1732206352000000"},"did":"did:plc:carol","kind":"commit","time_us":1732206352000000}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"delete","record":{},"rev":"rev-1732206353000000"},"did":"did:plc:bob","kind":"commit","time_us":1732206353000000}'), ('{"commit":{"collection":"app.bsky.graph.follow","operation":"create","record":{"subject":"did:plc:carol"},"rev":"rev-1732206354000000"},"did":"did:plc:alice","kind":"commit","time_us":1732206354000000}')
+INSERT INTO `bluesky` (`data`) VALUES ('{"commit":{"collection":"app.bsky.feed.post","operation":"create","record":{"langs":["en"],"text":"hello"},"rev":"rev-1732206349000167"},"did":"did:plc:alice","kind":"commit","time_us":1732206349000167}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"create","record":{"subject":"at://did:plc:alice/app.bsky.feed.post/1"},"rev":"rev-1732206350000000"},"did":"did:plc:bob","kind":"commit","time_us":1732206350000000}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"create","record":{"subject":"at://did:plc:carol/app.bsky.feed.post/2"},"rev":"rev-1732206351000000"},"did":"did:plc:alice","kind":"commit","time_us":1732206351000000}'), ('{"commit":{"collection":"app.bsky.feed.post","operation":"create","record":{"langs":["fr"],"text":"bonjour"},"rev":"rev-1732206352000000"},"did":"did:plc:carol","kind":"commit","time_us":1732206352000000}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"delete","record":{},"rev":"rev-1732206353000000"},"did":"did:plc:bob","kind":"commit","time_us":1732206353000000}'), ('{"commit":{"collection":"app.bsky.graph.follow","operation":"create","record":{"subject":"did:plc:carol"},"rev":"rev-1732206354000000"},"did":"did:plc:alice","kind":"commit","time_us":1732206354000000}')
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **count created events by collection**
 
 ```sql
-SELECT `bluesky`.`data`.commit.collection AS `collection`, count() AS `events`, uniqExact(`bluesky`.`data`.did) AS `users` FROM `bluesky` WHERE ((`bluesky`.`data`.kind = {orm_param1:String}) AND (`bluesky`.`data`.commit.operation = {orm_param2:String})) GROUP BY `bluesky`.`data`.commit.collection ORDER BY count() DESC, `bluesky`.`data`.commit.collection ASC
--- param orm_param1 = commit
--- param orm_param2 = create
+SELECT `bluesky`.`data`.commit.collection AS `collection`, count() AS `events`, uniqExact(`bluesky`.`data`.did) AS `users` FROM `bluesky` WHERE (`bluesky`.`data`.kind = {ckp_1:String}) AND (`bluesky`.`data`.commit.operation = {ckp_2:String}) GROUP BY `bluesky`.`data`.commit.collection ORDER BY count() DESC, `bluesky`.`data`.commit.collection ASC
+-- param ckp_1 = commit
+-- param ckp_2 = create
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
 **read posts**
 
 ```sql
-SELECT `bluesky`.`data`.did AS `did`, `bluesky`.`data`.time_us AS `time_us`, `bluesky`.`data`.commit.record.text.:String AS `text`, `bluesky`.`data`.^commit AS `commit` FROM `bluesky` WHERE ((`bluesky`.`data`.kind = {orm_param1:String}) AND (`bluesky`.`data`.commit.operation = {orm_param2:String}) AND (`bluesky`.`data`.commit.collection = {orm_param3:String})) ORDER BY `bluesky`.`data`.time_us ASC
--- param orm_param1 = commit
--- param orm_param2 = create
--- param orm_param3 = app.bsky.feed.post
+SELECT `bluesky`.`data`.did AS `did`, `bluesky`.`data`.time_us AS `time_us`, `bluesky`.`data`.`commit`.`record`.`text`.:String AS `text`, `bluesky`.`data`.^`commit` AS `commit` FROM `bluesky` WHERE (`bluesky`.`data`.kind = {ckp_1:String}) AND (`bluesky`.`data`.commit.operation = {ckp_2:String}) AND (`bluesky`.`data`.commit.collection = {ckp_3:String}) ORDER BY `bluesky`.`data`.time_us ASC
+-- param ckp_1 = commit
+-- param ckp_2 = create
+-- param ckp_3 = app.bsky.feed.post
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -767,27 +702,18 @@ SELECT `bluesky`.`data`.did AS `did`, `bluesky`.`data`.time_us AS `time_us`, `bl
 DROP TEMPORARY TABLE IF EXISTS `bluesky`
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
-### 数组、映射、元组和嵌套行
+### 数组与映射
 
-| `ckom` 中的构造函数 | Go 值 |
-| --- | --- |
-| `Array(elem)` | `[]T`。元素可为 NULL 时，用 `Array(Nullable(elem))`。 |
-| `Map(key, value)` | `[]cktype.MapEntry[K, V]`。每一项都有 `Key` 和 `Value` 字段。`K` 必须在 Go 中可比较，也必须是 ClickHouse 支持的映射键类型。 |
-| `Tuple2(a, b)`、`Tuple3(a, b, c)`、`Tuple4(a, b, c, d)`、`Tuple5(a, b, c, d, e)` | 分别对应 `ckom.Pair`、`ckom.Triple`、`ckom.Quad` 和 `ckom.Quint`，字段从 `V1` 排到最后一项。 |
-| `Nested(fields ...NestedField)` | `[]map[string]any`。用 `Field(name, typ)` 声明每个具名字段，并传入对应类型的值。插入构建器可以将嵌套行展开为各字段的物理数组。读取时，每个字段按其类型的构造函数返回对应的 Go 类型，例如 `uint64` 或 `[]string`。NULL 返回 `nil`，元组返回 `[]any`，Map 返回 `[]cktype.MapEntry[any, any]`。数组元素可为 NULL，或是元组、Map 时，数组返回 `[]any`。使用 HTTP JSON 时，响应不带类型标签，因此 `Dynamic` 和 `Variant` 字段返回原始值。`NaN` 和 `Inf` 会以 null 返回，除非查询设置了 `output_format_json_quote_denormals = 1`。`flatten_nested = 1` 时，服务器会将几何类型的字段报告为元组形式，因此返回 `[]any`。 |
+| `schema` 描述符 | Go 值类型 `T` | 辅助函数 |
+| --- | --- | --- |
+| `schema.Array(elem)` | `[]T` | `expr.Has`、`expr.ArrayConcat`、`expr.ArraySort`、`expr.ArrayFold`、`query.ArrayElem` |
+| `schema.Map(k, v)` | `map[K]V` | `expr.MapAt`、`expr.MapContains`；需保留线协议顺序或重复键时使用 `cktype.MapEntry[K, V]`、`EntriesToMap`、`MapToEntries` |
 
-需要保留协议中的顺序或重复键时，继续用键值项切片。`cktype.EntriesToMap(entries, policy)` 将切片转为 Go 映射。`MapCollisionPolicy` 可选 `MapCollisionError`、`MapCollisionKeepFirst` 或 `MapCollisionKeepLast`。`cktype.MapToEntries(m)` 接收键类型可排序的映射，按键的顺序输出键值项。
-
-动态信号示例使用 `Map(String(), Float64())`。比较分数前先用 `fn.MapContains` 检查键是否存在，因为 ClickHouse 查不到键时会返回值类型的默认值。[动态信号示例](../../examples/dynamic-signals/README.md)
+动态信号示例将 `expr.MapContains` 与 `expr.MapAt` 配合使用，区分缺失键与显式 0 分。[动态信号示例](../../examples/dynamic-signals/README.md)
 
 
 [Example source: dynamic-signals](../../examples/dynamic-signals/)
@@ -796,48 +722,28 @@ DROP TEMPORARY TABLE IF EXISTS `bluesky`
 
 ```sql
 CREATE TEMPORARY TABLE `interactions` (
-  `interaction_id` String,
-  `signals` Map(String, Float64)
-)
-ENGINE = Memory
+    `interaction_id` String,
+    `signals` Map(String, Float64)
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert interactions**
 
 ```sql
-INSERT INTO `interactions` (`interaction_id`, `signals`) FORMAT Values
-('above', {'new_model':0.9,'legacy_model':0.2}), ('boundary', {'new_model':0.8}), ('below', {'new_model':0.79}), ('zero', {'new_model':0.0}), ('missing', {'legacy_model':0.99}), ('empty', {})
+INSERT INTO `interactions` (`interaction_id`, `signals`) VALUES ('above', {'legacy_model':0.2,'new_model':0.9}), ('boundary', {'new_model':0.8}), ('below', {'new_model':0.79}), ('zero', {'new_model':0.0}), ('missing', {'legacy_model':0.99}), ('empty', {})
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **filter model signals**
 
 ```sql
-SELECT `interactions`.`interaction_id`, arrayElement(`interactions`.`signals`, {orm_param1:String}) AS `score` FROM `interactions` WHERE (mapContains(`interactions`.`signals`, {orm_param2:String}) AND (arrayElement(`interactions`.`signals`, {orm_param3:String}) >= {orm_param4:Float64})) ORDER BY `interactions`.`interaction_id` ASC
--- param orm_param1 = new_model
--- param orm_param2 = new_model
--- param orm_param3 = new_model
--- param orm_param4 = 0.8
+SELECT `interactions`.`interaction_id`, `interactions`.`signals`[{ckp_1:String}] AS `score` FROM `interactions` WHERE (mapContains(`interactions`.`signals`, {ckp_2:String})) AND (`interactions`.`signals`[{ckp_3:String}] >= {ckp_4:Float64}) ORDER BY `interactions`.`interaction_id` ASC
+-- param ckp_1 = new_model
+-- param ckp_2 = new_model
+-- param ckp_3 = new_model
+-- param ckp_4 = 0.8
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -846,37 +752,23 @@ SELECT `interactions`.`interaction_id`, arrayElement(`interactions`.`signals`, {
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `interactions`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
-### 带类型标签的值、聚合值、空间值和向量
+### 标签联合、聚合状态、空间与向量类型
 
-| `ckom` 中的构造函数 | Go 表示与用法 |
-| --- | --- |
-| `Variant(members ...AnyDataType)` | `cktype.Variant` 存储声明的备选类型之一的值，并附上类型标签，也可以存储 NULL。用 `cktype.NewVariant(typeName, value)` 或 `NullVariant()` 创建。用 `cktype.VariantAs[T](v, typeName)` 检查标签并取出值。 |
-| `Dynamic(maxTypes ...int)` | `cktype.Dynamic` 存储带类型标签的值或 NULL。类型声明最多接收 1 个 `max_types` 参数。用 `cktype.NewDynamic`、`NullDynamic` 和 `cktype.DynamicAs[T](v, typeName)` 创建或读取。 |
-| `SimpleAggregateFunction(fnName, val)` | 按 `val` 对应的 Go 类型存储。适用于用底层类型的值保存结果的兼容聚合函数。 |
-| `AggregateFunction[T](signature, args ...AnyDataType)` | 存储 `cktype.AggState[T]`。聚合状态含有函数签名和不透明的数据。`T` 表示合并或最终求值后的结果类型。创建和合并状态时，函数、参数和输入类型必须一致。如果协议编解码器无法读取状态，就在 SQL 中求出最终值，再查询这个值。 |
-| `Point()`、`Ring()`、`LineString()`、`MultiLineString()`、`Polygon()`、`MultiPolygon()` | 使用对应的 `cktype` 类型。点由一对有限的 `float64` 坐标组成。环和线由点的切片表示，多边形由环的切片表示，多重几何对象由各组成几何对象的切片表示。 |
-| `QBit[T](elem DataType[T], dim int)` | 结果使用 `cktype.QBit[T]`。`QBitElement` 允许 `cktype.BFloat16`、`float32` 和 `float64`。用 `cktype.NewQBit(values)` 创建，向量长度必须与列声明的维数一致。 |
+| `schema` 描述符 | Go 值类型 `T` | 说明 |
+| --- | --- | --- |
+| `schema.Variant(types...)` | `cktype.Variant` | 标签联合体（`NewVariant`、`NullVariant`、`VariantAs[T]`）；SQL 中用 `expr.ExtractType(col, typ)` 提取。 |
+| `schema.Dynamic(maxTypes...)` | `cktype.Dynamic` | 动态标签列（`NewDynamic`、`NullDynamic`、`DynamicAs[T]`）；SQL 中用 `expr.ExtractType(col, typ)` 提取。 |
+| `schema.SimpleAggregateFunction(fn, arg)` | `T` | 直接存储最终 Go 类型 `T`。 |
+| `schema.AggregateFunction[T](fn, params, argTypes...)` | `cktype.AggState[T]` | 存储带签名的不透明聚合状态。`expr.Merge(col)` 自动派生 `<fn>Merge` 并在 `ToSQL()` 阶段 fail-fast 拦截 ClickHouse Code 43 错配。 |
+| `schema.QBit[E](elem, dim, stride...)` | `cktype.QBit[E]` | 量化向量列（`int8`、`cktype.BFloat16`、`float32`、`float64`）；配合 `expr.CosineDistanceTransposed` 查询。 |
+| 自定义 / 几何类型 | `cktype.NewType[T](sql)` | `cktype.Point`、`Ring`、`LineString`、`MultiLineString`、`Polygon`、`MultiPolygon`、`Geometry`、`GeometryAs[T]`。 |
 
-`Variant` 和 `Dynamic` 的带标签值都提供 `Type()`、`Value()` 和 `IsNull()`。同一种 JSON 结构可能对应多种类型，这时用标签才能区分。Native 序列化支持取决于服务器版本和格式。[兼容性与基准测试](../src/zh-hans/20-compatibility-and-benchmarks.md) · [表达式与函数](../src/zh-hans/07-expressions-and-functions.md)
+### 检查类型描述符
 
-### 查看类型声明
-
-`DataType[T].String()` 返回 ClickHouse 的类型写法，`.TypeInfo()` 返回公开的类型元数据。用 `ParseTypeInfo(decl string) (TypeInfo, error)` 查看服务器元数据中的类型声明，再用 `DataTypeFromInfo[T](info)` 把声明和选定的 Go 类型关联起来。调用时必须选一个解码器能填充的 Go 类型。用无效类型构建查询或 DDL 语句时，会报告构造函数返回的错误。
-
-| 查看内容 | 方法 |
-| --- | --- |
-| 类型标识和分类 | `String`、`Valid`、`Kind`、`Equal`、`IsNullable`、`IsNumeric` |
-| 标量属性 | `Precision`、`Scale`、`Timezone`、`FixedLen`、`QBitDim` |
-| 子类型 | `Elem`、`Key`、`Value`、`TupleFields`、`Variants`、`AggFunc`、`AggArgs` |
-| 类型包装 | `UnwrapStorage` 去掉存储类型的包装。`UnwrapValue` 还会去掉允许 NULL 的包装。 |
+每个 `cktype.Type[T]` 都实现 `cktype.AnyType`，暴露 `.SQL() string` 与 `.Valid() bool`。需要 `schema` 尚未提供专用构造器的 ClickHouse 类型时，可直接调用 `cktype.NewType[T](canonicalSQL)`。
 
 ```go
 package main
@@ -885,81 +777,85 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-func main() {
-	builder := ckom.NewTableBuilder("events", ckom.NewMemory())
-	payload := ckom.AddColumn(builder, ckom.Column("data",
-		ckom.JSON(ckom.JSONHintPath("commit.collection", ckom.String()))))
-	events := builder.Build()
+type eventsTable struct {
+	schema.Table[eventsTable, schema.CapPlain]
+	Payload schema.Col[cktype.JSONDoc]
+}
 
-	collection := ckom.As(ckom.JSONPathExpr[string](payload, "commit.collection"), "collection")
-	query, err := ckom.From(events).Select1(collection).ToSQL()
+var events = schema.Define("events", func(t *eventsTable, d *schema.Def[schema.CapPlain]) {
+	t.Payload = d.Col("payload", schema.JSON("max_dynamic_paths=64"))
+	d.Engine(schema.Memory())
+})
+
+func main() {
+	statusCode := expr.JSONPath(events.Payload, schema.Int64(), "attributes", "http.response.status_code").As("http_status")
+	plan, err := query.From(events).Select(statusCode).ToSQL()
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Println(query.Statement)
+	fmt.Println(plan.Statement)
 }
 ```
 
 ## 查询构建器
 
-用带类型的列和表达式构建 ClickHouse SELECT 查询，再选择如何解码结果行。查询方法每次都返回新的构建器，所以可以从同一个基础查询派生分页查询、计数查询或聚合查询，原有的过滤条件会保留下来。
+Layer 3a（`query`）提供不可变、无状态的 ClickHouse `SELECT` 与 `INSERT` 查询构建器。每个构建方法都返回新的 `Query[C]` 值，因此同一基础查询可以安全派生出分页查询、计数查询或聚合查询而不影响共享过滤条件。`query` 不导入 `ckexec`、网络包、`database/sql`、`log/slog` 或 `unsafe`。
 
 
-### 来源与投影
+### 数据源与投影
 
-对表或带别名的表使用 `From(table)`。它返回带具体引擎类型的 `Query[E]`。要构建没有来源的 SELECT，调用包级函数 `Select(exprs ...AnyExpr)`。在查询上调用 `Select(exprs ...AnyExpr)` 会替换当前投影。如果省略投影，带模式的表会展开为所有可读列。派生来源没有显式投影时，可以回退到 `SELECT *`。
+从表（`query.From(tbl)`）、CTE（`query.FromCTE(cte)`）或带别名子查询（`query.FromSubquery(sub)`）起手构建查询。
 
-| 选择方法 | 结果 |
+- `Select(cols ...expr.SelectItem)` 追加投影项（列、别名表达式、聚合、窗口函数）。
+- `ReplaceSelect(cols ...expr.SelectItem)` 替换既有投影列表（常用于从过滤后的基础查询派生 `expr.Count()`）。
+- `ClearPagination()` 一次性清除 `ORDER BY`、`LIMIT BY`、`LIMIT` 与 `OFFSET`。
+- `Distinct()` 与 `DistinctOn(exprs...)` 输出 `SELECT DISTINCT` / `SELECT DISTINCT ON (...)`。
+
+#### 语境感知别名与投影元数据
+
+在任意 `expr.Expr[T]`、`expr.Agg[T]`、`expr.Window[T]` 或 `expr.Bool` 上调用 `.As("alias")`。语境感知渲染会在 `GROUP BY`、`HAVING`、`QUALIFY`、`ORDER BY`、`LIMIT BY` 与 `INTERPOLATE` 中自动解析已声明的 `SELECT` 别名——彻底消除 `.Ref()`。
+
+编译后的投影名、别名、规范 `TypeSQL`、可空性与 `SourceID` 保存在 `CompiledPlan.Projections []query.ProjectionMeta` 中。
+
+### 能力门控修饰符（`Pipe`、`PipeWhen` 与 `Apply`）
+
+`Query[C]` 携带表的 3 档能力标记（`CapPlain`、`CapMergeTree`、`CapFinalizable`）。使用 Go 1.27 具体类型泛型方法 `Query[C].Pipe[A any]` 按从左到右顺序施加能力检查修饰符：
+
+```text
+func (q Query[C]) Pipe[A any](fn func(Query[C], ...A) Query[C], args ...A) Query[C]
+```
+
+| 修饰符 | 能力约束 | SQL 效果 |
+| --- | --- | --- |
+| `q.Pipe(query.Final)` | `schema.FinalizableCap` | 为 `FROM` 源添加 `FINAL`。在普通 `MergeTree` 与 `Memory` 上编译期报错。 |
+| `q.Pipe(query.Prewhere, p1, p2)` | `schema.MergeTreeCap` | 输出 `PREWHERE p1 AND p2`。在 `CapPlain` 表上编译期报错。 |
+| `q.Pipe(query.Sample, ratio, offset...)` | `schema.MergeTreeCap` | 输出 `SAMPLE ratio [OFFSET offset]`。 |
+| `q.PipeWhen(cond, fn)` | 同 `C` | 仅当 `cond` 为 true 时懒求值调用 `fn(q)`，杜绝实参急求值空指针解引用。 |
+| `q.Apply(mods ...query.Mod)` | 任意 `C`（非泛型） | 跨任意表引擎复用非泛型 `query.Mod`（`query.Where`、`query.OrderBy`、`query.Limit`、`query.Offset`、`query.Settings` 或接收 `query.Builder` 的自定义租户/分页函数）。 |
+
+### 分组、过滤、排序与分页
+
+| 方法 | SQL 子句与行为 |
 | --- | --- |
-| `Select1(a)` | 返回 `QueryRows[T]`，其中 T 是 `a` 的值类型。 |
-| `Select2(a, b)`、`Select3(a, b, c)`、`Select4(a, b, c, d)`、`Select5(a, b, c, d, e)` | 返回 `QueryRows`，行类型分别为 `Row2` 至 `Row5`。字段从 `V1` 排到最后一项，各有对应的类型。 |
-| `SelectRow[R](func(*RowBinder, *R))` | 将每个表达式绑定到给定行结构的一个字段。每次调用回调时都必须使用相同的投影和字段绑定。 |
-| `ScanStructs[R](cols ...AnyExpr)` | 将有名称的投影对应到结构体的导出字段。按 `db` 标签、`ch` 标签、Go 字段名的顺序匹配。省略 `cols` 时使用当前投影。 |
+| `Where(preds ...expr.Bool)` | 以 `AND` 累积谓词。被省略的可选过滤条件（`expr.Opt`、`expr.OptSlice`、`expr.When`）会被安全跳过。 |
+| `GroupBy(cols ...expr.GroupItem)` / `GroupByAll()` | 分组；支持部分 `query.Rollup(...)`、`query.Cube(...)`、`query.GroupingSets(...)` 与 `expr.Grouping(...)`。 |
+| `Having(preds ...expr.Bool)` | 聚合后过滤。 |
+| `Window(name, spec)` | 声明命名 `WINDOW name AS (...)` 子句，供 `.OverNamed(name)` 引用。 |
+| `Qualify(preds ...expr.Bool)` | 窗口求值后输出 ClickHouse `QUALIFY` 过滤。 |
+| `WithTotals()` | 输出 `WITH TOTALS`（设置 `CompiledPlan.WithTotals = true` 并要求 `CapTotals`）。 |
+| `OrderBy(orders ...expr.Order)` / `OrderByAll()` | 使用 `col.Asc()` / `col.Desc()`，支持 `.NullsFirst()`、`.NullsLast()`、`.Collate(c)` 与 `.WithFill(opts...)`。 |
+| `Interpolate(items ...query.InterpolateItem)` | 输出 `INTERPOLATE (...)`，支持裸 LOCF `query.Carry(col)` 与 `query.InterpolateAs(col, ex)`。 |
+| `Limit(n)`、`Offset(n)`、`LimitBy(n, cols...)`、`LimitByOffset(n, off, cols...)` | 标准分页与 ClickHouse 分组 `LIMIT BY`。 |
+| `Settings(kvs ...query.SettingKV)` | 通过 `query.Setting(key, val)` 附加查询级设置。 |
+| `Format(name)` | 编译独立 SQL 时显式附加 `FORMAT` 后缀。 |
 
-`QueryRows[T]` 提供 `All`、`One` 和 `Stream`。预期恰好返回一行时，用 `One`。找不到行时返回 `ErrNoRows`，多于一行时返回 `ErrMultipleRows`。[扫描与流式读取](../src/zh-hans/10-scanning-and-streaming.md)
-
-#### 投影名称与冲突
-
-直接选择列时，使用列的物理名称或 `.Key` 指定的逻辑名称。`As(expr, name)` 显式指定输出名，并保留表达式的 Go 类型。用 `AsAny(expr, name)` 为已经是 `AnyExpr` 的表达式指定别名，例如包含不同类型的投影切片中的某一项。需要按名称扫描计算表达式的结果，或从外层查询引用它时，先给表达式取个别名。
-
-各投影要用不同的名称，尤其是从连接两侧选择物理名称相同的列时。即使列来自不同的表，编译器也会拒绝重复的输出键或别名。`ScanStructs` 还要求每个输出名称都能匹配一个结构体字段。`CompiledQuery.Metadata.Projections` 包含 `ProjectionInfo{Key, Alias, Type, Column}` 条目。对于直接选择的列，`Column` 是一个 `*ColumnInfo`，包含来源标识、物理名称、逻辑键、类型元数据和角色标记。[连接与 NULL 处理](../src/zh-hans/08-joins-and-nullability.md)
-
-### 过滤条件与来源修饰符
-
-`Where(predicates ...BoolExpr)` 用 AND 组合谓词，并把它们追加到已有的过滤条件中。输入缺失时，可选谓词的辅助函数会省略相应条件。用 `Or` 组合满足任一项即可的条件。`Distinct()` 对投影使用 `SELECT DISTINCT`。[表达式与函数](../src/zh-hans/07-expressions-and-functions.md)
-
-| 修饰符 | 用途 |
-| --- | --- |
-| `Prewhere(q, predicates...)` | 添加 `PREWHERE` 过滤条件。这个包级函数接收 `Query[E]`，其中 `E` 必须满足 `MergeTreeFamily` 约束。 |
-| `Final(q)` | 对来源表应用 `FINAL`。这个包级函数要求引擎满足 `FinalizableEngine` 约束。读取需要遵循引擎的合并语义时使用它。 |
-| `Sample(q, ratio float64, offset ...float64)` | 对 MergeTree 系列的来源采样。比例必须为有限正数，偏移量最多指定 1 个，且必须为有限非负数。 |
-| `SampleExpr(q, ratio AnyExpr, offset ...AnyExpr)` | 提供采样表达式，例如用 UInt64 字面量表示目标行数。来源仍需有兼容的采样键。 |
-
-### 分组、排序与分页
-
-| 方法 | 用途 |
-| --- | --- |
-| `GroupBy(exprs ...AnyExpr)` | 按一个或多个表达式对行分组。 |
-| `Having(predicates ...BoolExpr)` | 聚合后过滤。要过滤输入行，用 `Where`。 |
-| `WithTotals()` | 给分组查询加上 `WITH TOTALS`。选定带类型的投影后，调用 `AllWithTotals(ctx, runner, opts...)`。 |
-| `OrderBy(orders ...Order)` | 追加由 `Asc(expr)` 或 `Desc(expr)` 创建的排序键。要让分页顺序稳定，加一个能唯一确定行顺序的排序键。 |
-| `Limit(n uint64)`、`Offset(n uint64)` | 设置每页行数和行偏移量。 |
-| `LimitExpr(expr AnyExpr)`、`OffsetExpr(expr AnyExpr)` | 用表达式设置行数上限或偏移量。字面量必须是非负整数。 |
-| `LimitBy(limit uint64, by ...AnyExpr)`、`LimitByOffset(limit, offset uint64, by ...AnyExpr)` | 按分组键限制行数，保留各组的原始行。偏移量也按键分别计算。 |
-| `Settings(settings ...Setting)` | 添加 SQL `SETTINGS` 子句。用 `SettingKV(key, value)` 传入值，或用 `SettingExpr(key, expr)` 传入表达式。键必须互不重复。 |
-
-`TotalsResult[T]` 包含 `Rows []T`、`HasTotals bool`、`Totals T` 和 `Statistics QueryStatistics`。先检查 `HasTotals`，确认有合计行后再读 `Totals`。需要单独的合计行时，用 HTTP `JSON` 或 Native TCP。将 `WITH TOTALS` 和 `HAVING` 一起使用时，检查 ClickHouse 的合计设置。
-
-#### 统计过滤后的行数或完整结果的行数
-
-`CountRows() QueryRows[uint64]` 统计未分组、未去重的查询在分页前的行数。它保留来源和过滤条件，移除排序以及 `LIMIT BY`、`LIMIT` 和 `OFFSET`，并选择 `count()`。它拒绝分组、`HAVING`、`WITH TOTALS`、`DISTINCT` 和 UNION 查询。返回已排序的一页数据时，可以用它一并提供总行数。
-
-`CountQuery() QueryRows[uint64]` 在完整的 SELECT 外再套一层计数查询。它统计内层查询实际会返回的行数，分组、去重、集合运算和行数限制都算在内。这两种计数都用 `.One(ctx, runner)` 执行。
-
-追踪列表示例构建可选的过滤条件，按时间戳和追踪 ID 排序，并用 `CountRows` 统计分页前的总行数。[追踪列表示例](../../examples/trace-list/README.md)
+追踪列表示例展示了 `expr.Opt`、`expr.Has`、稳定排序以及从同一不可变基础查询派生 `ckexec.Scalar[uint64]` 计数查询。[追踪列表示例](../../examples/trace-list/README.md)
 
 
 [Example source: trace-list](../../examples/trace-list/)
@@ -968,16 +864,15 @@ func main() {
 
 ```sql
 CREATE TEMPORARY TABLE `traces` (
-  `project_id` String,
-  `trace_id` String,
-  `name` String,
-  `user_id` String,
-  `tags` Array(String),
-  `latency_ms` Float64,
-  `total_cost` Decimal(18, 6),
-  `timestamp` DateTime64(3, 'UTC')
-)
-ENGINE = Memory
+    `project_id` String,
+    `trace_id` String,
+    `name` String,
+    `user_id` String,
+    `tags` Array(String),
+    `latency_ms` Float64,
+    `total_cost` Decimal(18, 6),
+    `timestamp` DateTime64(3, 'UTC')
+) ENGINE = Memory
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -989,24 +884,20 @@ ENGINE = Memory
 **insert_traces**
 
 ```sql
-INSERT INTO `traces` (`project_id`, `trace_id`, `name`, `user_id`, `tags`, `latency_ms`, `total_cost`, `timestamp`) FORMAT Values
-('acme', 't1', 'chat', 'alice', ['prod'], 820.0, 0.001200, 1772359200000), ('acme', 't2', 'chat', 'bob', ['prod', 'beta'], 2400.0, 0.004500, 1772359500000), ('acme', 't3', 'summarize', 'alice', ['prod'], 1500.0, 0.002000, 1772359800000), ('acme', 't4', 'chat', 'alice', ['staging'], 3100.0, 0.006100, 1772360100000), ('acme', 't5', 'chat', 'carol', [], 450.0, 0.000700, 1772360100000), ('other', 'x1', 'chat', 'alice', ['prod'], 9000.0, 0.100000, 1772360400000)
+INSERT INTO `traces` (`project_id`, `trace_id`, `name`, `user_id`, `tags`, `latency_ms`, `total_cost`, `timestamp`) VALUES ('acme', 't1', 'chat', 'alice', ['prod'], 820.0, CAST('0.001200' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:00:00.000', 3, 'UTC')), ('acme', 't2', 'chat', 'bob', ['prod','beta'], 2400.0, CAST('0.004500' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:05:00.000', 3, 'UTC')), ('acme', 't3', 'summarize', 'alice', ['prod'], 1500.0, CAST('0.002000' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:10:00.000', 3, 'UTC')), ('acme', 't4', 'chat', 'alice', ['staging'], 3100.0, CAST('0.006100' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:15:00.000', 3, 'UTC')), ('acme', 't5', 'chat', 'carol', [], 450.0, CAST('0.000700' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:15:00.000', 3, 'UTC')), ('other', 'x1', 'chat', 'alice', ['prod'], 9000.0, CAST('0.100000' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:20:00.000', 3, 'UTC'))
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **list_traces**
 
 ```sql
-SELECT `traces`.`trace_id`, `traces`.`name`, `traces`.`user_id`, `traces`.`latency_ms`, `traces`.`total_cost`, `traces`.`timestamp` FROM `traces` WHERE (`traces`.`project_id` = {orm_param1:String}) ORDER BY `traces`.`timestamp` DESC, `traces`.`trace_id` ASC LIMIT 2 OFFSET 0
--- param orm_param1 = acme
+SELECT `traces`.`trace_id`, `traces`.`name`, `traces`.`user_id`, `traces`.`latency_ms`, `traces`.`total_cost`, `traces`.`timestamp` FROM `traces` WHERE `traces`.`project_id` = {ckp_1:String} ORDER BY `traces`.`timestamp` DESC, `traces`.`trace_id` ASC LIMIT 2 OFFSET 0
+-- param ckp_1 = acme
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -1019,8 +910,8 @@ SELECT `traces`.`trace_id`, `traces`.`name`, `traces`.`user_id`, `traces`.`laten
 **count_traces**
 
 ```sql
-SELECT count() AS `count` FROM `traces` WHERE (`traces`.`project_id` = {orm_param1:String})
--- param orm_param1 = acme
+SELECT count() AS `count` FROM `traces` WHERE `traces`.`project_id` = {ckp_1:String}
+-- param ckp_1 = acme
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -1043,7 +934,7 @@ DROP TEMPORARY TABLE IF EXISTS `traces`
 ```
 
 
-网站分析示例先按半开时间区间过滤，再按路径分组。它为 `Count` 和 `UniqExact` 显式指定投影别名，让每个聚合结果都能对应到结构体字段。[网站分析示例](../../examples/website-analytics/README.md)
+网站分析示例在半开 UTC 时间窗内按路径统计 `expr.Count()` 与 `expr.UniqExact(...)`。[网站分析示例](../../examples/website-analytics/README.md)
 
 
 [Example source: website-analytics](../../examples/website-analytics/)
@@ -1052,51 +943,31 @@ DROP TEMPORARY TABLE IF EXISTS `traces`
 
 ```sql
 CREATE TEMPORARY TABLE `website_events` (
-  `site_id` String,
-  `user_id` String,
-  `name` String,
-  `pathname` String,
-  `timestamp` DateTime64(3, 'UTC')
-)
-ENGINE = Memory
+    `site_id` String,
+    `user_id` String,
+    `name` String,
+    `pathname` String,
+    `timestamp` DateTime64(3, 'UTC')
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert_website_events**
 
 ```sql
-INSERT INTO `website_events` (`site_id`, `user_id`, `name`, `pathname`, `timestamp`) FORMAT Values
-('example.com', 'alice', 'pageview', '/', 1767225600000), ('example.com', 'alice', 'pageview', '/', 1767268800000), ('example.com', 'bob', 'pageview', '/', 1767311999999), ('example.com', 'alice', 'pageview', '/pricing', 1767268800000), ('example.com', 'before', 'pageview', '/', 1767225599999), ('example.com', 'at-end', 'pageview', '/', 1767312000000), ('other.example', 'other', 'pageview', '/', 1767268800000), ('example.com', 'custom', 'signup', '/', 1767268800000)
+INSERT INTO `website_events` (`site_id`, `user_id`, `name`, `pathname`, `timestamp`) VALUES ('example.com', 'alice', 'pageview', '/', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('example.com', 'alice', 'pageview', '/', toDateTime64('2026-01-01 12:00:00.000', 3, 'UTC')), ('example.com', 'bob', 'pageview', '/', toDateTime64('2026-01-01 23:59:59.999', 3, 'UTC')), ('example.com', 'alice', 'pageview', '/pricing', toDateTime64('2026-01-01 12:00:00.000', 3, 'UTC')), ('example.com', 'before', 'pageview', '/', toDateTime64('2025-12-31 23:59:59.999', 3, 'UTC')), ('example.com', 'at-end', 'pageview', '/', toDateTime64('2026-01-02 00:00:00.000', 3, 'UTC')), ('other.example', 'other', 'pageview', '/', toDateTime64('2026-01-01 12:00:00.000', 3, 'UTC')), ('example.com', 'custom', 'signup', '/', toDateTime64('2026-01-01 12:00:00.000', 3, 'UTC'))
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **query_pageviews**
 
 ```sql
-SELECT `website_events`.`pathname`, count() AS `pageviews`, uniqExact(`website_events`.`user_id`) AS `visitors` FROM `website_events` WHERE ((`website_events`.`site_id` = {orm_param1:String}) AND (`website_events`.`name` = {orm_param2:String}) AND (`website_events`.`timestamp` >= {orm_param3:DateTime64(3, 'UTC')}) AND (`website_events`.`timestamp` < {orm_param4:DateTime64(3, 'UTC')})) GROUP BY `website_events`.`pathname` ORDER BY `website_events`.`pathname` ASC
--- param orm_param1 = example.com
--- param orm_param2 = pageview
--- param orm_param3 = 2026-01-01 00:00:00.000
--- param orm_param4 = 2026-01-02 00:00:00.000
+SELECT `website_events`.`pathname`, count() AS `pageviews`, uniqExact(`website_events`.`user_id`) AS `visitors` FROM `website_events` WHERE (`website_events`.`site_id` = {ckp_1:String}) AND (`website_events`.`name` = {ckp_2:String}) AND (`website_events`.`timestamp` >= {ckp_3:DateTime64(3, 'UTC')}) AND (`website_events`.`timestamp` < {ckp_4:DateTime64(3, 'UTC')}) GROUP BY `website_events`.`pathname` ORDER BY `website_events`.`pathname` ASC
+-- param ckp_1 = example.com
+-- param ckp_2 = pageview
+-- param ckp_3 = 2026-01-01 00:00:00.000
+-- param ckp_4 = 2026-01-02 00:00:00.000
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -1105,33 +976,24 @@ SELECT `website_events`.`pathname`, count() AS `pageviews`, uniqExact(`website_e
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `website_events`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
 ### 子查询、CTE 与集合运算
 
-| 操作 | API |
+| 特性 | API |
 | --- | --- |
-| 将 SELECT 用作关系 | 用 `AsSubquery(q, alias ...string)` 创建来源，再用 `FromSubquery(source)` 读取。`FromSubquery(q, alias)` 也能直接接收查询。两种方式都最多接收 1 个别名。 |
-| 在表达式中使用标量子查询 | 用 `SubqueryExpr[T](q, typ ...TypeInfo)`，最多传入 1 个结果类型描述。只选择一列，并确保返回的行数满足标量表达式的要求。 |
-| 定义 CTE | 用 `NewCTE(name, q)` 指定 CTE 名称，或用 `NewAnonymousCTE(q)` 让编译器生成名称。用 `CTE.As(alias)` 为这次来源引用指定别名。 |
-| 把 CTE 加入查询 | 用 `Query.With(ctes ...CTE)` 在查询作用域内声明 CTE。`FromCTE(cte, alias ...string)` 将 CTE 用作来源，并自动纳入它的定义。 |
-| 合并多个 SELECT | 用 `UnionAll(branches ...AnyQuery)` 保留所有行，或用 `UnionDistinct(branches ...AnyQuery)` 去重。各分支的投影数量和位置必须对应，同一位置的类型必须能在服务器上兼容。 |
+| 命名表 CTE | `query.CTE(name, q)`、`query.MaterializedCTE(name, q)`、`query.NotMaterializedCTE(name, q)`。只要被 `FromCTE` 或任意 `JOIN` 引用即自动提升进 `WITH`。通过 Go 1.27 泛型方法 `cte.Col[T any](col)` 或 `cte.ColByName[T any](name, typ)` 派生类型化列句柄。 |
+| 标量 CTE | `query.ScalarCTE[T](name, ex)` 返回内嵌 `expr.Expr[T]` 的 `ScalarRef[T]`，在任意表达式中引用时自动提升 `WITH ex AS name`。 |
+| 递归 CTE | `query.RecursiveCTE[Self](name, defineCols, buildBody)` 内嵌 `query.RecursiveTable`，通过指针提升与 `(*RecursiveDef).Col[T any]` 自动绑定前向列（零 `self.Handle()`）。 |
+| 显式 `WITH` | `q.With(defs ...query.CTEDef)` 在需要时显式声明 CTE。 |
+| 别名子查询 | `sub := query.Subquery("alias", innerQ)`；用 `query.FromSubquery(sub)` 或 `JOIN` 读取，并用 Go 1.27 泛型 `sub.Col[T any](col)` 派生列。 |
+| 集合运算 | `q.UnionAll(other)` 与 `q.UnionDistinct(other)` 组合分支，保留分支局部作用域并校验列数。 |
 
-用 `DerivedCol(source, projectedExpr)` 按列键或别名引用内层投影。如果已经知道输出名和类型，用 `DerivedColByName(source, name, typ)`。要绑定到带别名的关系，构建引用时使用的关系实例必须和传入查询作为来源的是同一个。要对 UNION 的合并结果排序或限制行数，先用 `FromSubquery` 包一层，再把这些子句加到外层查询上。
+### 数组展开与外部表
 
-<a name="expand-arrays-and-read-table-functions"></a>
-
-### 展开数组与读取表函数
-
-`ArrayJoin(items ...AnyExpr)` 将数组元素展开成行。`LeftArrayJoin(items ...AnyExpr)` 为带空数组的行提供一个默认元素，让这一行保留下来。用 `ArrayJoinElem(array, "item")` 取得带别名的连接表达式和带类型的 `Col[T]`。把第一个返回值传给连接子句，第二个可用于同一查询的过滤条件或投影。
-
-`NewTableFn(name, args ...AnyExpr)` 构建表函数。将它传给 `FromTableFn`，再用 `DerivedColByName` 引用具名输出列。`fn.Numbers(args ...any)` 接收 1 到 3 个参数，每个参数都是非负整数或查询表达式。它提供一列 UInt64，名称为 `number`。
+- **`ArrayJoin` / `LeftArrayJoin`**：搭配 `item, elem := query.ArrayElem(tbl.Tags, "tag")` 使用。将 `item` 传入 `q.ArrayJoin(item)` 或 `q.LeftArrayJoin(item)`，在 `Select`、`Where` 或 `GroupBy` 中直接使用强类型 `elem`（`expr.Expr[T]`）。编译器保证 `ARRAY JOIN` 始终渲染在 `JOIN` 之前以符合 ClickHouse 语法顺序。
+- **`ExternalTables`**：通过 `query.NewExternalTable(name, format, []query.ExternalTableColumn{query.ExternalCol(name, typ)}, data)` 与 `q.ExternalTables(ext)` 附加外部表。
 
 ```go
 package main
@@ -1140,41 +1002,58 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/ecospec/go-ckom"
-	"github.com/ecospec/go-ckom/fn"
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
+type spansTable struct {
+	schema.Table[spansTable, schema.CapFinalizable]
+	Service    schema.Col[string]
+	DurationMS schema.Col[uint64]
+	Tags       schema.Col[[]string]
+}
+
+var spans = schema.Define("spans", func(t *spansTable, d *schema.Def[schema.CapFinalizable]) {
+	t.Service = d.Col("service", schema.LowCardinality(schema.String()))
+	t.DurationMS = d.Col("duration_ms", schema.UInt64())
+	t.Tags = d.Col("tags", schema.Array(schema.String()))
+	d.Engine(schema.ReplacingMergeTree())
+	d.OrderBy(t.Service)
+})
+
 func main() {
-	source := fn.Numbers(10)
-	number := ckom.DerivedColByName(source, "number", ckom.UInt64())
-	query := ckom.FromTableFn(source).
-		Where(ckom.Gte(number, 5)).
-		OrderBy(ckom.Asc(number)).
-		Limit(3).
-		Select1(number)
-	compiled, err := query.ToSQL(ckom.PrettySQL())
+	tagItem, tag := query.ArrayElem(spans.Tags, "tag")
+	slow := query.CTE("slow_spans",
+		query.From(spans).
+			Pipe(query.Final).
+			Pipe(query.Prewhere, spans.DurationMS.Gte(100)).
+			ArrayJoin(tagItem).
+			Select(spans.Service, tag),
+	)
+	plan, err := query.FromCTE(slow).
+		Select(slow.Col(spans.Service), slow.Col(tag), expr.Count().As("hits")).
+		GroupBy(slow.Col(spans.Service), slow.Col(tag)).
+		OrderBy(expr.Count().Desc()).
+		Limit(20).
+		ToSQL()
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Println(compiled.Statement)
+	fmt.Println(plan.Statement)
 }
 ```
 
-<a name="inspect-sql-and-parameters"></a>
+### 编译为 `CompiledPlan`
 
-### 查看 SQL 和参数
+`q.ToSQL(opts ...query.CompileOption) (query.CompiledPlan, error)` 离线校验并编译查询，不耦合任何驱动：
 
-`ToSQL(opts ...ToSQLOption) (CompiledQuery, error)` 离线验证并编译查询。`Statement` 保存带类型占位符的 SQL。`Params` 保存 Go 值，`ParamTypes` 按占位符名称保存 ClickHouse 类型，`HTTPParams` 保存按 ClickHouse 规则转义的文本，参数名不带前缀。`DefaultSettings`、`ForcedSettings` 和 `Metadata` 描述运行时要求和投影。插入等带有独立载荷的语句可以使用 `Body`。
+- **`Statement`**：通过单语句校验的 ClickHouse SQL，默认使用 `{ckp_N:Type}` 占位符。
+- **`OrderedParams []query.BoundParam`**：每个参数携带 `Name`、`Ordinal`、`TypeSQL`、原始 `Value`，以及预格式化的 `HTTPText`（TSV 转义）与 `NativeText`（FieldDump 引号转义）。
+- **`ForcedSettings` / `UserSettings` / `EffectiveSettings()`**：由 `query.WithTarget(target)`（`query.DefaultTarget()`、`query.HTTPTarget()`、`query.StdSQLTarget(positional...)`）、`query.WithParamDialect(...)`、`query.WithParamPrefix(...)` 和 `query.WithSettingsMode(...)`（`SettingsWireOutOfBand`、`SettingsInlineForced`、`SettingsInlineAll`）控制。
+- **`RequiredCaps`**：能力位掩码（`CapTotals`、`CapJSON`、`CapVariant`、`CapDynamic`、`CapQBit`、`CapStreaming`、`CapBatch`、`CapExternalTables`、`CapNativeParams`），Layer 4 驱动在发送前做 fail-fast 校验。
 
-| 编译选项 | 用途 |
-| --- | --- |
-| `PrettySQL()` | 格式化语句，方便查看。 |
-| `WithCompilerSettings(settings ...Setting)` | 将调用方的设置交给编译器，检查它们是否符合查询要求。 |
-| `WithMaxASTDepth(n int)` | 限制表达式和查询的嵌套深度。默认为 128。 |
-| `WithMaxParams(n int)` | 限制参数数量。默认为 10,000。 |
-| `WithMaxParamBytes(n int)` | 限制参数序列化后的总字节数。默认为 16 MiB。 |
-
-按字面搜索的示例绑定了一个含通配符和反斜杠的搜索词。记录中可以看到 SQL 里的占位符，以及单独转义后经 HTTP 发送的值。[按字面搜索示例](../../examples/literal-search/README.md)
+字面量搜索示例绑定包含 `%`、`_` 和 `\` 的子串，展示了独立的 SQL 占位符编译与转义参数传输。[字面量搜索示例](../../examples/literal-search/README.md)
 
 
 [Example source: literal-search](../../examples/literal-search/)
@@ -1183,46 +1062,26 @@ func main() {
 
 ```sql
 CREATE TEMPORARY TABLE `probes` (
-  `probe_id` String,
-  `seen_at` DateTime64(3, 'UTC')
-)
-ENGINE = Memory
+    `probe_id` String,
+    `seen_at` DateTime64(3, 'UTC')
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert probes**
 
 ```sql
-INSERT INTO `probes` (`probe_id`, `seen_at`) FORMAT Values
-('Needle%_\\tail', 1767225600000), ('NeedleX_\\tail', 1767225600000), ('Needle%X\\tail', 1767225600000), ('Needle%_tail', 1767225600000), ('old-Needle%_\\tail', 1767225599999)
+INSERT INTO `probes` (`probe_id`, `seen_at`) VALUES ('Needle%_\\tail', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('NeedleX_\\tail', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('Needle%X\\tail', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('Needle%_tail', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('old-Needle%_\\tail', toDateTime64('2025-12-31 23:59:59.999', 3, 'UTC'))
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select probes**
 
 ```sql
-SELECT `probes`.`probe_id` FROM `probes` WHERE ((`probes`.`probe_id` LIKE {orm_param1:String}) AND (`probes`.`seen_at` >= {orm_param2:DateTime64(3, 'UTC')})) ORDER BY `probes`.`probe_id` ASC LIMIT 5
--- param orm_param1 = %Needle\\%\\_\\\\tail%
--- param orm_param2 = 2026-01-01 00:00:00.000
+SELECT `probes`.`probe_id` FROM `probes` WHERE (position(`probes`.`probe_id`, {ckp_1:String}) > 0) AND (`probes`.`seen_at` >= {ckp_2:DateTime64(3, 'UTC')}) ORDER BY `probes`.`probe_id` ASC LIMIT 5
+-- param ckp_1 = Needle%_\\tail
+-- param ckp_2 = 2026-01-01 00:00:00.000
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -1231,81 +1090,72 @@ SELECT `probes`.`probe_id` FROM `probes` WHERE ((`probes`.`probe_id` LIKE {orm_p
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `probes`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 ## 表达式与函数
 
-用带类型的列、绑定值、谓词和函数组合 ClickHouse 表达式。Go 结果类型决定带类型的投影和扫描用什么类型。SQL 类型元数据记录 ClickHouse 专有信息，例如 Decimal 的小数位数或聚合状态的输入签名。
+Layer 2a（`expr`）将表达式、谓词、种类约束标量函数、组合式聚合、窗口帧、JSON 路径与懒求值动态过滤整合为单一零传输包。`expr` 不导入 `schema`、`query`、`ckexec`、网络包、`database/sql` 或 `unsafe`。
 
 
-### 构建带类型的表达式
+### `Expr[T]` 通用方法与 Go 1.27 泛型转型
 
-`Expr[T]` 表示 Go 结果类型为 `T` 的表达式。`BoolExpr` 就是 `Expr[bool]`，`NullableExpr[T]` 就是 `Expr[cktype.Option[T]]`。要把结果类型不同的表达式放进同一个集合，用 `AnyExpr`。
+`expr.Expr[T]` 是携带静态 Go 类型 `T` 的不可变具体值（由 `schema.Col[T]`、`schema.ComputedCol[T]`、`expr.Agg[T]` 与 `expr.Window[T]` 内嵌）。只有通用 SQL 操作挂在 `Expr[T]` 方法上，避免领域函数污染无关类型的补全列表：
 
-| 构建函数 | 用途 |
+| 类别 | `Expr[T]` 方法 |
 | --- | --- |
-| `Param(typ DataType[T], value T)` | 将值绑定为带类型的 ClickHouse 参数。运行时输入用这个方法。 |
-| `Literal(typ DataType[T], value T)` | 生成带类型的内联字面量。适用于常量，包括持久化 DDL 中不能用绑定参数的值。 |
-| `As(expr Expr[T], alias string)` | 指定投影别名，并保留 `T`。 |
-| `Cast(expr AnyExpr, target DataType[T])`、`CastToTypeInfo[T](expr, target TypeInfo)` | 用带类型的声明或解析后的类型描述生成 SQL `CAST`。 |
-| `BinaryExpr[T](op string, left, right AnyExpr)` | 构建比较、算术或拼接表达式。运算符有 `=`、`!=`、`<`、`<=`、`>`、`>=`、`<=>`、`+`、`-`、`*`、`/`、`%` 和 `\|\|`。Go 结果类型要与 ClickHouse 返回的类型一致。 |
-| `UnaryExpr[T](op string, expr AnyExpr)` | 应用一元运算符 `-`、`+` 或 `~`。 |
-| `FuncExpr[T](name string, args ...AnyExpr)` | 生成带 Go 结果类型的函数调用。 |
-| `TypedFuncExpr[T](name string, typ TypeInfo, args ...AnyExpr)` | 生成带显式 ClickHouse 结果类型元数据的调用。 |
-| `ParametricFuncExpr[T](name string, params []AnyExpr, args ...AnyExpr)` | 生成 `name(params)(args)`，将参数列表和实参列表分开。 |
-| `DistinctFuncExpr[T](name string, args ...AnyExpr)` | 生成实参列表以 `DISTINCT` 开头的调用。 |
-| `WithExprType(expr Expr[T], typ TypeInfo)` | 附加结果类型元数据，SQL 表达式保持原样。用 `ExprTypeInfo(expr)` 读取已有的元数据。 |
+| 值比较 | `Eq(v)`、`Neq(v)`、`Lt(v)`、`Lte(v)`、`Gt(v)`、`Gte(v)`、`Between(lo, hi)` |
+| 表达式比较 | `EqExpr(e)`、`NeqExpr(e)`、`LtExpr(e)`、`LteExpr(e)`、`GtExpr(e)`、`GteExpr(e)`、`BetweenExpr(lo, hi)` |
+| 变参集合成员 | `In(vals...)`、`NotIn(vals...)`、`GlobalIn(vals...)`、`GlobalNotIn(vals...)`（绑定为单个类型化 `Array(T)` 参数） |
+| 子查询成员 | `InSubquery(q)`、`NotInSubquery(q)`、`GlobalInSubquery(q)`、`GlobalNotInSubquery(q)` |
+| 空值检查 | `IsNull()`、`IsNotNull()`（同时作为外连接空值屏障） |
+| 别名与排序 | `As(alias)`（语境感知，零 `.Ref()`）、`Asc()`、`Desc()`、`ResultName()`、`AliasName()` |
+| Go 1.27 泛型转型 | `Cast[U any](typ cktype.Type[U]) Expr[U]` · `TryCast[U any](typ cktype.Type[U]) Expr[cktype.Nullable[U]]`（`accurateCastOrNull`） |
 
-函数构建器会检查函数名是否为合法的标识符。服务器匹配重载，并决定实际的 SQL 结果类型。其他构建器需要根据类型决定行为时，例如 `SumDecimal`，要提供结果类型元数据。[类型和值](../src/zh-hans/05-types-and-values.md)
+使用 `expr.Lit(typ, val)` 构造内联常量，`expr.Param(typ, val)` 构造显式绑定参数，`expr.Call(name, retType, args...)` 调用任意标量函数，`expr.Tuple(items...)` 构造元组，`expr.Case[T]().When(cond, then).Else(fb).End()` 构造搜索型 `CASE` 表达式。
 
-### 谓词
+### 算术运算：`Number` vs 精确 `Decimal`
 
-比较一个带类型的表达式和一个 Go 值时，用 `Eq`、`Neq`、`Gt`、`Gte`、`Lt` 或 `Lte`。这些函数会把值绑定为参数。比较 Go 类型相同的两个表达式时，用对应的 `EqExpr`、`NeqExpr`、`GtExpr`、`GteExpr`、`LtExpr` 或 `LteExpr`。`EqOpt`、`NeqOpt`、`GtOpt`、`GteOpt`、`LtOpt` 和 `LteOpt` 接收 `*T`，指针为 nil 时省略谓词。
+普通算术（`expr.Add`、`expr.Sub`、`expr.Mul`、`expr.Div`、`expr.SafeDiv`）仅限 `expr.Number`（Go 整数与浮点数——在编译期拒绝 `string`、`bool` 与 `cktype.Decimal`）。`expr.SafeDiv` 输出 `(a / nullIf(b, 0))`，返回 2 态 `Expr[cktype.Nullable[float64]]`。
 
-| 谓词 | 行为 |
+精确 ClickHouse `Decimal` 算术使用专门的保精度函数：
+
+| 函数 | 返回类型与行为 |
 | --- | --- |
-| `IsNull(x)`、`IsNotNull(x)` | 判断是否为 SQL NULL。普通比较辅助函数会拒绝显式为 NULL 的操作数。 |
-| `NullSafeEq(left, value)`、`NullSafeEqExpr(left, right)` | 生成 `<=>`，做支持 NULL 的相等比较。允许显式传入 NULL。 |
-| `Between(x, low, high)`、`BetweenExpr(x, low, high)` | 判断是否落在包含端点的区间内。可用值或表达式指定上下界，两端都不能为 NULL。 |
-| `And(predicates...)`、`Or(predicates...)`、`Not(predicate)` | 组合布尔表达式，跳过已省略的谓词。空的谓词组会省略，对已省略谓词取反也会省略。 |
-| `Exists(q)`、`NotExists(q)` | 判断子查询是否返回行。 |
+| `expr.AddDecimal(a, b, scale...)` | `Expr[cktype.Decimal]`（绝不转浮点数；支持可选输出小数位） |
+| `expr.SubDecimal(a, b, scale...)` | `Expr[cktype.Decimal]` |
+| `expr.MultiplyDecimal(a, b, scale)` | `Expr[cktype.Decimal]`（`multiplyDecimal(a, b, scale)`） |
+| `expr.DivideDecimal(a, b, scale)` | `Expr[cktype.Decimal]`（`divideDecimal(a, b, scale)`） |
+| `expr.DivideDecimalOpt(a, b, scale)` | 接收 `Decimal` 或 `Nullable[Decimal]`（`DecimalLike`），返回 `Expr[cktype.Nullable[cktype.Decimal]]` |
+| `expr.SafeDivideDecimal(a, b, scale)` | 防范 ClickHouse 向量化除零异常（`Code 153`），分母为 0 或 `NULL` 时返回 SQL `NULL`（`Expr[cktype.Nullable[cktype.Decimal]]`） |
 
-#### 成员判断与列表绑定
+### 懒求值动态过滤、Keyset 分页与检索
 
-- `In(x, values)` 和 `NotIn(x, values)` 接收 `[]T`。切片为空时，`In` 为假，`NotIn` 为真。切片为空或 nil 时，`InOpt` 和 `NotInOpt` 会省略谓词。
-- `InExprs(x, exprs...)` 和 `NotInExprs(x, exprs...)` 接收与左操作数 Go 类型相同的表达式。
-- `InSubquery(x, q)` 和 `NotInSubquery(x, q)` 与单列查询的结果比较。选择兼容的列类型。
+`expr.Bool` 支持 `.And(others...)`、`.Or(others...)`、`.Not()` 和 `.As(alias)`，并提供包级 `expr.And`、`expr.Or`、`expr.Not`、`expr.True()`、`expr.False()` 与 `expr.Omitted()`。
 
-值列表通常绑定为带类型的数组。编译器按 UTF-16 码元数计算转义后的 HTTP 参数文本长度，增补字符按 2 个码元计。每块的目标上限为 40,000 个码元，数组定界符和分隔符也算在内。编译器保留完整的元素，因此单个超长元素可以独占一块并超过上限。SQL 使用 `arrayConcat` 拼接多块，保留原有顺序。类型未知且从各值推断出的类型不同时，编译器为各值分别绑定参数。编译器的参数总量限制仍然适用。[查询构建器](../src/zh-hans/06-query-builder.md)
-
-#### 按字面搜索、模式匹配与数组判断
-
-搜索普通文本时，用按字面匹配的辅助函数。它们先转义反斜杠、百分号和下划线，再按匹配位置加上通配符。忽略大小写的辅助函数使用 `ILIKE`，转义规则相同。
-
-| 匹配位置 | 区分大小写 | 忽略大小写 |
+| 过滤辅助函数 | 空输入 / false 行为 | 安全与容错契约 |
 | --- | --- | --- |
-| 任意位置 | `Contains`、`ContainsOpt` | `ContainsIgnoreCase`、`ContainsIgnoreCaseOpt` |
-| 开头 | `StartsWith`、`StartsWithOpt` | `StartsWithIgnoreCase`、`StartsWithIgnoreCaseOpt` |
-| 结尾 | `EndsWith`、`EndsWithOpt` | `EndsWithIgnoreCase`、`EndsWithIgnoreCaseOpt` |
+| `expr.Opt(ptr, fn)` | `ptr == nil` 时返回 `Omitted()` | Fail-open 的可选 UI 过滤器；标记污染位以供 `ckadmin` 在 `DELETE`/`UPDATE` 时拦截。 |
+| `expr.OptSlice(vals, fn)` | `len(vals) == 0` 时返回 `Omitted()` | 直接接收变参方法值（如 `expr.OptSlice(statuses, tbl.Status.In)`）。 |
+| `expr.When(cond, func() expr.Bool)` | `!cond` 时返回 `Omitted()` | 懒求值闭包彻底杜绝急求值空指针解引用（`expr.When(p != nil, func() expr.Bool { ... })`）。 |
+| `expr.RequiredSlice(vals, fn)` | `len(vals) == 0` 时返回 `expr.False()`（`0 = 1`） | 面向租户/RBAC 鉴权的 fail-closed 过滤器——绝不静默丢弃约束。 |
 
-`Opt` 形式接收 `*string`。nil 指针会省略过滤条件，指向空字符串的指针会传入空搜索词。
+为保住 MergeTree 主键颗粒剪枝（元组比较可能破坏剪枝），使用 OR 展开的 Keyset 辅助函数：
 
-输入是 ClickHouse 匹配模式时，用 `Like`、`ILike`、`NotLike` 或 `NotILike`。这些函数绑定整个模式，保留通配和转义语义。`Expr` 形式接收模式表达式，`Opt` 形式在模式指针为 nil 时省略谓词。[按字面搜索示例](../src/zh-hans/06-query-builder.md#inspect-sql-and-parameters)
+- `expr.KeysetLt2(c1, v1, c2, v2)` 输出 `((c1 < v1) OR ((c1 = v1) AND (c2 < v2)))`。
+- `expr.KeysetGt2(c1, v1, c2, v2)` 输出 `((c1 > v1) OR ((c1 = v1) AND (c2 > v2)))`。
+- `expr.KeysetCursor(c1, c2, cursor, desc)` 接收 `*expr.Cursor2[A, B]`，`cursor == nil` 时返回 `Omitted()`。
 
-对数组表达式，`Has` 检查是否包含单个元素，`HasAny` 和 `HasAll` 分别检查是否包含切片中的任意元素或全部元素，`HasSubstr` 检查是否包含顺序相同的连续子序列。右操作数是表达式时，用 `HasExpr`、`HasAnyExpr`、`HasAllExpr` 或 `HasSubstrExpr`。
+字符串与 ClickHouse 26.x 全文检索谓词：`expr.Contains`（先转义 `\`、`%`、`_` 再加通配符）、`expr.Like`、`expr.ILike`、`expr.Regexp`、`expr.HasToken`、`expr.HasTokenCaseInsensitive`、`expr.HasAnyTokens`、`expr.HasAllTokens`、`expr.StartsWith`、`expr.EndsWith` 与 `expr.MultiSearchAnyCaseInsensitive`。
 
 ### 窗口表达式
 
-`WindowExpr[T]` 可以用作 `Expr[T]`，也可以加上 `OVER` 子句。用 `OVER` 指定 `RowNumber` 等窗口函数的窗口，也可以用它让聚合函数按窗口帧计算。`WindowOver(w, spec WindowSpec)` 直接附加窗口定义。`fn.Over(w, spec ...ckom.WindowSpec)` 最多接收 1 个窗口定义，省略时生成 `OVER ()`。用 `fn.Window(fn.PartitionBy(...), fn.OrderBy(...), fn.Frame(...))` 构建窗口定义。窗口内的排序独立于外层查询的结果排序。
+`expr.Window[T]` 内嵌 `expr.Expr[T]`，提供 `.Over(spec)`、`.OverNamed(name)`、`.IgnoreNulls()` 与 `.RespectNulls()`。内置窗口函数包括 `expr.RowNumber()`、`expr.Rank()`、`expr.DenseRank()` 和 `expr.LagInFrame(ex, offset...)`；所有 `expr.Agg[T]` 同样支持 `.Over(spec)` 与 `.OverNamed(name)`。
 
-用 `Rows(start)` 或 `Range(start)` 只指定起始边界，窗口帧默认在当前行结束。用 `RowsBetween(start, end)` 或 `RangeBetween(start, end)` 指定两个边界。`ROWS` 按行的位置计数，`RANGE` 按排序值划定范围，排序值相同的行视为同组。可用的边界构造函数有 `UnboundedPreceding()`、`Preceding(n uint64)`、`CurrentRow()`、`Following(n uint64)` 和 `UnboundedFollowing()`。编译器会拒绝顺序无效的边界。ClickHouse 会检查窗口帧与排序表达式是否兼容。
+使用 `expr.WindowDef().PartitionBy(...).OrderBy(...)` 构建窗口规格与帧边界：
 
-`CastWindow(w, target TypeInfo)` 保留函数调用使用窗口的能力，并在带 `OVER` 的调用外层转换结果类型。`WithWindowType(w, typ)` 只附加元数据，SQL 保持原样。对于没有专用封装的 SQL 函数，用 `FuncWindowExpr[T]`、`DistinctWindowExpr[T]` 或 `ParametricWindowExpr[T]` 构建调用后，即可添加 `OVER`。
+- `RowsBetween(start, end)`、`RangeBetween(start, end)`、`GroupsBetween(start, end)`、`Ref(name)`
+- 数值边界：`UnboundedPreceding()`、`Preceding(n)`、`CurrentRow()`、`Following(n)`、`UnboundedFollowing()`
+- 时间间隔 `RANGE` 边界：`expr.PrecedingInterval(5, cktype.Minute)` 与 `expr.FollowingInterval(5, cktype.Minute)`
 
 ```go
 package main
@@ -1313,73 +1163,61 @@ package main
 import (
 	"fmt"
 	"log"
+	"time"
 
-	"github.com/ecospec/go-ckom"
-	"github.com/ecospec/go-ckom/fn"
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-func main() {
-	builder := ckom.NewTableBuilder("usage_samples", ckom.NewMemory())
-	account := ckom.AddColumn(builder, ckom.Column("account", ckom.String()))
-	sequence := ckom.AddColumn(builder, ckom.Column("sequence", ckom.UInt64()))
-	units := ckom.AddColumn(builder, ckom.Column("units", ckom.UInt32()))
-	samples := builder.Build()
+type usageTable struct {
+	schema.Table[usageTable, schema.CapPlain]
+	Account    schema.Col[string]
+	RecordedAt schema.Col[time.Time]
+	Units      schema.Col[uint64]
+}
 
-	window := fn.Window(
-		fn.PartitionBy(account),
-		fn.OrderBy(ckom.Asc(sequence)),
-		fn.Frame(ckom.RowsBetween(ckom.UnboundedPreceding(), ckom.CurrentRow())),
-	)
-	running := ckom.As(fn.Over(fn.Sum[uint64](units), window), "running_units")
-	query, err := ckom.From(samples).OrderBy(ckom.Asc(account), ckom.Asc(sequence)).
-		Select3(account, sequence, running).ToSQL(ckom.PrettySQL())
+var usage = schema.Define("usage_samples", func(t *usageTable, d *schema.Def[schema.CapPlain]) {
+	t.Account = d.Col("account", schema.String())
+	t.RecordedAt = d.Col("recorded_at", schema.DateTime64(3, "UTC"))
+	t.Units = d.Col("units", schema.UInt64())
+	d.Engine(schema.Memory())
+})
+
+func main() {
+	w5m := expr.WindowDef().
+		PartitionBy(usage.Account).
+		OrderBy(usage.RecordedAt.Asc()).
+		RangeBetween(expr.PrecedingInterval(5, cktype.Minute), expr.CurrentRow())
+
+	rolling := expr.Sum(usage.Units).OverNamed("w5m").As("rolling_5m")
+	plan, err := query.From(usage).
+		Select(usage.Account, usage.RecordedAt, rolling).
+		Window("w5m", w5m).
+		OrderBy(usage.Account.Asc(), usage.RecordedAt.Asc()).
+		ToSQL()
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Println(query.Statement)
+	fmt.Println(plan.Statement)
 }
 ```
 
-| `fn` 中的函数 | 结果 |
-| --- | --- |
-| `RowNumber()`、`Rank()`、`DenseRank()` | `uint64`。分别表示从 1 开始的行号、有并列且并列后跳号的排名，以及并列后不跳号的排名。 |
-| `LagInFrame(x, offsetAndDefault ...any)`、`LeadInFrame(x, offsetAndDefault ...any)` | 读取窗口帧中较早或较晚的一行。可选偏移量为非负整数或表达式。可选默认值跟在偏移量之后，可以是表达式，也可以是与 `x` 的 Go 类型完全一致的值。 |
-| `FirstValue(x)`、`LastValue(x)` | 读取窗口帧内的第一个或最后一个值。要取分区的最后一个值，窗口帧必须覆盖分区末尾。 |
+### 组合式聚合与 Code 43 状态安全
 
-### fn 中的聚合函数
+`expr.Agg[T]` 内嵌 `expr.Expr[T]`，以组合器方法表达 ClickHouse 聚合变体，避免函数名指数爆炸：
 
-下表的聚合辅助函数都返回 `WindowExpr`。可以直接与 `GroupBy` 一起使用。如果服务器支持把对应的聚合函数用作窗口函数，也可以将它传给 `fn.Over`。
+- 构造器：`expr.Count()`、`expr.CountCol(ex)`、`expr.Sum(ex)`（统一支持 `Number` 与 `cktype.Decimal`）、`expr.SumArray(arr)`、`expr.Avg(ex)`、`expr.Min(ex)`、`expr.Max(ex)`、`expr.ArgMax(val, by)`、`expr.ArgMin(val, by)`、`expr.UniqExact(ex)`、`expr.UniqCombined(ex)`、`expr.QuantileTDigest(level, ex)`、`expr.QuantilesTDigest(levels, ex)`，以及 `expr.WindowFunnel(windowSec, ts, conds...).Modes(expr.FunnelStrictOrder, expr.FunnelStrictDeduplication, ...)`。
+- `Agg[T]` 组合器：`.If(cond)`（如 `expr.Count().If(cond)` 生成 `countIf`）、`.Distinct()`、`.OrDefault()`、`.OrNull()`（返回 `Window[cktype.Nullable[T]]`）、`.Filter(cond)`（`FILTER (WHERE ...)`）、`.Over(spec)`、`.OverNamed(name)`。
 
-| 函数 | 结果与行为 |
-| --- | --- |
-| `Count()`、`CountOf(x)`、`CountIf(pred)` | 返回 `uint64` 计数，分别统计所有行、`x` 不为 NULL 的行和满足谓词的行。 |
-| `Sum[R](x)`、`SumIf[R](x, pred)` | 求和并扩宽结果类型。普通有符号整数用 `int64`，普通无符号整数用 `uint64`，普通浮点数和 BFloat16 用 `float64`。宽整数保留原有位宽。带条件的形式只对匹配行求和。 |
-| `SumDecimal(x)`、`SumIfDecimal(x, pred)` | 返回 `cktype.Decimal`。用 SQL 类型转换扩展精度，同时保留输入的小数位数。 |
-| `Avg(x)` | 返回 `float64` 算术平均值。 |
-| `Min(x)`、`Max(x)` | 返回最小值或最大值，Go 类型与 `x` 相同。 |
-| `ArgMax(value, key)`、`ArgMin(value, key)` | 返回最大键或最小键对应的值。需要结果确定时，选一个能区分并列项的键。 |
-| `GroupArray(x)`、`GroupArrayLimit(limit uint64, x)` | 收集非 NULL 值。第二种形式要求上限为正数。不要依赖聚合输入的顺序。 |
-| `Quantile[R](level float64, x)`、`Quantiles[R](levels []float64, x)` | 估算单个分位数，或按传入的分位点顺序返回分位数切片。分位点必须在 `[0, 1]` 范围内，多分位数形式至少接收 1 个分位点。`R` 要与服务器返回的类型匹配，数值输入通常用 `float64`。 |
-| `Uniq(args...)`、`UniqExact(args...)`、`UniqCombined64(args...)` | 统计不同实参组合的数量，分别采用近似计数、精确计数或使用 64 位哈希的混合算法，结果为 `uint64`。每种形式都至少接收 1 个表达式。 |
-| `WindowFunnel(window uint64, timestamp AnyExpr, conds ...BoolExpr)` | 返回窗口内依次满足条件的最长序列长度，类型为 `uint8`。至少传入 1 个条件。 |
-| `Retention(conds ...BoolExpr)` | 返回 `[]uint8` 标志，分别表示第一个条件是否满足，以及第一个条件与组内后续每个条件是否同时满足。传入 1–32 个条件。 |
+#### 聚合状态与合并（fail-fast 防护 Code 43）
 
-#### 聚合状态与合并
+- `.State()` 生成 `Expr[cktype.AggState[T]]`，完整保留前置聚合名（如 `sum`、`sumIf` 或 `quantileTDigest(0.99)`）。
+- `.StateIf(cond)` 追加 `-StateIf`（`sumStateIf(x, cond)`），生成可用 `sumMerge` 合并的 `AggregateFunction(sum, T)`（与需要 `sumIfMerge` 的 `sumIfState` 清晰区分）。
+- `expr.Merge(st)` 直接从 `st` 的 `AggregateFunction` 描述符自动派生 `<AggFunc>Merge`（包含 `quantileTDigestMerge(0.99)` 等参数化前缀）。显式 `expr.SumMerge`、`expr.SumIfMerge`、`expr.ArgMaxMerge` 与 `expr.QuantileTDigestMerge` 会在 `ToSQL()` 阶段 fail-fast 拦截签名错配，提前阻止 ClickHouse `Code 43`。
 
-用 `State` 生成 `Expr[cktype.AggState[T]]`，保存部分聚合结果。将状态存入匹配的 `AggregateFunction` 列，再用 `Merge` 得到类型为 `T` 的最终值。后续聚合阶段还需要状态时，用 `MergeState`。各阶段的函数签名、输入类型和参数都要一致。
-
-| 函数类别 | 生成状态 | 合并并返回最终值 | 合并并保留状态 |
-| --- | --- | --- | --- |
-| 计数 | `CountState()`、`CountOfState(x)` | `CountMerge(x)` | `CountMergeState(x)` |
-| 求和 | `SumState[R](x)` | `SumMerge(x)` | `SumMergeState(x)` |
-| 平均值 | `AvgState(x)` | `AvgMerge(x)` | `AvgMergeState(x)` |
-| 最小值 | `MinState(x)` | `MinMerge(x)` | `MinMergeState(x)` |
-| 最大值 | `MaxState(x)` | `MaxMerge(x)` | `MaxMergeState(x)` |
-| 最大键对应的值 | `ArgMaxState(value, key)` | `ArgMaxMerge(x)` | 用 `fn.Call[cktype.AggState[T]]("argMaxMergeState", x)`。 |
-| 分位数 | `QuantileState[R](level, x)` | `QuantileMerge(level, x)` | 用 `fn.ParametricCall[cktype.AggState[R]]("quantileMergeState", params, x)`，并传入匹配的分位点。 |
-| 近似去重计数 | `UniqState(args...)` | `UniqMerge(x)` | `UniqMergeState(x)` |
-
-请求延迟示例存储计数、平均值和精确分位数的聚合状态。它用参数化表达式调用精确分位数的聚合组合器，合并后分别投影 p95 和 p99 两个元素。[请求延迟示例](../../examples/request-latency/README.md)
+请求延迟示例使用 `expr.Merge` 合并计数、平均值与精确分位数状态。[请求延迟示例](../../examples/request-latency/README.md)
 
 
 [Example source: request-latency](../../examples/request-latency/)
@@ -1388,13 +1226,12 @@ func main() {
 
 ```sql
 CREATE TABLE `ckom_example_latency_requests` (
-  `tenant_id` String,
-  `operation` String,
-  `occurred_at` DateTime64(3, 'UTC'),
-  `status` UInt16,
-  `latency_ms` Float64
-)
-ENGINE = MergeTree
+    `tenant_id` String,
+    `operation` String,
+    `occurred_at` DateTime64(3, 'UTC'),
+    `status` UInt16,
+    `latency_ms` Float64
+) ENGINE = MergeTree()
 ORDER BY (`tenant_id`, `operation`, `occurred_at`)
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -1407,14 +1244,13 @@ ORDER BY (`tenant_id`, `operation`, `occurred_at`)
 
 ```sql
 CREATE TABLE `ckom_example_latency_minutes` (
-  `tenant_id` String,
-  `operation` String,
-  `minute` DateTime64(3, 'UTC'),
-  `requests_state` AggregateFunction(count),
-  `average_state` AggregateFunction(avg, Float64),
-  `latency_state` AggregateFunction(quantilesExact(0.95, 0.99), Float64)
-)
-ENGINE = AggregatingMergeTree
+    `tenant_id` String,
+    `operation` String,
+    `minute` DateTime64(3, 'UTC'),
+    `requests_state` AggregateFunction(count),
+    `average_state` AggregateFunction(avg, Float64),
+    `latency_state` AggregateFunction(quantilesExact(0.95, 0.99), Float64)
+) ENGINE = AggregatingMergeTree()
 ORDER BY (`tenant_id`, `operation`, `minute`)
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -1426,8 +1262,7 @@ ORDER BY (`tenant_id`, `operation`, `minute`)
 **create ckom_example_latency_mv**
 
 ```sql
-CREATE MATERIALIZED VIEW `ckom_example_latency_mv` TO `ckom_example_latency_minutes`
-AS SELECT `ckom_example_latency_requests`.`tenant_id`, `ckom_example_latency_requests`.`operation`, CAST(toStartOfInterval(`ckom_example_latency_requests`.`occurred_at`, INTERVAL 1 MINUTE, 'UTC') AS DateTime64(3, 'UTC')) AS `minute`, countState() AS `requests_state`, avgState(`ckom_example_latency_requests`.`latency_ms`) AS `average_state`, quantilesExactState(0.95, 0.99)(`ckom_example_latency_requests`.`latency_ms`) AS `latency_state` FROM `ckom_example_latency_requests` WHERE ((`ckom_example_latency_requests`.`status` >= 200) AND (`ckom_example_latency_requests`.`status` < 300)) GROUP BY `ckom_example_latency_requests`.`tenant_id`, `ckom_example_latency_requests`.`operation`, CAST(toStartOfInterval(`ckom_example_latency_requests`.`occurred_at`, INTERVAL 1 MINUTE, 'UTC') AS DateTime64(3, 'UTC'))
+CREATE MATERIALIZED VIEW `ckom_example_latency_mv` TO `ckom_example_latency_minutes` AS SELECT `ckom_example_latency_requests`.`tenant_id`, `ckom_example_latency_requests`.`operation`, CAST(toStartOfInterval(`ckom_example_latency_requests`.`occurred_at`, INTERVAL 1 Minute, 'UTC') AS DateTime64(3, 'UTC')) AS `minute`, countState() AS `requests_state`, avgState(`ckom_example_latency_requests`.`latency_ms`) AS `average_state`, quantilesExactState(0.95, 0.99)(`ckom_example_latency_requests`.`latency_ms`) AS `latency_state` FROM `ckom_example_latency_requests` WHERE (`ckom_example_latency_requests`.`status` >= 200) AND (`ckom_example_latency_requests`.`status` < 300) GROUP BY `ckom_example_latency_requests`.`tenant_id`, `ckom_example_latency_requests`.`operation`, CAST(toStartOfInterval(`ckom_example_latency_requests`.`occurred_at`, INTERVAL 1 Minute, 'UTC') AS DateTime64(3, 'UTC'))
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -1438,39 +1273,33 @@ AS SELECT `ckom_example_latency_requests`.`tenant_id`, `ckom_example_latency_req
 **insert ckom_example_latency_requests**
 
 ```sql
-INSERT INTO `ckom_example_latency_requests` (`tenant_id`, `operation`, `occurred_at`, `status`, `latency_ms`) FORMAT Values
+INSERT INTO `ckom_example_latency_requests` (`tenant_id`, `operation`, `occurred_at`, `status`, `latency_ms`) VALUES ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 1.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 2.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 3.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 4.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 5.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 6.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 7.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 8.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 9.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 10.0), ('alpha', 'GetUser', toDateTime64('2026-01-01 00:00:15.000', 3, 'UTC'), 200, 100.0), ('beta', 'Search', toDateTime64('2026-01-01 00:00:20.000', 3, 'UTC'), 200, 500.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:01:00.000', 3, 'UTC'), 200, 5.0), ('alpha', 'Search', toDateTime64('2025-12-31 23:59:59.999', 3, 'UTC'), 200, 9999.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:30.000', 3, 'UTC'), 199, 9999.0)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert ckom_example_latency_requests**
 
 ```sql
-INSERT INTO `ckom_example_latency_requests` (`tenant_id`, `operation`, `occurred_at`, `status`, `latency_ms`) FORMAT Values
+INSERT INTO `ckom_example_latency_requests` (`tenant_id`, `operation`, `occurred_at`, `status`, `latency_ms`) VALUES ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 11.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 12.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 13.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 14.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 15.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 16.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 17.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 18.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 19.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 20.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:59.999', 3, 'UTC'), 299, 21.0), ('alpha', 'GetUser', toDateTime64('2026-01-01 00:00:45.000', 3, 'UTC'), 200, 200.0), ('beta', 'Search', toDateTime64('2026-01-01 00:00:50.000', 3, 'UTC'), 200, 700.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:01:59.999', 3, 'UTC'), 200, 15.0), ('beta', 'Search', toDateTime64('2026-01-01 00:01:00.000', 3, 'UTC'), 200, 40.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:02:00.000', 3, 'UTC'), 200, 9999.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:30.000', 3, 'UTC'), 300, 9999.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:30.000', 3, 'UTC'), 500, 9999.0)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select ckom_example_latency_minutes**
 
 ```sql
-SELECT `ckom_example_latency_minutes`.`tenant_id`, `ckom_example_latency_minutes`.`operation`, `ckom_example_latency_minutes`.`minute`, countMerge(`ckom_example_latency_minutes`.`requests_state`) AS `requests`, avgMerge(`ckom_example_latency_minutes`.`average_state`) AS `average_ms`, arrayElement(quantilesExactMerge(0.95, 0.99)(`ckom_example_latency_minutes`.`latency_state`), 1) AS `p95_ms`, arrayElement(quantilesExactMerge(0.95, 0.99)(`ckom_example_latency_minutes`.`latency_state`), 2) AS `p99_ms` FROM `ckom_example_latency_minutes` WHERE ((`ckom_example_latency_minutes`.`minute` >= {orm_param1:DateTime64(3, 'UTC')}) AND (`ckom_example_latency_minutes`.`minute` < {orm_param2:DateTime64(3, 'UTC')})) GROUP BY `ckom_example_latency_minutes`.`tenant_id`, `ckom_example_latency_minutes`.`operation`, `ckom_example_latency_minutes`.`minute` ORDER BY `ckom_example_latency_minutes`.`tenant_id` ASC, `ckom_example_latency_minutes`.`operation` ASC, `ckom_example_latency_minutes`.`minute` ASC
--- param orm_param1 = 2026-01-01 00:00:00.000
--- param orm_param2 = 2026-01-01 00:02:00.000
+SELECT `ckom_example_latency_minutes`.`tenant_id`, `ckom_example_latency_minutes`.`operation`, `ckom_example_latency_minutes`.`minute`, countMerge(`ckom_example_latency_minutes`.`requests_state`) AS `requests`, avgMerge(`ckom_example_latency_minutes`.`average_state`) AS `average_ms`, arrayElement(quantilesExactMerge(0.95, 0.99)(`ckom_example_latency_minutes`.`latency_state`), 1) AS `p95_ms`, arrayElement(quantilesExactMerge(0.95, 0.99)(`ckom_example_latency_minutes`.`latency_state`), 2) AS `p99_ms` FROM `ckom_example_latency_minutes` WHERE (`ckom_example_latency_minutes`.`minute` >= {ckp_1:DateTime64(3, 'UTC')}) AND (`ckom_example_latency_minutes`.`minute` < {ckp_2:DateTime64(3, 'UTC')}) GROUP BY `ckom_example_latency_minutes`.`tenant_id`, `ckom_example_latency_minutes`.`operation`, `ckom_example_latency_minutes`.`minute` ORDER BY `ckom_example_latency_minutes`.`tenant_id` ASC, `ckom_example_latency_minutes`.`operation` ASC, `ckom_example_latency_minutes`.`minute` ASC
+-- param ckp_1 = 2026-01-01 00:00:00.000
+-- param ckp_2 = 2026-01-01 00:02:00.000
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -1513,7 +1342,7 @@ DROP TABLE IF EXISTS `ckom_example_latency_requests` SYNC
 ```
 
 
-用量计量示例用物化视图写入计数和求和状态，读取汇总数据时按租户、用户和分钟合并这些状态。[用量计量示例](../../examples/usage-metering/README.md)
+用量计量示例经由物化视图写入 `sumState` 和 `countState`，并用 `expr.SumMerge` 与 `expr.Merge` 读取汇总。[用量计量示例](../../examples/usage-metering/README.md)
 
 
 [Example source: usage-metering](../../examples/usage-metering/)
@@ -1522,13 +1351,12 @@ DROP TABLE IF EXISTS `ckom_example_latency_requests` SYNC
 
 ```sql
 CREATE TABLE `ckom_example_usage_events` (
-  `tenant_id` String,
-  `user_id` String,
-  `meter` String,
-  `occurred_at` DateTime64(3, 'UTC'),
-  `units` UInt64
-)
-ENGINE = MergeTree
+    `tenant_id` String,
+    `user_id` String,
+    `meter` String,
+    `occurred_at` DateTime64(3, 'UTC'),
+    `units` UInt64
+) ENGINE = MergeTree()
 ORDER BY (`tenant_id`, `user_id`, `meter`, `occurred_at`)
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -1541,14 +1369,13 @@ ORDER BY (`tenant_id`, `user_id`, `meter`, `occurred_at`)
 
 ```sql
 CREATE TABLE `ckom_example_usage_minutes` (
-  `tenant_id` String,
-  `user_id` String,
-  `meter` String,
-  `minute` DateTime64(3, 'UTC'),
-  `usage_state` AggregateFunction(sum, UInt64),
-  `events_state` AggregateFunction(count)
-)
-ENGINE = AggregatingMergeTree
+    `tenant_id` String,
+    `user_id` String,
+    `meter` String,
+    `minute` DateTime64(3, 'UTC'),
+    `usage_state` AggregateFunction(sum, UInt64),
+    `events_state` AggregateFunction(count)
+) ENGINE = AggregatingMergeTree()
 ORDER BY (`tenant_id`, `user_id`, `meter`, `minute`)
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -1560,8 +1387,7 @@ ORDER BY (`tenant_id`, `user_id`, `meter`, `minute`)
 **create ckom_example_usage_mv**
 
 ```sql
-CREATE MATERIALIZED VIEW `ckom_example_usage_mv` TO `ckom_example_usage_minutes`
-AS SELECT `ckom_example_usage_events`.`tenant_id`, `ckom_example_usage_events`.`user_id`, `ckom_example_usage_events`.`meter`, CAST(toStartOfInterval(`ckom_example_usage_events`.`occurred_at`, INTERVAL 1 MINUTE, 'UTC') AS DateTime64(3, 'UTC')) AS `minute`, sumState(`ckom_example_usage_events`.`units`) AS `usage_state`, countState() AS `events_state` FROM `ckom_example_usage_events` GROUP BY `ckom_example_usage_events`.`tenant_id`, `ckom_example_usage_events`.`user_id`, `ckom_example_usage_events`.`meter`, CAST(toStartOfInterval(`ckom_example_usage_events`.`occurred_at`, INTERVAL 1 MINUTE, 'UTC') AS DateTime64(3, 'UTC'))
+CREATE MATERIALIZED VIEW `ckom_example_usage_mv` TO `ckom_example_usage_minutes` AS SELECT `ckom_example_usage_events`.`tenant_id`, `ckom_example_usage_events`.`user_id`, `ckom_example_usage_events`.`meter`, CAST(toStartOfInterval(`ckom_example_usage_events`.`occurred_at`, INTERVAL 1 Minute, 'UTC') AS DateTime64(3, 'UTC')) AS `minute`, sumState(`ckom_example_usage_events`.`units`) AS `usage_state`, countState() AS `events_state` FROM `ckom_example_usage_events` GROUP BY `ckom_example_usage_events`.`tenant_id`, `ckom_example_usage_events`.`user_id`, `ckom_example_usage_events`.`meter`, CAST(toStartOfInterval(`ckom_example_usage_events`.`occurred_at`, INTERVAL 1 Minute, 'UTC') AS DateTime64(3, 'UTC'))
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -1572,40 +1398,34 @@ AS SELECT `ckom_example_usage_events`.`tenant_id`, `ckom_example_usage_events`.`
 **insert ckom_example_usage_events**
 
 ```sql
-INSERT INTO `ckom_example_usage_events` (`tenant_id`, `user_id`, `meter`, `occurred_at`, `units`) FORMAT Values
+INSERT INTO `ckom_example_usage_events` (`tenant_id`, `user_id`, `meter`, `occurred_at`, `units`) VALUES ('alpha', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 2), ('alpha', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:00:59.999', 3, 'UTC'), 3), ('alpha', 'blair', 'api_tokens', toDateTime64('2026-01-01 00:00:15.000', 3, 'UTC'), 7), ('beta', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:00:20.000', 3, 'UTC'), 11), ('alpha', 'alex', 'storage_bytes', toDateTime64('2026-01-01 00:00:30.000', 3, 'UTC'), 13), ('alpha', 'alex', 'api_tokens', toDateTime64('2025-12-31 23:59:59.999', 3, 'UTC'), 1000)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert ckom_example_usage_events**
 
 ```sql
-INSERT INTO `ckom_example_usage_events` (`tenant_id`, `user_id`, `meter`, `occurred_at`, `units`) FORMAT Values
+INSERT INTO `ckom_example_usage_events` (`tenant_id`, `user_id`, `meter`, `occurred_at`, `units`) VALUES ('alpha', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:00:30.000', 3, 'UTC'), 5), ('alpha', 'blair', 'api_tokens', toDateTime64('2026-01-01 00:01:00.000', 3, 'UTC'), 17), ('beta', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:01:59.999', 3, 'UTC'), 19), ('alpha', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:01:00.000', 3, 'UTC'), 23), ('alpha', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:02:00.000', 3, 'UTC'), 2000)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select ckom_example_usage_minutes**
 
 ```sql
-SELECT `ckom_example_usage_minutes`.`tenant_id`, `ckom_example_usage_minutes`.`user_id`, `ckom_example_usage_minutes`.`minute`, sumMerge(`ckom_example_usage_minutes`.`usage_state`) AS `usage`, countMerge(`ckom_example_usage_minutes`.`events_state`) AS `events` FROM `ckom_example_usage_minutes` WHERE ((`ckom_example_usage_minutes`.`meter` = {orm_param1:String}) AND (`ckom_example_usage_minutes`.`minute` >= {orm_param2:DateTime64(3, 'UTC')}) AND (`ckom_example_usage_minutes`.`minute` < {orm_param3:DateTime64(3, 'UTC')})) GROUP BY `ckom_example_usage_minutes`.`tenant_id`, `ckom_example_usage_minutes`.`user_id`, `ckom_example_usage_minutes`.`minute` ORDER BY `ckom_example_usage_minutes`.`tenant_id` ASC, `ckom_example_usage_minutes`.`user_id` ASC, `ckom_example_usage_minutes`.`minute` ASC
--- param orm_param1 = api_tokens
--- param orm_param2 = 2026-01-01 00:00:00.000
--- param orm_param3 = 2026-01-01 00:02:00.000
+SELECT `ckom_example_usage_minutes`.`tenant_id`, `ckom_example_usage_minutes`.`user_id`, `ckom_example_usage_minutes`.`minute`, sumMerge(`ckom_example_usage_minutes`.`usage_state`) AS `usage`, countMerge(`ckom_example_usage_minutes`.`events_state`) AS `events` FROM `ckom_example_usage_minutes` WHERE (`ckom_example_usage_minutes`.`meter` = {ckp_1:String}) AND (`ckom_example_usage_minutes`.`minute` >= {ckp_2:DateTime64(3, 'UTC')}) AND (`ckom_example_usage_minutes`.`minute` < {ckp_3:DateTime64(3, 'UTC')}) GROUP BY `ckom_example_usage_minutes`.`tenant_id`, `ckom_example_usage_minutes`.`user_id`, `ckom_example_usage_minutes`.`minute` ORDER BY `ckom_example_usage_minutes`.`tenant_id` ASC, `ckom_example_usage_minutes`.`user_id` ASC, `ckom_example_usage_minutes`.`minute` ASC
+-- param ckp_1 = api_tokens
+-- param ckp_2 = 2026-01-01 00:00:00.000
+-- param ckp_3 = 2026-01-01 00:02:00.000
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -1648,112 +1468,95 @@ DROP TABLE IF EXISTS `ckom_example_usage_events` SYNC
 ```
 
 
-### 日期与时间间隔函数
+### 时间、集合、JSON、Dynamic 与向量函数
 
-`fn.DateUnit` 定义了 `UnitNanosecond`、`UnitMicrosecond`、`UnitMillisecond`、`UnitSecond`、`UnitMinute`、`UnitHour`、`UnitDay`、`UnitWeek`、`UnitMonth`、`UnitQuarter` 和 `UnitYear`。`fn.Interval{Value, Unit}` 由一个 `uint64` 数量和一个 `DateUnit` 单位组成。用 `fn.NewInterval(5, fn.UnitMinute)` 表示按 5 分钟划分时间桶。接收这个间隔的辅助函数会验证单位，并要求数量为正数。
-
-| `fn` 中的函数 | 结果与行为 |
+| 类别 | `expr` 函数 |
 | --- | --- |
-| `Now(tz ...string)`、`ToDateTime(x, tz ...string)` | 返回 `time.Time`，分别表示当前查询的分析时间和转换后的 DateTime 值。 |
-| `ToDate(x, tz ...string)` | 返回 `cktype.Date`。 |
-| `ToUnixTimestamp(x, tz ...string)` | 返回自 Unix 纪元起经过的秒数，类型为 `uint32`。 |
-| `ToYYYYMM(x, tz ...string)`、`ToYYYYMMDD(x, tz ...string)` | 返回指定数字格式的日历值，类型为 `uint32`。 |
-| `ToStartOfMinute`、`ToStartOfFiveMinutes`、`ToStartOfFifteenMinutes`、`ToStartOfHour`、`ToStartOfDay` | 将时间点向下取整到所在时间分桶的起点，返回类型为 `time.Time` 的表达式。这些辅助函数接收可选时区。 |
-| `ToStartOfWeek(x, opts ...any)`、`ToStartOfMonth(x)` | 返回类型为 `cktype.Date` 的表达式。按周取整时可传入 0 到 9 的 `int` 模式或时区字符串，也可按这个顺序同时传入两者。 |
-| `ToStartOfInterval(x, interval, tz ...string)`、`ToStartOfIntervalAs[R](x, interval, tz ...string)` | 按时间间隔向下取整。第一种形式返回 `Expr[time.Time]`。第二种形式允许根据服务器使用的重载和设置选择 `Instant` 结果类型。 |
-| `DateDiff(unit, start, end, tz ...string)` | 返回从起点到终点跨过的时间单位边界数，类型为 `int64`。 |
+| 时间 | `Now(tz...)`、`Now64(prec, tz...)`、`ToDate(ts)`、`ToDateTime(ts, tz...)`、`ToDateTime64(ts, prec, tz...)`、`ToYYYYMM(ts)`、`ToStartOfInterval(ts, iv, opts...)`（`Origin`、`OriginTime`、`IntervalTZ`）、`Interval(n, unit)`、`AddInterval(ts, iv)`、`SubInterval(ts, iv)` |
+| 字符串与空值 | `Lower`、`Upper`、`Nullable`（2 态抬升）、`IfNull`、`IfNullExpr`、`IfNullOpt`、`IfNullOptExpr`、`Coalesce`、`CoalesceOpt`、`NullIf`、`NullIfExpr` |
+| 数组与 Lambda | `Has`、`ArrayConcat`、`ArraySort(fn, primary, parallel...)`、`ArrayFold(fn, init, arrs...)`、`LambdaParam`、`Lambda1`、`Lambda2` |
+| Map、JSON 与 Dynamic | `MapAt`、`MapContains`、`JSONPath(doc, typ, segments...)`、`JSONSubobject(doc, segments...)`、`ExtractType(col, typ)` |
+| 向量检索 | `CosineDistance(col, target)`、`CosineDistanceTransposed(col, target, bits)`（面向 `QBit`） |
+| Decimal 转换 | `ToDecimal128(ex, scale)`、`ToDecimal256(ex, scale)` |
 
-签名接收 `tz ...string` 时，最多传入 1 个时区。`ckom.Instant` 包含 `time.Time`、`cktype.DateTime64`、`cktype.Date` 和 `cktype.Date32`。日期取整函数的重载和服务器设置可能影响 SQL 结果类型。下游列要求特定类型时，用 `ckom.Cast` 固定类型。延迟和用量计量示例都这样指定 `DateTime64`。
+## 连接与可空性
 
-### 标量与集合函数
+使用强类型谓词连接表、自连接别名、子查询与 CTE。外连接（`LeftJoin`、`RightJoin`、`FullJoin`、`AsofLeftJoin`）默认强制 `join_use_nulls = 1` 并对整棵投影 AST 执行空值审计，避免未匹配的可空列被静默解码进非空 Go 类型。
 
-| `fn` 中的函数 | 用途 |
+
+### 选择连接类型
+
+| `Query[C]` 方法 | 语义 |
 | --- | --- |
-| `If(cond, thenVal, elseVal)`、`MultiIf[T](args...)` | 选择分支。`If` 接收 2 个 Go 类型相同的结果。`MultiIf` 接收若干条件和值的组合，最后传入兜底值。确保 ClickHouse 能为这些结果找到共同的 SQL 类型。 |
-| `Coalesce[T](args...)`、`NullIf(left, right)` | 分别返回第一个非 NULL 值，或在两个实参相等时返回 NULL。`NullIf` 的结果可为 NULL。 |
-| `Length(x)`、`Empty(x)`、`NotEmpty(x)` | 获取字符串的字节数或集合的元素数，也可判断长度为 0 或不为 0。 |
-| `Lower(x)`、`Upper(x)`、`Trim(x)` | 转换 ASCII 字母大小写，或去掉首尾的 ASCII 空白字符。 |
-| `Substring(x, offset, length ...any)`、`Concat(args...)` | 用从 1 开始的偏移量和可选长度截取字节，或拼接各实参。偏移量和长度可以是整数或表达式。 |
-| `ReplaceAll(x, pattern, replacement)`、`Match(x, pattern)`、`Extract(x, pattern)` | 替换字面文本、判断正则表达式是否匹配，或提取匹配内容。模式和替换值都可以是字符串或表达式。字符串会绑定为参数。 |
-| `ArrayJoin(arr)`、`ArrayMap[R](lambda, arr, more...)`、`ArrayFilter(lambda, arr, more...)` | 将数组元素展开成行，用 lambda 表达式转换元素，或保留匹配的元素。用 `ckom.Fragment` 传入 lambda 表达式，SQL 中的 lambda 语法由开发者编写。 |
-| `ArrayDistinct(arr)`、`ArraySort(arr, lambda ...ckom.Fragment)` | 对元素去重或按升序排序，可用 lambda 表达式指定排序键。 |
-| `ArraySlice(arr, offset, length ...any)`、`ArrayElement(arr, index)` | 按从 1 开始的位置截取数组或选择元素。负的元素索引从末尾数起。位置可以是整数或表达式。 |
-| `ArrayFlatten(arr)`、`ArrayConcat(first, rest...)`、`ArrayExcept(source, except)`、`ArrayRemove(arr, elem)` | 展平嵌套数组，拼接数组，移除也出现在另一个数组中的元素，或移除指定元素的所有实例。 |
-| `MapContains(m, key)`、`MapKeys(m)`、`MapValues(m)` | 检查键是否存在，或读取键数组或值数组。映射表达式使用有序的 `cktype.MapEntry` 值，`MapContains` 接收带类型的键表达式。 |
-| `JSONExtract(x, typ, path...)`、`JSONPath[T](col, path, typ ...ckom.DataType[T])`、`JSONAllPaths(col)` | 用键、索引或路径表达式提取带类型的值，投影原生 JSON 路径，或以 `[]string` 列出原生 JSON 路径。 |
-| `DynamicType(x)`、`VariantType(x)` | 读取当前值的类型名，结果为字符串。 |
-| `Tuple2(a, b)`、`Tuple3(a, b, c)`、`TupleElement[R](tuple, indexOrName, defaultVal...)` | 构建带类型的二元组或三元组，或按名称或从 1 开始的索引读取字段。读取字段时可以提供兜底表达式。 |
-| `CityHash64(args...)` | 用 ClickHouse 的 CityHash 函数计算一个或多个实参的哈希值，返回 `uint64`。 |
-| `Numbers(args ...any)` | 为 `FromTableFn` 构建表函数。[查询构建器](../src/zh-hans/06-query-builder.md#expand-arrays-and-read-table-functions) |
-| `Call[T](name, args...)`、`ParametricCall[T](name, params, args...)` | 函数没有专用辅助函数时，构建普通调用或参数化调用。调用方需要提供正确的结果类型和实参。 |
+| `InnerJoin(rel, on, opts...)` | 两侧匹配的行。 |
+| `LeftJoin(rel, on, opts...)` | 保留全部左表行与可选右表匹配。 |
+| `RightJoin(rel, on, opts...)` | 保留全部右表行与可选左表匹配。 |
+| `FullJoin(rel, on, opts...)` | 保留两侧全部行。 |
+| `CrossJoin(rel, opts...)` | 笛卡尔积（无 `ON` 谓词）。 |
+| `AsofJoin(rel, on, opts...)` | 内最近邻连接（等值键 + 一个不等式）。 |
+| `AsofLeftJoin(rel, on, opts...)` | 外最近邻连接，保留未匹配的左表行。 |
+| `LeftSemiJoin(rel, on, opts...)` / `LeftAntiJoin(rel, on, opts...)` | 半连接与反连接（从构造上杜绝非法的 `INNER SEMI`/`ANTI`）。 |
+| `PasteJoin(rel)` | ClickHouse 按位置对齐的 `PASTE JOIN`。 |
 
-## 连接与 NULL 处理
+使用 `query.JoinOption` 定制连接：`query.All()`、`query.Any()`、`query.Semi()`、`query.Anti()`、`query.Global()`、`query.Local()` 以及 `query.Using(cols...)`。通过 `schema.Final(tbl)` 与 `schema.Sample(tbl, ratio)` 可直接为被连接表附加表级 `FINAL` 或 `SAMPLE`。同时使用 `ArrayJoin`/`LeftArrayJoin` 与 `JOIN` 时，编译器始终按 ClickHouse 合法顺序将 `ARRAY JOIN` 渲染在 `JOIN` 之前。
 
-用带类型的谓词连接表、子查询和 CTE。使用外连接时，可能没有匹配行的一侧如果要返回标量，就选能接收 NULL 的 Go 类型。要区分没有匹配行和匹配行的值为 NULL 或空值，加一个匹配标记。
+### 外连接空值审计与一次调用屏障
 
+执行 `LeftJoin`、`RightJoin`、`FullJoin` 或 `AsofLeftJoin` 时，编译器默认强制 `join_use_nulls = 1`（记录在 `CompiledPlan.ForcedSettings` 中，面向 `database/sql` 时通过 `SettingsInlineForced` 自动内联）。随后全树遍历投影 AST，若可空侧列未经空值处理直接投影，`ToSQL()` 会立即报错：
 
-### 选择连接方式
-
-| 方法 | 返回作用域的变体 | 返回的行 |
+| 处理方式 | API | Go 结果类型 |
 | --- | --- | --- |
-| `InnerJoin(rel, on, opts...)` | `InnerJoinScoped` | 两侧相匹配的行。 |
-| `LeftJoin(rel, on, opts...)` | `LeftJoinScoped` | 左侧所有行，右侧有匹配时带上匹配行。 |
-| `RightJoin(rel, on, opts...)` | `RightJoinScoped` | 右侧所有行，左侧有匹配时带上匹配行。 |
-| `FullJoin(rel, on, opts...)` | `FullJoinScoped` | 两侧所有行，包括没有匹配的行。 |
-| `CrossJoin(rel, opts...)` | `CrossJoinScoped` | 两侧的笛卡尔积。无需 `ON` 参数。 |
-| `AsofJoin(rel, on, opts...)` | `AsofJoinScoped` | 右侧有最近匹配项的左侧行，带上该匹配行。 |
-| `AsofLeftJoin(rel, on, opts...)` | `AsofLeftJoinScoped` | 左侧所有行，右侧有最近匹配项时带上该匹配行。 |
-
-每个方法都有对应的包级辅助函数，第一个参数是查询。每种 `Scoped` 变体都接收与对应连接方法相同的参数，并返回 `(Query[E], JoinScope)`。返回的作用域指向刚连接进来的关系。用 `Scope(rel)` 引用已有关系，例如右连接中 `FROM` 一侧的关系。
-
-| `JoinOption` | 效果 |
-| --- | --- |
-| `All()` | 保留所有匹配。左侧一行如果匹配右侧 3 行，就会产生 3 行结果。 |
-| `Any()` | 使用 ClickHouse 的 `ANY` 严格度，避免多个匹配让结果行数成倍增加。如果必须按排序规则选行，用 ASOF 或提前选出具体的行。 |
-| `Global()` | 生成 `GLOBAL JOIN`，让 ClickHouse 在发起查询的服务器上构建要连接的输入，再发给参与查询的服务器。 |
-| `WithMatchMarker(name)` | 在要连接的输入外包一层查询，将 `toUInt8(1)` 投影为 `name`。名称必须是合法的标识符，并且不能与输入列重名。 |
-
-普通连接如果省略严格度，由 ClickHouse 决定。严格度选项相互冲突、全连接使用 `ANY`，或交叉连接和 ASOF 连接显式指定 `ALL` 或 `ANY`，编译器都会拒绝。[ClickHouse JOIN 参考](https://clickhouse.com/docs/reference/statements/select/join)
-
-### 保留缺失值
-
-左连接、右连接、全连接和 ASOF 左连接都会强制使用 `join_use_nulls = 1`。即使只选择保留所有行的那一侧，这条规则也适用。查询用在子查询、CTE 或表达式中的子查询里时，仍会带上这个要求。如果查询、编译器或运行时的设置写了冲突的 `join_use_nulls = 0`，执行前的验证就会失败。嵌套查询中的冲突也会导致验证失败。如果要让 ClickHouse 用类型默认值填充未匹配的列，改用 [原始 SQL](../src/zh-hans/13-raw-sql-cksql.md)，并在其中设置 `join_use_nulls = 0`。
-
-左连接或 ASOF 左连接要把右侧的标量投影转为可接收 NULL 的类型。右连接要转换前面的左侧输入投影，全连接要转换两侧。编译器会检查直接选择的列，包括带别名的列。选择计算表达式时，结果类型要反映函数如何处理 NULL 输入。
-
-| 辅助函数 | 用途 |
-| --- | --- |
-| `JoinedNullable(scope, x)` | 将 `Expr[T]` 转为 `NullableExpr[T]`，读取时得到 `cktype.Option[T]`。表达式必须引用作用域对应的来源。 |
-| `JoinedNullablePass(scope, x)` | 保留已有的 `NullableExpr[T]`，并检查它的来源。 |
-| `JoinedPtr(scope, x)` | 将标量转为 `Expr[*T]`。SQL NULL 会扫描为 nil 指针。 |
-| `LiftNullable(x)` | 在连接作用域之外将标量转为可为 NULL 的类型，例如让表达式各分支使用兼容的 Go 类型。 |
-| `PassNullable(x)` | 原样保留已有的 `NullableExpr[T]`。 |
-| `NullLiteral[T]()` | 将 SQL `NULL` 表示为 `NullableExpr[T]`，SQL 类型元数据为 `Nullable(Nothing)`。 |
-
-Go 区分 `Expr[T]` 和 `Expr[cktype.Option[T]]`。如果表达式已经允许为 NULL，用直接传递表达式的辅助函数就能只保留一层 `Option[T]`，避免再次转换产生 `Option[Option[T]]`。`JoinedNullable` 检查关系标识，`LiftNullable` 只需要表达式本身。两者都为绑定指定可为 NULL 的结果类型，并保留底层 SQL 表达式。
-
-在带 `WithMatchMarker` 的连接所返回的作用域上，`MatchMarker()` 返回 `NullableExpr[uint8]`。有匹配行时值为 `1`，带标记的一侧没有匹配行时值为 NULL。`IsMatched()` 用 `IS NOT NULL` 检查标记，可作为谓词，也可以选为布尔结果。用连接返回的作用域访问标记。`Scope(rel)` 只携带关系标识。
+| 保留 SQL NULL（2 态） | `expr.Nullable(rightTbl.Col)` | `cktype.Nullable[T]`（`Valid bool`、`Val T`） |
+| 一次调用非空回退屏障 | `expr.IfNull(rightTbl.Col, fallback)` 或 `expr.IfNullExpr(col, fbExpr)` | 具体类型 `T`（消除多层空值抬升样板） |
+| 多分支回退屏障 | `expr.Coalesce(first, more...)` | 具体类型 `T` |
+| 行匹配标记谓词 | `rightTbl.KeyCol.IsNotNull()` / `.IsNull()` | `bool`（识别为空值屏障） |
+| 显式切回 ClickHouse 默认值模式 | `q.JoinUseDefaults()` | 显式设置 `join_use_nulls = 0`，未匹配行返回 ClickHouse 类型零值且无需空值屏障 |
 
 ```go
 package joins
 
-import "github.com/ecospec/go-ckom"
+import (
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
+)
 
-func missionQuery() (ckom.CompiledQuery, error) {
-	probes := ckom.NewTableBuilder("probes", ckom.NewMemory())
-	probeID := ckom.AddColumn(probes, ckom.Column("id", ckom.UInt64()))
-	missions := ckom.NewTableBuilder("missions", ckom.NewMemory())
-	missionProbeID := ckom.AddColumn(missions, ckom.Column("probe_id", ckom.UInt64()))
-	missionName := ckom.AddColumn(missions, ckom.Column("name", ckom.Nullable(ckom.String())))
+type probesTable struct {
+	schema.Table[probesTable, schema.CapPlain]
+	ID schema.Col[uint64]
+}
 
-	q, mission := ckom.From(probes.Build()).LeftJoinScoped(missions.Build(),
-		ckom.EqExpr(probeID, missionProbeID), ckom.WithMatchMarker("mission_present"))
-	return q.Select3(probeID, ckom.JoinedNullablePass(mission, missionName),
-		ckom.As(mission.IsMatched(), "matched")).ToSQL()
+type missionsTable struct {
+	schema.Table[missionsTable, schema.CapPlain]
+	ProbeID schema.Col[uint64]
+	Name    schema.Col[string]
+}
+
+var probes = schema.Define("probes", func(t *probesTable, d *schema.Def[schema.CapPlain]) {
+	t.ID = d.Col("id", schema.UInt64())
+	d.Engine(schema.Memory())
+})
+
+var missions = schema.Define("missions", func(t *missionsTable, d *schema.Def[schema.CapPlain]) {
+	t.ProbeID = d.Col("probe_id", schema.UInt64())
+	t.Name = d.Col("name", schema.String())
+	d.Engine(schema.Memory())
+})
+
+func MissionQuery() (query.CompiledPlan, error) {
+	return query.From(probes).
+		LeftJoin(missions, probes.ID.EqExpr(missions.ProbeID)).
+		Select(
+			probes.ID,
+			expr.Nullable(missions.Name).As("mission_name"),
+			expr.Upper(expr.IfNull(missions.Name, "UNASSIGNED")).As("mission_label"),
+			missions.ProbeID.IsNotNull().As("matched"),
+		).
+		ToSQL()
 }
 ```
 
-用 `matched` 区分缺少任务行和任务行的名称为 NULL。空字符串仍是一个有值的 `cktype.Option[string]`。[扫描与流式读取](../src/zh-hans/10-scanning-and-streaming.md)
+利用 `matched`（`missions.ProbeID.IsNotNull()`）可清晰区分缺失的 mission 行与名字为空字符串的已匹配行。[扫描与流式读取](../src/zh-hans/10-scanning-and-streaming.md)
 
 
 [Example source: left-join](../../examples/left-join/)
@@ -1762,76 +1565,41 @@ func missionQuery() (ckom.CompiledQuery, error) {
 
 ```sql
 CREATE TEMPORARY TABLE `probes` (
-  `probe_id` String
-)
-ENGINE = Memory
+    `probe_id` String
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **create missions**
 
 ```sql
 CREATE TEMPORARY TABLE `missions` (
-  `probe_id` String,
-  `name` String
-)
-ENGINE = Memory
+    `probe_id` String,
+    `name` String
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert probes**
 
 ```sql
-INSERT INTO `probes` (`probe_id`) FORMAT Values
-('alpha'), ('beta'), ('gamma')
+INSERT INTO `probes` (`probe_id`) VALUES ('alpha'), ('beta'), ('gamma')
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert missions**
 
 ```sql
-INSERT INTO `missions` (`probe_id`, `name`) FORMAT Values
-('alpha', 'Voyager'), ('gamma', '')
+INSERT INTO `missions` (`probe_id`, `name`) VALUES ('alpha', 'Voyager'), ('gamma', '')
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select probes**
 
 ```sql
-SELECT `probes`.`probe_id`, `missions`.`name` AS `mission`, `missions`.`matched` FROM `probes` LEFT JOIN (SELECT *, toUInt8(1) AS `matched` FROM `missions`) AS `missions` ON (`probes`.`probe_id` = `missions`.`probe_id`) ORDER BY `probes`.`probe_id` ASC LIMIT 10
+SELECT `probes`.`probe_id`, `missions`.`name` AS `mission`, `missions`.`probe_id` IS NOT NULL AS `matched` FROM `probes` LEFT JOIN `missions` ON `probes`.`probe_id` = `missions`.`probe_id` ORDER BY `probes`.`probe_id` ASC LIMIT 10
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
 -- setting join_use_nulls = 1
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -1840,11 +1608,6 @@ SELECT `probes`.`probe_id`, `missions`.`name` AS `mission`, `missions`.`matched`
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `missions`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **drop probes**
@@ -1852,25 +1615,25 @@ DROP TEMPORARY TABLE IF EXISTS `missions`
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `probes`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
-### 区分同一关系的各次引用
+### 零反射自连接与别名
 
-用 `Alias(table, name)` 或 `table.As(name)` 创建拥有独立来源标识的 `AliasedTable[E]`。自连接时给每次引用指定不同的别名，再用 `ColFrom(alias, column)` 把原列绑定到那次引用。在 `ON` 子句、投影和接收作用域的 NULL 辅助函数中，使用重新绑定后的列。
+在任意 `schema.Table[Self, C]` 结构体上调用 `t.As("alias")`，即可零反射获得全新别名句柄，所有列字段自动重绑至 `"alias"` 并分配独立 `SourceID`：
 
-对于子查询或 CTE，用 `DerivedCol(rel, expr)` 查找原表达式在投影中的别名或列键。已经知道输出名、又需要提供兜底类型元数据时，用 `DerivedColByName(rel, name, typ)`。如果构建器知道内层投影列表，就会检查名称，并使用已有的投影元数据。编译后的查询中，`Metadata.Joins` 是 `JoinInfo` 切片，每项包含 `SourceID`、`SourceAlias` 和 `MatchMarker` 字段。[查询构建器](../src/zh-hans/06-query-builder.md)
+```text
+parent, child := Spans.As("parent"), Spans.As("child")
+query.From(parent).
+    LeftJoin(child, child.ParentID.EqExpr(parent.SpanID)).
+    Select(parent.SpanID.As("parent_id"), expr.Nullable(child.SpanID).As("child_id"))
+```
 
-### 用 ASOF 匹配最近的行
+对于 CTE 与子查询，使用 Go 1.27 泛型方法 `cte.Col[T any](col)`、`cte.ColByName[T any](name, typ)` 或 `sub.Col[T any](col)` 派生绑定列句柄。[查询构建器](../src/zh-hans/06-query-builder.md)
 
-要给成交匹配成交时或之前的最新报价，在 `And(...)` 中先放交易品种相等的条件，最后放 `GteExpr(tradeTime, quoteTime)`。生成的谓词是 `trades.symbol = quotes.symbol AND trades.trade_time >= quotes.quote_time`。只接受严格早于成交时间的报价时，用 `GtExpr`。`LteExpr` 选择成交时或之后的最早报价，`LtExpr` 选择严格晚于成交时间的最早报价。左右两侧的列之间必须恰好有一个用于匹配最近行的不等式。ClickHouse 会检查谓词、键类型和连接算法是否受支持。构建器生成 `ON` 形式。[ClickHouse ASOF 语法](https://clickhouse.com/docs/reference/statements/select/join#asof-join-usage)
+### 用 `ASOF` 匹配最近记录
 
-`AsofLeftJoin` 保留找不到合格报价的成交。外连接使用 `join_use_nulls = 1` 时，未匹配行中可转为可为 NULL 类型的标量（如 Decimal 价格）会返回 NULL。未匹配的 `Array(T)` 返回 `[]`，因为 ClickHouse 不允许用 `Nullable` 包裹数组。需要区分没有匹配行和匹配行带空数组时，直接投影数组，同时选择 `IsMatched()`。
+在 `.And(...)` 中先写等值键、最后放单个最近邻不等式（例如 `Trades.Symbol.EqExpr(Quotes.Symbol).And(Trades.TradeTs.GteExpr(Quotes.QuoteTs))`）。`AsofLeftJoin` 在 `join_use_nulls = 1` 下保留未匹配成交，`expr.Nullable(Quotes.Price)` 返回 `cktype.Nullable[cktype.Decimal]`。
 
 
 [Example source: asof-price](../../examples/asof-price/)
@@ -1879,79 +1642,44 @@ DROP TEMPORARY TABLE IF EXISTS `probes`
 
 ```sql
 CREATE TEMPORARY TABLE `trades` (
-  `trade_id` UInt32,
-  `symbol` String,
-  `trade_time` DateTime64(3, 'UTC')
-)
-ENGINE = Memory
+    `trade_id` UInt32,
+    `symbol` String,
+    `trade_time` DateTime64(3, 'UTC')
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **create quotes**
 
 ```sql
 CREATE TEMPORARY TABLE `quotes` (
-  `symbol` String,
-  `quote_time` DateTime64(3, 'UTC'),
-  `price` Decimal(20, 5)
-)
-ENGINE = Memory
+    `symbol` String,
+    `quote_time` DateTime64(3, 'UTC'),
+    `price` Decimal(20, 5)
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert trades**
 
 ```sql
-INSERT INTO `trades` (`trade_id`, `symbol`, `trade_time`) FORMAT Values
-(6, 'BTCUSD', 1767261599000), (4, 'ETHUSD', 1767261605000), (2, 'BTCUSD', 1767261605000), (8, 'ETHUSD', 1767261610000), (5, 'DOGEUSD', 1767261620000), (1, 'BTCUSD', 1767261600000), (7, 'BTCUSD', 1767261630000), (3, 'BTCUSD', 1767261610000)
+INSERT INTO `trades` (`trade_id`, `symbol`, `trade_time`) VALUES (6, 'BTCUSD', toDateTime64('2026-01-01 09:59:59.000', 3, 'UTC')), (4, 'ETHUSD', toDateTime64('2026-01-01 10:00:05.000', 3, 'UTC')), (2, 'BTCUSD', toDateTime64('2026-01-01 10:00:05.000', 3, 'UTC')), (8, 'ETHUSD', toDateTime64('2026-01-01 10:00:10.000', 3, 'UTC')), (5, 'DOGEUSD', toDateTime64('2026-01-01 10:00:20.000', 3, 'UTC')), (1, 'BTCUSD', toDateTime64('2026-01-01 10:00:00.000', 3, 'UTC')), (7, 'BTCUSD', toDateTime64('2026-01-01 10:00:30.000', 3, 'UTC')), (3, 'BTCUSD', toDateTime64('2026-01-01 10:00:10.000', 3, 'UTC'))
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert quotes**
 
 ```sql
-INSERT INTO `quotes` (`symbol`, `quote_time`, `price`) FORMAT Values
-('BTCUSD', 1767261660000, 99999.99999), ('ETHUSD', 1767261610000, 3510.54321), ('BTCUSD', 1767261600000, 65000.00001), ('ETHUSD', 1767261603000, 3500.12345), ('BTCUSD', 1767261610000, 65010.00002)
+INSERT INTO `quotes` (`symbol`, `quote_time`, `price`) VALUES ('BTCUSD', toDateTime64('2026-01-01 10:01:00.000', 3, 'UTC'), CAST('99999.99999' AS Decimal(20, 5))), ('ETHUSD', toDateTime64('2026-01-01 10:00:10.000', 3, 'UTC'), CAST('3510.54321' AS Decimal(20, 5))), ('BTCUSD', toDateTime64('2026-01-01 10:00:00.000', 3, 'UTC'), CAST('65000.00001' AS Decimal(20, 5))), ('ETHUSD', toDateTime64('2026-01-01 10:00:03.000', 3, 'UTC'), CAST('3500.12345' AS Decimal(20, 5))), ('BTCUSD', toDateTime64('2026-01-01 10:00:10.000', 3, 'UTC'), CAST('65010.00002' AS Decimal(20, 5)))
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **match trade prices**
 
 ```sql
-SELECT `trades`.`trade_id`, `trades`.`symbol`, `quotes`.`price`, (`quotes`.`quote_present` IS NOT NULL) AS `matched` FROM `trades` LEFT ASOF JOIN (SELECT *, toUInt8(1) AS `quote_present` FROM `quotes`) AS `quotes` ON ((`trades`.`symbol` = `quotes`.`symbol`) AND (`trades`.`trade_time` >= `quotes`.`quote_time`)) ORDER BY `trades`.`trade_id` ASC
+SELECT `trades`.`trade_id`, `trades`.`symbol` AS `symbol`, `quotes`.`price` AS `price`, `quotes`.`symbol` IS NOT NULL AS `matched` FROM `trades` ASOF LEFT JOIN `quotes` ON (`trades`.`symbol` = `quotes`.`symbol` AND `trades`.`trade_time` >= `quotes`.`quote_time`) ORDER BY `trades`.`trade_id` ASC
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
 -- setting join_use_nulls = 1
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -1960,11 +1688,6 @@ SELECT `trades`.`trade_id`, `trades`.`symbol`, `quotes`.`price`, (`quotes`.`quot
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `quotes`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **drop trades**
@@ -1972,32 +1695,24 @@ DROP TEMPORARY TABLE IF EXISTS `quotes`
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `trades`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 ## 插入与批量写入
 
-少量带类型的行用 `Insert`，在 ClickHouse 内部复制或转换行用 `InsertFromSelect`，从迭代器读取记录用 `InsertJSONEachRowStream`。如果要用同一组列写入大量行，并按块发送，就用 Native 格式的批次。
+Layer 3（`query.InsertInto`）负责编译类型化 `VALUES` 插入、`INSERT SELECT` 计划与解耦的 `query.InsertSpec` 批写元数据，并在编译期拒绝写入 `schema.ComputedCol[T]`（`MATERIALIZED` / `ALIAS`）。Layer 4（`ckexec`）提供小批量 `ckexec.Run`、结构体切片 `ckexec.InsertStructs`、高吞吐可复用列式 `ckexec.InsertBlock` 以及流式 `InsertJSONEachRowStream`。
 
 
-### 插入带类型的行
+### 插入类型化行（`VALUES`）
 
-`Insert(table).Columns(...)` 固定语句的列列表。可以每行调用一次 `Values(assignments...)`，也可以将多个 `[]ckom.Assignment` 值一起传给 `ValuesRows(rows...)`。如果没有显式列出列，且第一行的赋值指定了列名，投影就由第一行的赋值决定。后续行要给第一行省略的列赋值时，用 `Columns` 显式列出。构建器按列名将赋值与列表匹配。给列表之外的列赋值或给同一列重复赋值，都无法通过验证。
+通过 `query.InsertInto(tbl).Columns(...).Row(...)` 和列赋值方法构建 `VALUES` 计划：
 
-| 赋值方法 | 输入 |
+| `Col[T]` / `EphemeralCol[T]` 方法 | 行为 |
 | --- | --- |
-| `Value(col, v)` | 为 `WritableCol[T]` 提供带类型的值。列允许为 NULL 时，列的值类型已经是 `cktype.Option[T]`。 |
-| `DefaultValue(col, opt)` | `Some(v)` 提供一个值，`None[T]()` 请求使用 `DEFAULT`，`Null[T]()` 请求显式写入 NULL。最后一种用法要求列允许为 NULL。 |
-| `EphemeralValue(col, v)` | 为 `EphemeralCol[T]` 提供带类型的输入。 |
-| `EphemeralDefaultValue(col, opt)` | 为 `EphemeralCol[T]` 提供相同的几种选项状态。 |
+| `col.Set(v T)` | 赋值类型化 Go 值 `v`。 |
+| `col.SetDefault()` | 输出 SQL `DEFAULT`。 |
+| `col.SetOptional(opt cktype.Optional[T])` | 映射 3 态 `Optional[T]`：`None` -> `DEFAULT`，`Null` -> SQL `NULL`，`Some(v)` -> `v`。 |
 
-每一行都必须给未声明默认值的普通列赋值，否则 ClickHouse 会静默存入类型的默认值，例如空字符串或零。确实需要这个值时，传入 `DefaultValue(col, cktype.None[T]())`。有默认值的列、`Nested` 列和临时输入列可以省略：列在投影中但某行省略了它时，该行对应的单元格使用 `DEFAULT`；整个投影都省略了它时，由 ClickHouse 填值。在带类型的 Values 构建器中，`RequiredOnInsert()` 要求显式赋值，即使模式声明了默认值，也不能省略或使用 `DEFAULT`。`MATERIALIZED` 和 `ALIAS` 列由 ClickHouse 生成，不能用带类型的写入接口赋值。`EPHEMERAL` 列是插入时的输入，默认值表达式和物化表达式都可以引用。ClickHouse 不会将它们存为可查询的列。
-
-`ToSQL()` 将语句头放在 `CompiledQuery.Statement`，将编码后的行文本放在 `CompiledQuery.Body`。构建器发送 `FORMAT Values`，并禁用表达式解释和模板推断。用 `Settings(ckom.SettingKV(...))` 指定标量插入设置。用 `Exec(ctx, runner, opts...)` 编译插入语句，再交给 `Client` 或 `Session` 发送。
+`schema.ComputedCol[T]` 不实现 `schema.InsertColumn` 且没有 `.Set` 方法，可在编译期阻止写入 `MATERIALIZED` 或 `ALIAS` 列。使用 `ToSQL(opts...)` 编译（发送内联 `VALUES` 字面量时可传入 `query.WithParamDialect(query.ParamInlineLiteral)`），再交给 `ckexec.Run` 执行。
 
 ```go
 package writes
@@ -2005,28 +1720,45 @@ package writes
 import (
 	"context"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
 	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-func insertReadings(ctx context.Context, runner ckom.Runner) error {
-	b := ckom.NewTableBuilder("readings", ckom.NewMemory())
-	id := ckom.AddColumn(b, ckom.Column("id", ckom.UInt64()).RequiredOnInsert())
-	units := ckom.AddColumn(b, ckom.Column("units", ckom.UInt32()).Default(1))
-	return ckom.Insert(b.Build()).Columns(id, units).ValuesRows(
-		[]ckom.Assignment{ckom.Value(id, 1)},
-		[]ckom.Assignment{ckom.Value(id, 2), ckom.DefaultValue(units, cktype.Some(uint32(4)))},
-	).Settings(ckom.SettingKV("async_insert", 0)).Exec(ctx, runner)
+type readingsTable struct {
+	schema.Table[readingsTable, schema.CapPlain]
+	ID    schema.Col[uint64]
+	Units schema.Col[uint32]
+}
+
+var readings = schema.Define("readings", func(t *readingsTable, d *schema.Def[schema.CapPlain]) {
+	t.ID = d.Col("id", schema.UInt64())
+	t.Units = d.Col("units", schema.UInt32(), schema.Default(expr.Lit(schema.UInt32(), uint32(1))))
+	d.Engine(schema.Memory())
+})
+
+func InsertReadings(ctx context.Context, drv ckexec.Executor) error {
+	plan, err := query.InsertInto(readings).
+		Columns(readings.ID, readings.Units).
+		Row(readings.ID.Set(1), readings.Units.SetDefault()).
+		Row(readings.ID.Set(2), readings.Units.SetOptional(cktype.Some(uint32(4)))).
+		Settings(query.Setting("async_insert", 0)).
+		ToSQL(query.WithParamDialect(query.ParamInlineLiteral))
+	if err != nil {
+		return err
+	}
+	_, err = ckexec.Run(ctx, drv, plan)
+	return err
 }
 ```
 
-### 从 SELECT 插入
+### 从 `SELECT` 插入
 
-`InsertFromSelect(table, query, cols...)` 编译出一条 `INSERT INTO ... SELECT ...` 语句。ClickHouse 在服务器端处理并写入数据行。传入 `cols` 可按位置匹配 SELECT 的输出。省略时，构建器使用 SELECT 的投影键，并按投影顺序生成 INSERT 的列列表。`TargetMap(map[string]string{...})` 将 SELECT 的投影键映射到目标列的名称或键。无法识别的投影键会导致验证失败。如果同时提供映射和显式列列表，同一映射项在两者中必须一致。
+`query.InsertInto(target).Columns(...).FromSelect(sel).ToSQL()` 编译 `INSERT INTO target (cols...) SELECT ...`。若目标列包含 `schema.AggregateFunction[T]`，`ToSQL()` 会校验 `SELECT` 表达式的聚合状态签名（`sumState` / `sumStateIf` vs `sumIfState`）是否一致，提前拦截 ClickHouse `Code 43`。
 
-投影必须包含所有标记了 `RequiredOnInsert()` 的列，以及所有未声明默认值的普通可写列，可选的 `Nested` 列除外。可选且有默认值的输入，以及可选的 EPHEMERAL 列输入，都可以省略。要给 `Nested` 写入数据，直接选择字段匹配的 `Nested` 列。编译器会将它展开成物理的 `column.field` 数组。选择与目标类型匹配的表达式，必要时显式转换。最终的类型转换由 ClickHouse 执行。
-
-CDC 汇总示例用 `FINAL` 从带版本的表中选择当前行，再执行第二条 `INSERT ... SELECT` 汇总每日收入。[CDC 汇总示例](../../examples/cdc-rollup/README.md)
+CDC 汇总示例结合 `Pipe(query.Final)` 与 `FromSelect` 处理版本墓碑并汇总每日营收。[cdc-rollup](../../examples/cdc-rollup/README.md)
 
 
 [Example source: cdc-rollup](../../examples/cdc-rollup/)
@@ -2035,123 +1767,74 @@ CDC 汇总示例用 `FINAL` 从带版本的表中选择当前行，再执行第�
 
 ```sql
 CREATE TEMPORARY TABLE `orders_cdc` (
-  `order_id` UInt32,
-  `customer_id` String,
-  `status` String,
-  `amount` Decimal(18, 2),
-  `created_at` DateTime64(3, 'UTC'),
-  `_peerdb_is_deleted` Int8,
-  `_peerdb_version` UInt64
-)
-ENGINE = ReplacingMergeTree(`_peerdb_version`)
+    `order_id` UInt32,
+    `customer_id` String,
+    `status` String,
+    `amount` Decimal(18, 2),
+    `created_at` DateTime64(3, 'UTC'),
+    `_peerdb_is_deleted` Int8,
+    `_peerdb_version` UInt64
+) ENGINE = ReplacingMergeTree(`_peerdb_version`)
 ORDER BY `order_id`
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **create current_orders**
 
 ```sql
 CREATE TEMPORARY TABLE `current_orders` (
-  `order_id` UInt32,
-  `customer_id` String,
-  `status` String,
-  `amount` Decimal(18, 2),
-  `day` Date
-)
-ENGINE = Memory
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
+    `order_id` UInt32,
+    `customer_id` String,
+    `status` String,
+    `amount` Decimal(18, 2),
+    `day` Date
+) ENGINE = Memory
 ```
 
 **create daily_revenue**
 
 ```sql
 CREATE TEMPORARY TABLE `daily_revenue` (
-  `day` Date,
-  `orders` UInt64,
-  `revenue` Decimal(38, 2)
-)
-ENGINE = Memory
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
+    `day` Date,
+    `orders` UInt64,
+    `revenue` Decimal(38, 2)
+) ENGINE = Memory
 ```
 
 **insert orders_cdc**
 
 ```sql
-INSERT INTO `orders_cdc` (`order_id`, `customer_id`, `status`, `amount`, `created_at`, `_peerdb_is_deleted`, `_peerdb_version`) FORMAT Values
+INSERT INTO `orders_cdc` (`order_id`, `customer_id`, `status`, `amount`, `created_at`, `_peerdb_is_deleted`, `_peerdb_version`) VALUES (1, 'c1', 'paid', CAST('120.00' AS Decimal(18, 2)), toDateTime64('2026-02-01 09:00:00.000', 3, 'UTC'), 0, 1), (2, 'c2', 'paid', CAST('80.50' AS Decimal(18, 2)), toDateTime64('2026-02-01 15:30:00.000', 3, 'UTC'), 0, 1), (3, 'c1', 'paid', CAST('42.00' AS Decimal(18, 2)), toDateTime64('2026-02-02 08:00:00.000', 3, 'UTC'), 0, 1), (4, 'c3', 'pending', CAST('10.00' AS Decimal(18, 2)), toDateTime64('2026-02-02 23:59:59.999', 3, 'UTC'), 0, 1)
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert orders_cdc**
 
 ```sql
-INSERT INTO `orders_cdc` (`order_id`, `customer_id`, `status`, `amount`, `created_at`, `_peerdb_is_deleted`, `_peerdb_version`) FORMAT Values
+INSERT INTO `orders_cdc` (`order_id`, `customer_id`, `status`, `amount`, `created_at`, `_peerdb_is_deleted`, `_peerdb_version`) VALUES (2, 'c2', 'refunded', CAST('80.50' AS Decimal(18, 2)), toDateTime64('2026-02-01 15:30:00.000', 3, 'UTC'), 0, 2), (3, 'c1', 'paid', CAST('42.00' AS Decimal(18, 2)), toDateTime64('2026-02-02 08:00:00.000', 3, 'UTC'), 1, 2), (4, 'c3', 'paid', CAST('10.00' AS Decimal(18, 2)), toDateTime64('2026-02-02 23:59:59.999', 3, 'UTC'), 0, 2)
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert current_orders**
 
 ```sql
-INSERT INTO `current_orders` (`order_id`, `customer_id`, `status`, `amount`, `day`) SELECT `orders_cdc`.`order_id`, `orders_cdc`.`customer_id`, `orders_cdc`.`status`, `orders_cdc`.`amount`, toDate(`orders_cdc`.`created_at`, 'UTC') AS `day` FROM `orders_cdc` FINAL WHERE (`orders_cdc`.`_peerdb_is_deleted` = {orm_param1:Int8})
--- param orm_param1 = 0
+INSERT INTO `current_orders` SELECT `orders_cdc`.`order_id`, `orders_cdc`.`customer_id`, `orders_cdc`.`status`, `orders_cdc`.`amount`, toDate(`orders_cdc`.`created_at`, 'UTC') AS `day` FROM `orders_cdc` FINAL WHERE `orders_cdc`.`_peerdb_is_deleted` = {ckp_1:Int8}
+-- param ckp_1 = 0
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
 -- setting optimize_move_to_prewhere_if_final = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert daily_revenue**
 
 ```sql
-INSERT INTO `daily_revenue` (`day`, `orders`, `revenue`) SELECT `current_orders`.`day`, count() AS `orders`, CAST(sum(`current_orders`.`amount`) AS Decimal(38, 2)) AS `revenue` FROM `current_orders` WHERE (`current_orders`.`status` = {orm_param1:String}) GROUP BY `current_orders`.`day`
--- param orm_param1 = paid
+INSERT INTO `daily_revenue` SELECT `current_orders`.`day`, count() AS `orders`, CAST(sum(`current_orders`.`amount`) AS Decimal(38, 2)) AS `revenue` FROM `current_orders` WHERE `current_orders`.`status` = {ckp_1:String} GROUP BY `current_orders`.`day`
+-- param ckp_1 = paid
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **select daily_revenue**
 
 ```sql
 SELECT `daily_revenue`.`day`, `daily_revenue`.`orders`, `daily_revenue`.`revenue` FROM `daily_revenue` ORDER BY `daily_revenue`.`day` ASC
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -2159,70 +1842,41 @@ SELECT `daily_revenue`.`day`, `daily_revenue`.`orders`, `daily_revenue`.`revenue
 
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `daily_revenue`
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **drop current_orders**
 
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `current_orders`
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **drop orders_cdc**
 
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `orders_cdc`
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
-### 发送 JSONEachRow 记录
+### 便捷结构体切片写入（`InsertStructs`）
 
-这些辅助函数接收一个 `Runner`、一个带模式的表或 `TableRef`，以及提供 `map[string]any` 记录的数据源。
+对于偏重简洁性的中等批量，用 `.BatchSpec()` 编译 `query.InsertSpec` 后直接调用：
 
-| 辅助函数 | 数据源 |
-| --- | --- |
-| `InsertJSONEachRow` | 已有的记录切片。 |
-| `InsertJSONEachRowSeq` | `iter.Seq[map[string]any]`，适合逐条产出记录的数据源。 |
-| `InsertJSONEachRowStream` | `iter.Seq2[map[string]any, error]`，适合可能返回错误的数据源。 |
+```text
+err := ckexec.InsertStructs(ctx, batchExec, spec, rows, opts...)
+```
 
-数据源来自 `io.Reader` 时，把解码器适配成迭代器。每条记录产出 `(row, nil)`。读取或解码失败时产出 `(nil, err)`，然后返回。`yield` 一返回 false 就停止。如果读取器还实现了 `io.Closer`，传入 `WithSourceCloser(reader)`，让辅助函数在失败时释放读取器并解除读取阻塞。可能阻塞的工作要使用支持取消的数据源。辅助函数先编码第一条记录，再开始发送。之后每次向传输层输送一条编码好的记录。空数据源不会发送插入请求。内置 HTTP 传输会流式发送请求，并支持背压。Native TCP 目前会在发送前读完整个编码后的请求体。用 TCP 批量写入且需要控制内存用量时，使用 Native 格式的批次。
+`InsertStructs` 按 `ch:"col"`、`db:"col"` 或 snake_case 字段名匹配 `spec.Columns`，通过 `BatchExecutor.OpenInsert` 推送列切片并提交。
 
-在映射记录中，未设置的 `cktype.Option[T]` 会省略对应的键，`cktype.Null[T]()` 写入 JSON `null`，`cktype.Some(v)` 写入 `v`，包括零值。自行编码结构体时，用 `json:"field,omitzero"` 保留同样的区分。编码未设置的选项时，如果保留了对应字段，编码器会返回错误。使用映射插入时，ClickHouse 负责处理省略的输入和无法识别的输入。需要调整输入设置时，用 `WithExecSettings` 传入 `input_format_defaults_for_omitted_fields` 或 `input_format_skip_unknown_fields` 等设置。应用要求的字段检查应在数据源产出记录时完成。
+### 高吞吐可复用列式 `InsertBlock`
 
-有模式时，可识别的字段按各自的 ClickHouse 列类型编码。`time.Time` 和 `cktype.DateTime64` 值写入 `DateTime` 和 `DateTime64` 列时，分别编码为自纪元起的秒数和按列精度计算的刻度数。直接传入的字符串和数字由 ClickHouse 解释。只使用 `TableRef` 时，`time.Time` 按它的 JSON 时间戳格式编码，请求默认设置 `date_time_input_format = best_effort`。带模式的插入还可以把逻辑上的 `Nested` 值展开成底层的物理数组。
+在需要零逐行装箱、跨刷新周期零切片重分配的高吞吐写入场景：
 
-### 填充并发送 Native 格式的批次
-
-`Batch(ctx, runner, table, cols...)` 返回 `*BatchWriter`。打开批次时就固定了投影。省略 `cols` 会选中所有可写列，包括 EPHEMERAL 列输入。要省略某一列，显式指定投影，并保留所有标记了 `RequiredOnInsert()` 的列。ClickHouse 会为省略的列填入声明的默认值，没有声明时填入类型的默认值。在每个数据块中，投影内的各列都必须提供相同数量的值。Native 数据块会为每个选中的列编码一个列向量，因此不能按行省略不同的列。如果有默认值的列只在部分行中需要赋值，可以按投影拆成不同批次，也可以用 Values 构建器。
-
-| 操作 | 效果 |
-| --- | --- |
-| `AppendRow(values...)` | 按投影顺序追加一行。 |
-| `AppendColumn(batch, col, values)` | 向选中的 `WritableCol[T]` 追加带类型的切片。 |
-| `AppendDefaultColumn(batch, col, values)` | 为可写列追加 `cktype.Option[T]` 切片。传入有值的元素，列允许为 NULL 时也可传入显式 NULL。选中的列无法编码未设置的元素。 |
-| `AppendEphemeralColumn(batch, col, values)` | 向选中的 `EphemeralCol[T]` 追加带类型的切片。 |
-| `Rows()` | 返回当前缓冲区中的完整行数，以最短的列为准。发送缓冲数据后会重置缓冲区。 |
-| `Flush(ctx)` | 将缓冲区中各列对齐的数据块发给批次后端，批次仍保持打开。 |
-| `Send(ctx)` | 发送剩余的行，完成插入，并返回完成时的错误。 |
-| `Abort(ctx)` | 关闭批次并丢弃缓冲数据。中止前发出的块可能已经到达 ClickHouse。 |
-
-`NewTypedBatch` 创建支持带类型列句柄的批次。`WrapBatch(writer)` 为已有的 `*BatchWriter` 提供相同的列句柄和检查点。可写列用 `BindBatchColumn`，EPHEMERAL 列用 `BindBatchEphemeralColumn`。绑定后的 `BatchColumn[T]` 支持 `Append(value)` 和 `AppendSlice(values)`。
-
-用各列的独立句柄构造一行时，先用 `Checkpoint()` 取检查点再追加。`CommitRow(point)` 会检查检查点记录的各列缓冲长度是否相同，以及每个选中的列是否恰好追加了一个值。追加或提交出错时，用 `Rollback(point)` 恢复所有列的长度。多个 goroutine 共享批次时，要把取检查点、追加、提交或回滚的整套操作串行执行。提交成功后才能发送缓冲数据。发送后，之前的检查点会失效。回滚只影响缓冲区中的值。`TypedBatch` 也提供 `Flush`、`Send`、`Abort` 和 `Rows`。
+1. 通过 `query.InsertInto(tbl).Columns(...).BatchSpec()` 一次性生成不可变 `query.InsertSpec`。
+2. 在任意 `ckexec.BatchExecutor`（`*native.Client`、`*ckhttp.Client`、`*ckexec.Session`、`*ckexec.Tx`、`*stdsql.Wrapper` 或 `contrib/{clickhousev2,chgo}`）上调用 `ckexec.NewInsertBlock(ctx, bx, spec, opts...)`。
+3. 立即 `defer ib.Close()`（对未提交流幂等执行中止并释放资源）。
+4. 使用 Go 1.27 具体类型泛型方法 `func (b *InsertBlock) Col[T any](col schema.InsertCol[T]) (*ColWriter[T], error)` 绑定静态类型 `*ckexec.ColWriter[T]`。传入 `ComputedCol[T]` 将在编译期报错。
+5. 用 `w.Append(v)` / `w.AppendSlice(vs)` 追加数据，或使用零拷贝打包辅助 `ckexec.AppendBytes(strW, [][]byte)` 与 `ckexec.AppendTicks(tsW, []int64)`。
+6. 按 `ib.Rows()` 与 `ib.Bytes()` 控制阈值：调用 `ib.Flush(ctx)` 发送数据块并保留底层切片容量重置缓冲区；调用 `ib.Reset()` 丢弃暂存行但不关闭流；最终调用 `ib.Commit(ctx)` 刷新剩余行并等待服务端确认。
 
 ```go
 package batches
@@ -2231,39 +1885,63 @@ import (
 	"context"
 	"errors"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-func insertReading(ctx context.Context, runner ckom.Runner) (err error) {
-	b := ckom.NewTableBuilder("readings", ckom.NewMemory())
-	id := ckom.AddColumn(b, ckom.Column("id", ckom.UInt64()))
-	units := ckom.AddColumn(b, ckom.Column("units", ckom.UInt32()))
-	batch, err := ckom.NewTypedBatch(ctx, runner, b.Build(), id, units)
+type metricsTable struct {
+	schema.Table[metricsTable, schema.CapMergeTree]
+	ID    schema.Col[uint64]
+	Label schema.Col[string]
+	Units schema.Col[uint32]
+}
+
+var metrics = schema.Define("metrics", func(t *metricsTable, d *schema.Def[schema.CapMergeTree]) {
+	t.ID = d.Col("id", schema.UInt64())
+	t.Label = d.Col("label", schema.String())
+	t.Units = d.Col("units", schema.UInt32())
+	d.Engine(schema.MergeTree())
+	d.OrderBy(t.ID)
+})
+
+func StreamChunks(ctx context.Context, bx ckexec.BatchExecutor, ids []uint64, labels [][]byte, units []uint32) (err error) {
+	spec, err := query.InsertInto(metrics).Columns(metrics.ID, metrics.Label, metrics.Units).BatchSpec()
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, batch.Abort(ctx)) }()
-	ids, err := ckom.BindBatchColumn(batch, id)
+	ib, err := ckexec.NewInsertBlock(ctx, bx, spec)
 	if err != nil {
 		return err
 	}
-	counts, err := ckom.BindBatchColumn(batch, units)
+	defer func() { err = errors.Join(err, ib.Close()) }()
+
+	idW, err := ib.Col(metrics.ID)
 	if err != nil {
 		return err
 	}
-	point := batch.Checkpoint()
-	if err := ids.Append(42); err != nil {
-		return errors.Join(err, batch.Rollback(point))
+	labelW, err := ib.Col(metrics.Label)
+	if err != nil {
+		return err
 	}
-	if err := counts.Append(3); err != nil {
-		return errors.Join(err, batch.Rollback(point))
+	unitsW, err := ib.Col(metrics.Units)
+	if err != nil {
+		return err
 	}
-	if err := batch.CommitRow(point); err != nil {
-		return errors.Join(err, batch.Rollback(point))
+
+	idW.AppendSlice(ids)
+	if err := ckexec.AppendBytes(labelW, labels); err != nil {
+		return err
 	}
-	return batch.Send(ctx)
+	unitsW.AppendSlice(units)
+	if err := ib.Flush(ctx); err != nil {
+		return err
+	}
+	return ib.Commit(ctx)
 }
 ```
+
+Native TCP 批写示例演示了通过 `InsertBlock` 连续发送两个列块、行对齐校验与 `Reset()`，随后用 `StreamMapped` 流式读回。[native-tcp-batch](../../examples/native-tcp-batch/README.md)
 
 
 [Example source: native-tcp-batch](../../examples/native-tcp-batch/)
@@ -2272,10 +1950,9 @@ func insertReading(ctx context.Context, runner ckom.Runner) (err error) {
 
 ```sql
 CREATE TABLE `ckom_example_native_readings` (
-  `id` UInt64,
-  `units` UInt64
-)
-ENGINE = MergeTree
+    `id` UInt64,
+    `units` UInt64
+) ENGINE = MergeTree()
 ORDER BY `id`
 ```
 
@@ -2286,7 +1963,7 @@ INSERT INTO `ckom_example_native_readings` (`id`, `units`) FORMAT Native
 -- format = Native
 ```
 
-**insert an atomic row**
+**insert an aligned row**
 
 ```sql
 INSERT INTO `ckom_example_native_readings` (`id`, `units`) FORMAT Native
@@ -2296,8 +1973,8 @@ INSERT INTO `ckom_example_native_readings` (`id`, `units`) FORMAT Native
 **stream readings**
 
 ```sql
-SELECT `ckom_example_native_readings`.`id`, `ckom_example_native_readings`.`units` FROM `ckom_example_native_readings` WHERE (`ckom_example_native_readings`.`id` >= {orm_param1:UInt64}) ORDER BY `ckom_example_native_readings`.`id` ASC
--- param orm_param1 = 1
+SELECT `ckom_example_native_readings`.`id`, `ckom_example_native_readings`.`units` FROM `ckom_example_native_readings` WHERE `ckom_example_native_readings`.`id` >= {ckp_1:UInt64} ORDER BY `ckom_example_native_readings`.`id` ASC
+-- param ckp_1 = 1
 -- setting max_block_size = 2
 -- format = Native
 ```
@@ -2312,38 +1989,47 @@ SELECT count(), sum(`ckom_example_native_readings`.`units`) FROM `ckom_example_n
 **drop readings**
 
 ```sql
-DROP TABLE `ckom_example_native_readings` SYNC
+DROP TABLE IF EXISTS `ckom_example_native_readings` SYNC
 ```
 
 
+### 流式 `JSONEachRow` 写入
+
+两个内置驱动都提供有界内存的 `JSONEachRow` 流式写入：
+
+- `(*ckhttp.Client).InsertJSONEachRowStream(ctx, spec, producer, opts...)`：基于 `io.Pipe` 背压在 HTTP 上流式发送换行分隔的 JSON 对象。
+- `(*native.Client).InsertJSONEachRowStream(ctx, spec, r io.Reader, chunkRows int, opts...)`：从 `r` 按有界行分块通过 Native TCP 流式发送（不再使用 `io.ReadAll` 全量缓存进内存）。
+
 ### 等待异步插入完成
 
-生效的设置启用 `async_insert = 1` 时，go-ckom 会强制使用 `wait_for_async_insert = 1`，并拒绝显式设置 `wait_for_async_insert = 0`。等待后，调用成功返回就表示服务器已完成刷写。缓冲插入发生的写入错误也能由 ClickHouse 返回。需要同步插入时，用 `async_insert = 0`。例如，集成测试先写入初始数据，随后立即读取物化视图。[DDL 与迁移](../src/zh-hans/12-ddl-and-migrations.md)
+当有效设置开启 `async_insert = 1` 时，驱动会强制要求 `wait_for_async_insert = 1` 并拒绝显式置为 `0`，确保成功返回代表服务端已完成刷新且写入错误可见。集成测试若需写入后立即可见，可设置 `query.Setting("async_insert", 0)`。
 
 ## 扫描与流式读取
 
-已知结果结构时，用带类型的投影。需要在运行时查看结果结构时，读取原始行。结果集大小有上限时，用 `All` 或 `One`。结果集较大时，用 `Stream` 或支持流式读取的原始格式，处理完当前行再读下一行。
+Layer 4（`ckexec`）在任意 `ckexec.Executor`（`*native.Client`、`*ckhttp.Client`、`*ckexec.Session`、`*ckexec.Tx`、`*stdsql.Wrapper`、`contrib/clickhousev2` 或 `contrib/chgo`）之上提供 5 级读栈。每个读取入口都成对提供查询版本（接收 `query.AnyQuery`）与预编译计划版本（`*Plan*`，接收来自 `query`、`cksql` 或 `ckadmin` 的 `query.CompiledPlan`）。
 
 
-### 执行带类型的投影查询
+### 5 级读栈
 
-`QueryRows[T]` 将 SELECT 与 Go 中接收结果的目标绑定在一起。执行方法接收上下文、一个 `Runner`（例如 `*Client` 或 `*Session`）以及可选的 `ExecOption` 值。
+| 层级 | `ckexec` 函数 | 适用场景 | 分配与安全特性 |
+| --- | --- | --- | --- |
+| Tier 1 — 标量 | `Scalar[T]`、`ScalarPlan[T]` | 单列单行结果（如 `count()`、`EXISTS`） | 空结果返回 `ckexec.ErrNoRows`。 |
+| Tier 2 — 结构体扫描 | `ScanStructs[R]`、`ScanPlanStructs[R]` | 按 `ch` / `db` 标签或 snake_case 名称便捷映射结构体 | 按结构体类型缓存预编译 `*RowPlan[R]`；返回 `Result[R]`（`Rows`、`Totals`、`Extremes`、`Stats`）。 |
+| Tier 3a — 映射结果 | `Bind[R]` + `QueryMapped`、`QueryPlanMapped` | 编译期校验列与字段类型，零逐行回调 | 基于 `reflect.TypeFor[R]()` 一次性校验字段偏移；拒绝内嵌指针结构体。 |
+| Tier 3b — 复用缓冲 | `Bind[R]` + `ReadInto`、`ReadPlanInto` | 复用 `(*dst)[:0]` 容量的重复批量读取 | Native 列切片上实现每行零分配；`-tags=purego` 彻底移除 `unsafe`。 |
+| Tier 3c — 拉式流 | `Bind[R]` + `StreamMapped`、`StreamPlanMapped` | 基于 Go 1.27 `iter.Seq2[R, error]` 的恒定内存流式扫描 | 惰性拉取；`for row, err := range ...` 提前 `break` 立即取消底层流。 |
+| Tier 4 — 列块回调 | `ReadBlocks`、`ReadPlanBlocks` | 极致吞吐、分析计算、Arrow/Parquet 导出 | 零拷贝 `ColumnBlock` 回调（`ColSlice`、`ColTicks`、`ColBytes`）；100% 零 `unsafe`。 |
+| Tier 5 — 动态游标 | `QueryDynamic`、`QueryPlanDynamic` | 运行时动态选择列与临时看板 | `*DynamicCursor` 提供 `Columns()`、`Next(ctx)`、`Get(name)`、`Row()`、`Totals()`、`Extremes()`、`Stats()`、`Err()`、`Close()`。 |
 
-| 方法 | 返回结果 |
-| --- | --- |
-| `All(ctx, runner, opts...)` | 由解码后的 `T` 值组成的切片。即使切片中已有结果行，也要检查错误。 |
-| `One(ctx, runner, opts...)` | 单个 `T` 值。`ErrNoRows` 表示没有结果行，`ErrMultipleRows` 表示读到了第 2 行。用 `errors.Is` 判断是否为这两种哨兵错误。 |
-| `Stream(ctx, runner, opts...)` | 一个惰性迭代器 `iter.Seq2[T, error]`。开始迭代时才执行查询，之后逐行返回解码结果。 |
-| `AllWithTotals(ctx, runner, opts...)` | 一个 `TotalsResult[T]`，包含 `Rows`、`Totals`、`HasTotals` 和 `Statistics`。读取 `Totals` 前，先确认 `HasTotals` 为真。 |
-| `ToSQL(opts...)` | 返回 `CompiledQuery`，无需连接 ClickHouse。接受 `ToSQLOption` 值。 |
+### 预编译 `RowPlan[R]` 与 Go 1.27 `Binder[R]`
 
-分组查询需要合计行时，用 `WithTotals()`，并选择能传回合计行的格式，例如 HTTP 的 `JSON` 或 Native TCP 的结果流。`QueryStatistics` 可以包含耗时、结果行数、读取的行数和字节数，以及应用 LIMIT 前的估算行数。`HasRowsBeforeLimit` 表示这个估算值是否可用。
+使用 `ckexec.Bind[R]` 一次性编译 `*ckexec.RowPlan[R]`（通常在包初始化阶段完成）。回调中的 `*ckexec.Binder[R]` 提供三个 Go 1.27 具体类型泛型方法，在编译期校验 `T` 与 `*T` 一致：
 
-### 无需生成代码的结果绑定
+- `func (b *Binder[R]) Bind[T any](col expr.TypedExpr[T], dst *T)`——按列或别名表达式句柄绑定。
+- `func (b *Binder[R]) BindAt[T any](colIdx int, dst *T)`——按从 0 开始的投影位置绑定。
+- `func (b *Binder[R]) BindName[T any](colName string, dst *T)`——按显式输出列名绑定。
 
-`Select1(expr)` 用来读取标量 `T`。`Select2`、`Select3`、`Select4` 和 `Select5` 分别返回 `Row2` 到 `Row5`，按表达式顺序填入 `V1` 到 `V5` 这些带类型的字段。5 列结果的完整类型是 `Row5[A, B, C, D, F]`。
-
-需要给字段命名并显式指定表达式与字段的对应关系时，用 `SelectRow[R](func(*RowBinder, *R))`。`RowBinder.Bind(expr, &row.Field)` 要求表达式和目标字段的 Go 类型相同。构建器用两个样例行调用回调，确认两次的投影一致，并且各表达式绑定到传入行的不同字段。每解码一行，构建器会再次调用回调，绑定这一行的字段地址。保持绑定顺序和表达式不变，只绑定传入行的字段。
+`Bind` 基于 `reflect.TypeFor[R]()` 一次性计算并验证字段偏移，若 `R` 包含内嵌指针结构体，通过 `rp.Err()` 返回 `ckexec.ErrEmbeddedPointerField`。在 `-tags=purego` 构建下，绑定器自动切换为纯 Go 反射路径，零 `unsafe` 导入。
 
 ```go
 package scans
@@ -2351,23 +2037,36 @@ package scans
 import (
 	"context"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-type reading struct {
+type readingsTable struct {
+	schema.Table[readingsTable, schema.CapPlain]
+	ID    schema.Col[uint64]
+	Units schema.Col[uint32]
+}
+
+var readings = schema.Define("readings", func(t *readingsTable, d *schema.Def[schema.CapPlain]) {
+	t.ID = d.Col("id", schema.UInt64())
+	t.Units = d.Col("units", schema.UInt32())
+	d.Engine(schema.Memory())
+})
+
+type Reading struct {
 	ID    uint64
 	Units uint32
 }
 
-func visitReadings(ctx context.Context, runner ckom.Runner, visit func(reading) bool) error {
-	b := ckom.NewTableBuilder("readings", ckom.NewMemory())
-	id := ckom.AddColumn(b, ckom.Column("id", ckom.UInt64()))
-	units := ckom.AddColumn(b, ckom.Column("units", ckom.UInt32()))
-	query := ckom.From(b.Build()).OrderBy(ckom.Asc(id)).SelectRow(func(bind *ckom.RowBinder, row *reading) {
-		bind.Bind(id, &row.ID)
-		bind.Bind(units, &row.Units)
-	})
-	for row, err := range query.Stream(ctx, runner) {
+var readingPlan = ckexec.Bind(func(b *ckexec.Binder[Reading], r *Reading) {
+	b.Bind(readings.ID, &r.ID)
+	b.Bind(readings.Units, &r.Units)
+})
+
+func VisitReadings(ctx context.Context, drv ckexec.Executor, visit func(Reading) bool) error {
+	q := query.From(readings).Select(readings.ID, readings.Units).OrderBy(readings.ID.Asc())
+	for row, err := range ckexec.StreamMapped(ctx, drv, q, readingPlan) {
 		if err != nil {
 			return err
 		}
@@ -2377,85 +2076,103 @@ func visitReadings(ctx context.Context, runner ckom.Runner, visit func(reading) 
 	}
 	return nil
 }
+
+func SumUnitsZeroCopy(ctx context.Context, drv ckexec.Executor) (uint64, error) {
+	q := query.From(readings).Select(readings.Units)
+	var sum uint64
+	_, err := ckexec.ReadBlocks(ctx, drv, q, func(blk ckexec.ColumnBlock) error {
+		units, ok := ckexec.ColSlice(blk, readings.Units)
+		if !ok {
+			return nil
+		}
+		for _, u := range units {
+			sum += uint64(u)
+		}
+		return nil
+	})
+	return sum, err
+}
 ```
 
-如果按名称把投影映射到现有结构体更简单，用 `ScanStructs[R](cols...)`。`R` 必须是结构体。扫描器用反射获取字段布局，并按类型缓存。匹配时依次使用 `db` 标签、`ch` 标签和 Go 的导出字段名。用 `db:"-"` 跳过字段。每个投影项都必须有唯一的别名或键，且能匹配到一个字段。投影名称缺失或重复、别名无法匹配、结构体字段名称有歧义，都会导致验证失败。未选中的字段保留零值。带 join 的查询如果没有显式指定列，只会投影根表的列。结构体包含根表以外的字段时会导致验证失败，需要列出要从两侧读取的列。用 `As(expr, "name")` 为计算表达式命名，或区分同名列。`ScanStructs` 可以少写绑定声明。`SelectRow` 显式写出每项映射，并在编译时检查表达式与字段的类型。
+### 列块生命周期、`Totals`、`Extremes` 与非查询命令
 
-将整数列或 `Decimal` 列读入 `float32` 或 `float64` 时，如果值会被舍入，就返回解码错误。指针、`cktype.Option`、切片和 Map 的值也适用这条规则。`12.34` 可以读入 `float64`，而 `UInt64` 值 `9007199254740993` 不行。请读入精确的类型，可以接受舍入时在 SQL 中转换为 `Float64`。这项检查需要知道列的类型，因此不覆盖 `Dynamic` 和 `Variant` 的值、通过 `json` 标签填充的结构体，以及 `sql.NullFloat64` 等实现了 `sql.Scanner` 的目标。
+- **`ReadBlocks` 零拷贝切片生命周期**：`ckexec.ColSlice`、`ckexec.ColSliceAt`、`ckexec.ColTicks` 和 `ckexec.ColBytes`（以及 `ColumnData.RawSlice`/`RawTicks`/`RawBytes`）返回的切片**仅在当前回调执行期间有效**。若需跨块保留数据，必须显式拷贝。
+- **`Result[R]` 旁路通道**：`ScanStructs` 和 `QueryMapped` 返回 `ckexec.Result[R]`，包含 `Rows []R`、`Totals []R`（开启 `WithTotals()` 时）、`Extremes []R` 以及 `Stats ckexec.QueryStats`（`Elapsed`、`Rows`、`ReadRows`、`ReadBytes`、`BlocksRead`、`RowsBeforeLimitAtLeast`、`HasRowsBeforeLimit`）。
+- **非查询命令**：使用 `summary, err := ckexec.Run(ctx, drv, plan, opts...)` 执行 DDL、`INSERT`、`ckadmin` 变更或 `cksql` 命令，返回 `ckexec.ExecSummary`（`QueryID`、`WrittenRows`、`WrittenBytes`、`Stats`、`HTTPStatus`）。
 
-### 读取原始结果行或执行命令
+### 有界内存、`ctx` 取消与终端错误
 
-`Client` 和 `Session` 都实现了 `Runner`。`QueryRaw(ctx, sql, opts...)` 接收可信的 SQL 文本。`RawQueryFragment(ctx, fragment, opts...)` 接收可组合的 `Fragment`。两个方法都返回 `*RawRows`。`RawQuery` 是 `QueryRaw` 的别名，已弃用。[用 cksql 编写原始 SQL](../src/zh-hans/13-raw-sql-cksql.md)
+- `StreamMapped`、`ReadBlocks` 和 `QueryDynamic` 每次只拉取一个 ClickHouse `ColumnBlock`，堆占用与总结果行数无关。
+- 在 `StreamMapped` 循环中提前 `break` 或调用 `cursor.Close()` 会立即取消底层流：Native TCP 发送 `ClientCancel`（若 I/O 阻塞则触发套接字截止时间并永久退役连接）；HTTP 关闭响应体并在命名会话中触发后台 `KILL QUERY SYNC` 恢复。
+- 若在吐出有效前缀行之后收到服务端异常（Native `Exception` 包或 HTTP 25.11+ 带标签 `__exception__` 帧），`StreamMapped` 会以零值 `R` 精确 yield 一次终端错误，`DynamicCursor` 会停止 `Next(ctx)` 并将错误暴露在 `Err()`。务必检查终端错误。[错误与安全](../src/zh-hans/18-errors-and-security.md)
 
-| `RawRows` 方法 | 用途 |
-| --- | --- |
-| `Columns()` | 读取 `[]ColumnMeta`。每个元素包含 `Name` 和 `Type`（类型为 `TypeInfo`）。为获取元数据，这个方法可能提前读取响应。`JSONEachRow` 提供列名，但不携带服务器返回的类型元数据。 |
-| `Next()` | 移到下一行。返回假值时，检查 `Err()`。 |
-| `Row()` | 按结果列的顺序读取当前行，返回 `[]any`。 |
-| `ScanRow(dst...)` | 按结果列的顺序解码到目标指针。每列传一个指针，并检查返回的错误。 |
-| `Totals()` | 响应携带合计数据时，返回合计行和存在标志。 |
-| `Extremes()` | 响应携带极值数据时，返回极值行和存在标志。 |
-| `Statistics()` | 读取已有的查询统计信息。读完结果流再调用，可以拿到完整的服务器元数据。 |
-| `Err()` | 查看迭代或关闭流时遇到的最终错误。 |
-| `Close()` | 释放结果流，提前停止读取时也要调用。成功打开结果流后，用 defer 安排关闭。 |
+## 会话、临时表与事务
 
-`QueryColumnMetadata(ctx, sql, opts...)` 返回 `[]ColumnMeta`。它会执行查询并读完结果。如果只需要结果结构，用只取元数据的查询，例如带 `LIMIT 0` 的 SELECT，再选一种会发送列元数据的格式。
-
-`Exec` 执行语句并返回错误。`Command` 是 `Exec` 的别名，已弃用。`ExecRaw` 返回 `ExecResult`，其中可包含 `QueryID`、`Body`、`HTTPStatus`、`Headers` 和 `Statistics`。需要扫描结果集时，用查询方法。带类型的 DDL 和命令见 [DDL 与迁移](../src/zh-hans/12-ddl-and-migrations.md)。
-
-### 控制内存用量并处理流结束时的错误
-
-使用 HTTP 时，如果客户端没有另设默认格式，`QueryRaw` 默认用 `JSON`，一次读完结果。要流式读取原始结果，传入 `WithExecFormat("JSONEachRow")` 逐条读记录，或传入 `WithExecFormat("Native")` 逐块读二进制数据。使用标准 HTTP 默认设置时，带类型的 `Stream` 会选 `JSONEachRow`。Native TCP 使用 Native 块。流式读取会保留处理单条记录或单个块所需的缓冲区。应用如果收集了所有返回的行，内存用量仍会随结果集变大。行很宽或单元格值很大时，选合适的块大小。
-
-记录显示，`TestLoadStreamingMillion` 在 ClickHouse `26.3.76.2` 上运行时，HTTP 耗时 `3.94 s`，采样得到的堆内存峰值增量为 `2.76 MB`。Native TCP 耗时 `6.68 s`，峰值增量为 `2.54 MB`。测试分批写入 100 万个 `UInt64` 值，用 Native 格式和 `max_block_size = 4096` 扫描，验证完整读取和提前关闭两种路径。耗时覆盖整个测试，堆内存数据来自这组测试数据下的 Go 堆采样。[架构验证记录](../architecture.md#6-verification-and-zero-rot-documentation) · [负载测试源码](../../e2e/load_e2e_test.go)
-
-退出 range 循环会让 `yield` 返回假值，关闭带类型的结果流。查询返回有效行后，仍可能因上下文取消或后续的 ClickHouse 错误而终止。`Stream` 会同时返回最终错误和 `T` 的零值。原始行迭代器会停止，错误可从 `RawRows.Err()` 读取。对具名会话来说，关闭尚未读完的流可能触发恢复流程，下一个请求需等恢复结束才能占用会话的并发名额。[会话与临时表](../src/zh-hans/11-sessions-and-temp-tables.md)
-
-## 会话与临时表
-
-多项操作需要共用一个 ClickHouse 会话时，用 `RunInSession`。例如，先把数据写入临时暂存表，再与持久表做连接。所有相互依赖的操作都用回调传入的 `*Session` 执行，这样它们会共用同一个绑定好的传输资源。退出回调时，会话会删除登记过的临时表。
+当多项操作必须落在同一个 ClickHouse 会话中——例如填充会话级临时表并与持久表连接，或通过 `s.RunInTx` 运行显式 ClickHouse 事务——使用 `ckexec.RunInSession`。所有后续操作都以 `*ckexec.Session`（或 `*ckexec.Tx`）作为 `ckexec.Executor` 和 `ckexec.BatchExecutor`，确保传输绑定与退出时的 LIFO 清理。
 
 
-### 在回调中执行会话操作
+### 运行作用域临时表工作流
 
-`RunInSession[T](ctx, runner, fn, opts...)` 接收一个 `Runner` 和一个类型为 `func(context.Context, *Session) (T, error)` 的回调。它返回回调结果以及本次调用中的相关错误。默认用 `CreateSessionID()` 生成 ID。它返回带 `ckom_` 前缀的 UUID，UUID 中的连字符会换成下划线。用 `ID()` 或 `SessionID()` 读取当前会话 ID。
-
-`Session` 实现的 `Runner` 方法与 `Client` 相同，包括执行 SQL、查询结果行、对持久对象执行 DDL，以及调用 `Ping`。使用带类型的查询和插入构建器时，把会话作为执行器传入。`session.WithSettings(settings)` 返回同一会话的另一个句柄，并附加默认设置。两个句柄共享生命周期、绑定的传输资源和临时表登记记录。回调一退出，会话句柄就会关闭。
+`ckexec.RunInSession[T](ctx, drv, fn, opts...)` 在 `SessionExecutor`（`*native.Client` 或 `*ckhttp.Client`）上打开一个固定 `SessionHandle`，调用 `fn(ctx, session)` 并在退出时关闭会话。默认使用 `ckexec.CreateSessionID()` 生成唯一 ClickHouse 会话标识（通过 `session.ID()` 读取）。
 
 ```go
 package staging
 
 import (
 	"context"
+	"errors"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-func stagedIDs(ctx context.Context, runner ckom.Runner, ids []uint64) ([]uint64, error) {
-	b := ckom.NewTableBuilder("stage_ids", ckom.NewMemory())
-	id := ckom.AddColumn(b, ckom.Column("id", ckom.UInt64()))
-	table := b.Build(ckom.TableOptions{Temporary: true})
-	return ckom.RunInSession(ctx, runner, func(ctx context.Context, session *ckom.Session) ([]uint64, error) {
-		if err := session.CreateTemporaryTable(ctx, table); err != nil {
+type stageIDsTable struct {
+	schema.Table[stageIDsTable, schema.CapPlain]
+	ID schema.Col[uint64]
+}
+
+var stageIDs = schema.DefineTemporary("stage_ids", func(t *stageIDsTable, d *schema.Def[schema.CapPlain]) {
+	t.ID = d.Col("id", schema.UInt64())
+	d.Engine(schema.Memory())
+})
+
+type stageRow struct {
+	ID uint64 `db:"id"`
+}
+
+func StagedIDs(ctx context.Context, drv ckexec.Executor, ids []uint64) ([]stageRow, error) {
+	return ckexec.RunInSession(ctx, drv, func(ctx context.Context, session *ckexec.Session) (rows []stageRow, err error) {
+		if err := session.CreateTemporaryTable(ctx, stageIDs); err != nil {
 			return nil, err
 		}
-		batch, err := ckom.Batch(ctx, session, table, id)
+		spec, err := query.InsertInto(stageIDs).Columns(stageIDs.ID).BatchSpec()
 		if err != nil {
 			return nil, err
 		}
-		defer batch.Abort(ctx)
-		if err := ckom.AppendColumn(batch, id, ids); err != nil {
+		ib, err := ckexec.NewInsertBlock(ctx, session, spec)
+		if err != nil {
 			return nil, err
 		}
-		if err := batch.Send(ctx); err != nil {
+		defer func() { err = errors.Join(err, ib.Close()) }()
+		idW, err := ib.Col(stageIDs.ID)
+		if err != nil {
 			return nil, err
 		}
-		return ckom.From(table).OrderBy(ckom.Asc(id)).Select1(id).All(ctx, session)
+		idW.AppendSlice(ids)
+		if err := ib.Commit(ctx); err != nil {
+			return nil, err
+		}
+		q := query.From(stageIDs).Select(stageIDs.ID).OrderBy(stageIDs.ID.Asc())
+		res, err := ckexec.ScanStructs[stageRow](ctx, session, q)
+		return res.Rows, err
 	})
 }
 ```
 
-`CreateTemporaryTable(ctx, table, opts...)` 根据模式编译创建临时表的语句，并登记表名以便清理。临时表名不带数据库名。`Memory` 常用于会话内的暂存表。`CreateTemporaryTableRaw(ctx, name, sql, opts...)` 接收一个表名和一条完整、可信的语句，例如 `CREATE TEMPORARY TABLE stage_ids (id UInt64) ENGINE = Memory`。传入的表名必须与语句的目标表一致。这个方法会验证输入只含一条语句，并且必须在拥有临时表的会话中调用。两个方法都会先登记表名，再发送命令。即使命令的执行结果无法确认，清理时也会尝试删除这张表。如果自行执行命令创建了临时表，调用 `RegisterTempTable(name)` 把它纳入清理范围。重复登记同一个表名也可以。
+- `session.CreateTemporaryTable(ctx, tbl, opts...)`：从任意 `schema.Table` 编译 `CreateTemporaryDDL()`，在**发送 DDL 前**校验并登记表名，随后在固定会话上执行。
+- `session.CreateTemporaryTableRaw(ctx, name, ddl, opts...)`：先登记 `name`，再在当前会话执行可信单语句临时表 DDL。
+- `session.RegisterTempTable(name)`：为外部创建的临时表登记 LIFO 清理（重复登记自动去重）。
 
 
 [Example source: session-temp-table](../../examples/session-temp-table/)
@@ -2464,10 +2181,9 @@ func stagedIDs(ctx context.Context, runner ckom.Runner, ids []uint64) ([]uint64,
 
 ```sql
 CREATE TABLE `ckom_example_session_products` (
-  `product_id` UInt64,
-  `product_name` String
-)
-ENGINE = MergeTree
+    `product_id` UInt64,
+    `product_name` String
+) ENGINE = MergeTree()
 ORDER BY `product_id`
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -2479,26 +2195,36 @@ ORDER BY `product_id`
 **insert products**
 
 ```sql
-INSERT INTO `ckom_example_session_products` (`product_id`, `product_name`) FORMAT Values
+INSERT INTO `ckom_example_session_products` (`product_id`, `product_name`) VALUES (10, 'pencil'), (20, 'eraser')
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **create temporary staging**
 
 ```sql
 CREATE TEMPORARY TABLE `ckom_example_session_staging` (
-  `product_id` UInt64,
-  `units` UInt32
-)
-ENGINE = Memory
+    `product_id` UInt64,
+    `units` UInt32
+) ENGINE = Memory
+-- setting date_time_output_format = iso
+-- setting http_write_exception_in_output_format = 0
+-- setting output_format_json_quote_64bit_integers = 1
+-- setting output_format_json_quote_decimals = 1
+-- setting wait_end_of_query = 1
+```
+
+**create temporary adjustments**
+
+```sql
+CREATE TEMPORARY TABLE `ckom_example_session_adjustments` (
+    `product_id` UInt64,
+    `delta` UInt32
+) ENGINE = Memory
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -2509,16 +2235,25 @@ ENGINE = Memory
 **insert staging rows**
 
 ```sql
-INSERT INTO `ckom_example_session_staging` (`product_id`, `units`) FORMAT Values
+INSERT INTO `ckom_example_session_staging` (`product_id`, `units`) VALUES (10, 3), (20, 1), (99, 5)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
+```
+
+**insert adjustment rows**
+
+```sql
+INSERT INTO `ckom_example_session_adjustments` (`product_id`, `delta`) VALUES (10, 1)
+-- setting async_insert = 0
+-- setting date_time_output_format = iso
+-- setting http_write_exception_in_output_format = 0
+-- setting output_format_json_quote_64bit_integers = 1
+-- setting output_format_json_quote_decimals = 1
+-- setting wait_end_of_query = 1
 ```
 
 **check independent visibility**
@@ -2533,19 +2268,32 @@ EXISTS TEMPORARY TABLE `ckom_example_session_staging`
 -- format = JSON
 ```
 
-**join lookup and staging**
+**join CTE and lookup**
 
 ```sql
-SELECT `p`.`product_name`, `s`.`units` FROM `ckom_example_session_staging` AS `s` INNER JOIN `ckom_example_session_products` AS `p` ON (`s`.`product_id` = `p`.`product_id`) ORDER BY `s`.`product_id` ASC
+WITH `staged_orders` AS (SELECT `s`.`product_id` AS `product_id`, CAST(plus(`s`.`units`, ifNull(`a`.`delta`, {ckp_1:UInt32})) AS UInt32) AS `units` FROM `ckom_example_session_staging` AS `s` LEFT JOIN `ckom_example_session_adjustments` AS `a` ON `s`.`product_id` = `a`.`product_id`) SELECT `p`.`product_name`, `staged_orders`.`units` FROM `staged_orders` INNER JOIN `ckom_example_session_products` AS `p` ON `staged_orders`.`product_id` = `p`.`product_id` ORDER BY `staged_orders`.`product_id` ASC
+-- param ckp_1 = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
+-- setting join_use_nulls = 1
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
-**drop temporary staging**
+**drop temporary adjustments (LIFO)**
+
+```sql
+DROP TEMPORARY TABLE IF EXISTS `ckom_example_session_adjustments`
+-- setting date_time_output_format = iso
+-- setting http_write_exception_in_output_format = 0
+-- setting output_format_json_quote_64bit_integers = 1
+-- setting output_format_json_quote_decimals = 1
+-- setting wait_end_of_query = 1
+```
+
+**drop temporary staging (LIFO)**
 
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `ckom_example_session_staging`
@@ -2571,7 +2319,7 @@ EXISTS TEMPORARY TABLE `ckom_example_session_staging`
 **drop lookup**
 
 ```sql
-DROP TABLE `ckom_example_session_products` SYNC
+DROP TABLE IF EXISTS `ckom_example_session_products` SYNC
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -2582,161 +2330,105 @@ DROP TABLE `ckom_example_session_products` SYNC
 
 ### 配置会话
 
-| `SessionOption` | 作用 |
+| `ckexec.SessionOption` | 作用 |
 | --- | --- |
-| `WithSession(id)`、`WithSessionName(id)`、`WithSessionIDOpt(id)` | 三种写法等效，都用于显式指定 ID。传入空 ID 时会自动生成。 |
-| `WithSessionCheck(check)` | 用 `session_check = 1` 请求使用服务器上已有的 HTTP 会话。传入 `true` 时，必须显式指定 ID，并从顶层调用 `RunInSession`。 |
-| `WithSessionTimeout(seconds)` | 设置 HTTP 服务器会话超时，单位为秒。传入零值时沿用服务器默认值。 |
-| `WithSessionSettings(settings)` | 为会话添加 ClickHouse 设置。 |
-| `WithSessionHeaders(headers)` | 用 `http.Header` 添加 HTTP 请求头。 |
-| `WithSessionParams(params)` | 用 `map[string]any` 添加默认的具名查询参数。 |
-| `WithSessionOnCleanupError(func([]error, string))` | 接收所有清理错误和会话 ID。 |
-| `WithSessionCleanupTimeout(duration)` | 为清理单独设置时限。零值表示沿用已配置的请求超时。未配置请求超时时，使用 30 秒。 |
+| `WithSessionID(id)` | 指定显式 ClickHouse `session_id`（为空时由 `CreateSessionID` 生成）。 |
+| `WithSessionCheck(check)` | 启用 ClickHouse `session_check = 1`（要求在顶层会话上配合显式 `WithSessionID` 使用）。 |
+| `WithSessionTimeout(seconds)` | 设置 ClickHouse `session_timeout` 秒数（零值沿用服务端默认）。 |
+| `WithSessionSettings(kvs...)` | 为会话内全部语句附加默认 `query.SettingKV`。 |
+| `WithSessionCleanupTimeout(d)` | 退出时 LIFO 临时表清理使用的独立超时截止时间。 |
+| `WithSessionOnCleanupError(fn)` | 回调 `func(errs []error, sessionID string)`，接收清理与释放租约阶段的错误。 |
 
-嵌套会话会继承设置、请求头和默认参数。子会话选项可以覆盖继承来的值。嵌套会话有自己的 ID、绑定的传输资源、临时表登记记录，以及按 ID 划分的队列项。它不能复用任何仍处于活动状态的祖先会话的 ID，也不能设置 `session_check = 1`。父会话的临时表仍归父会话所有。
+嵌套 `RunInSession` 会打开独立子会话（独立 ID、独立绑定与独立临时表注册表），禁止复用任何祖先会话 ID 或设置嵌套 `session_check = 1`。
 
-### 传输绑定与并发
+### 传输绑定、FIFO 并发队列与清理
 
-使用 Native TCP 时，会话会租用并绑定一条物理连接。连接一旦丢失，临时状态也随之丢失。使用 HTTP 时，会话会绑定到一个已配置的端点，发往该端点的请求会携带会话 ID。同一端点上的请求可以使用连接池中的不同连接。这样，会话内的操作始终发往保存会话状态的服务器。嵌套的 Native 会话需要单独的连接。[客户端与传输](../src/zh-hans/03-clients-and-transports.md)
+- **Native TCP（`ckexec/native`）**：在会话生命周期内独占一条物理 TCP 套接字租约。若物理连接断开或调用 `Retire()`，句柄拒绝静默重连到新的无状态连接，以免丢失临时表状态或进行中的事务。
+- **HTTP(S)（`ckexec/ckhttp`）**：固定单个端点、携带 `session_id`，并通过 `ckexec.SessionQueue`（支持 O(1) 取消的双向链表 FIFO 队列）控制同一会话的并发（`SessionMaxConcurrentRequests` 默认为 `1`）。若命名会话中的流被提前关闭，后台恢复会发出会话外 `KILL QUERY WHERE query_id = {ckp_1:String} SYNC` 并以 10 ms → 250 ms 指数退避探测 `SELECT 1`（仅在 `SESSION_IS_LOCKED` 期间重试），待锁释放后再归还队列槽位。
+- **LIFO 逆序清理**：回调退出后，`RunInSession` 关闭新请求入口，并使用受 `WithSessionCleanupTimeout` 约束的独立上下文，按**逆序（LIFO）**执行 `DROP TEMPORARY TABLE IF EXISTS`。回调主错误始终保留；若回调成功而清理失败且未配置 `OnCleanupError` 钩子，清理错误将包装为会话错误返回。
 
-根客户端为每个实际使用的会话 ID 维护一个先进先出队列。派生出不同默认设置的客户端及其会话，都共享根客户端的队列。`Config.SessionMaxConcurrentRequests` 也可以用 `WithSessionMaxConcurrentRequests` 设置，默认值为 `1`。取消排队中的请求时，只需 O(1) 的时间就能移除对应的等待项。不同会话 ID 各用独立的队列项，没有 ID 的请求不经过队列。会话内的操作相互依赖时，保留默认并发限制。即使提高客户端的限制，请求重叠时 ClickHouse 仍可能返回 `SESSION_IS_LOCKED`。
+### ClickHouse 显式事务会话（`RunInTx` 与 `BeginTx`）
 
-流式查询会占用一个并发名额，直到读完或关闭结果流。提前关闭具名会话中的流时，运行时会尝试在会话外执行 `KILL QUERY WHERE query_id = {id:String} SYNC`。接着在原会话中用 `SELECT 1` 探测，遇到 `SESSION_IS_LOCKED` 就按指数退避重试，每次等待从 `10 ms` 起，最长 `250 ms`。运行时会在请求超时前尽力恢复会话。恢复期间仍占用并发名额，让队列中的下一个请求等待会话解锁。开始依赖前一步结果的操作前，先读完或关闭结果流。[扫描与流式读取](../src/zh-hans/10-scanning-and-streaming.md)
+ClickHouse 的显式事务（`BEGIN TRANSACTION`、`COMMIT`、`ROLLBACK`、`SET TRANSACTION SNAPSHOT`）属于**服务端实验性特性、强绑定会话且受引擎限制**（仅限非复制 MergeTree 家族；不支持分布式表或跨引擎混写；需服务端开启事务配置）。go-ckom 诚实建模这一真实边界，而非伪装通用 OLTP ACID：
 
-### 清理与错误处理
-
-回调退出时，`RunInSession` 会停止会话接收普通请求，再按登记顺序的逆序执行 `DROP TEMPORARY TABLE IF EXISTS`，删除登记过的临时表。清理使用新的上下文和独立的超时设置，所以即使回调的上下文已取消，清理也能继续。它会尝试删除每一张登记过的表，然后释放绑定的传输资源。这个生命周期只管理登记过的临时表。创建或删除持久对象时，用 [DDL 方法](../src/zh-hans/12-ddl-and-migrations.md)。
-
-如果配置了 `WithSessionOnCleanupError`，钩子会收到删除临时表和关闭绑定资源时收集到的错误。调用方可以记录日志，也可以保留这些错误，另行报告。没有配置钩子时，如果回调成功但清理失败，函数会返回会话错误，包装合并后的清理错误。如果回调已经返回错误，无论是否配置钩子，函数都返回回调的错误。
-
-## DDL 与迁移
-
-可以根据表或物化视图的定义编译或执行一条 DDL 语句。把相关对象注册到 `Schema`，就能为迁移工具导出内容和顺序都固定的目标状态 SQL。对现有表的改动和迁移历史由迁移工具跟踪。
-
-
-### 编译或执行单条语句
-
-每个编译函数都返回 `(CompiledDDL, error)`。`CompiledDDL.Statement` 包含 SQL，`CompiledDDL.TableName` 包含对象名。编译无需连接。`Client` 和 `Session` 的运行时方法接收上下文，并把语句发给 ClickHouse。
-
-| 编译函数 | 运行时方法 |
-| --- | --- |
-| `CompileCreateTable(table, opts...)` | `CreateTable(ctx, table, opts...)` |
-| `CompileCreateTemporaryTable(table, opts...)` | `Session.CreateTemporaryTable(ctx, table, opts...)` 会登记表名以便清理。 |
-| `CompileCreateMaterializedView(view, opts...)` | `CreateMaterializedView(ctx, view, opts...)` |
-| `CompileDropTable(table, opts...)` | `DropTable(ctx, table, opts...)` |
-| `CompileDropTableName(database, name, opts...)` | `DropTableRef(ctx, ckom.TableRef{Database: database, Name: name}, opts...)` |
-
-创建方法使用 `ExportOptions`。需要指定部署选项时，传入一个选项值。`IfNotExists` 允许对象已存在，并保留原有定义。`OnCluster` 为持久对象提供备用集群，优先使用对象自身指定的集群。`CompileCreateTable` 遵循 `TableOptions.Temporary`，`CompileCreateTemporaryTable` 则会显式启用这个选项。表名要省略数据库名，并使用支持临时表的引擎，例如 `Memory`。需要由会话清理临时表时，用会话专用方法。[模式与表引擎](../src/zh-hans/04-schemas-and-engines.md) · [会话与临时表](../src/zh-hans/11-sessions-and-temp-tables.md)
-
-删除方法使用 `DropOptions`。
-
-| 字段 | SQL 与行为 |
-| --- | --- |
-| `IfExists` | 生成 `IF EXISTS`，允许对象不存在。 |
-| `Sync` | 生成 `SYNC`，要求 ClickHouse 同步完成删除。 |
-| `Temporary` | 生成 `DROP TEMPORARY TABLE`，删除会话内的临时表。 |
-| `OnCluster` | 生成 `ON CLUSTER`，在整个集群上执行删除。不能与 `Temporary` 同时使用。 |
-
-按表定义删除时，如果省略选项，API 会沿用表定义中的 `Temporary`。如果为临时表传入选项，就要在选项中设置 `Temporary: true`。按名称或引用删除时，API 直接使用传入的选项。删除物化视图时，把视图的 `Ref()` 传给 `DropTableRef`。删除带 `TO` 目标的视图时，目标表和表中的数据都会保留。
-
-### 创建由插入触发的物化视图
-
-`NewMaterializedView(name, opts)` 使用不带数据库名的视图名。`NewMaterializedViewIn(database, name, opts)` 会加上数据库名。两个函数都接收 `MaterializedViewOptions`。
-
-| 字段 | 用途 |
-| --- | --- |
-| `To` | 写入由模式定义或 `TableRef` 指定的现有表。先创建目标表。 |
-| `Engine` | 为视图指定自己的存储引擎。没有 `To` 目标时使用。选用 MergeTree 系列引擎时，会生成 `ORDER BY tuple()`。 |
-| `Select` | 提供 SELECT，用来转换新插入源表的行。 |
-| `Populate` | 为自带存储引擎的视图生成 `POPULATE`，让视图在 CREATE 时读取已有数据。与 `To` 同时使用会导致编译失败。 |
-| `IfNotExists` | 添加 `IF NOT EXISTS`。 |
-| `OnCluster` | 指定视图部署到哪个集群。 |
-| `Settings` | 把 `[]Setting` 中的 SELECT 设置写入视图语句。查询构建器强制启用的设置也会写入 DDL，例如 `join_use_nulls`。 |
-| `Comment` | 添加视图注释。 |
-
-ClickHouse 按列名将视图的 SELECT 输出与 `TO` 目标表匹配。`To` 是模式中定义的表时，编译采用与 `InsertFromSelect` 相同的规则：每个投影都要用键或实际列名对应到一个目标列，出现未知的列，或缺少没有默认值的列，都会报错。投影名称与实际列名不同时，外层 SELECT 会将其重命名。含有 `Star()`、`ColumnsMatch` 或未命名原始 SQL 投影的 SELECT 无法检查，列不匹配时由服务器报错。`To` 是 `TableRef` 时没有模式可供检查，需要自行给每个表达式加上与目标表实际列名一致的别名。输出类型要与目标列兼容，也要考虑目标表的默认值。视图指定了 `To` 时，用 `InsertFromSelect` 显式回填已有行。如果要写入源表后马上读回结果，在插入时传入 `WithExecSettings(ckom.Settings{"async_insert": 0})`，让插入同步执行。[插入与批处理](../src/zh-hans/09-inserts-and-batches.md)
-
-### 按依赖顺序导出模式
-
-用 `RegisterTable` 和 `RegisterMaterializedView` 注册表和视图。`MustRegisterTable` 和 `MustRegisterMaterializedView` 遇到错误会触发 panic。每组数据库名和对象名只能注册一次。`ExportDDL(schema, opts)` 以 `[]byte` 返回 SQL。`ExportSchemaSQL(w, schema, opts)` 把同样的字节写入 `io.Writer`。
+- 事务入口严格挂在 `*ckexec.Session` 下（`s.RunInTx` 与 `s.BeginTx`）——绝不暴露在无状态连接池客户端上，编译期杜绝 `BEGIN` 与 `COMMIT` 漂移到不同连接。
+- `s.RunInTx(ctx, func(ctx context.Context, tx *ckexec.Tx) error, opts...)` 执行 `BEGIN TRANSACTION`（可选通过 `ckexec.WithTxSnapshot(csn)` 发送 `SET TRANSACTION SNAPSHOT` 及 `ckexec.WithTxSettings(...)` 附加设置），向回调传入同时实现 `Executor`、`BatchExecutor` 和 `CreateTemporaryTable` 的 `*ckexec.Tx`，回调返回错误或发生 panic 时自动 `Rollback`，返回 `nil` 时执行 `Commit`。
+- 服务端错误（如未启用事务或引擎不支持）携原错误码原样透传。若提交中途断链或 `ctx` 取消，返回错误标记为 `ckexec.ExecutionStateUnknown` 且物理租约立即退役。
 
 ```go
-package migrations
+package txworkflow
 
 import (
-	"io"
+	"context"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/query"
 )
 
-func exportSchema(out io.Writer) error {
-	raw := ckom.NewTableBuilder("raw_usage", ckom.NewMergeTree())
-	units := ckom.AddColumn(raw, ckom.Column("units", ckom.UInt64()))
-	source := raw.Build(ckom.TableOptions{OrderBy: []ckom.AnyExpr{units}})
-
-	usage := ckom.NewTableBuilder("usage", ckom.NewMergeTree())
-	usedUnits := ckom.AddColumn(usage, ckom.Column("used_units", ckom.UInt64()))
-	target := usage.Build(ckom.TableOptions{OrderBy: []ckom.AnyExpr{usedUnits}})
-	view := ckom.NewMaterializedView("usage_mv", ckom.MaterializedViewOptions{
-		To:     target,
-		Select: ckom.From(source).Select(ckom.As(units, "used_units")),
+func ApplyAtomicBatch(ctx context.Context, drv ckexec.Executor, insertPlan query.CompiledPlan) error {
+	_, err := ckexec.RunInSession(ctx, drv, func(ctx context.Context, s *ckexec.Session) (struct{}, error) {
+		return struct{}{}, s.RunInTx(ctx, func(ctx context.Context, tx *ckexec.Tx) error {
+			_, err := ckexec.Run(ctx, tx, insertPlan)
+			return err
+		})
 	})
-
-	schema := ckom.NewSchema()
-	if err := schema.RegisterMaterializedView(view); err != nil {
-		return err
-	}
-	if err := schema.RegisterTable(target); err != nil {
-		return err
-	}
-	if err := schema.RegisterTable(source); err != nil {
-		return err
-	}
-	return ckom.ExportSchemaSQL(out, schema, ckom.ExportOptions{Plain: true})
+	return err
 }
 ```
 
-导出器会对对象做拓扑排序。多个对象同时满足依赖条件时，按带数据库名的对象名排序。排序会考虑视图 SELECT 的源对象和 `TO` 目标、Distributed 和 Buffer 的目标，以及 `TableOptions.DependsOn` 中显式列出的依赖。导出器会拒绝重复注册、循环依赖和依赖临时对象的持久对象，默认也会拒绝无法解析的依赖。每个对象输出一条以分号结尾的语句，不含参数占位符。DDL 表达式中的带类型值会输出为 SQL 字面量。
+## DDL、迁移与 `ckadmin`
 
-| `ExportOptions` 字段 | 作用 |
+go-ckom v2 在 Layer 2b（`schema`）编译确定性建表/删表 DDL，在 Layer 3c（`ckadmin`）纯编译运维与变更语句，两者均不执行任何网络 I/O。运行时 AutoMigrate 与模式 Diff 引擎明确不在核心范围内：可导出目标状态 SQL 对接 Atlas，或通过 `ckexec/stdsql` 配合 Goose 执行显式 SQL 迁移。
+
+
+### 编译并执行表 DDL
+
+每张内嵌 `schema.Table[Self, C]` 的表结构体都提供确定性 DDL 方法：
+
+| `schema.Table` 方法 | 输出 |
 | --- | --- |
-| `IfNotExists` | 添加让创建操作幂等的子句。 |
-| `OnCluster` | 为持久对象指定备用集群。 |
-| `IncludeTemporary` | 导出已注册的临时对象。默认会省略这些对象的语句。 |
-| `AllowExternalDependencies` | 允许引用在注册表之外管理的对象。 |
-| `Plain` | 省略 `IF NOT EXISTS` 和 `ON CLUSTER`，对象上单独设置的选项也会省略。适合生成统一格式的目标状态 SQL。 |
+| `tbl.CreateDDL(ifNotExists ...bool) (string, error)` | `CREATE [TEMPORARY] TABLE [IF NOT EXISTS] [db.]name (...) ENGINE = ...`，完整涵盖 `CODEC`、`DEFAULT`、`MATERIALIZED`、`ALIAS`、`EPHEMERAL`、`INDEX`（`SkipIndex`、`TextIndex`、`VectorIndex`）、`PROJECTION`、`PARTITION BY`、`PRIMARY KEY`、`ORDER BY`、`SAMPLE BY`、`TTL` 与 `SETTINGS`。 |
+| `tbl.CreateTemporaryDDL(ifNotExists ...bool) (string, error)` | `CREATE TEMPORARY TABLE [IF NOT EXISTS] name (...)`（拒绝带数据库前缀的表）。 |
+| `tbl.DropDDL(ifExists ...bool) (string, error)` | `DROP [TEMPORARY] TABLE [IF EXISTS] [db.]name`。 |
 
-### 生成并应用迁移
+将编译得到的 DDL 字符串传给 `ckexec.Run(ctx, drv, query.CompiledPlan{Statement: ddl})`，或将临时表直接传给 `session.CreateTemporaryTable(ctx, tbl)` 以自动享受 LIFO 清理。物化视图 DDL 可用 `cksql.SQL` 编译（参见 `usage-metering` 与 `request-latency` 示例）。
 
-#### 为 Atlas 准备目标状态
+### 配合 Atlas 与 Goose 进行迁移
 
-使用 `Plain: true` 将已注册的对象导出到 `schema.sql`。给 Atlas 准备一个用完即可丢弃的 ClickHouse 开发数据库，版本要与部署目标相同。把 `CKOM_ATLAS_DEV_URL` 设为这个数据库的 Atlas URL，再到 `schema.sql` 所在目录运行差异比较命令。[Atlas 的 ClickHouse 指南](https://www.atlasgo.io/guides/clickhouse)
+#### Atlas 目标状态
+
+将确定性 `CreateDDL()` 输出（不带 `IF NOT EXISTS`）写入 `schema.sql`，再针对与目标版本一致的一次性 ClickHouse 开发库生成差异迁移：
 
 ```sh
 atlas migrate diff initial --to file://schema.sql --dev-url "$CKOM_ATLAS_DEV_URL"
 ```
 
-检查迁移内容，在干净的开发数据库上应用迁移，再与同一目标状态比较，确认没有差异。ClickHouse 可能在 `SHOW CREATE` 中改写等价的表达式和引擎子句，所以检查重放结果时，要比较模式的语义。[架构文档中的 DDL 验证记录](../architecture.md#deterministic-ddl-and-atlas)
+审阅生成的迁移脚本，在干净开发库中执行回放，并确认再次执行 diff 为空。[Atlas ClickHouse 指南](https://atlasgo.io/guides/clickhouse)
 
-#### 用 `database/sql` 运行 Goose
+#### 通过 `ckexec/stdsql` 使用 Goose
 
-用 `sqlcompat.OpenDB(client)` 获取 `*sql.DB`，传给使用 ClickHouse 方言的 Goose。在 SQL 迁移文件中加上 `-- +goose NO TRANSACTION`，让 Goose 在事务外执行语句。用 `-- +goose Up` 和按需添加的 `-- +goose Down` 标出正向和回滚迁移的边界。适配器每次调用只执行一条语句，在 Native INSERT 批次内执行 DDL 时会返回 `sqlcompat.ErrTransactionsUnsupported`。后续语句执行失败时，之前的迁移语句可能已经生效。[SQL 兼容性](../src/zh-hans/17-sqlcompat-database-sql.md) · [Goose 的 SQL 注解](https://pressly.github.io/goose/documentation/annotations/)
+调用 `stdsql.OpenDB(client)` 将任意 Layer 4 驱动（`*native.Client` 或 `*ckhttp.Client`）包装为标准 `*sql.DB` 供 Goose ClickHouse 方言使用。在 SQL 迁移文件顶部标注 `-- +goose NO TRANSACTION`，使每条 DDL 在事务外独立执行。[`ckexec/stdsql` 与外部驱动](../src/zh-hans/17-stdsql-and-external-drivers.md)
 
-### 用 `ckadmin` 编译其他语句
+### 用 `ckadmin` 纯编译运维与变更语句
 
-根包负责编译模式里声明的表和视图的创建与删除语句。迁移工具或运维工具要发送的其他语句由 `ckadmin` 包编译。它只做编译，不发送任何语句。
+Layer 3c（`ckadmin`）将变更、分区维护、`OPTIMIZE`、`KILL QUERY` 与显式事务语句编译为 `query.CompiledPlan`，不执行网络 I/O，也不导入 `ckexec` 或 `log/slog`：
 
-| 范围 | 编译函数 |
+| `ckadmin` 构建器 | 编译输出的 ClickHouse SQL 与修饰符 |
 | --- | --- |
-| 数据库、视图、字典、函数 | `CompileCreateDatabase`、`CompileAlterDatabase`、`CompileDropDatabase`、`CompileCreateView`、`CompileDropView`、`CompileRefreshView`、`CompileCreateDictionary`、`CompileDropDictionary`、`CompileCreateFunction`、`CompileDropFunction` |
-| 表变更 | `CompileAlterTable` 配合 `AlterAddColumn`、`AlterModifyColumn` 等 `AlterTableAction` 值，以及 `CompileRenameTable`、`CompileExchangeTables`、`CompileTruncateTable`、`CompileOptimizeTable`、`CompileAttachTable`、`CompileDetachTable`、`CompileUndropTable` |
-| 行变更 | `CompileDeleteFrom`、`CompileUpdate`，以及 `AlterDeleteWhere` 和 `AlterUpdateWhere` 动作 |
-| 查看元信息 | `CompileExists`、`CompileShow`、`CompileDescribe`、`CompileExplain`、`CompileCheckTable` |
-| 服务器与会话 | `CompileSystem`、`CompileKill`、`CompileSet`、`CompileUse` |
-| 访问控制 | `CompileCreateUser`、`CompileCreateRole`、`CompileGrant`、`CompileRevoke`、`CompileCreateQuota`、`CompileCreateRowPolicy`、`CompileCreateSettingsProfile`，以及对应的 `Drop` 形式 |
-| 事务与备份 | `CompileBeginTransaction`、`CompileCommit`、`CompileRollback`、`CompileBackup`、`CompileRestore` |
+| `ckadmin.LightweightDelete(tbl, where)` | `DELETE FROM [db.]tbl [ON CLUSTER ...] [IN PARTITION ...] WHERE ...`——修饰符：`.InPartitionID(id)`、`.InPartitionExpr(ex)`、`.OnCluster(c)`、`.LightweightDeletesSync(0\|1\|2)`、`.MutationsSync(0\|1\|2)`、`.Settings(...)`。 |
+| `ckadmin.AlterDelete(tbl, where)` | `ALTER TABLE [db.]tbl [ON CLUSTER ...] DELETE [IN PARTITION ...] WHERE ...`——支持同样的分区、集群与同步修饰符。 |
+| `ckadmin.AlterUpdate(tbl, assigns, where)` | `ALTER TABLE [db.]tbl [ON CLUSTER ...] UPDATE col = ... [IN PARTITION ...] WHERE ...`——接收 `[]schema.Assignment`（`col.Set(...)`）。 |
+| `ckadmin.Optimize(tbl, opts...)` | `OPTIMIZE TABLE [db.]tbl [ON CLUSTER ...] [PARTITION ...] [FINAL] [CLEANUP] [DEDUPLICATE [BY ...]]`，通过 `ckadmin.OptimizeOptions` 配置。 |
+| `ckadmin.DropPartition(tbl, partID)` | `ALTER TABLE [db.]tbl [ON CLUSTER ...] DROP PARTITION ID 'partID'`——修饰符：`.OnCluster(c)`、`.Sync()`、`.Settings(...)`。 |
+| `ckadmin.ReplacePartition(tbl, partID, fromTbl)` | `ALTER TABLE [db.]tbl [ON CLUSTER ...] REPLACE PARTITION ID 'partID' FROM [db.]fromTbl`——修饰符：`.OnCluster(c)`、`.Sync()`、`.Settings(...)`。 |
+| `ckadmin.KillQuery(queryID)` | `KILL QUERY [ON CLUSTER ...] WHERE query_id = {ckp_1:String} [SYNC\|ASYNC\|TEST]`——修饰符：`.Sync()`、`.Async()`、`.Test()`、`.OnCluster(c)`、`.Settings(...)`。 |
+| `ckadmin.BeginTransaction()`、`Commit()`、`Rollback()`、`SetTransactionSnapshot(csn)` | 纯编译 ClickHouse 显式事务语句（在 Layer 4 中优先通过 `session.RunInTx` / `session.BeginTx` 管理生命周期）。 |
 
-大多数编译函数返回 `ckom.CompiledDDL`，用 `Exec(ctx, ddl.Statement)` 发送。`CompiledDDL` 不带参数，所以其中的表达式要用 `Literal` 和 `EqExpr` 这类 `Expr` 形式的比较来写。`CompileDeleteFrom` 和 `CompileUpdate` 返回 `ckom.CompiledQuery`，可以绑定值，用 `ExecCompiled(ctx, query)` 发送。
+#### 强制非污染 `WHERE` 安全守卫
+
+在 `SELECT` 查询中，`expr.Opt` 与 `expr.OptSlice` 产生的省略谓词会被 `Where` 安全跳过；但若放任省略谓词进入 `DELETE` 或 `UPDATE`，空切片会导致过滤范围静默扩大（例如删掉整个租户的所有行）。
+
+因此 `ckadmin.LightweightDelete`、`AlterDelete` 和 `AlterUpdate` 会在 `ToSQL()` 时强制拒绝空谓词、省略谓词或**受可选过滤污染的 `WHERE` 谓词**（`expr.Bool.IsOmitted()` 或 `IsTainted()`）。构造变更前请显式处理空输入分支。
 
 ```go
 package migrations
@@ -2744,209 +2436,227 @@ package migrations
 import (
 	"context"
 
-	"github.com/ecospec/go-ckom"
 	"github.com/ecospec/go-ckom/ckadmin"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-func retireTenant(ctx context.Context, client *ckom.Client, tenantID uint32) error {
-	events := ckom.NewTableBuilder("events", ckom.NewMergeTree())
-	tenant := ckom.AddColumn(events, ckom.Column("tenant_id", ckom.UInt32()))
-	table := events.Build(ckom.TableOptions{OrderBy: []ckom.AnyExpr{tenant}})
+type eventsTable struct {
+	schema.Table[eventsTable, schema.CapMergeTree]
+	Tenant schema.Col[uint32]
+	Status schema.Col[string]
+}
 
-	alter, err := ckadmin.CompileAlterTable(table.Ref(), []ckadmin.AlterTableAction{
-		ckadmin.AlterAddColumn{Column: ckom.Column("note", ckom.String()), IfNotExists: true},
-	})
+var events = schema.Define("events", func(t *eventsTable, d *schema.Def[schema.CapMergeTree]) {
+	t.Tenant = d.Col("tenant_id", schema.UInt32())
+	t.Status = d.Col("status", schema.String())
+	d.Engine(schema.MergeTree())
+	d.OrderBy(t.Tenant)
+})
+
+func RetireTenant(ctx context.Context, drv ckexec.Executor, tenantID uint32) error {
+	ddl, err := events.CreateDDL(true)
 	if err != nil {
 		return err
 	}
-	if err := client.Exec(ctx, alter.Statement); err != nil {
+	if _, err := ckexec.Run(ctx, drv, query.CompiledPlan{Statement: ddl}); err != nil {
 		return err
 	}
 
-	del, err := ckadmin.CompileDeleteFrom(table.Ref(), ckom.Eq(tenant, tenantID))
+	delPlan, err := ckadmin.LightweightDelete(events, events.Tenant.Eq(tenantID)).
+		InPartitionID("202601").
+		LightweightDeletesSync(1).
+		ToSQL()
 	if err != nil {
 		return err
 	}
-	_, err = client.ExecCompiled(ctx, del)
+	if _, err := ckexec.Run(ctx, drv, delPlan); err != nil {
+		return err
+	}
+
+	optPlan, err := ckadmin.Optimize(events, ckadmin.OptimizeOptions{
+		Final:       true,
+		Cleanup:     true,
+		PartitionID: "202601",
+	}).ToSQL()
+	if err != nil {
+		return err
+	}
+	_, err = ckexec.Run(ctx, drv, optPlan)
 	return err
 }
 ```
 
-`CompileDeleteFrom`、`CompileUpdate`、`AlterDeleteWhere`、`AlterUpdateWhere` 和 `CompileKill` 要求 `WHERE` 谓词完整。在 SELECT 里，`And` 和 `Or` 会跳过被 `Opt` 辅助函数省略的谓词。在这些语句里，这样做会扩大影响范围：`ids` 为空时，`And(Eq(tenant, 7), InOpt(id, ids))` 会删掉该租户的所有行。所以它们会返回错误。构造语句之前，先决定输入为空时该怎么处理。[表达式与函数](../src/zh-hans/07-expressions-and-functions.md)
+## 用 `cksql` 编写原始 SQL
 
-## 用 cksql 编写原始 SQL
-
-ClickHouse 语句或表达式用 SQL 写更清楚，或者需要带类型的构建器不支持的语法时，用 `cksql`。`ckom.Fragment` 将可信的 SQL 文本、经过验证的标识符和参数值分开存放，编译器可以把它们与带类型的表达式和 SELECT 计划组合起来。
+Layer 3b（`cksql`）是编译期安全的 ClickHouse 原始 SQL 逃生舱，用于表达超出 `query` 或 `expr` 范围的语法。每条模板都必须是编译期 Go 字符串常量（`cksql.SQL`）或编译器密封 `embed.FS` 中的静态文件（`cksql.Embed`）。`cksql` 通过类型化 AST 接口渲染、**零 `reflect`**，完整保留 `schema.Final(tbl)` 与 `schema.Sample(tbl, ...)`，并直接编译输出 `query.CompiledPlan`。
 
 
-### 从常量模板开始
+### 编译期常量模板（`cksql.SQL`）
 
-编写原始 SQL 时，默认用 `cksql.SQL(template, args...)`。模板必须是无类型的字符串常量。字符串变量、与变量拼接的结果或 `fmt.Sprintf` 的结果都无法通过编译，因此运行时的文本不会意外混入模板。每个 `?` 消耗一个实参，普通字符串实参会绑定为参数值。将得到的片段传给 `ExecFragment` 或 `RawQueryFragment`。
+`cksql.SQL(tmpl constantSQL, args ...any) cksql.Fragment` 接收未导出常量字符串类型（`constantSQL`）。传入运行期 `var s string` 或 `fmt.Sprintf(...)` 将在编译期直接失败。
 
-### 用 `Build` 和 `Format` 组合 SQL
+- SQL 代码中的每个 `?` 消耗一个参数；字面量问号请写 `??`。
+- 单引号/双引号、反引号标识符、注释与 `$tag$...$tag$` heredoc 内的问号原样保留。
+- 表源（`schema.Table`、`schema.Final(tbl)`、`schema.Sample(tbl, ratio)`）、子查询、CTE 与 `expr.AnyExpr` 均通过 AST 接口直接渲染。
+- 普通 Go 值绑定为 `{ckp_N:Type}` 参数，并生成预格式化的 `HTTPText` 与 `NativeText`。
 
-需要在运行时拼装可信的 SQL 时，用下面的函数。`cksql.Build(parts...)` 直接拼接各部分，不插入空格。普通 `string` 会作为可信的 SQL 文本处理。用 `Param(ckom.String(), value)` 把字符串作为数据传给 `Build`。`cksql.Format(template, args...)` 的模板可以是任意可信的字符串。它与 `SQL` 一样，把 SQL 代码中的 `?` 当作插值占位符，把 `??` 当作一个字面问号。传给占位符的普通字符串会绑定为 ClickHouse 的 `String` 值。要在占位符处插入可信的 SQL 语法，用 `Raw`。
+### 编译器密封的 `.sql` 文件（`cksql.Embed`）
 
-引号内、反引号内、heredoc 字符串和注释中的问号会原样保留。SQL 代码中的每个 `?` 消耗一个实参。实参过少、过多，或有语法单元未闭合时，编译或执行片段会返回验证错误。
+大段或需单独审阅的 SQL 模板可保存在 `.sql` 文件中并用 `//go:embed` 加载：
 
-`SQL` 和 `Format` 可以把片段、带类型的表达式、子查询和表引用作为结构化 SQL 插入。其他受支持的 Go 值会绑定为参数，参数类型由库推断。需要指定 ClickHouse 类型时，用带类型的 `Param`，例如 NULL 的类型不明确，或需要指定复合值的元素类型时。
+```text
+func Embed(fsys embed.FS, path constantPath, args ...any) Fragment
+```
+
+由于 `Embed` 强制要求具体类型 `embed.FS` 与编译期常量 `path`，任意 `fs.FS` 实现（如 `os.DirFS`、`fstest.MapFS`）或运行期路径都会在编译期被拦截。安全审计团队只需在全仓搜索 `github.com/ecospec/go-ckom/cksql` 即可盘点全部原始 SQL 入口。
+
+### 插值、类型提升与关键字辅助
+
+| `cksql` 辅助函数 | 用途 |
+| --- | --- |
+| `cksql.SQL(tmpl, args...)` | 从编译期常量模板构造经校验的 `Fragment`。 |
+| `cksql.Embed(embedFS, path, args...)` | 从静态 `//go:embed` 文件路径构造经校验的 `Fragment`。 |
+| `cksql.Join(parts, sep)` | 使用编译期常量分隔符（如 `", "`、`" AND "`）拼接 `[]Fragment`。 |
+| `cksql.Ident(name)` | 校验并以反引号安全转义内联 SQL 标识符。 |
+| `cksql.IdentParam(name)` | 将 `name` 绑定为 ClickHouse `{ckp_N:Identifier}` 参数（HTTP 不加引号；Native TCP 使用 FieldDump 引号转义）。 |
+| `cksql.Param[T](typ, val)` | 配合显式 `cktype.Type[T]` 描述符（来自 `schema`）绑定 `val`。 |
+| `cksql.RawParam(typ, val)` | 配合显式 `cktype.AnyType` 描述符绑定无类型 `val`。 |
+| `cksql.Keyword(kw)` / `IsKeyword(s)` / `AllKeywords()` | 依据 `system.keywords` 词典校验并嵌入规范 ClickHouse 关键字。 |
+| `cksql.Expr[T](frag, typ)` | 将 `Fragment` 提升为类型化 `expr.Expr[T]`，供 `query.Select`、`Where`、`GroupBy` 等使用。 |
+| `cksql.Bool(frag)` | 将 `Fragment` 提升为类型化 `expr.Bool` 谓词。 |
+| `cksql.WindowExpr[T](frag, typ)` | 将 `Fragment` 提升为类型化 `expr.Window[T]`。 |
+
+### 单语句边界校验与执行
+
+`frag.ToSQL(opts ...query.CompileOption) (query.CompiledPlan, error)` 会扫描引号、反引号、注释与配对 heredoc，验证渲染结果为唯一一条非空 SQL 语句（拒绝多语句或未闭合词法单元），并在统一 `{ckp_N:Type}` 命名空间下收集所有绑定参数。
+
+将得到的 `query.CompiledPlan` 直接传给 Layer 4 任意执行入口：
+
+- `ckexec.ScalarPlan[T](ctx, drv, plan, opts...)`
+- `ckexec.ScanPlanStructs[R](ctx, drv, plan, opts...)`
+- `ckexec.QueryPlanMapped(ctx, drv, plan, rowPlan, opts...)` / `ReadPlanInto` / `StreamPlanMapped`
+- `ckexec.ReadPlanBlocks(ctx, drv, plan, fn, opts...)` / `QueryPlanDynamic`
+- `ckexec.Run(ctx, drv, plan, opts...)`
 
 ```go
 package rawsql
 
 import (
 	"context"
+	"embed"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
 	"github.com/ecospec/go-ckom/cksql"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-func countReadings(ctx context.Context, runner ckom.Runner, database, site string) (count uint64, err error) {
-	query := cksql.SQL("SELECT count() AS n FROM ? WHERE ? = ?",
-		cksql.QualifiedIdentifier(database, "readings"), cksql.Identifier("site"), site)
-	rows, err := runner.RawQueryFragment(ctx, query)
+type probesTable struct {
+	schema.Table[probesTable, schema.CapFinalizable]
+	ProbeID schema.Col[string]
+	Status  schema.Col[int16]
+}
+
+var probes = schema.Define("probes", func(t *probesTable, d *schema.Def[schema.CapFinalizable]) {
+	t.ProbeID = d.Col("probe_id", schema.String())
+	t.Status = d.Col("status", schema.Int16())
+	d.Engine(schema.ReplacingMergeTree())
+	d.OrderBy(t.ProbeID)
+})
+
+func CountActive(ctx context.Context, drv ckexec.Executor, status int16) (uint64, error) {
+	plan, err := cksql.SQL(
+		"SELECT count() FROM ? WHERE ? = ?",
+		schema.Final(probes), cksql.Ident("status"), cksql.Param(schema.Int16(), status),
+	).ToSQL(query.WithTarget(drv.CompileTarget()))
 	if err != nil {
 		return 0, err
 	}
-	defer rows.Close()
-	if !rows.Next() {
-		if err := rows.Err(); err != nil {
-			return 0, err
-		}
-		return 0, ckom.ErrNoRows
-	}
-	if err := rows.ScanRow(&count); err != nil {
-		return 0, err
-	}
-	if rows.Next() {
-		return 0, ckom.ErrMultipleRows
-	}
-	return count, rows.Err()
+	return ckexec.ScalarPlan[uint64](ctx, drv, plan)
+}
+
+// CompileFromEmbed loads a static //go:embed file and preserves schema.Final(probes).
+func CompileFromEmbed(sqlFS embed.FS, colName string, status int16) (query.CompiledPlan, error) {
+	return cksql.Embed(
+		sqlFS, "queries/active_probes.sql",
+		cksql.IdentParam(colName), schema.Final(probes), cksql.Param(schema.Int16(), status),
+	).ToSQL()
 }
 ```
 
-### 选择插值辅助函数
+## 用 `ckgen` 生成代码
 
-| `cksql` 辅助函数 | 用途 |
-| --- | --- |
-| `SQL(template, args...)` | 将实参绑定到常量模板。 |
-| `Raw(sql)` | 原样嵌入可信的 SQL。外部传入的值用参数绑定。 |
-| `Identifier(name)` | 验证单个标识符，并加上引用符。 |
-| `QualifiedIdentifier(parts...)` | 逐段验证路径并添加引用符，例如 `database`、`table`。 |
-| `Param(typ, value)` | 按 `ckom.DataType[T]` 指定的类型绑定值。 |
-| `Decimal(value, precision, scale)` | 将 `cktype.Decimal` 绑定为指定的 `Decimal(P, S)` 类型。精度和小数位数都是 `uint8`。 |
-| `Join(sep, items...)` | 用空白字符、逗号或括号组成的分隔符拼接片段。需要插入关键字时，用 `Raw`。 |
-| `Expr(fragment, typ)` | 为用作 SELECT 投影或表达式的片段指定结果类型。 |
-| `Bool(fragment)` | 将片段的结果指定为布尔值，用作 `Where` 等谓词。 |
-| `ValidateSingleStatement(stmt)` | 检查语句边界，返回规范化的 SQL 或错误。 |
-
-根包提供相同的基础操作，对应的函数是 `RawFragment`、`IdentifierFragment`、`QualifiedIdentifierFragment`、`TypedParamFragment` 和 `JoinFragments`。`ParamFragment` 推断 Go 值的类型。`ExprFragment` 嵌入结构化的 `AnyExpr`。`SubqueryFragment` 将 `AnyQuery` 作为带括号的 SELECT 嵌入。`RawExpr[T](fragment, typ...)` 为片段指定 Go 结果类型，并且最多接收一个 `DataType[T]` 作为 SQL 类型元数据。`RawExprWithTypeInfo[T](fragment, info)` 使用 `TypeInfo` 提供元数据，例如用 `ParseTypeInfo` 得到的元数据。声明类型有助于绑定和解码。如果 ClickHouse 需要转换类型，用显式的 SQL 类型转换。[表达式与函数](../src/zh-hans/07-expressions-and-functions.md)
-
-组合完成后再编译整个查询。片段、嵌套 SELECT 和 CTE 共用一个参数收集器，由它为自动参数分配 `{orm_paramN:Type}` 形式的占位符。收集到的值和类型可在 `CompiledQuery.Params`、`ParamTypes` 和 `HTTPParams` 中查看。把 `orm_param` 前缀留给编译器使用。绑定参数值或给标识符加引用符，可以让它们与可信的 SQL 文本分开。[错误与安全](../src/zh-hans/18-errors-and-security.md)
-
-### 检查语句边界
-
-单语句词法分析器会扫描 SQL 代码，查找用作终止符的分号。它会跳过单引号、双引号、反引号、`--` 和 `#` 行注释、嵌套的 `/* ... */` 块注释，以及 `$tag$...$tag$` 或 `$$...$$` 形式的 heredoc 字符串中的分号。引号内可以用反斜杠转义，也可以用连续两个引用符表示一个字面引用符。heredoc 字符串的结束分隔符必须与起始分隔符完全一致。
-
-分析器会移除末尾的分号，并去掉首尾的空白字符。SQL 代码中的第一个分号之后，只允许空白字符、注释和更多终止符。输入为空、只有注释或包含多条语句时，分析器会返回错误。引号、块注释或 heredoc 字符串未闭合时也会报错。SQL 语法和权限由 ClickHouse 检查。
-
-### 指定格式和参数后执行 SQL
-
-`Client` 和 `Session` 都提供 `ExecFragment` 来执行命令，也提供 `RawQueryFragment` 来查询结果行。接收字符串的方法有 `Exec`、`ExecRaw`、`QueryRaw` 和 `QueryColumnMetadata`，它们会把字符串作为可信的 SQL 发送，绝不要用请求数据拼出这个字符串。把 SQL 字符串传给 `ExecRaw` 可以拿到 `ExecResult`，使用 HTTP 时还可从中读取原始响应体。`QueryRaw` 接收字符串，并返回 `*RawRows`，用于结构化解码。`Command`、`CommandFragment` 和 `RawQuery` 分别是 `Exec`、`ExecFragment` 和 `QueryRaw` 的别名，已弃用。
-
-| API | 格式规则 |
-| --- | --- |
-| 通过 HTTP 调用 `QueryRaw` 或 `RawQueryFragment` | 支持 `JSON`、`JSONEachRow` 和 `Native`，用 `WithExecFormat` 指定格式。客户端的初始默认格式是 `JSON`。另外两种格式分别以流式传输记录和数据块。 |
-| 通过 Native TCP 查询 | 使用 `Native`。显式指定不兼容的格式会导致验证失败。 |
-| 通过 HTTP 调用 `ExecRaw` | 以字节形式返回 `ExecResult.Body`。需要按原始字节读取查询结果时，可以指定 ClickHouse 输出格式，例如用 `CSV` 格式时传入 `WithExecFormat("CSV")`。 |
-
-用 `WithExecParams(map[string]any{...})` 为手写的占位符传入参数。例如，给 `{site:String}` 传值时，键用不带前缀的 `site`。客户端会推断参数类型并编码。要按指定类型编码，用 `WithTypedExecParam(name, typeInfo, value)`，并让类型与占位符的声明一致。把 `time.Time` 绑定到手写的 `DateTime` 或 `DateTime64` 占位符时，用 UTC 类型保留原本表示的时间点。[扫描与流式读取](../src/zh-hans/10-scanning-and-streaming.md)
-
-```go
-package exports
-
-import (
-	"context"
-
-	"github.com/ecospec/go-ckom"
-)
-
-func exportSite(ctx context.Context, httpClient *ckom.Client, site string, minID uint64) ([]byte, error) {
-	result, err := httpClient.ExecRaw(ctx,
-		"SELECT id, site FROM readings WHERE site = {site:String} AND id >= {min_id:UInt64} ORDER BY id",
-		ckom.WithExecFormat("CSV"),
-		ckom.WithExecParams(map[string]any{"site": site}),
-		ckom.WithTypedExecParam("min_id", ckom.UInt64().TypeInfo(), minID),
-	)
-	if err != nil {
-		return nil, err
-	}
-	return result.Body, nil
-}
-```
-
-## 用 ckgen 生成代码
-
-需要根据模式声明生成 Go 结果结构体和带类型的批量写入代码时，用 `cmd/ckgen`。代码生成是可选的。生成的批量写入代码使用 `NewTypedBatch` 和 `BindBatchColumn` 等公共 API，生成的结果结构体可以配合 `RowBinder` 和 `ScanStructs` 使用。生成的绑定代码不会导入 go-ckom 的 `internal/` 包，也不会连接 ClickHouse。
+go-ckom v2 中的代码生成严格保持可选——手写 `schema.Define` 表、`ckexec.Bind` 行计划与 `ckexec.InsertBlock` 列写入器无需任何代码生成即可获得完整编译期类型安全。当希望自动维护查询/写入行结构体及原子化批量写入封装时，可使用 `cmd/ckgen`。生成代码仅导入公共包，绝不连接 ClickHouse。
 
 
-### 设置代码生成
+### 配置生成
 
-确保生成器能看到模式声明。下面的 `schema.go` 沿用 `examples/codegen-typed-batch/schema.go` 的写法，在生成指令中使用模块路径，方便在使用 go-ckom 的包中运行。仓库内的示例则用 `../../cmd/ckgen` 调用本地生成器。[示例的模式源码](../../examples/codegen-typed-batch/schema.go)
+将表模式声明保存在不受构建标签排除的文件中（参考 `examples/codegen-typed-batch/schema.go`）。[示例模式源码](../../examples/codegen-typed-batch/schema.go)
 
 ```go
 package orderschema
 
 import (
-	"github.com/ecospec/go-ckom"
-	"github.com/ecospec/go-ckom/fn"
+	"time"
+
+	"github.com/ecospec/go-ckom/cktype"
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-//go:generate go run github.com/ecospec/go-ckom/cmd/ckgen -out generated_schema_gen.go -tags ckgen
+type OrdersTable struct {
+	schema.Table[OrdersTable, schema.CapMergeTree]
+	ID           schema.Col[uint64]
+	Quantity     schema.Col[uint32]
+	Amount       schema.Col[cktype.Decimal]
+	CreatedAt    schema.Col[time.Time]
+	Channel      schema.Col[string]
+	ChannelUpper schema.ComputedCol[string]
+}
 
-var (
-	ordersBuilder = ckom.NewTableBuilder("ckom_example_codegen_orders", ckom.NewMergeTree())
-	orderID       = ckom.AddColumn(ordersBuilder, ckom.Column("id", ckom.UInt64()).Key("ID").RequiredOnInsert())
-	quantity      = ckom.AddColumn(ordersBuilder, ckom.Column("quantity", ckom.UInt32()).Default(2))
-	amount        = ckom.AddColumn(ordersBuilder, ckom.Column("amount", ckom.Decimal(18, 2)))
-	createdAt     = ckom.AddColumn(ordersBuilder, ckom.Column("created_at", ckom.DateTime64(3, "UTC")))
-	channel       = ckom.AddColumn(ordersBuilder, ckom.Column("channel", ckom.LowCardinality(ckom.String())))
-	channelUpper  = ckom.AddColumn(ordersBuilder, ckom.Column("channel_upper", ckom.String()).Materialized(fn.Upper(channel)))
-	orders        = ordersBuilder.Build(ckom.TableOptions{OrderBy: []ckom.AnyExpr{orderID}})
-)
+var Orders = schema.Define("ckom_example_codegen_orders", func(t *OrdersTable, d *schema.Def[schema.CapMergeTree]) {
+	d.Engine(schema.MergeTree())
+	t.ID = d.Col("id", schema.UInt64())
+	t.Quantity = d.Col("quantity", schema.UInt32(), schema.Default(expr.Lit(schema.UInt32(), uint32(2))))
+	t.Amount = d.Col("amount", schema.Decimal(18, 2))
+	t.CreatedAt = d.Col("created_at", schema.DateTime64(3, "UTC"))
+	t.Channel = d.Col("channel", schema.LowCardinality(schema.String()))
+	t.ChannelUpper = d.Materialized("channel_upper", schema.String(), expr.Upper(t.Channel))
+	d.OrderBy(t.ID)
+})
 ```
 
-在引用生成符号的文件顶部加上 `//go:build !ckgen`，下一行留空。示例中的 `main.go` 就用了这种写法。在包目录中运行 `go generate`。有了 `ckgen` 构建标签，`go list` 在查找声明时会跳过引用生成符号的文件。生成器也会跳过输出文件和其他能识别为自己生成的文件。常规构建会同时看到生成的绑定代码和引用它的文件。模式声明本身不要加 `!ckgen` 约束，这样生成器第一次运行时就能找到并解析声明。[示例的应用源码](../../examples/codegen-typed-batch/main.go)
-
-`ckgen` 会读取源码并检查类型。用生成器能静态解析的声明，例如示例中的表构建器和列。生成符号的前缀取自 Go 声明，所以 `orders` 会生成 `OrdersSelectRow`，即使实际表名以 `ckom_example_` 开头。
+#### 命令行参数
 
 | 参数 | 含义 |
 | --- | --- |
-| `-dir` | 要加载的包目录。默认为 `.`。 |
-| `-out` | 输出文件。默认为包目录下的 `ckgen_gen.go`。只给文件名时，在包目录中解析。带目录的相对路径从命令的工作目录解析。 |
-| `-tags` | 传给 `go list` 的构建标签。传入 `ckgen`，配合 `!ckgen` 约束使用。 |
-| `-check` | 与预期输出比较。文件缺失或过期时，以非零状态码退出。这个模式不会写文件。 |
+| `-dir` | 待加载的包目录（默认 `.`）。 |
+| `-out` | 输出文件路径（默认包目录下的 `ckgen_gen.go`）。 |
+| `-tags` | 传给 `go list` 的构建标签（例如消费文件带 `//go:build !ckgen` 时传 `-tags ckgen`）。 |
+| `-check` | 与期望输出比对而不写文件；若缺失或过期则返回非零退出码。 |
 
-### 使用生成的绑定代码
+### 使用 v2 类型化行与批量写入绑定
 
-| 生成的符号 | 用途 |
+在 `examples/codegen-typed-batch` 中，生成的绑定直接组合在 v2 Layer 3/4 公共原语（`query.InsertInto`、`ckexec.Bind`、`ckexec.NewInsertBlock` 以及 Go 1.27 泛型 `block.Col[T any]`）之上：
+
+| 绑定符号 | 作用 |
 | --- | --- |
-| `<Table>SelectRow` | 包含可读字段，字段的 Go 类型来自模式。可以交给 `ScanStructs`，也可以在 `SelectRow` 回调中显式绑定字段。 |
-| `<Table>InsertRow` | 包含可写列和临时输入列对应的输入字段。 |
-| `<Table>BatchInserter` | 用公共的 `TypedBatch` 和 `BatchColumn[T]` 句柄追加带类型的数据行。 |
-| `New<Table>BatchInserter(ctx, runner, table, cols...)` | 新建批次，并绑定指定的写入列。 |
-| `New<Table>BatchInserterFromBatch(batch)` | 绑定已有的 `*ckom.TypedBatch`，要求表和写入列兼容。 |
-
-`Append(row)` 会记下一个检查点，追加选中的字段，再调用 `CommitRow`。如果追加或提交失败，就回滚到检查点。`AppendRows(rows)` 中只要有一行失败，就会把缓冲区恢复到追加这组行之前的状态。插入器会把 `Flush`、`Send`、`Abort` 和 `Rows` 调用转发给底层批次。要直接操作检查点，可以用 `Batch()` 获取底层的 `*TypedBatch`，它提供 `Checkpoint`、`CommitRow` 和 `Rollback`。如果在多个 goroutine 间共享插入器，要协调直接操作批次和调用插入器的时序。[插入与批处理](../src/zh-hans/09-inserts-and-batches.md) · [扫描与流式读取](../src/zh-hans/10-scanning-and-streaming.md)
+| `<Table>SelectRow` | 包含全部可读列（`Col` + `ComputedCol`）并带 `db`/`json` 标签的结构体，兼容 `ckexec.ScanStructs` 与 `<Table>RowPlan`。 |
+| `<Table>InsertRow` | 包含可写/临时输入列字段；带默认值的列使用 3 态 `cktype.Option[T]`（`json:"...,omitzero"`），由调用方显式区分省略走服务端默认值与显式传值/NULL。 |
+| `<Table>RowPlan()` | 基于 `ckexec.Bind` 预编译的 `*ckexec.RowPlan[<Table>SelectRow]`，用于零分配 `QueryMapped`、`ReadInto` 与 `StreamMapped`。 |
+| `<Table>BatchInserter` | 封装 `*ckexec.InsertBlock` 与通过 `block.Col(...)` 绑定的 `*ckexec.ColWriter[T]`，在写入任意列缓冲前先校验整行合法性。 |
+| `New<Table>BatchInserter(ctx, bx, cols...)` | 编译 `query.InsertInto(...).BatchSpec()`，打开流式 `*ckexec.InsertBlock` 并绑定所选列子集。 |
+| `New<Table>BatchInserterFromBlock(block, spec)` | 将类型化列写入器绑定到既有 `*ckexec.InsertBlock`。 |
 
 #### 默认值与生成列
 
-- 可写列用 `Default` 或 `DefaultExpr` 声明默认值时，对应的插入字段类型为 `cktype.Option[T]`。如果列已允许 NULL，就保留原有的选项类型。JSON 标签包含 `,omitzero`，所以未设置的值可以从 JSON 中省略。
-- Native 块中，每个已选列都必须有值，允许 NULL 的列也可以填 NULL。要使用服务器默认值，把这列从整个批次的写入投影中排除，并让对应的选项保持未设置。如果选中了这列，传入 `cktype.Some(value)`，或者为允许 NULL 的列显式传入 NULL。给已选列追加未设置的值会失败。
-- 即使列声明了默认值，`RequiredOnInsert()` 也要求批次的写入投影包含这列。
-- `MATERIALIZED` 和 `ALIAS` 列只出现在查询结果结构体中。`EPHEMERAL` 列只出现在插入结构体中，用 `BindBatchEphemeralColumn` 绑定。
+- Native 数据块要求每个选中列都提供完整列向量。若需由 ClickHouse 填充服务端 `DEFAULT`（例如 `quantity` 的 `DEFAULT 2`），请在打开批次时将它从 `cols...` 中省略并保持 `cktype.Option[T]` 未设置。
+- `MATERIALIZED` 与 `ALIAS`（`schema.ComputedCol[T]`）仅出现在 `<Table>SelectRow` 与 `<Table>RowPlan` 中，不出现在 `<Table>InsertRow` 或 `<Table>BatchInserter` 中。
+- `EPHEMERAL`（`schema.EphemeralCol[T]`）仅出现在 `<Table>InsertRow` 与 `<Table>BatchInserter` 中，不出现在 `<Table>SelectRow` 中。
 
-示例通过 HTTP 分别发送两次 Native 格式的插入请求。第 1 次省略 `quantity`，由 ClickHouse 使用默认值 `2`。第 2 次包含 `quantity`，传入 `cktype.Some(uint32(4))`。两条读取路径都检查 Decimal 字段、毫秒级时间戳字段，以及服务器生成的大写渠道名。[带类型的批量插入代码生成示例](../../examples/codegen-typed-batch/README.md)
+`codegen-typed-batch` 示例通过 HTTP 发送两批 Native 写入——第一批省略 `quantity` 触发 `DEFAULT 2`，第二批传入 `cktype.Some(uint32(4))`——并用 `ckexec.QueryMapped` 与 `ckexec.ScanStructs` 双路径校验结果。[codegen-typed-batch](../../examples/codegen-typed-batch/README.md)
 
 
 [Example source: codegen-typed-batch](../../examples/codegen-typed-batch/)
@@ -2955,44 +2665,28 @@ var (
 
 ```sql
 CREATE TABLE `ckom_example_codegen_orders` (
-  `id` UInt64,
-  `quantity` UInt32 DEFAULT 2,
-  `amount` Decimal(18, 2),
-  `created_at` DateTime64(3, 'UTC'),
-  `channel` LowCardinality(String),
-  `channel_upper` String MATERIALIZED upper(`channel`)
-)
-ENGINE = MergeTree
+    `id` UInt64,
+    `quantity` UInt32 DEFAULT 2,
+    `amount` Decimal(18, 2),
+    `created_at` DateTime64(3, 'UTC'),
+    `channel` LowCardinality(String),
+    `channel_upper` String MATERIALIZED upper(`channel`)
+) ENGINE = MergeTree()
 ORDER BY `id`
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **inspect schema**
 
 ```sql
-SELECT name, type, default_kind FROM system.columns WHERE database = currentDatabase() AND table = {orm_param1:String} ORDER BY position
--- param orm_param1 = ckom_example_codegen_orders
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = JSON
+SELECT name, type, default_kind FROM system.columns WHERE database = currentDatabase() AND table = {ckp_1:String} ORDER BY position
+-- param ckp_1 = ckom_example_codegen_orders
+-- format = Native
 ```
 
 **insert with server default**
 
 ```sql
 INSERT INTO `ckom_example_codegen_orders` (`id`, `amount`, `created_at`, `channel`) FORMAT Native
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = Native
 ```
 
@@ -3000,86 +2694,67 @@ INSERT INTO `ckom_example_codegen_orders` (`id`, `amount`, `created_at`, `channe
 
 ```sql
 INSERT INTO `ckom_example_codegen_orders` (`id`, `quantity`, `amount`, `created_at`, `channel`) FORMAT Native
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = Native
 ```
 
-**read with RowBinder**
+**read with RowPlan**
 
 ```sql
-SELECT `ckom_example_codegen_orders`.`id` AS `ID`, `ckom_example_codegen_orders`.`quantity`, `ckom_example_codegen_orders`.`amount`, `ckom_example_codegen_orders`.`created_at`, `ckom_example_codegen_orders`.`channel`, `ckom_example_codegen_orders`.`channel_upper` FROM `ckom_example_codegen_orders` ORDER BY `ckom_example_codegen_orders`.`id` ASC
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = JSON
+SELECT `ckom_example_codegen_orders`.`id`, `ckom_example_codegen_orders`.`quantity`, `ckom_example_codegen_orders`.`amount`, `ckom_example_codegen_orders`.`created_at`, `ckom_example_codegen_orders`.`channel`, `ckom_example_codegen_orders`.`channel_upper` FROM `ckom_example_codegen_orders` ORDER BY `ckom_example_codegen_orders`.`id` ASC
+-- format = Native
 ```
 
-**scan generated struct**
+**scan typed struct**
 
 ```sql
-SELECT `ckom_example_codegen_orders`.`id` AS `ID`, `ckom_example_codegen_orders`.`quantity`, `ckom_example_codegen_orders`.`amount`, `ckom_example_codegen_orders`.`created_at`, `ckom_example_codegen_orders`.`channel`, `ckom_example_codegen_orders`.`channel_upper` FROM `ckom_example_codegen_orders` ORDER BY `ckom_example_codegen_orders`.`id` ASC
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = JSON
+SELECT `ckom_example_codegen_orders`.`id`, `ckom_example_codegen_orders`.`quantity`, `ckom_example_codegen_orders`.`amount`, `ckom_example_codegen_orders`.`created_at`, `ckom_example_codegen_orders`.`channel`, `ckom_example_codegen_orders`.`channel_upper` FROM `ckom_example_codegen_orders` ORDER BY `ckom_example_codegen_orders`.`id` ASC
+-- format = Native
 ```
 
 **drop orders**
 
 ```sql
-DROP TABLE `ckom_example_codegen_orders` SYNC
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
+DROP TABLE IF EXISTS `ckom_example_codegen_orders` SYNC
 ```
 
 
-### 在 CI 中检查生成的代码
+### 在 CI 中检查生成代码漂移
 
-把生成的绑定代码和模式声明一起提交。运行生成器时传入 `-check`，并使用与生成指令相同的输出路径和构建标签。要检查仓库中的示例，在仓库根目录运行下面的命令。
+将生成文件与模式声明一并提交，在 CI 中用相同的 `-dir`、`-out` 和 `-tags` 附加 `-check` 参数检测漂移：
 
 ```sh
-go generate ./examples/codegen-typed-batch
-go run ./cmd/ckgen -dir ./examples/codegen-typed-batch -out generated_schema_gen.go -tags ckgen -check
+go run ./cmd/ckgen -dir ./path/to/schema -out generated_schema_gen.go -tags ckgen -check
 ```
 
-在 CI 中运行第 2 条命令，检查生成代码是否与声明同步。修改模式后，在本地运行第 1 条命令，并在提交前检查生成代码的差异。
+## 插件、`log/slog` 与 OpenTelemetry
 
-## 插件与 OpenTelemetry
-
-注册查询插件可以测量 ClickHouse 请求的延迟、记录查询结果，并向服务器传递追踪上下文。根模块提供结构化日志记录、零依赖的遥测适配器，以及供离线测试使用的记录传输。使用 OpenTelemetry Go SDK 的应用可以接入独立的桥接模块。
+Layer 4 可观测性与 Layers 1–3 严格隔离（核心 SQL 构建层绝不导入 `log/slog` 或遥测包）。`ckexec` 提供零开销 `QueryPlugin` 生命周期与标准库 `NewSlogPlugin`；`ckexec/ckotel` 提供零依赖的 W3C Trace Context 与 OpenTelemetry Database Semantic Conventions 契约；独立子模块 `contrib/otel` 将其桥接到 OpenTelemetry Go SDK。
 
 
-### 查询插件的生命周期
+### 零开销 `QueryPlugin` 生命周期
 
-设置 `Config.Plugins` 后调用 `ckom.Open`，或把 `ckom.WithPlugins` 传给 `ckom.OpenDSN`。`QueryPlugin` 实现 `Start(context.Context, QueryStart) QueryScope`。`QueryStart` 包含操作、模式、协议、SQL 结构指纹和哈希、标识符及请求元数据。`QueryScope` 可以向后续钩子提供上下文值，为出站请求提供追踪上下文，还可以提供 `Finish func(QueryEnd)` 回调。
+通过 `native.Config.Plugins` / `native.WithPlugins` 或 `ckhttp.Config.Plugins` / `ckhttp.WithPlugins`（以及 `contrib/{clickhousev2,chgo}` 的 `WithPlugins`）注册插件。
 
-开始钩子按注册顺序执行，结束钩子按相反顺序执行。操作进入钩子生命周期后，每个返回的结束回调都恰好执行一次。传输层一返回，命令就结束。返回行的查询会等到读完或关闭结果行才结束。提前退出 `Stream` 会关闭迭代器持有的结果行。如果返回部分结果后出错，仍会用最终错误结束同一次观测。直接使用原始结果行时，提前退出要关闭结果行，迭代结束后要检查 `Err()`。[扫描与流式读取](../src/zh-hans/10-scanning-and-streaming.md)
+`ckexec.QueryPlugin` 实现 `Start(ctx context.Context, event ckexec.QueryStartEvent) ckexec.QueryScope`：
 
-`QueryEnd` 包含耗时、行数（可用性由 `HasRows` 标记）、查询统计和取值范围有限的错误分类。原始 SQL 和原始错误需要分别启用。库会捕获钩子和日志记录器的 panic，让查询正常返回结果，其余钩子也能继续执行（`REL-003`）。如果没有配置插件或日志记录器，查询会直接执行，省去为观测分配内存、计算指纹和调度钩子的开销。[错误与安全](../src/zh-hans/18-errors-and-security.md)
+- `Start` 钩子按注册顺序执行；`Finish(ckexec.QueryFinishEvent)` 回调按**逆注册顺序**对每次操作精确执行一次——涵盖 `StreamMapped` 提前 `break`、`DynamicCursor.Close()` 以及前缀行之后发生流中异常的场景。
+- 钩子与日志器 panic 均被隔离，不影响查询结果与其余 finish 回调完成（`REL-003`）。
+- **零分配快路径**：未配置 logger 或 plugin 时，`ckexec.Observe` 立即返回，跳过 `QueryStartEvent` 构造、SQL 指纹计算与钩子分发。
 
-### 用 slog 记录结构化日志
+### 使用标准库 `log/slog` 记录结构化日志
 
-`Logger` 提供 `Enabled(context.Context, slog.Level) bool` 和 `LogAttrs(context.Context, slog.Level, string, ...slog.Attr)`。标准库的 `*slog.Logger` 实现了这个接口。`NewSlogPlugin(logger, opts...)` 用调试级别记录操作开始和成功完成，用错误级别记录失败。
+`ckexec.NewSlogPlugin(logger *slog.Logger, opts ...ckexec.SlogOption)` 仅依赖 Go 标准库 `log/slog`：
 
-| 配置 | 作用 |
-| --- | --- |
-| `WithSlogLevel(level)` | 设置插件的最低日志级别。日志记录器仍会用自己的 `Enabled` 方法判断是否记录。 |
-| `WithSlogUnsafeStatement(true)` | 向这个显式配置的 slog 插件提供原始 SQL 文本。 |
-| `WithSlogUnsafeErrorDiagnostics(true)` | 向这个显式配置的 slog 插件提供原始错误，供日志记录使用。 |
-| `Config.Logger` 和 `Config.LogLevel` | 在 `Config.Plugins` 之前注册内置 slog 插件。用 `LogLevelValue(slog.LevelDebug)` 设置日志级别指针，使用 DSN 时可传入 `WithLogLevel`。内置插件从 `Config` 读取允许暴露原始 SQL 和错误的开关。 |
+- **默认安全低基数**：仅记录 `op`、`transport`、`query_id`、`duration_ms`、`rows`、`bytes`、`execution_state`、`error_kind`、`ch_code`，并在 `ctx` 存在有效 W3C `TraceContext` 时自动附带 `trace_id` 与 `span_id`。默认**绝不记录**原始 SQL、参数值、凭据或响应体。
+- **选项**：
+  - `ckexec.WithSlogLevel(level)`——设置插件最低日志级别。
+  - `ckexec.WithSlogUnsafeStatement(true)`——显式开启有界脱敏 SQL 记录（`RedactDiagnostic`）。
+  - `ckexec.WithSlogUnsafeErrorDiagnostics(true)`——显式开启有界脱敏原始错误记录。
+  - `ckexec.WithSlogMaxDiagnosticBytes(n)`——限制脱敏诊断文本字节上限（默认 `1024`，最大 `4096`）。
 
-查询插件示例记录了报表的建表、插入、查询和清理操作。[查询插件示例](../../examples/query-plugins/README.md)
+使用 `native.WithLogger(l)` 或 `ckhttp.WithLogger(l)` 会自动安装 `ckexec.NewSlogPlugin(l)`。
+
+`query-plugins` 示例组合了自定义生命周期钩子、`ckexec.NewSlogPlugin` 与 `ckotel.NewMetricsPlugin`。[查询插件示例](../../examples/query-plugins/README.md)
 
 
 [Example source: query-plugins](../../examples/query-plugins/)
@@ -3088,10 +2763,9 @@ go run ./cmd/ckgen -dir ./examples/codegen-typed-batch -out generated_schema_gen
 
 ```sql
 CREATE TEMPORARY TABLE `readings` (
-  `probe_id` String,
-  `signal` Float64
-)
-ENGINE = Memory
+    `probe_id` String,
+    `signal` Float64
+) ENGINE = Memory
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -3102,16 +2776,13 @@ ENGINE = Memory
 **insert readings**
 
 ```sql
-INSERT INTO `readings` (`probe_id`, `signal`) FORMAT Values
+INSERT INTO `readings` (`probe_id`, `signal`) VALUES ('alpha', 1.5), ('alpha', 2.5), ('beta', 4.0)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select readings**
@@ -3138,80 +2809,63 @@ DROP TEMPORARY TABLE IF EXISTS `readings`
 ```
 
 
-### W3C 追踪上下文
+### W3C Trace Context 传播
 
-用 `ParseTraceContext(traceparent, tracestate)` 验证收到的 W3C 字段，再用 `WithTraceContext(ctx, trace)` 把结果挂到上下文上。`TraceContextFromContext` 从上下文取出有效的值。`Traceparent()` 和 `Tracestate()` 分别序列化对应字段，`IsSampled()` 返回采样标志。
+`ckexec.TraceContext`（在 `ckotel` 中别名为 `ckotel.TraceContext`）在 `ckexec`、`ckotel`、`NewSlogPlugin`、`ckexec/native` 与 `ckexec/ckhttp` 间统一传递 `TraceID`、`SpanID`、`TraceFlags` 与 `TraceState`：
 
-HTTP 传输会发送 `traceparent` 和 `tracestate` 请求头。Native TCP 把追踪 ID、span ID、状态和标志写入 `ClientInfo`。用 `WithExecTrace` 为单次请求显式指定追踪上下文。请求没有追踪上下文时，采用第一个提供有效追踪上下文的插件返回的值。请求已有的追踪上下文优先。
+- 使用 `ckotel.ParseTraceparent(tp, ts...)` 与 `ckotel.FormatTraceparent(tc)` 解析和格式化。
+- 使用 `ckotel.ContextWithTrace(ctx, tc)` 与 `ckotel.TraceFromContext(ctx)` 读写上下文。
+- HTTP(S) 通过 `traceparent` 与 `tracestate` 请求头透传有效追踪上下文。
+- Native TCP 在 `ClientInfo` 中按 ClickHouse 每 64 位字字节序翻转规则编码并传递。
 
-### 零依赖遥测
+### 零依赖 OpenTelemetry 契约（`ckexec/ckotel`）
 
-如果要接入自己的追踪器或指标记录器，用 `github.com/ecospec/go-ckom/otel`。`otel.Plugin(tracer, opts...)` 返回 `ckom.QueryPlugin`。
+`github.com/ecospec/go-ckom/ckexec/ckotel` 在零外部依赖下遵循 OpenTelemetry Database Semantic Conventions（`db.system.name=clickhouse`、`db.operation.name`、`db.namespace`、`db.query.summary`、`db.response.status_code`、`db.response.returned_rows`、`network.peer.address`、`network.peer.port`、`error.type`）：
 
-| API | 作用 |
+| `ckexec/ckotel` API | 职责 |
 | --- | --- |
-| `Tracer.Start(ctx, SpanStart)` | 创建 span 并返回它的上下文。`SpanStart` 包含 span 名称、查询元数据和属性。 |
-| `Span.TraceContext()` 和 `Span.Finish(SpanResult)` | 分别提供追踪传播所需的上下文，以及最终状态、耗时、行数、统计和分类。`SpanStatus` 的取值为 `StatusUnset`、`StatusOK` 或 `StatusError`。 |
-| `Metrics.ObserveQuery(ctx, LatencySample)` | 接收延迟和操作结果数据。只收集指标时，追踪器传 nil。 |
-| `Attribute` | 用 `StringAttr`、`IntAttr`、`Int64Attr`、`Float64Attr` 或 `BoolAttr` 创建标量属性。 |
-| `DiagnosticError` | 启用诊断后，保存脱敏的诊断消息和取值范围有限的错误类型。 |
-
-| 选项 | 作用 |
-| --- | --- |
-| `WithAttributes(attrs...)` | 添加标量属性。内置数据库字段和最终错误字段为保留字段。 |
-| `WithMetrics(metrics)` | 设置延迟观测器。 |
-| `WithIncludeStatement(bool)` | 控制是否包含客户端提供的 SQL 文本。未设置时，客户端提供文本即可包含。 |
-| `WithIncludeRowCount(bool)` | 控制 span 是否包含行数属性。查询模式默认在有行数时包含这些属性。`SpanResult` 和 `LatencySample` 仍带有 `Rows` 和 `HasRows`。 |
-| `WithIncludeErrorDiagnostics(bool)` | 允许导出脱敏后的异常消息，默认关闭。 |
-| `WithPropagateTraceContext(bool)` | 请求缺少追踪上下文时，允许有效且已采样的 span 为出站请求提供追踪上下文。 |
-| `WithMaxDiagnosticBytes(n)` | 限制诊断消息的长度。默认 1,024 字节，上限 4,096 字节。 |
-| `WithOptions(opts)` | 在选项列表的当前位置设置完整的 `otel.Options` 值。 |
-
-导出 SQL 语句或错误诊断时，分别检查客户端和插件这两处开关。要显式启用 SQL 导出，将 `Config.UnsafeIncludeStatement` 与 `WithIncludeStatement(true)` 搭配使用。要显式启用错误诊断导出，将 `Config.UnsafeIncludeErrorDiagnostics` 与 `WithIncludeErrorDiagnostics(true)` 搭配使用。客户端开关决定插件能收到哪些数据。设置 `WithIncludeStatement(false)` 后，即使客户端提供了 SQL，插件也不会导出它。追踪会在脱敏后报告长度受限的 `DiagnosticError`。原始语句可能包含字面量。
-
-下面的程序在离线环境下执行一条命令，记录日志并测量命令耗时。
+| `NewTracingPlugin(tracer, opts...)` | 通过 `ckotel.Tracer`（`Start(ctx, SpanStart) -> (ctx, Span)`）创建客户端 Span，并将 `span.TraceContext()` 注入 `ctx` 供线协议与 `slog` 关联（默认 `WithPropagateTraceContext(true)`）。 |
+| `NewMetricsPlugin(rec, opts...)` | 通过 `ckotel.MetricsRecorder` 上报低基数 `ckotel.MetricObservation` 样本（绝不含原始 SQL 或 ID）。 |
+| `Attribute` 构造器 | `StringAttr`、`IntAttr`、`Int64Attr`、`Float64Attr`、`BoolAttr`。 |
+| 追踪与指标选项 | `WithTracingAttributes`、`WithMetricsAttributes`、`WithIncludeStatement`、`WithIncludeErrorDiagnostics`、`WithPropagateTraceContext`、`WithMaxDiagnosticBytes`。 |
 
 ```go
 package main
 
 import (
 	"context"
-	"log"
 	"log/slog"
 	"os"
 
-	ckom "github.com/ecospec/go-ckom"
-	"github.com/ecospec/go-ckom/otel"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/ckexec/ckotel"
 )
 
-type metrics struct{ logger *slog.Logger }
+type logMetrics struct{ logger *slog.Logger }
 
-func (m metrics) ObserveQuery(ctx context.Context, sample otel.LatencySample) {
-	m.logger.InfoContext(ctx, "ClickHouse latency",
-		"operation", sample.Operation, "duration", sample.Duration)
+func (m logMetrics) RecordQuery(ctx context.Context, obs ckotel.MetricObservation) {
+	m.logger.InfoContext(ctx, "clickhouse_metric",
+		"op", obs.Operation,
+		"duration_ms", obs.Duration.Milliseconds(),
+		"status", obs.Status.String(),
+	)
 }
 
 func main() {
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	client, err := ckom.Open(ckom.Config{
-		Protocol:  ckom.ProtocolHTTP,
-		Transport: ckom.NewRecordingTransport(nil),
-		Plugins: []ckom.QueryPlugin{
-			ckom.NewSlogPlugin(logger),
-			otel.Plugin(nil, otel.WithMetrics(metrics{logger: logger})),
-		},
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	plugins := []ckexec.QueryPlugin{
+		ckexec.NewSlogPlugin(logger),
+		ckotel.NewMetricsPlugin(logMetrics{logger: logger}),
+	}
+	ctx, obs := ckexec.Observe(context.Background(), plugins, "SELECT 1", func() ckexec.QueryStartEvent {
+		return ckexec.QueryStartEvent{Operation: "SELECT", Transport: "native", Database: "default"}
 	})
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer client.Close()
-	if err := client.Exec(context.Background(), "SELECT 1"); err != nil {
-		log.Fatal(err)
-	}
+	_ = ctx
+	obs.Finish(1, 8, true, ckexec.QueryStats{Rows: 1}, nil)
 }
 ```
 
-追踪示例为会话报表创建子 span，经 HTTP 传播已采样的追踪上下文，并打印已结束的 span 和延迟样本。[OTel 追踪示例](../../examples/otel-tracing/README.md)
+`otel-tracing` 示例在临时表会话中同时运行 `ckotel.NewTracingPlugin`、`ckotel.NewMetricsPlugin` 与 `ckexec.NewSlogPlugin`，验证 HTTP `traceparent` 透传以及 `slog` 日志中的 `trace_id`/`span_id` 关联。[OTel 追踪示例](../../examples/otel-tracing/README.md)
 
 
 [Example source: otel-tracing](../../examples/otel-tracing/)
@@ -3220,10 +2874,9 @@ func main() {
 
 ```sql
 CREATE TEMPORARY TABLE `readings` (
-  `probe_id` String,
-  `signal` Float64
-)
-ENGINE = Memory
+    `probe_id` String,
+    `signal` Float64
+) ENGINE = Memory
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -3234,16 +2887,13 @@ ENGINE = Memory
 **insert readings**
 
 ```sql
-INSERT INTO `readings` (`probe_id`, `signal`) FORMAT Values
+INSERT INTO `readings` (`probe_id`, `signal`) VALUES ('alpha', 1.5), ('alpha', 2.5), ('beta', 4.0)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select readings**
@@ -3270,112 +2920,98 @@ DROP TEMPORARY TABLE IF EXISTS `readings`
 ```
 
 
-### OpenTelemetry Go SDK 桥接
+### OpenTelemetry Go SDK 独立子模块（`contrib/otel`）
 
-如果使用 SDK 提供的追踪器或计量器，在应用模块中安装 `github.com/ecospec/go-ckom/contrib/otel`。桥接模块有自己的 `go.mod`。
+如需直接对接官方 OpenTelemetry Go SDK（`go.opentelemetry.io/otel v1.47.0`），引入独立子模块：
 
 ```sh
 go get github.com/ecospec/go-ckom/contrib/otel
 ```
 
-| 构造函数 | 作用 |
+| `contrib/otel` 构造器 | 行为 |
 | --- | --- |
-| `NewPlugin(tracer, meter, opts...)` | 返回使用 OTel 追踪器的查询插件。传入计量器时，插件也会使用它。追踪器为 nil 时，使用全局 tracer provider。 |
-| `NewTracingPlugin(tracer, opts...)` | 创建只做追踪的插件。 |
-| `NewTracer(tracer)` | 把 SDK 追踪器适配到根模块的 `otel.Tracer` 接口。 |
-| `NewMetrics(meter)` | 把计量器适配到 `otel.Metrics`。以秒为单位记录 `db.client.operation.duration`，并在适用时递增 `ckom.client.operation.count` 和 `ckom.client.operation.rows` 计数器。 |
+| `otel.NewPlugins(tracer, meter, opts...)` | 同时构造追踪与指标 `ckexec.QueryPlugin`（`meter == nil` 时仅返回追踪插件）。 |
+| `otel.NewTracingPlugin(tracer, opts...)` | 创建 OpenTelemetry Span（`tracer == nil` 时使用全局 `otel.GetTracerProvider()`），并将 W3C 追踪上下文注入 `ctx` 供 Native/HTTP 透传与 `slog` 关联。 |
+| `otel.NewMetricsPlugin(meter, opts...)` | 记录 `db.client.operation.duration`、`ckom.client.operation.count`、`ckom.client.operation.rows`、`ckom.client.operation.bytes` 与 `ckom.client.error.count`。 |
+| `otel.NewTracer(tracer)` / `otel.NewMetrics(meter)` | 底层适配器，分别实现 `ckotel.Tracer` 与 `ckotel.MetricsRecorder`。 |
 
-桥接模块提供 `WithIncludeStatement`、`WithIncludeRowCount`、`WithIncludeErrorDiagnostics`、`WithPropagateTraceContext` 和 `WithMaxDiagnosticBytes`。桥接模块的 `WithAttributes` 接受 OpenTelemetry 的标量 `attribute.KeyValue` 值。把生成的插件传给客户端，调用客户端时传入应用的 span 上下文。SQL 文本和错误诊断仍受相同的客户端开关控制。[OTel 追踪示例](../../examples/otel-tracing/README.md)
+选项与 `ckotel` 保持一致：`WithAttributes`、`WithTracingAttributes`、`WithMetricsAttributes`、`WithIncludeStatement`、`WithIncludeErrorDiagnostics`、`WithPropagateTraceContext` 与 `WithMaxDiagnosticBytes`。
 
-### 离线记录请求
+### 离线测试
 
-`ckom.NewRecordingTransport(inner)` 记录规范化后的传输请求，也可以把请求转发给 `inner`。测试命令时传 nil，无需服务器。也可以包装按脚本响应的传输，以固定的结果行和错误测试查询。`Requests()` 返回 `[]ckom.RecordedRequest` 快照，每项都嵌入 `TransportRequest`。可以对 SQL、参数、设置和格式做断言。记录里包含请求数据，测试时用预设值。[示例指南](../src/zh-hans/19-examples-guide.md#capture-sql-offline)
+由于 `ckexec.Executor`、`ckexec.BatchExecutor`、`ckexec.ColumnBlock` 与 `ckexec.BlockStream` 都是开放接口（并内置 `ckexec.MemBlock`、`ckexec.MemColumn` 与 `ckexec.NewStringColumn`），单元测试可直接实现轻量内存执行器或本地 `httptest.Server`，无需连接 ClickHouse 即可断言 `query.CompiledPlan`、参数、设置与插件事件。[示例指南](../src/zh-hans/19-examples-guide.md#capture-sql-offline)
 
 ## 连接池与故障转移
 
-复用客户端，让多个操作共享传输连接。用 `PoolConfig` 配置 Native TCP 套接字的租用规则和 HTTP 连接，并列出建连失败时可用的备用端点。如果无法确定上一次操作的结果，先由应用判断能否重试写入或重新发起流式查询。
+跨协程复用单个 `*native.Client` 或 `*ckhttp.Client` 以共享连接池。在 `native.Config` 或 `ckhttp.Config` 中配置连接数上限、超时时间与多端点故障转移策略。发送前的建连失败会自动切换备用端点；一旦请求字节可能已抵达 ClickHouse（`ExecutionStateUnknown`），驱动绝不自动重放写入。
 
 
-### 连接数限制与超时
+### 连接上限与超时
 
-设置 `Config.Pool`，或在用 DSN 建立客户端时传入 `ckom.WithPool`。Native TCP 为每次协议交互独占租用一个已完成握手的套接字。查询会一直占用连接，直到关闭结果行。批处理会一直占用连接，直到完成或中止。连接池在复用空闲套接字前先用 Ping/Pong 验证连接。遇到异常、过期或协议状态失步的套接字，连接池会将它淘汰。
+- **Native TCP（`ckexec/native`）**：每次查询或 `InsertBlock` 独占借出一条已完成握手的 TCP 套接字。空闲连接复用前通过 `Ping`/`Pong` 探活；处于非同步协议边界或被取消超时打断的套接字会永久退役。
+- **HTTP(S)（`ckexec/ckhttp`）**：复用 `http.Transport` 连接池。将流读至 `io.EOF` 或调用 `Close()` 后响应体释放、连接归还连接池。
 
-如果本次执行未指定角色，而租用的 Native 套接字上仍保留客户端上次设置的角色，客户端会先在该套接字上执行 `SET ROLE DEFAULT`，再发送新语句。[客户端与传输方式](../src/zh-hans/03-clients-and-transports.md)
-
-HTTP 使用 `http.Transport` 的连接池。读完结果行或关闭响应后，相关资源便会释放。自定义 `RoundTripper` 自行管理连接策略。
-
-| `PoolConfig` 字段 | Native TCP | 默认 HTTP 传输 |
+| 配置字段 | `native.Config`（Native TCP） | `ckhttp.Config`（HTTP/S） |
 | --- | --- | --- |
-| `MaxOpenConns` | 限制套接字总数，包括正在建立的套接字。0 表示不限。 | 用 `MaxConnsPerHost`。 |
-| `MaxIdleConns` | 限制所有地址合计保留的空闲套接字数。0 表示不保留。 | 限制所有主机合计的空闲连接数。0 表示使用默认值 100。 |
-| `ConnMaxLifetime` | 复用或归还套接字时，如果已超过最长寿命，就淘汰它。0 表示不限。 | 不覆盖连接寿命。 |
-| `ConnMaxIdleTime` | 取出空闲套接字时，拒绝已超过空闲时限的套接字。0 表示不限。 | 设置 `IdleConnTimeout`。0 表示使用 90 秒。 |
-| `MaxIdleConnsPerHost` | 仅用于 HTTP。 | 限制每台主机的空闲连接数。0 表示使用标准库默认值。 |
-| `MaxConnsPerHost` | 仅用于 HTTP。 | 限制每台主机的连接总数，包括正在建立、活跃和空闲的连接。0 表示不限。 |
-| `DialTimeout` | 限制每个端点的建连总耗时，包括拨号、TLS 握手和 Native Hello。0 表示使用 5 秒。 | 配置默认拨号器。0 表示使用 30 秒。 |
-| `ReadTimeout` | 设置后，限制显式 Ping 和空闲套接字验证的耗时。 | 用请求上下文或 `RequestTimeout` 限制响应体的读取时间。 |
-| `TLSHandshakeTimeout` | 使用 `DialTimeout` 的建连时限。 | 限制 TLS 握手的耗时。0 表示使用 10 秒。 |
-| `ResponseHeaderTimeout` | 仅用于 HTTP。 | 限制写完请求后等待响应头的时间。0 表示不限。 |
+| `MaxOpenConns` | 限制已打开与建连中的套接字总数（0 表示不限）。 | 请使用 `MaxConnsPerHost`。 |
+| `MaxIdleConns` | 限制跨地址保留的空闲套接字数。 | 限制跨主机保留的空闲连接数（0 默认 100）。 |
+| `MaxIdleConnsPerHost` | Native 使用 `MaxIdleConns`。 | 限制单主机最大空闲连接数。 |
+| `MaxConnsPerHost` | Native 使用 `MaxOpenConns`。 | 限制单主机活跃、建连中与空闲连接总数（0 表示不限）。 |
+| `ConnMaxLifetime` | 超过该存活时长后淘汰套接字。 | 由传输与空闲超时管理。 |
+| `ConnMaxIdleTime` | 借出时丢弃空闲超时的套接字。 | 对应 `IdleConnTimeout`（0 默认 90 秒）。 |
+| `DialTimeout` | 覆盖 TCP 拨号、TLS 握手与 Native Hello。 | 配置默认拨号器超时。 |
+| `ReadTimeout` | 约束 Ping 与空闲连接探活超时。 | 响应体受 `ctx` 或 `RequestTimeout` 约束。 |
+| `TLSHandshakeTimeout` | 纳入 `DialTimeout` 预算。 | 约束 TLS 握手超时（0 默认 10 秒）。 |
+| `ResponseHeaderTimeout` | 仅 HTTP。 | 约束等待响应头的最长时间。 |
+| `RequestTimeout` | 默认单次操作超时。 | 默认单次操作超时。 |
 
-用请求上下文或 `Config.RequestTimeout` 限制查询执行和读取结果行的时间。调用方停止读取时，及时关闭流。[扫描与流式读取](../src/zh-hans/10-scanning-and-streaming.md)
+### 多端点故障转移策略
 
-### 配置多个端点
-
-用 `Config.Endpoints` 配置 HTTP 或 HTTPS URL，或用 `Config.Addrs` 配置 Native TCP 的 `host:port` 地址。使用结构化字段配置端点时，用 `Config.Auth` 提供共享凭据。DSN 可以包含用逗号分隔的主机列表。[客户端与传输](../src/zh-hans/03-clients-and-transports.md)
+通过 `native.Config.Addrs`、`ckhttp.Config.Endpoints` 或逗号分隔的 DSN 主机列表配置多个端点。两个驱动提供相同的故障转移策略：
 
 | 策略 | 起始端点 |
 | --- | --- |
-| `FailoverInOrder` | 从列表的第一项开始。这是默认策略。 |
-| `FailoverRoundRobin` | 每次发起 HTTP 请求或建立新的 Native 连接时，向后移动一个位置。 |
-| `FailoverRandom` | 每次发起 HTTP 请求或建立新的 Native 连接时，随机选择起始位置。 |
-
-遇到符合故障转移条件的建连错误，传输层会按列表顺序尝试其余端点，到末尾后从头继续。复用 Native 连接时，地址保持不变。因此，轮询和随机策略分散的是新建的 Native 连接。
+| `FailoverInOrder` | 每次从索引 0 开始（默认）。 |
+| `FailoverRoundRobin` | 每次 HTTP 请求或新建 Native 拨号顺次轮转起始位置。 |
+| `FailoverRandom` | 每次 HTTP 请求或新建 Native 拨号随机选择起始位置。 |
 
 ```go
-package example
+package pooling
 
 import (
 	"time"
 
-	ckom "github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec/ckhttp"
 )
 
-func OpenReplicas() (*ckom.Client, error) {
-	return ckom.Open(ckom.Config{
-		Protocol:       ckom.ProtocolHTTP,
-		Endpoints:      []string{"https://ch-a.example:8443", "https://ch-b.example:8443"},
-		Failover:       ckom.FailoverRoundRobin,
-		RequestTimeout: 15 * time.Second,
-		Pool: ckom.PoolConfig{
-			MaxIdleConns:          32,
-			MaxIdleConnsPerHost:   16,
-			MaxConnsPerHost:       32,
-			DialTimeout:           2 * time.Second,
-			ResponseHeaderTimeout: 5 * time.Second,
-		},
+func OpenReplicas() (*ckhttp.Client, error) {
+	return ckhttp.Open(ckhttp.Config{
+		Endpoints:             []string{"https://ch-a.example:8443", "https://ch-b.example:8443"},
+		Failover:              ckhttp.FailoverRoundRobin,
+		RequestTimeout:        15 * time.Second,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   16,
+		MaxConnsPerHost:       32,
+		DialTimeout:           2 * time.Second,
+		ResponseHeaderTimeout: 5 * time.Second,
 	})
 }
 ```
 
-<a name="fail-over-before-sending"></a>
+### 仅在发送前故障转移
 
-### 发送前的故障转移
+遇到符合条件的发送前建连失败（例如 TCP 拒连或发送查询前的 Native Hello 失败）时，传输层按列表顺序尝试剩余端点。
 
-Native 在发送查询之前，如果套接字连接建立失败或 Hello 交互失败，可以试另一个地址。HTTP 如果能确认建连失败发生在取得连接、写入请求头或读取请求体之前，可以试另一个端点。收到 HTTP 503 等服务器响应时，传输层会把请求被拒绝的结果返回给调用方。
+- HTTP 503 等明确的服务端响应会以 `ckexec.ExecutionStateRejected` 立即返回调用方，不会静默重试。
+- 请求字节可能已发出后的任何失败均返回 `ckexec.ExecutionStateUnknown`，绝不自动重放。[错误与安全](../src/zh-hans/18-errors-and-security.md#decide-whether-to-retry)
 
-只要请求可能已经发出，传输层就会直接返回错误，避免重放操作。即使服务器已经接受写入，或调用方已经收到部分结果行，响应丢失或流中断仍可能导致 `ExecutionStateUnknown`。重试前先确认操作具备幂等性，或核对上一次操作的结果。[错误与安全](../src/zh-hans/18-errors-and-security.md#decide-whether-to-retry)
+### 健康检查、自定义网络与会话绑定
 
-### 健康探测与自定义网络配置
+- 调用 `client.Ping(ctx)` 探测端点活性（HTTP 走 `GET /ping`，Native TCP 走 `Ping`/`Pong`）。若需绕过返回 HTTP 503 的节点，可在发起查询前由应用层先探活选点。
+- 两个驱动均支持自定义 `DialContext`；`ckhttp.Config` 还支持 `RoundTripper`、`ProxyURL` 与 `DisableProxy`（默认沿用 `http.ProxyFromEnvironment`）。
+- `ckexec.RunInSession` 将 HTTP 会话绑定到单个端点、将 Native 会话绑定到独占单套接字租约；固定套接字断开即结束会话连续性，不会静默把临时表或事务迁移到其他副本。[会话、临时表与事务](../src/zh-hans/11-sessions-and-temp-tables.md)
 
-`HealthCheck(ctx)` 是 `Ping(ctx)` 的别名，已弃用。HTTP 探测 `/ping`。Native 租用一个连接，发送 Ping 并等待 Pong。一次探测只检查端点当时的状态。如果应用想绕开明确返回 503 的端点，可以先用单端点客户端逐一探测，再选择端点。
-
-- `DialContext` 为 Native TCP 和内置 HTTP 传输提供自定义拨号器。拨号器需要响应上下文取消。
-- `RoundTripper` 替换内置 HTTP 往返传输，包括连接池、拨号器和代理配置。要触发 HTTP 故障转移，错误必须能表明建连失败发生在请求发送前。包装传输时，保留请求上下文和其中的追踪钩子。
-- `ProxyURL` 显式指定 HTTP 代理。`DisableProxy` 优先，设置后会禁用代理。否则，内置传输使用 `http.ProxyFromEnvironment`。
-
-`RunInSession` 把 HTTP 请求固定到同一个端点，整个会话都使用同一个有效会话 ID。Native 会话使用固定到一个地址的专用连接池，池中只有一个套接字。一旦这个套接字丢失，会话的临时状态就会失效。需要时新建会话并重建状态。会话内的请求不会把临时表迁移到其他副本。[会话与临时表](../src/zh-hans/11-sessions-and-temp-tables.md)
-
-连接池故障转移示例展示两种处理方式。端口关闭时，传输层会自动切换端点。收到 503 后，应用自行选择端点。[连接池与故障转移示例](../../examples/pool-failover/README.md)
+`pool-failover` 示例演示了 `ckhttp.FailoverInOrder` 自动绕过关闭端口，以及应用层借助 `client.Ping` 绕过 HTTP 503 副本。[连接池与故障转移示例](../../examples/pool-failover/README.md)
 
 
 [Example source: pool-failover](../../examples/pool-failover/)
@@ -3392,104 +3028,85 @@ SELECT toUInt8(1) AS ready, hostName() AS node, currentDatabase() AS database
 -- format = JSON
 ```
 
-## sqlcompat 与 database/sql
+## `ckexec/stdsql` 与外部驱动
 
-用 `sqlcompat` 接入需要标准 `*sql.DB` 的迁移工具或应用接口。这个适配器封装 go-ckom 客户端，支持 DDL、非事务迁移、命令、标量查询和 Native INSERT 批次。需要带类型的 ClickHouse 列、增量发送批次、会话或协议元数据时，用主客户端。
+由于 Layer 3（`query`、`cksql`、`ckadmin`）纯编译产出驱动无关的 `query.CompiledPlan` 和 `query.InsertSpec`，且 Layer 4（`ckexec`）暴露开放的 `Executor`/`BatchExecutor` 接口，go-ckom 可以无缝对接 Go 标准库 `database/sql`、`clickhouse-go/v2` 与 `ch-go`——同时确保核心 SQL 构建层零外部驱动与零 `database/sql` 依赖。
 
 
-### go-ckom 为什么提供列式 API
+### `ckexec/stdsql`（全仓唯一 `database/sql` 导入点）
 
-主客户端负责 Native TCP 和 HTTP 的列式执行。它能发送多列数据块、分次发送同一批数据，还能读取数据流及其 ClickHouse 元数据。标准 SQL 驱动接口每次接收或返回一行数据，支持 `nil`、`int64`、`float64`、`bool`、`[]byte`、`string` 和 `time.Time` 这 7 种标准值类型。
+`github.com/ecospec/go-ckom/ckexec/stdsql` 是整个仓库**唯一**允许导入 `database/sql` 和 `database/sql/driver` 的包（由 `TestStrictUnidirectionalDAG` 与 `.golangci.yml` 强制门禁）。它支持三种互补用法：
 
-经过驱动接口时，每个单元格的值都要装箱，`Rows.Scan` 还要再转换一次。具体取决于值和目标类型，这一步可能复制数据或使用反射。带类型的批处理可以批量填充整列。数组、有序映射、元组、嵌套值及聚合状态需要用能保留 ClickHouse 类型语义的形式表示，或显式转成文本。适配器用 `sql.Rows` 提供普通的结果行流。主客户端的独立结果可用 `RawRows.Totals()` 和 `RawRows.Extremes()` 读取。标准 SQL 接口也没有用于接收 ClickHouse Progress 和 ProfileInfo 数据包的回调。
+| 用法 | `ckexec/stdsql` API | 说明 |
+| --- | --- | --- |
+| 1. 零包装下沉编译 | `stdsql.Target(positional...)` + `stdsql.Compile(plan, positional...)` | 将任意 Layer 3 `query.CompiledPlan` 下沉为 `stdsql.Call{SQL, Args}`：自动启用 `SettingsInlineForced`（内联 `SETTINGS join_use_nulls = 1` 等）、使用 `ckp_` 参数前缀，并将 `cktype` 值急切校验包装为 `driver.Valuer`，直接传入 `*sql.DB.QueryContext` / `ExecContext`。 |
+| 2. 包装既有 `*sql.DB` / `*sql.Conn` / `*sql.Tx` | `stdsql.Wrap(db, opts...)`（`WithBlockSize`、`WithCapabilities`、`WithPositional`） | 将任意 `stdsql.DBTX` 适配为 Layer 4 `ckexec.Executor`（支持 `BeginTx` 时亦实现 `ckexec.BatchExecutor`），并通过 `rows.NextResultSet()` 保留 ClickHouse `WITH TOTALS`。 |
+| 3. 在 `ckexec.Executor` 之上暴露 `*sql.DB` | `stdsql.OpenDB(drv, opts...)` · `stdsql.NewConnector(drv, opts...)` | 将 `*native.Client`、`*ckhttp.Client` 或任意 `ckexec.Executor` 适配为标准 `*sql.DB` / `driver.Connector`，并实现 `RowsNextResultSet`（`WITH TOTALS`）。 |
 
-标准库收到 `driver.ErrBadConn` 后可以重试驱动调用。如果写入请求已经发出，返回这个信号可能导致重复执行结果未知的操作。适配器只在请求尚未发出、失败符合重试条件且上下文仍然可用时，或在执行前发现逻辑连接已失效时，才发出重试信号。适配器保留结果未知的错误，也不会把流式读取失败报告为 `ErrBadConn`。[错误与安全](../src/zh-hans/18-errors-and-security.md#decide-whether-to-retry)
+#### `OpenDB` / `NewConnector` 选项与事务模式
 
-基准测试记录了各 API 在特定负载下的开销。适配器在写入测试中执行多条语句，在读取测试中只读取一次流式查询的结果。[兼容性与基准测试](../src/zh-hans/20-compatibility-and-benchmarks.md)
-
-### 打开数据库句柄
-
-| 入口 | 行为 |
+| `stdsql.DriverOption` | 作用 |
 | --- | --- |
-| `sqlcompat.OpenDB(client, opts...)` | 封装现有客户端并返回 `*sql.DB`。 |
-| `sqlcompat.NewConnector(client, opts...)` | 返回 `driver.Connector`，可传给 `sql.OpenDB`。连接器也实现 `io.Closer`。 |
-| `sqlcompat.OpenConnectorDSN(dsn, opts...)` | 用 DSN 打开客户端并返回对应的连接器。把连接器传给 `sql.OpenDB`。 |
-| `sqlcompat.Driver{Options: opts}` | 提供接受 DSN 的驱动入口。要用 `sql.Open`，在应用中调用一次 `sql.Register("ckom", sqlcompat.Driver{})`，也可以注册带选项的驱动实例。 |
-
-用完后关闭 `*sql.DB`。连接器默认只借用现有的 `*ckom.Client`，并负责关闭自己用 DSN 创建的客户端。用 `WithCloseClient(bool)` 可以覆盖这条规则。如果连接器负责关闭客户端，关闭连接器时会让活跃连接用完，最后一个连接关闭时再关闭客户端。`database/sql` 的连接池管理逻辑连接。底层的 HTTP 连接和 Native 连接租用由客户端管理。[连接池与故障转移](../src/zh-hans/16-pooling-and-failover.md)
-
-| 选项 | 作用 |
-| --- | --- |
-| `WithClientOptions(opts ...ckom.Option)` | 配置用 DSN 打开的客户端。与接受 DSN 的构造函数一起使用。 |
-| `WithExecOptions(opts ...ckom.ExecOption)` | 为查询和命令设置默认执行选项。 |
-| `WithSettings(settings ckom.Settings)` | 设置对整个连接器生效的 ClickHouse 设置。 |
-| `WithUInt64OverflowError(true)` | `UInt64` 大于 `math.MaxInt64` 时返回转换错误。 |
-
-### 绑定参数与扫描结果
-
-用 `sql.Named("id", value)` 搭配 `{id:UInt64}`，绑定参数时显式指定 ClickHouse 类型。适配器也接受 `@name`、`?` 和 `$1` 占位符，并从输入值推断类型。一条语句只能使用命名参数或位置参数中的一种。参数带着类型经底层传输发送。如果值为 nil，要显式使用 `Nullable(T)` 占位符，例如传入 `cktype.Null[T]()`。`cktype.Option[T]` 有值时绑定内部值，未设置时返回错误。
-
-对于 `IN (...)` 和 `NOT IN (...)`，如果列表由至少两个独立占位符组成，例如 `IN (?, ?)` 或 `NOT IN ($1, $2)`，且绑定值均非 nil、推断出的标量类型相同，适配器会将列表合并为一个绑定的 `Array(T)` 参数。包含混合类型、空值或表达式的列表仍使用逐个标量绑定。
+| `WithCloseExecutor(bool)` | 控制 `Connector.Close` 是否同步关闭底层 `ckexec.Executor`（默认 `false`，即借用）。 |
+| `WithExecOptions(opts...)` | 为查询和命令设置默认 `ckexec.ExecOption`。 |
+| `WithUInt64OverflowError(bool)` | 当 `UInt64 > math.MaxInt64` 时返回转换错误，而非转为十进制字符串。 |
+| `WithSessionTransactions()` | 显式 opt-in，使 `db.BeginTx` 启用固定 `SessionHandle` 上的 ClickHouse 显式会话事务（`BEGIN TRANSACTION` / `COMMIT` / `ROLLBACK`），替代默认的 ClickHouse Native 批量插入事务契约（`Begin -> Prepare INSERT -> Exec -> Commit`）。 |
 
 ```go
-package main
+package stdsqlbridge
 
 import (
 	"context"
 	"database/sql"
-	"fmt"
-	"log"
-	"os"
-	"time"
 
-	"github.com/ecospec/go-ckom/sqlcompat"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/ckexec/stdsql"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-func main() {
-	connector, err := sqlcompat.OpenConnectorDSN(os.Getenv("CKOM_DSN"))
-	if err != nil {
-		log.Fatal(err)
-	}
-	db := sql.OpenDB(connector)
-	defer db.Close()
+type probesTable struct {
+	schema.Table[probesTable, schema.CapPlain]
+	ProbeID schema.Col[string]
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	var id uint64
-	err = db.QueryRowContext(ctx, "SELECT {id:UInt64}", sql.Named("id", uint64(42))).Scan(&id)
+var probes = schema.Define("probes", func(t *probesTable, d *schema.Def[schema.CapPlain]) {
+	t.ProbeID = d.Col("probe_id", schema.String())
+	d.Engine(schema.Memory())
+})
+
+type probeRow struct {
+	ProbeID string `db:"probe_id"`
+}
+
+// Lower a Layer 3 plan directly into *sql.DB arguments with zero wrapper overhead.
+func QueryDirect(ctx context.Context, db *sql.DB, id string) (*sql.Rows, error) {
+	plan, err := query.From(probes).
+		Select(probes.ProbeID).
+		Where(probes.ProbeID.Eq(id)).
+		ToSQL(query.WithTarget(stdsql.Target()))
 	if err != nil {
-		log.Fatal(err)
+		return nil, err
 	}
-	fmt.Println(id)
+	call, err := stdsql.Compile(plan)
+	if err != nil {
+		return nil, err
+	}
+	return db.QueryContext(ctx, call.SQL, call.Args...)
+}
+
+// Or wrap an existing *sql.DB as a ckexec.Executor to use ScanStructs / QueryMapped.
+func QueryWrapped(ctx context.Context, db *sql.DB, id string) ([]probeRow, error) {
+	drv := stdsql.Wrap(db)
+	q := query.From(probes).Select(probes.ProbeID).Where(probes.ProbeID.Eq(id))
+	res, err := ckexec.ScanStructs[probeRow](ctx, drv, q)
+	return res.Rows, err
 }
 ```
 
-把 `CKOM_DSN` 设置为服务器的 HTTP 或 Native DSN。查询会打印 `42`。[客户端与传输](../src/zh-hans/03-clients-and-transports.md)
+#### 配合 Goose 执行非事务迁移
 
-| ClickHouse 结果 | 返回给 `database/sql` 的值 |
-| --- | --- |
-| 最大为 `Int64` 的有符号整数，以及 `UInt8`、`UInt16`、`UInt32` | `int64` |
-| `UInt64` | 返回 `int64`，上限为 `math.MaxInt64`。更大的值会返回精确的十进制文本，启用严格溢出检查时则会报错。 |
-| `Float32`、`Float64`、`BFloat16`、`Bool` | 浮点值转成 `float64`，Bool 转成 `bool`。 |
-| `String`、`FixedString`、枚举 | 返回文本。传输层提供字节时，返回字节。 |
-| `Int128`、`UInt128`、`Int256`、`UInt256`、十进制数、`UUID`、`IPv4`、`IPv6`、`Time`、`Time64` | 返回精确的字符串。十进制结果保留小数位数。 |
-| `Date`、`Date32`、`DateTime`、`DateTime64` | `time.Time`。日期表示 UTC 零点。 |
-| 数组、映射、元组和其他复合类型 | 返回 JSON 文本。Native 映射保留有序的条目列表。Native `Variant` 和 `Dynamic` 保留类型和值的标签。已序列化的 JSON，以及不透明聚合状态的文本或字节，都可以直接作为字符串返回。 |
-| SQL NULL | `nil`。扫描时用 `sql.NullString` 之类允许 NULL 的目标类型。 |
-
-有元数据时，`Rows.ColumnTypes()` 提供 ClickHouse 类型名、Go 扫描类型和是否允许 NULL，还会报告 `FixedString` 的长度，以及十进制数的精度和小数位数。`ScanType()` 为 `UInt64` 给出扫描目标类型，驱动仍会返回上表所列值类型中的一种。
-
-HTTP 响应提供写入摘要时，`RowsAffected()` 使用 `written_rows`，字段来自 `X-ClickHouse-Summary` 响应头。否则，使用客户端结果统计中的正数行数。Native 没有 HTTP 摘要，而且往往没有可用的受影响行数。这时 `RowsAffected()` 返回与 `errors.ErrUnsupported` 匹配的错误。适配器不支持 `LastInsertId()`。
-
-### 使用 Native TCP 批量执行预编译 INSERT
-
-通过 `db.BeginTx(ctx, nil)` 开启批次，再预编译 `INSERT INTO events (id, label) VALUES (?, ?)` 这类单行占位符语句。每次执行语句时缓冲一行。适配器使用 ClickHouse 返回的列定义，省略列名时同样适用。提交会发送批次，回滚或关闭驱动连接会丢弃已缓冲的行。关闭预编译语句后，已缓冲的行仍可提交。
-
-批次仅支持 Native TCP、默认事务选项和一种预编译 INSERT 语句。批次内的查询、直接执行 SQL 或不同的 INSERT 语句会返回 `ErrTransactionsUnsupported`。批次到达服务端后遵循 ClickHouse 的 INSERT 写入保证。提交失败时，结果可能未知，重试前请检查错误中的执行状态。
-
-### 运行非事务迁移
-
-在 goose 中选择 ClickHouse 方言，并使用适配器提供的 `*sql.DB`。在每个 SQL 迁移文件开头加上 `-- +goose NO TRANSACTION`，这样正向和反向迁移都无需调用 `Begin`。把要执行的语句逐条交给 goose，并考虑后续语句失败时已经生效的改动。[Goose SQL 迁移](https://github.com/pressly/goose#sql-migrations)
+将 `stdsql.OpenDB(client)` 交给 Goose 的 ClickHouse 方言，并在每份 SQL 迁移文件顶部标注 `-- +goose NO TRANSACTION`，使每条 DDL 在事务外顺序执行：
 
 ```sql
 -- +goose NO TRANSACTION
@@ -3500,149 +3117,144 @@ CREATE TABLE report_ids (id UInt64) ENGINE = MergeTree ORDER BY id;
 DROP TABLE report_ids;
 ```
 
-| 哨兵错误 | 含义 |
-| --- | --- |
-| `ErrTransactionsUnsupported` | 操作超出 Native INSERT 批次支持的范围。 |
-| `ErrUnsupportedValue` | 值无法绑定或表示。 |
-| `ErrNilClient` | 用于封装现有客户端的构造函数收到了 nil。 |
-| `ErrClosed` | 连接器已关闭。已关闭的预处理语句也会返回这个错误。 |
+### 外部 ClickHouse 驱动独立子模块（`contrib/`）
 
-用 `errors.Is` 检查包装后的哨兵错误。[DDL 与迁移](../src/zh-hans/12-ddl-and-migrations.md)
+两个第三方驱动桥接均放在 `contrib/` 独立 Go 模块中，保持根模块零外部依赖。两者都直接带外注入 Layer 3 预格式化的 `NativeText` 参数，绕开第三方驱动的占位符词法解析与转义缺陷。
+
+#### `contrib/clickhousev2`（`clickhouse-go/v2`）
+
+```sh
+go get github.com/ecospec/go-ckom/contrib/clickhousev2
+```
+
+- `clickhousev2.Wrap(conn driver.Conn, opts...) *Driver`：实现 `ckexec.Executor` 与 `ckexec.BatchExecutor`（无缝支持 `ScanStructs`、`ReadInto`、`StreamMapped`、`ReadBlocks`、`InsertBlock`、`InsertStructs`、`QueryPlugin` 与 `slog`）。选项：`WithBlockSize`、`WithDatabase`、`WithServerAddress`、`WithSettings`、`WithTimeout`、`WithLogger`、`WithPlugins`。
+- `clickhousev2.BuildWireCall(plan query.CompiledPlan) (WireCall, error)`：纯编译桥接，将 `plan.OrderedParams`（`NativeText`）与 `EffectiveSettings()` 转为 `clickhouse.Parameters` 与 `clickhouse.Settings`；调用 `call.Context(ctx)` 通过 `clickhouse.Context` 带外传递参数，避免占位符词法及 `clickhouse.Named`/`big.Int` 问题。
+
+#### `contrib/chgo`（`ch-go`）
+
+```sh
+go get github.com/ecospec/go-ckom/contrib/chgo
+```
+
+- `chgo.Wrap(runner chgo.Doer, opts...) *Driver`：将 `*ch.Client` 或 `*chpool.Pool` 包装为 Layer 4 `ckexec.Executor` 与 `ckexec.BatchExecutor`（流式输出列式 `MemBlock` 并基于 `proto.Input` 批量写入）。选项：`WithDatabase`、`WithServerAddress`、`WithSettings`、`WithTimeout`、`WithLogger`、`WithPlugins`。
+- `chgo.BuildProtoQuery(plan query.CompiledPlan) (ProtoQuery, error)`：将 `plan` 转换为经校验的 SQL 主体搭配 FieldDump 安全的 `[]proto.Parameter` 与 `[]ch.Setting`（`pq.Query()` 返回可直接执行的 `ch.Query`），防范未转义参数注入（`ch-go#1198`）。
 
 ## 错误与安全
 
-用错误种类定位故障，用执行状态判断重试是否安全。即使已经收到有效的结果行，也要检查流是否正常结束。在应用边界绑定参数值、验证标识符，并使用取值范围有限的错误标签。
+通过 `*ckexec.Error` 的 `ErrorKind` 定位故障阶段，依据 3 态 `ExecutionState` 判断重试是否安全。遥测指标使用 `ckexec.ClassifyError` 保持低基数，SQL 模板通过 `query`/`cksql`/`ckadmin` 静态把关，并在消费流式结果后始终检查终端错误。
 
 
-### 检查带类型的错误
+### 检查类型化错误
 
-| API | 提供的信息 |
+| `ckexec` API | 暴露信息 |
 | --- | --- |
-| `*ckom.Error` | 错误种类、执行状态、操作、查询和会话 ID、HTTP 状态码或 ClickHouse 错误码，以及可用的底层错误原因。 |
-| `*ckom.DecodeError` | 解码失败的值、行索引、列或路径、预期类型和错误原因。它也能匹配 `*ckom.Error`。 |
-| `*ckom.ServerException` | ClickHouse 错误码，以及可用的异常名称、消息、堆栈和嵌套异常。查看 `ckom.Error.Exception`。 |
-| `AsClickHouseError(err)`、`IsClickHouseError(err)` | 查找错误链中种类和执行状态都能识别的 `*ckom.Error`。客户端错误也可能匹配。 |
-| `AsDecodeError(err)`、`IsDecodeError(err)` | 查找错误链中的解码错误。 |
+| `*ckexec.Error` | `Kind`、`ExecutionState`、脱敏 `Message`、`Operation`、`QueryID`、`SessionID`、`HTTPStatus`、`ClickHouseCode`、`ClickHouseName`、`ResponseText`、`RequestTimeout`、`Exception` 与 `Cause`。 |
+| `*ckexec.DecodeError` | `Path`、`Column`、`ExpectedType`、`RowIndex`、`CauseValue` 与底层原因。 |
+| `*ckexec.ServerException` | Native TCP 服务端异常的 `Code`、`Name`、`Message`、`Stack` 与 `Nested` 嵌套链（`Error.Exception`）。 |
+| `AsClickHouseError(err)` / `IsClickHouseError(err)` | 提取包含合法种类和执行状态的 `*ckexec.Error`。 |
+| `AsDecodeError(err)` / `IsDecodeError(err)` | 提取包装的 `*ckexec.DecodeError`。 |
+| 哨兵错误 | `ErrNoRows`、`ErrMultipleRows`、`ErrMissingCapability`、`ErrTransactionsUnsupported`、`ErrEmbeddedPointerField`。 |
 
-`ErrorKind` 只允许 `client_validation`、`session`、`internal`、`decode`、`request_failed`、`timeout` 和 `aborted`。查看错误字段，区分本地验证失败、传输失败、服务器拒绝请求，以及收到响应后解码失败。
+`ckexec.ErrorKind` 为封闭集合：`client_validation`、`session`、`internal`、`decode`、`request_failed`、`timeout` 与 `aborted`。服务端拒绝时，`Error.Message` 与 `err.Error()` 均已脱敏为 ClickHouse 错误码/名称或 HTTP 状态码；需要详细排障文本时，显式读取 `Error.ResponseText`（HTTP 认证失败时已清空）或 `Error.Exception`（Native TCP）。
 
-HTTP 和 Native TCP 上的服务器拒绝错误都会对 `Error.Message` 和 `err.Error()` 做脱敏处理。错误文本会使用可用的 ClickHouse 错误码和名称或 HTTP 状态码。需要主动查看诊断信息时，HTTP 的 `Error.ResponseText` 保留长度受限的服务器响应文本，认证失败时会清空该字段。Native TCP 的 `Error.Exception` 保留大小受限的异常详情。这些诊断字段可能包含服务器返回的 SQL 或绑定值。
+### 依据 `ExecutionState` 决定是否重试
 
-<a name="decide-whether-to-retry"></a>
-
-### 判断是否重试
-
-| `ExecutionState` | 含义 | 调用方怎么处理 |
+| `ckexec.ExecutionState` | 含义 | 调用方动作 |
 | --- | --- | --- |
-| `not_sent`（`ExecutionStateNotSent`） | 请求尚未发出，操作就已失败。 | 先修正验证或会话问题。遇到暂时的建连错误，可以用新的上下文或备用端点重试。 |
-| `rejected`（`ExecutionStateRejected`） | 服务器拒绝了请求，或客户端拒绝了响应，例如解码失败。 | 查看错误码和种类，修正导致失败的问题。解码失败可能发生在执行之后，服务器异常也无法证明操作已经回滚。 |
-| `unknown`（`ExecutionStateUnknown`） | 传输层无法确定服务器端的执行结果。 | 重试写入前，按查询 ID 或应用键核对结果，或者依据经过验证的幂等策略重试。重新读取前，要考虑已经消费的结果行。 |
+| `ExecutionStateNotSent`（`"not_sent"`） | 本地失败或请求字节尚未抵达服务端。 | 修正参数/会话错误；发送前网络建连失败可安全切换端点或用新上下文重试。 |
+| `ExecutionStateRejected`（`"rejected"`） | 明确的服务端拒绝或本地解码拒绝。 | 检查 `ClickHouseCode` / `HTTPStatus` / `Kind`。注意多块批量插入中途报错并不会回滚此前已确认的块。 |
+| `ExecutionStateUnknown`（`"unknown"`） | 超时、取消、提交中途断连或截断响应导致服务端结果未知。 | **严禁自动重放写入。** 先通过 `QueryID` 或业务幂等键对账；重跑读请求前考虑已消费的前缀行。 |
 
-超时或取消可能发生在发送前，也可能发生在发送后。直接查看执行状态，避免根据错误文本猜测。遇到未分类的错误时，谨慎处理。内置故障转移只在确认失败发生在请求发送前的建连阶段时，才会尝试其他端点。[连接池与故障转移](../src/zh-hans/16-pooling-and-failover.md#fail-over-before-sending)
+### 使用封闭低基数错误标签
 
-### 用取值范围有限的错误标签
+`ckexec.ClassifyError(err)` 将任意错误映射为 `ckexec.SafeErrorClassification`（`ErrorType`、`Kind`、`ExecutionState`、`StatusCode`、`ClickHouseCode`、`HTTPStatus`），底层查表覆盖 **647 个 ClickHouse 错误码** 与 **64 个 HTTP 状态码**。未识别代码归入 `_OTHER`，避免动态服务端消息拉爆指标基数或泄露绑定值。
 
-`ClassifyError(err)` 返回供遥测使用的 `SafeErrorClassification`。分类覆盖 647 个可识别的 ClickHouse 错误码和 64 个已分配的 HTTP 状态码。遇到已识别的 ClickHouse 错误码时，分类会提供它的规范名称和错误码标签。没有 ClickHouse 错误码时，分类会使用已分配的 HTTP 状态码作为状态标签。无法识别的代码会省略。未知的错误种类或执行状态映射到 `_OTHER`，无类型的错误归为通用的 `Error` 类型。错误为 nil 时，返回空分类。
-
-记录分类字段可以降低错误报告的基数。原始错误可能包含服务器消息、堆栈跟踪、SQL 片段或输入值。如果两处诊断开关都允许导出，根模块的 OTel 插件会遮盖可识别的凭据，并限制诊断消息的长度。显式启用 slog 的不安全选项会暴露原始错误。[插件与 OpenTelemetry](../src/zh-hans/15-plugins-and-otel.md)
+显式开启诊断导出（`WithSlogUnsafeErrorDiagnostics`、`ckotel.WithIncludeErrorDiagnostics`）时，`ckexec.RedactDiagnostic(msg, limit)` 会剔除控制字符、擦除凭据/URL userinfo 并限制 UTF-8 字节长度。
 
 ```go
-package example
+package errlog
 
 import (
 	"context"
 	"log/slog"
 
-	ckom "github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
 )
 
 func LogQueryFailure(ctx context.Context, logger *slog.Logger, err error) {
 	if err == nil {
 		return
 	}
-	safe := ckom.ClassifyError(err)
+	safe := ckexec.ClassifyError(err)
 	logger.ErrorContext(ctx, "ClickHouse request failed",
-		"error_type", safe.ErrorType, "error_kind", safe.Kind,
-		"execution_state", safe.ExecutionState, "status_code", safe.StatusCode)
+		"error_type", safe.ErrorType,
+		"error_kind", safe.Kind,
+		"execution_state", safe.ExecutionState,
+		"status_code", safe.StatusCode,
+	)
 }
 ```
 
-### 检查响应是否正常结束
+### 流中异常与主动终止
 
-HTTP 可能先返回 200 状态码和有效的结果行，之后才发出 ClickHouse 异常。服务器支持 25.11+ 的带标签格式时，带内异常帧以 `\r\n__exception__\r\n<tag>\r\n` 开头。读取器会验证响应声明的 `X-ClickHouse-Exception-Tag`、帧尾标签和消息的字节长度。遇到旧版帧格式时，读取器会回看响应尾部的 64 KiB，只在符合条件的边界检查异常是否从该处开始。单独出现的 `__exception__` 可能只是普通的行数据。
+- **HTTP(S)**：ClickHouse 可能先返回 HTTP 200 和若干有效前缀行再抛出异常。`ckexec/ckhttp` 会依据 `X-ClickHouse-Exception-Tag` 校验 25.11+ 带标签 `\r\n__exception__\r\n<tag>\r\n...` 帧与消息字节长度，旧版服务器则回退到有锚点的 64 KiB 尾部检测。
+- **Native TCP**：异常以类型化 `Exception` 包送达。
+- 无论是否读到有效前缀行，务必关闭流并检查 `StreamMapped` 终端错误或 `DynamicCursor.Err()`。
+- 需主动终止服务端长查询时，调用侧绑定 `ckexec.WithQueryID(id)`，再用 `ckexec.Run` 执行 `ckadmin.KillQuery(id).Sync().ToSQL()`。
 
-Native TCP 用带类型的 `Exception` 数据包报告服务器异常，包里包含错误码、名称、消息、堆栈和可选的嵌套异常。两种传输都可能在最终失败前返回开头的有效结果行。检查 `Rows.Err()` 或 `Stream` 返回的最终错误，提前退出时关闭结果行。[扫描与流式读取](../src/zh-hans/10-scanning-and-streaming.md)
+### 编译期 SQL 安全与工程不变量
 
-### 安全地构建和验证 SQL
+- **常量与密封模板**：`cksql.SQL` 仅接受编译期字符串常量；`cksql.Embed` 仅接受编译器密封 `embed.FS` 与常量路径。传入运行期字符串或任意 `fs.FS` 在编译期即报错。
+- **变更 `WHERE` 守卫**：`ckadmin.LightweightDelete`、`AlterDelete` 与 `AlterUpdate` 拒绝空谓词、省略谓词或受可选过滤污染的谓词（`expr.Opt`、`expr.OptSlice`、`expr.When`）。租户/RBAC 鉴权列表请使用 fail-closed 的 `expr.RequiredSlice`（空列表输出 `0 = 1`）。
+- **字面量转义与设置校验**：`expr.Contains` 在添加通配符前先转义 `\`、`%` 与 `_`；`query.ValidateSettings` 拒绝非法/保留键与大小写重复键。
 
-用带类型的构建器或 `cksql.SQL` 绑定参数值，后者的模板只接受常量。单个标识符用 `cksql.Identifier`，限定标识符用 `cksql.QualifiedIdentifier`。`ValidateIdentifier` 验证单个标识符。`ValidateSingleStatement` 用词法分析器识别引号内的文本和注释，只接受一条语句，允许末尾带一个分号，拒绝额外的语句。这项检查限定了语句边界。允许执行哪些 SQL 操作仍由调用方决定。
-
-要按字面量匹配子串，用 `ckom.Contains` 或 `ckom.ContainsIgnoreCase`。它们会先转义值中的 `%`、`_` 和反斜杠，再在两侧加上通配符并绑定参数。用 `ValidateSettings` 验证由输入拼成的设置。验证器会拒绝无效或保留的名称、忽略大小写后重复的名称，以及不支持的值。启用 `async_insert` 后，实际生效的设置也会强制要求写入确认。[用 cksql 编写原始 SQL](../src/zh-hans/13-raw-sql-cksql.md)
-
-#### 只能接收可信输入的 API
-
-这些 API 会把调用方传入的文本作为 SQL 发送。只传常量或由程序自身控制的文本，请求数据一律用绑定的实参和经过验证的标识符传入。
-
-| API | 必须可信的输入 |
+| 编号 | 安全与可靠性不变量 |
 | --- | --- |
-| `Exec`、`Command`、`ExecRaw`、`QueryRaw`、`RawQuery`、`QueryColumnMetadata` | `sql` 字符串。优先用 `ExecFragment` 和 `RawQueryFragment` 搭配 `cksql.SQL`。 |
-| `Session.CreateTemporaryTableRaw`、`ExplainOptions.RawStatement` | 完整的语句。 |
-| `ExecCompiled` | 不是由构建器生成时的 `Statement` 和 `Body`。 |
-| 通过 `sqlcompat` 执行的 `database/sql` 查询 | 查询文本。 |
-| `cksql.Raw`、`ckom.RawFragment` | 整个字符串，作为 `cksql.SQL` 的实参时也一样。 |
-| `cksql.Build` | 每个普通 `string` 部分。 |
-| `cksql.Format` | 模板。 |
+| `F1` | `Enum8` 与 `Enum16` 校验有符号位宽并独立转义枚举标签。 |
+| `SEC-001` | 原始 SQL 强制编译期常量（`cksql.SQL`）或密封 `embed.FS`（`cksql.Embed`）；`ckadmin` 变更禁止空/污染 `WHERE`。 |
+| `SEC-002` | 单一参数收集器跨 CTE、子查询、联合查询与 `INSERT ... SELECT` 统一分配 `{ckp_N:Type}`、预格式化 `HTTPText`/`NativeText` 与强制设置。 |
+| `SEC-003` | `RunInSession` 在建表前校验并登记临时表名，在独立超时下按 LIFO 逆序清理，并保留回调主错误。 |
+| `SEC-004` | HTTP 在协议边界识别带标签与旧版流内异常，并在报告终端错误前完整保留有效前缀行。 |
+| `SEC-005` | 默认 `slog` 与 `ckotel` 遥测仅输出封闭分类与低基数字段；显式开启诊断导出时强制有界脱敏。 |
+| `SEC-006` | `ParseDSN` 从端点剥离 URL userinfo，并在解析失败时返回固定诊断而不泄露凭据。 |
+| `REL-001` | 统一归一化后的有效会话 ID 同时驱动线协议参数、O(1) FIFO 队列、端点亲和性与遥测字段。 |
+| `REL-002` | 流式批量写入在发送前校验输入、幂等关闭底层接收器并保留主错误。 |
+| `REL-003` | 日志器与 `QueryPlugin` 的 panic 均被隔离，不影响查询结果与其余 finish 钩子执行。 |
 
-### 安全与可靠性约束
-
-| ID | 必须满足的约束 |
-| --- | --- |
-| `F1` | 枚举描述符验证有符号 `Enum8` 和 `Enum16` 成员的取值范围，并单独转义标签。 |
-| `SEC-002` | 同一个参数收集器分配 `{orm_paramN:Type}` 占位符，并在嵌套计划和外层计划之间保留类型、值和强制设置。 |
-| `SEC-003` | 会话验证临时表名称，登记并清理自己创建的对象，同时保留回调返回的错误。 |
-| `SEC-004` | HTTP 异常检测在支持标签格式时验证响应边界和带标签的帧，否则用范围受限的旧版检测。最终失败前已返回的有效结果行仍然可用。 |
-| `SEC-005` | 遥测默认使用安全字段和取值范围有限的分类。按需启用 OTel 错误诊断后，插件会脱敏并限制消息长度。 |
-| `SEC-006` | DSN 有效时，提取认证信息并去掉端点 URL 中的用户信息。DSN 无效时，只返回固定的 `invalid ClickHouse DSN` 诊断消息，不回显凭据。 |
-| `REL-001` | 传输、限流、路由和事件统一使用同一个规范化的有效会话 ID。显式禁用会话与省略会话 ID 的行为不同。 |
-| `REL-002` | 上传时先验证，再取得数据源。每个数据源只关闭一次，并保留主要错误。仅在关闭失败是唯一错误时返回这个错误。 |
-| `REL-003` | 库会隔离日志记录器和钩子的故障，避免影响查询结束与其他钩子。 |
-| `REL-004` | API 同步验证。流式上传的数据生产端出错时，错误会在操作边界返回。 |
-| `REL-005` | HTTP 合并请求头前先规范化名称。单次调用的请求头覆盖默认值，受保护的传输、会话和路由请求头最后应用。 |
-
-协议和验证细节见[架构](../architecture.md)。
+完整的依赖门禁与协议细节见[架构文档](../architecture.md)。
 
 ## 示例指南
 
-运行示例，看看如何用公共 API 构建、发送 ClickHouse 查询并扫描结果。18 个示例命令都支持离线捕获 SQL。带构建标签的测试会在真实服务器上运行这些流程。各示例的 README 分别说明所需输入和配置步骤。
+`examples/` 中的 18 个可运行示例均基于 v2 分层公共包编写（`cktype`、`expr`、`schema`、`query`、`cksql`、`ckexec`、`ckexec/native`、`ckexec/ckhttp`、`ckexec/ckotel`）。每个示例都支持 `-capture-json` 离线 SQL 捕获、带竞态检测的离线单元测试，以及带构建标签的实机 ClickHouse 端到端测试。
 
 
 ### 运行示例
 
-在仓库根目录运行离线测试并启用竞态检测器。这些测试无需 ClickHouse 服务器。
+在仓库根目录运行全部离线示例测试（无需容器或服务器）：
 
 ```sh
-go test -count=1 -race ./examples/...
+GOWORK=off go test -count=1 -race ./examples/...
 ```
 
-用 `go run ./examples/<dir> -capture-json` 捕获任意示例的 JSON 输出。同一命令每次输出相同的结果。下面的命令会打印 Decimal 报表发出的请求。
+使用 `-capture-json` 输出任意示例的确定性 SQL 捕获：
 
 ```sh
-go run ./examples/decimal-sum -capture-json
+GOWORK=off go run ./examples/decimal-sum -capture-json
 ```
 
-用 Docker 测试环境运行端到端测试，也可以让带构建标签的测试连接到已有的临时 ClickHouse 实例。为实例设置 `CKOM_E2E_HTTP_URL`、`CKOM_E2E_NATIVE_ADDR`、`CKOM_E2E_USER` 和 `CKOM_E2E_PASSWORD`。Native TCP 批处理示例需要 Native 地址。有多项测试会创建并删除临时使用的数据库。[端到端测试指南](../../e2e/README.md)
+运行针对真实 ClickHouse 的端到端测试：
 
 ```sh
-make e2e
-# With live endpoints and credentials already configured:
+make test:e2e
+# 或指向既有一次性 ClickHouse 实例：
 CKOM_E2E=1 go test -tags=e2e -v ./examples/...
 ```
 
-<a name="capture-sql-offline"></a>
+环境变量与凭据说明见[端到端测试指南](../../e2e/README.md)。
 
 ### 离线捕获 SQL
 
-用 `ckom.NewRecordingTransport` 包装传输，就能检查客户端发送的内容。下面的程序把内部传输设为 nil，离线返回命令成功的结果，并打印对应的 SQL。需要扫描结果行的示例可以包装按脚本响应的传输，或用本地 HTTP 测试服务提供响应。
+由于 Layer 4 `ckexec.Executor` 是开放接口，只需几行代码即可在不连接网络的情况下记录每个 `query.CompiledPlan`：
 
 ```go
 package main
@@ -3652,34 +3264,53 @@ import (
 	"fmt"
 	"log"
 
-	ckom "github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
+type probeTable struct {
+	schema.Table[probeTable, schema.CapPlain]
+	ID schema.Col[string]
+}
+
+var probes = schema.Define("probes", func(t *probeTable, d *schema.Def[schema.CapPlain]) {
+	t.ID = d.Col("id", schema.String())
+	d.Engine(schema.Memory())
+})
+
+type recorder struct{ plans []query.CompiledPlan }
+
+func (r *recorder) Capabilities() ckexec.DriverCap   { return ckexec.CapNativeParams }
+func (r *recorder) CompileTarget() query.CompileTarget { return query.DefaultTarget() }
+func (r *recorder) QueryBlocks(context.Context, query.CompiledPlan, ...ckexec.ExecOption) (ckexec.BlockStream, error) {
+	return nil, ckexec.ErrNoRows
+}
+func (r *recorder) ExecPlan(_ context.Context, p query.CompiledPlan, _ ...ckexec.ExecOption) (ckexec.ExecSummary, error) {
+	r.plans = append(r.plans, p)
+	return ckexec.ExecSummary{}, nil
+}
+
 func main() {
-	recorder := ckom.NewRecordingTransport(nil)
-	client, err := ckom.Open(ckom.Config{
-		Protocol:  ckom.ProtocolHTTP,
-		Transport: recorder,
-	})
+	plan, err := query.InsertInto(probes).Row(probes.ID.Set("alpha")).ToSQL()
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer client.Close()
-
-	if err := client.Exec(context.Background(), "SELECT 1"); err != nil {
+	rec := &recorder{}
+	if _, err := ckexec.Run(context.Background(), rec, plan); err != nil {
 		log.Fatal(err)
 	}
-	for _, request := range recorder.Requests() {
-		fmt.Println(request.SQL)
+	for _, p := range rec.plans {
+		fmt.Println(p.Statement)
 	}
 }
 ```
 
-### 常用 SQL 与类型
+### 核心 SQL 与类型
 
-#### 精确的十进制合计
+#### 精确十进制合计
 
-用 `fn.SumDecimal` 对活跃探针的读数求和，再扫描精确的 `Decimal(38, 5)` 结果。[十进制求和](../../examples/decimal-sum/README.md)
+使用 `expr.Sum` + `.Cast(schema.Decimal(38, 5))` 统计活跃探针读数，并通过 `ckexec.Bind` + `QueryMapped` 解码精确 `cktype.Decimal`。[decimal-sum](../../examples/decimal-sum/README.md)
 
 
 [Example source: decimal-sum](../../examples/decimal-sum/)
@@ -3688,46 +3319,26 @@ func main() {
 
 ```sql
 CREATE TEMPORARY TABLE `probes` (
-  `probe_id` String,
-  `signal` Decimal(20, 5),
-  `status` Int16
-)
-ENGINE = Memory
+    `probe_id` String,
+    `signal` Decimal(20, 5),
+    `status` Int16
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert probes**
 
 ```sql
-INSERT INTO `probes` (`probe_id`, `signal`, `status`) FORMAT Values
-('alpha', 1.10001, 1), ('alpha', 2.20002, 1), ('beta', 9.99999, 0)
+INSERT INTO `probes` (`probe_id`, `signal`, `status`) VALUES ('alpha', CAST('1.10001' AS Decimal(20, 5)), 1), ('alpha', CAST('2.20002' AS Decimal(20, 5)), 1), ('beta', CAST('9.99999' AS Decimal(20, 5)), 0)
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select probes**
 
 ```sql
-SELECT `probes`.`probe_id`, CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) AS `total`, toTypeName(CAST(sum(`probes`.`signal`) AS Decimal(38, 5))) AS `total_type` FROM `probes` WHERE (`probes`.`status` = {orm_param1:Int16}) GROUP BY `probes`.`probe_id` ORDER BY CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) DESC, `probes`.`probe_id` ASC LIMIT 20
--- param orm_param1 = 1
+SELECT `probes`.`probe_id`, CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) AS `total`, toTypeName(CAST(sum(`probes`.`signal`) AS Decimal(38, 5))) AS `total_type` FROM `probes` WHERE `probes`.`status` = {ckp_1:Int16} GROUP BY `probes`.`probe_id` ORDER BY CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) DESC, `probes`.`probe_id` ASC LIMIT 20
+-- param ckp_1 = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -3736,17 +3347,12 @@ SELECT `probes`.`probe_id`, CAST(sum(`probes`.`signal`) AS Decimal(38, 5)) AS `t
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `probes`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
-#### 按字面量搜索
+#### 字面量搜索
 
-搜索包含通配符和反斜杠的子串，匹配时区分大小写。UTC 时间戳单独作为参数传入。[字面量搜索](../../examples/literal-search/README.md)
+用 `expr.Contains` 匹配包含 `%`、`_` 和 `\` 的区分大小写子串，并绑定 `DateTime64(3, 'UTC')` `time.Time` 参数。[literal-search](../../examples/literal-search/README.md)
 
 
 [Example source: literal-search](../../examples/literal-search/)
@@ -3755,46 +3361,26 @@ DROP TEMPORARY TABLE IF EXISTS `probes`
 
 ```sql
 CREATE TEMPORARY TABLE `probes` (
-  `probe_id` String,
-  `seen_at` DateTime64(3, 'UTC')
-)
-ENGINE = Memory
+    `probe_id` String,
+    `seen_at` DateTime64(3, 'UTC')
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert probes**
 
 ```sql
-INSERT INTO `probes` (`probe_id`, `seen_at`) FORMAT Values
-('Needle%_\\tail', 1767225600000), ('NeedleX_\\tail', 1767225600000), ('Needle%X\\tail', 1767225600000), ('Needle%_tail', 1767225600000), ('old-Needle%_\\tail', 1767225599999)
+INSERT INTO `probes` (`probe_id`, `seen_at`) VALUES ('Needle%_\\tail', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('NeedleX_\\tail', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('Needle%X\\tail', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('Needle%_tail', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('old-Needle%_\\tail', toDateTime64('2025-12-31 23:59:59.999', 3, 'UTC'))
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select probes**
 
 ```sql
-SELECT `probes`.`probe_id` FROM `probes` WHERE ((`probes`.`probe_id` LIKE {orm_param1:String}) AND (`probes`.`seen_at` >= {orm_param2:DateTime64(3, 'UTC')})) ORDER BY `probes`.`probe_id` ASC LIMIT 5
--- param orm_param1 = %Needle\\%\\_\\\\tail%
--- param orm_param2 = 2026-01-01 00:00:00.000
+SELECT `probes`.`probe_id` FROM `probes` WHERE (position(`probes`.`probe_id`, {ckp_1:String}) > 0) AND (`probes`.`seen_at` >= {ckp_2:DateTime64(3, 'UTC')}) ORDER BY `probes`.`probe_id` ASC LIMIT 5
+-- param ckp_1 = Needle%_\\tail
+-- param ckp_2 = 2026-01-01 00:00:00.000
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -3803,17 +3389,12 @@ SELECT `probes`.`probe_id` FROM `probes` WHERE ((`probes`.`probe_id` LIKE {orm_p
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `probes`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
 #### 追踪列表
 
-按页读取项目中的追踪记录。支持可选的过滤条件和稳定排序，再单独统计所有符合条件的行数。[追踪列表](../../examples/trace-list/README.md)
+结合 `expr.Opt`、`expr.Has` 与稳定排序分页浏览追踪记录，并从同一不可变基础查询派生 `ckexec.Scalar[uint64]` 总数查询。[trace-list](../../examples/trace-list/README.md)
 
 
 [Example source: trace-list](../../examples/trace-list/)
@@ -3822,16 +3403,15 @@ DROP TEMPORARY TABLE IF EXISTS `probes`
 
 ```sql
 CREATE TEMPORARY TABLE `traces` (
-  `project_id` String,
-  `trace_id` String,
-  `name` String,
-  `user_id` String,
-  `tags` Array(String),
-  `latency_ms` Float64,
-  `total_cost` Decimal(18, 6),
-  `timestamp` DateTime64(3, 'UTC')
-)
-ENGINE = Memory
+    `project_id` String,
+    `trace_id` String,
+    `name` String,
+    `user_id` String,
+    `tags` Array(String),
+    `latency_ms` Float64,
+    `total_cost` Decimal(18, 6),
+    `timestamp` DateTime64(3, 'UTC')
+) ENGINE = Memory
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -3843,24 +3423,20 @@ ENGINE = Memory
 **insert_traces**
 
 ```sql
-INSERT INTO `traces` (`project_id`, `trace_id`, `name`, `user_id`, `tags`, `latency_ms`, `total_cost`, `timestamp`) FORMAT Values
-('acme', 't1', 'chat', 'alice', ['prod'], 820.0, 0.001200, 1772359200000), ('acme', 't2', 'chat', 'bob', ['prod', 'beta'], 2400.0, 0.004500, 1772359500000), ('acme', 't3', 'summarize', 'alice', ['prod'], 1500.0, 0.002000, 1772359800000), ('acme', 't4', 'chat', 'alice', ['staging'], 3100.0, 0.006100, 1772360100000), ('acme', 't5', 'chat', 'carol', [], 450.0, 0.000700, 1772360100000), ('other', 'x1', 'chat', 'alice', ['prod'], 9000.0, 0.100000, 1772360400000)
+INSERT INTO `traces` (`project_id`, `trace_id`, `name`, `user_id`, `tags`, `latency_ms`, `total_cost`, `timestamp`) VALUES ('acme', 't1', 'chat', 'alice', ['prod'], 820.0, CAST('0.001200' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:00:00.000', 3, 'UTC')), ('acme', 't2', 'chat', 'bob', ['prod','beta'], 2400.0, CAST('0.004500' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:05:00.000', 3, 'UTC')), ('acme', 't3', 'summarize', 'alice', ['prod'], 1500.0, CAST('0.002000' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:10:00.000', 3, 'UTC')), ('acme', 't4', 'chat', 'alice', ['staging'], 3100.0, CAST('0.006100' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:15:00.000', 3, 'UTC')), ('acme', 't5', 'chat', 'carol', [], 450.0, CAST('0.000700' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:15:00.000', 3, 'UTC')), ('other', 'x1', 'chat', 'alice', ['prod'], 9000.0, CAST('0.100000' AS Decimal(18, 6)), toDateTime64('2026-03-01 10:20:00.000', 3, 'UTC'))
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **list_traces**
 
 ```sql
-SELECT `traces`.`trace_id`, `traces`.`name`, `traces`.`user_id`, `traces`.`latency_ms`, `traces`.`total_cost`, `traces`.`timestamp` FROM `traces` WHERE (`traces`.`project_id` = {orm_param1:String}) ORDER BY `traces`.`timestamp` DESC, `traces`.`trace_id` ASC LIMIT 2 OFFSET 0
--- param orm_param1 = acme
+SELECT `traces`.`trace_id`, `traces`.`name`, `traces`.`user_id`, `traces`.`latency_ms`, `traces`.`total_cost`, `traces`.`timestamp` FROM `traces` WHERE `traces`.`project_id` = {ckp_1:String} ORDER BY `traces`.`timestamp` DESC, `traces`.`trace_id` ASC LIMIT 2 OFFSET 0
+-- param ckp_1 = acme
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -3873,8 +3449,8 @@ SELECT `traces`.`trace_id`, `traces`.`name`, `traces`.`user_id`, `traces`.`laten
 **count_traces**
 
 ```sql
-SELECT count() AS `count` FROM `traces` WHERE (`traces`.`project_id` = {orm_param1:String})
--- param orm_param1 = acme
+SELECT count() AS `count` FROM `traces` WHERE `traces`.`project_id` = {ckp_1:String}
+-- param ckp_1 = acme
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -3899,7 +3475,7 @@ DROP TEMPORARY TABLE IF EXISTS `traces`
 
 #### 网站分析
 
-在 UTC 半开时间区间内按路径分组，统计页面浏览次数和精确的去重访客数。[网站分析](../../examples/website-analytics/README.md)
+在半开 UTC 时间窗内使用 `expr.Count()`、`expr.UniqExact(...)` 与 `ckexec.ScanStructs` 按路径统计浏览量与精确独立访客。[website-analytics](../../examples/website-analytics/README.md)
 
 
 [Example source: website-analytics](../../examples/website-analytics/)
@@ -3908,51 +3484,31 @@ DROP TEMPORARY TABLE IF EXISTS `traces`
 
 ```sql
 CREATE TEMPORARY TABLE `website_events` (
-  `site_id` String,
-  `user_id` String,
-  `name` String,
-  `pathname` String,
-  `timestamp` DateTime64(3, 'UTC')
-)
-ENGINE = Memory
+    `site_id` String,
+    `user_id` String,
+    `name` String,
+    `pathname` String,
+    `timestamp` DateTime64(3, 'UTC')
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert_website_events**
 
 ```sql
-INSERT INTO `website_events` (`site_id`, `user_id`, `name`, `pathname`, `timestamp`) FORMAT Values
-('example.com', 'alice', 'pageview', '/', 1767225600000), ('example.com', 'alice', 'pageview', '/', 1767268800000), ('example.com', 'bob', 'pageview', '/', 1767311999999), ('example.com', 'alice', 'pageview', '/pricing', 1767268800000), ('example.com', 'before', 'pageview', '/', 1767225599999), ('example.com', 'at-end', 'pageview', '/', 1767312000000), ('other.example', 'other', 'pageview', '/', 1767268800000), ('example.com', 'custom', 'signup', '/', 1767268800000)
+INSERT INTO `website_events` (`site_id`, `user_id`, `name`, `pathname`, `timestamp`) VALUES ('example.com', 'alice', 'pageview', '/', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC')), ('example.com', 'alice', 'pageview', '/', toDateTime64('2026-01-01 12:00:00.000', 3, 'UTC')), ('example.com', 'bob', 'pageview', '/', toDateTime64('2026-01-01 23:59:59.999', 3, 'UTC')), ('example.com', 'alice', 'pageview', '/pricing', toDateTime64('2026-01-01 12:00:00.000', 3, 'UTC')), ('example.com', 'before', 'pageview', '/', toDateTime64('2025-12-31 23:59:59.999', 3, 'UTC')), ('example.com', 'at-end', 'pageview', '/', toDateTime64('2026-01-02 00:00:00.000', 3, 'UTC')), ('other.example', 'other', 'pageview', '/', toDateTime64('2026-01-01 12:00:00.000', 3, 'UTC')), ('example.com', 'custom', 'signup', '/', toDateTime64('2026-01-01 12:00:00.000', 3, 'UTC'))
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **query_pageviews**
 
 ```sql
-SELECT `website_events`.`pathname`, count() AS `pageviews`, uniqExact(`website_events`.`user_id`) AS `visitors` FROM `website_events` WHERE ((`website_events`.`site_id` = {orm_param1:String}) AND (`website_events`.`name` = {orm_param2:String}) AND (`website_events`.`timestamp` >= {orm_param3:DateTime64(3, 'UTC')}) AND (`website_events`.`timestamp` < {orm_param4:DateTime64(3, 'UTC')})) GROUP BY `website_events`.`pathname` ORDER BY `website_events`.`pathname` ASC
--- param orm_param1 = example.com
--- param orm_param2 = pageview
--- param orm_param3 = 2026-01-01 00:00:00.000
--- param orm_param4 = 2026-01-02 00:00:00.000
+SELECT `website_events`.`pathname`, count() AS `pageviews`, uniqExact(`website_events`.`user_id`) AS `visitors` FROM `website_events` WHERE (`website_events`.`site_id` = {ckp_1:String}) AND (`website_events`.`name` = {ckp_2:String}) AND (`website_events`.`timestamp` >= {ckp_3:DateTime64(3, 'UTC')}) AND (`website_events`.`timestamp` < {ckp_4:DateTime64(3, 'UTC')}) GROUP BY `website_events`.`pathname` ORDER BY `website_events`.`pathname` ASC
+-- param ckp_1 = example.com
+-- param ckp_2 = pageview
+-- param ckp_3 = 2026-01-01 00:00:00.000
+-- param ckp_4 = 2026-01-02 00:00:00.000
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -3961,11 +3517,6 @@ SELECT `website_events`.`pathname`, count() AS `pageviews`, uniqExact(`website_e
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `website_events`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
@@ -3973,7 +3524,7 @@ DROP TEMPORARY TABLE IF EXISTS `website_events`
 
 #### 左连接
 
-保留没有匹配项的探针。用允许 NULL 的值和匹配标记，区分没有匹配到任务和匹配到名称为空的任务。[左连接](../../examples/left-join/README.md)
+在 `join_use_nulls = 1` 下保留未匹配探针，用 `expr.Nullable` 将右表列抬升为 2 态 `cktype.Nullable[string]`，并用 `missions.ProbeID.IsNotNull()` 投影匹配标记。[left-join](../../examples/left-join/README.md)
 
 
 [Example source: left-join](../../examples/left-join/)
@@ -3982,76 +3533,41 @@ DROP TEMPORARY TABLE IF EXISTS `website_events`
 
 ```sql
 CREATE TEMPORARY TABLE `probes` (
-  `probe_id` String
-)
-ENGINE = Memory
+    `probe_id` String
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **create missions**
 
 ```sql
 CREATE TEMPORARY TABLE `missions` (
-  `probe_id` String,
-  `name` String
-)
-ENGINE = Memory
+    `probe_id` String,
+    `name` String
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert probes**
 
 ```sql
-INSERT INTO `probes` (`probe_id`) FORMAT Values
-('alpha'), ('beta'), ('gamma')
+INSERT INTO `probes` (`probe_id`) VALUES ('alpha'), ('beta'), ('gamma')
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert missions**
 
 ```sql
-INSERT INTO `missions` (`probe_id`, `name`) FORMAT Values
-('alpha', 'Voyager'), ('gamma', '')
+INSERT INTO `missions` (`probe_id`, `name`) VALUES ('alpha', 'Voyager'), ('gamma', '')
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select probes**
 
 ```sql
-SELECT `probes`.`probe_id`, `missions`.`name` AS `mission`, `missions`.`matched` FROM `probes` LEFT JOIN (SELECT *, toUInt8(1) AS `matched` FROM `missions`) AS `missions` ON (`probes`.`probe_id` = `missions`.`probe_id`) ORDER BY `probes`.`probe_id` ASC LIMIT 10
+SELECT `probes`.`probe_id`, `missions`.`name` AS `mission`, `missions`.`probe_id` IS NOT NULL AS `matched` FROM `probes` LEFT JOIN `missions` ON `probes`.`probe_id` = `missions`.`probe_id` ORDER BY `probes`.`probe_id` ASC LIMIT 10
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
 -- setting join_use_nulls = 1
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -4060,11 +3576,6 @@ SELECT `probes`.`probe_id`, `missions`.`name` AS `mission`, `missions`.`matched`
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `missions`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **drop probes**
@@ -4072,17 +3583,12 @@ DROP TEMPORARY TABLE IF EXISTS `missions`
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `probes`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
-#### 用 ASOF 匹配价格
+#### ASOF 报价匹配
 
-为每笔成交匹配时间不晚于成交时刻的最新报价，保留精确的十进制价格。[ASOF 价格匹配](../../examples/asof-price/README.md)
+通过 `AsofLeftJoin` 将每笔成交匹配到成交时刻及之前的最新报价，并保留精确 `cktype.Nullable[cktype.Decimal]` 价格。[asof-price](../../examples/asof-price/README.md)
 
 
 [Example source: asof-price](../../examples/asof-price/)
@@ -4091,79 +3597,44 @@ DROP TEMPORARY TABLE IF EXISTS `probes`
 
 ```sql
 CREATE TEMPORARY TABLE `trades` (
-  `trade_id` UInt32,
-  `symbol` String,
-  `trade_time` DateTime64(3, 'UTC')
-)
-ENGINE = Memory
+    `trade_id` UInt32,
+    `symbol` String,
+    `trade_time` DateTime64(3, 'UTC')
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **create quotes**
 
 ```sql
 CREATE TEMPORARY TABLE `quotes` (
-  `symbol` String,
-  `quote_time` DateTime64(3, 'UTC'),
-  `price` Decimal(20, 5)
-)
-ENGINE = Memory
+    `symbol` String,
+    `quote_time` DateTime64(3, 'UTC'),
+    `price` Decimal(20, 5)
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert trades**
 
 ```sql
-INSERT INTO `trades` (`trade_id`, `symbol`, `trade_time`) FORMAT Values
-(6, 'BTCUSD', 1767261599000), (4, 'ETHUSD', 1767261605000), (2, 'BTCUSD', 1767261605000), (8, 'ETHUSD', 1767261610000), (5, 'DOGEUSD', 1767261620000), (1, 'BTCUSD', 1767261600000), (7, 'BTCUSD', 1767261630000), (3, 'BTCUSD', 1767261610000)
+INSERT INTO `trades` (`trade_id`, `symbol`, `trade_time`) VALUES (6, 'BTCUSD', toDateTime64('2026-01-01 09:59:59.000', 3, 'UTC')), (4, 'ETHUSD', toDateTime64('2026-01-01 10:00:05.000', 3, 'UTC')), (2, 'BTCUSD', toDateTime64('2026-01-01 10:00:05.000', 3, 'UTC')), (8, 'ETHUSD', toDateTime64('2026-01-01 10:00:10.000', 3, 'UTC')), (5, 'DOGEUSD', toDateTime64('2026-01-01 10:00:20.000', 3, 'UTC')), (1, 'BTCUSD', toDateTime64('2026-01-01 10:00:00.000', 3, 'UTC')), (7, 'BTCUSD', toDateTime64('2026-01-01 10:00:30.000', 3, 'UTC')), (3, 'BTCUSD', toDateTime64('2026-01-01 10:00:10.000', 3, 'UTC'))
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert quotes**
 
 ```sql
-INSERT INTO `quotes` (`symbol`, `quote_time`, `price`) FORMAT Values
-('BTCUSD', 1767261660000, 99999.99999), ('ETHUSD', 1767261610000, 3510.54321), ('BTCUSD', 1767261600000, 65000.00001), ('ETHUSD', 1767261603000, 3500.12345), ('BTCUSD', 1767261610000, 65010.00002)
+INSERT INTO `quotes` (`symbol`, `quote_time`, `price`) VALUES ('BTCUSD', toDateTime64('2026-01-01 10:01:00.000', 3, 'UTC'), CAST('99999.99999' AS Decimal(20, 5))), ('ETHUSD', toDateTime64('2026-01-01 10:00:10.000', 3, 'UTC'), CAST('3510.54321' AS Decimal(20, 5))), ('BTCUSD', toDateTime64('2026-01-01 10:00:00.000', 3, 'UTC'), CAST('65000.00001' AS Decimal(20, 5))), ('ETHUSD', toDateTime64('2026-01-01 10:00:03.000', 3, 'UTC'), CAST('3500.12345' AS Decimal(20, 5))), ('BTCUSD', toDateTime64('2026-01-01 10:00:10.000', 3, 'UTC'), CAST('65010.00002' AS Decimal(20, 5)))
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **match trade prices**
 
 ```sql
-SELECT `trades`.`trade_id`, `trades`.`symbol`, `quotes`.`price`, (`quotes`.`quote_present` IS NOT NULL) AS `matched` FROM `trades` LEFT ASOF JOIN (SELECT *, toUInt8(1) AS `quote_present` FROM `quotes`) AS `quotes` ON ((`trades`.`symbol` = `quotes`.`symbol`) AND (`trades`.`trade_time` >= `quotes`.`quote_time`)) ORDER BY `trades`.`trade_id` ASC
+SELECT `trades`.`trade_id`, `trades`.`symbol` AS `symbol`, `quotes`.`price` AS `price`, `quotes`.`symbol` IS NOT NULL AS `matched` FROM `trades` ASOF LEFT JOIN `quotes` ON (`trades`.`symbol` = `quotes`.`symbol` AND `trades`.`trade_time` >= `quotes`.`quote_time`) ORDER BY `trades`.`trade_id` ASC
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
 -- setting join_use_nulls = 1
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -4172,11 +3643,6 @@ SELECT `trades`.`trade_id`, `trades`.`symbol`, `quotes`.`price`, (`quotes`.`quot
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `quotes`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **drop trades**
@@ -4184,17 +3650,12 @@ DROP TEMPORARY TABLE IF EXISTS `quotes`
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `trades`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
-#### 支持工单
+#### 工单队列
 
-用枚举表示优先级和状态，结合规范化后的邮件地址和带类型的 JSON 套餐路径，构建待处理工单队列。[支持工单](../../examples/support-tickets/README.md)
+构建基于 `Enum8` 优先级与状态、规范化邮箱以及类型化 `expr.JSONPath` 提取的待处理工单队列。[support-tickets](../../examples/support-tickets/README.md)
 
 
 [Example source: support-tickets](../../examples/support-tickets/)
@@ -4203,13 +3664,12 @@ DROP TEMPORARY TABLE IF EXISTS `trades`
 
 ```sql
 CREATE TEMPORARY TABLE `tickets` (
-  `ticket_id` UInt32,
-  `status` Enum8('new' = 1, 'open' = 2, 'pending' = 3, 'hold' = 4, 'solved' = 5, 'closed' = 6),
-  `priority` Enum8('low' = 1, 'normal' = 2, 'high' = 3, 'urgent' = 4),
-  `requester_email` String,
-  `account` JSON(plan String)
-)
-ENGINE = Memory
+    `ticket_id` UInt32,
+    `status` Enum8('new' = 1, 'open' = 2, 'pending' = 3, 'hold' = 4, 'solved' = 5, 'closed' = 6),
+    `priority` Enum8('low' = 1, 'normal' = 2, 'high' = 3, 'urgent' = 4),
+    `requester_email` String,
+    `account` JSON(plan String)
+) ENGINE = Memory
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
@@ -4222,25 +3682,21 @@ ENGINE = Memory
 **insert_tickets**
 
 ```sql
-INSERT INTO `tickets` (`ticket_id`, `status`, `priority`, `requester_email`, `account`) FORMAT Values
-(101, 'open', 'normal', 'ana@example.com', '{"plan":"team","seats":12}'), (102, 'new', 'urgent', 'ben@example.com', '{"plan":"enterprise","seats":400}'), (103, 'pending', 'high', 'cy@example.com', '{"plan":"free","seats":1}'), (104, 'solved', 'urgent', 'dee@example.com', '{"plan":"team","seats":5}'), (105, 'open', 'urgent', 'eve@example.com', '{"plan":"free","seats":2}')
+INSERT INTO `tickets` (`ticket_id`, `status`, `priority`, `requester_email`, `account`) VALUES (101, 'open', 'normal', 'ana@example.com', '{"plan":"team","seats":12}'), (102, 'new', 'urgent', 'ben@example.com', '{"plan":"enterprise","seats":400}'), (103, 'pending', 'high', 'cy@example.com', '{"plan":"free","seats":1}'), (104, 'solved', 'urgent', 'dee@example.com', '{"plan":"team","seats":5}'), (105, 'open', 'urgent', 'eve@example.com', '{"plan":"free","seats":2}')
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **query_ticket_queue**
 
 ```sql
-SELECT `tickets`.`ticket_id`, `tickets`.`status`, `tickets`.`priority`, `tickets`.`requester_email`, `tickets`.`account`.plan AS `plan` FROM `tickets` WHERE (`tickets`.`status` IN {orm_param1:Array(Enum8('new' = 1, 'open' = 2, 'pending' = 3, 'hold' = 4, 'solved' = 5, 'closed' = 6))}) ORDER BY `tickets`.`priority` DESC, `tickets`.`ticket_id` ASC
--- param orm_param1 = ['new','open']
+SELECT `tickets`.`ticket_id`, `tickets`.`status`, `tickets`.`priority`, `tickets`.`requester_email`, `tickets`.`account`.plan AS `plan` FROM `tickets` WHERE `tickets`.`status` IN {ckp_1:Array(Enum8('new' = 1, 'open' = 2, 'pending' = 3, 'hold' = 4, 'solved' = 5, 'closed' = 6))} ORDER BY `tickets`.`priority` DESC, `tickets`.`ticket_id` ASC
+-- param ckp_1 = ['new','open']
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
@@ -4267,7 +3723,7 @@ DROP TEMPORARY TABLE IF EXISTS `tickets`
 
 #### 动态信号
 
-按键和阈值筛选 Map 中的模型分数。查询分数时也检查键是否存在，区分没有分数和分数为 0。[动态信号](../../examples/dynamic-signals/README.md)
+组合 `expr.MapContains` 与 `expr.MapAt` 过滤 `Map(String, Float64)` 分数，清晰区分缺失键与显式 0 分。[dynamic-signals](../../examples/dynamic-signals/README.md)
 
 
 [Example source: dynamic-signals](../../examples/dynamic-signals/)
@@ -4276,48 +3732,28 @@ DROP TEMPORARY TABLE IF EXISTS `tickets`
 
 ```sql
 CREATE TEMPORARY TABLE `interactions` (
-  `interaction_id` String,
-  `signals` Map(String, Float64)
-)
-ENGINE = Memory
+    `interaction_id` String,
+    `signals` Map(String, Float64)
+) ENGINE = Memory
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert interactions**
 
 ```sql
-INSERT INTO `interactions` (`interaction_id`, `signals`) FORMAT Values
-('above', {'new_model':0.9,'legacy_model':0.2}), ('boundary', {'new_model':0.8}), ('below', {'new_model':0.79}), ('zero', {'new_model':0.0}), ('missing', {'legacy_model':0.99}), ('empty', {})
+INSERT INTO `interactions` (`interaction_id`, `signals`) VALUES ('above', {'legacy_model':0.2,'new_model':0.9}), ('boundary', {'new_model':0.8}), ('below', {'new_model':0.79}), ('zero', {'new_model':0.0}), ('missing', {'legacy_model':0.99}), ('empty', {})
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **filter model signals**
 
 ```sql
-SELECT `interactions`.`interaction_id`, arrayElement(`interactions`.`signals`, {orm_param1:String}) AS `score` FROM `interactions` WHERE (mapContains(`interactions`.`signals`, {orm_param2:String}) AND (arrayElement(`interactions`.`signals`, {orm_param3:String}) >= {orm_param4:Float64})) ORDER BY `interactions`.`interaction_id` ASC
--- param orm_param1 = new_model
--- param orm_param2 = new_model
--- param orm_param3 = new_model
--- param orm_param4 = 0.8
+SELECT `interactions`.`interaction_id`, `interactions`.`signals`[{ckp_1:String}] AS `score` FROM `interactions` WHERE (mapContains(`interactions`.`signals`, {ckp_2:String})) AND (`interactions`.`signals`[{ckp_3:String}] >= {ckp_4:Float64}) ORDER BY `interactions`.`interaction_id` ASC
+-- param ckp_1 = new_model
+-- param ckp_2 = new_model
+-- param ckp_3 = new_model
+-- param ckp_4 = 0.8
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -4326,17 +3762,12 @@ SELECT `interactions`.`interaction_id`, arrayElement(`interactions`.`signals`, {
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `interactions`
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
 #### Bluesky 事件
 
-按集合对创建操作对应的提交分组，投影带类型提示的 JSON 路径、动态类型的帖子文本和提交的子对象。[Bluesky 事件](../../examples/bluesky-events/README.md)
+按集合分组创建提交，结合提示路径、`expr.JSONPath` 动态字符串子类型与 `expr.JSONSubobject` 完整子对象投影。[bluesky-events](../../examples/bluesky-events/README.md)
 
 
 [Example source: bluesky-events](../../examples/bluesky-events/)
@@ -4345,69 +3776,44 @@ DROP TEMPORARY TABLE IF EXISTS `interactions`
 
 ```sql
 CREATE TEMPORARY TABLE `bluesky` (
-  `data` JSON(commit.collection LowCardinality(String), commit.operation LowCardinality(String), did String, kind LowCardinality(String), time_us UInt64)
-)
-ENGINE = Memory
+    `data` JSON(commit.collection LowCardinality(String), commit.operation LowCardinality(String), did String, kind LowCardinality(String), time_us UInt64)
+) ENGINE = Memory
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert events**
 
 ```sql
-INSERT INTO `bluesky` (`data`) FORMAT Values
-('{"commit":{"collection":"app.bsky.feed.post","operation":"create","record":{"langs":["en"],"text":"hello"},"rev":"rev-1732206349000167"},"did":"did:plc:alice","kind":"commit","time_us":1732206349000167}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"create","record":{"subject":"at://did:plc:alice/app.bsky.feed.post/1"},"rev":"rev-1732206350000000"},"did":"did:plc:bob","kind":"commit","time_us":1732206350000000}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"create","record":{"subject":"at://did:plc:carol/app.bsky.feed.post/2"},"rev":"rev-1732206351000000"},"did":"did:plc:alice","kind":"commit","time_us":1732206351000000}'), ('{"commit":{"collection":"app.bsky.feed.post","operation":"create","record":{"langs":["fr"],"text":"bonjour"},"rev":"rev-1732206352000000"},"did":"did:plc:carol","kind":"commit","time_us":1732206352000000}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"delete","record":{},"rev":"rev-1732206353000000"},"did":"did:plc:bob","kind":"commit","time_us":1732206353000000}'), ('{"commit":{"collection":"app.bsky.graph.follow","operation":"create","record":{"subject":"did:plc:carol"},"rev":"rev-1732206354000000"},"did":"did:plc:alice","kind":"commit","time_us":1732206354000000}')
+INSERT INTO `bluesky` (`data`) VALUES ('{"commit":{"collection":"app.bsky.feed.post","operation":"create","record":{"langs":["en"],"text":"hello"},"rev":"rev-1732206349000167"},"did":"did:plc:alice","kind":"commit","time_us":1732206349000167}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"create","record":{"subject":"at://did:plc:alice/app.bsky.feed.post/1"},"rev":"rev-1732206350000000"},"did":"did:plc:bob","kind":"commit","time_us":1732206350000000}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"create","record":{"subject":"at://did:plc:carol/app.bsky.feed.post/2"},"rev":"rev-1732206351000000"},"did":"did:plc:alice","kind":"commit","time_us":1732206351000000}'), ('{"commit":{"collection":"app.bsky.feed.post","operation":"create","record":{"langs":["fr"],"text":"bonjour"},"rev":"rev-1732206352000000"},"did":"did:plc:carol","kind":"commit","time_us":1732206352000000}'), ('{"commit":{"collection":"app.bsky.feed.like","operation":"delete","record":{},"rev":"rev-1732206353000000"},"did":"did:plc:bob","kind":"commit","time_us":1732206353000000}'), ('{"commit":{"collection":"app.bsky.graph.follow","operation":"create","record":{"subject":"did:plc:carol"},"rev":"rev-1732206354000000"},"did":"did:plc:alice","kind":"commit","time_us":1732206354000000}')
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **count created events by collection**
 
 ```sql
-SELECT `bluesky`.`data`.commit.collection AS `collection`, count() AS `events`, uniqExact(`bluesky`.`data`.did) AS `users` FROM `bluesky` WHERE ((`bluesky`.`data`.kind = {orm_param1:String}) AND (`bluesky`.`data`.commit.operation = {orm_param2:String})) GROUP BY `bluesky`.`data`.commit.collection ORDER BY count() DESC, `bluesky`.`data`.commit.collection ASC
--- param orm_param1 = commit
--- param orm_param2 = create
+SELECT `bluesky`.`data`.commit.collection AS `collection`, count() AS `events`, uniqExact(`bluesky`.`data`.did) AS `users` FROM `bluesky` WHERE (`bluesky`.`data`.kind = {ckp_1:String}) AND (`bluesky`.`data`.commit.operation = {ckp_2:String}) GROUP BY `bluesky`.`data`.commit.collection ORDER BY count() DESC, `bluesky`.`data`.commit.collection ASC
+-- param ckp_1 = commit
+-- param ckp_2 = create
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
 **read posts**
 
 ```sql
-SELECT `bluesky`.`data`.did AS `did`, `bluesky`.`data`.time_us AS `time_us`, `bluesky`.`data`.commit.record.text.:String AS `text`, `bluesky`.`data`.^commit AS `commit` FROM `bluesky` WHERE ((`bluesky`.`data`.kind = {orm_param1:String}) AND (`bluesky`.`data`.commit.operation = {orm_param2:String}) AND (`bluesky`.`data`.commit.collection = {orm_param3:String})) ORDER BY `bluesky`.`data`.time_us ASC
--- param orm_param1 = commit
--- param orm_param2 = create
--- param orm_param3 = app.bsky.feed.post
+SELECT `bluesky`.`data`.did AS `did`, `bluesky`.`data`.time_us AS `time_us`, `bluesky`.`data`.`commit`.`record`.`text`.:String AS `text`, `bluesky`.`data`.^`commit` AS `commit` FROM `bluesky` WHERE (`bluesky`.`data`.kind = {ckp_1:String}) AND (`bluesky`.`data`.commit.operation = {ckp_2:String}) AND (`bluesky`.`data`.commit.collection = {ckp_3:String}) ORDER BY `bluesky`.`data`.time_us ASC
+-- param ckp_1 = commit
+-- param ckp_2 = create
+-- param ckp_3 = app.bsky.feed.post
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -4417,20 +3823,15 @@ SELECT `bluesky`.`data`.did AS `did`, `bluesky`.`data`.time_us AS `time_us`, `bl
 DROP TEMPORARY TABLE IF EXISTS `bluesky`
 -- setting allow_experimental_json_type = 1
 -- setting async_insert = 0
--- setting date_time_output_format = iso
 -- setting enable_json_type = 1
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
-### 批处理与汇总
+### 批量写入与汇总
 
-#### Native TCP 批处理
+#### Native TCP 批写
 
-在一次 Native 插入中分次发送两个列式数据块，用批处理检查点回滚尚未写完整的一行，然后流式读回已插入的行。[Native TCP 批处理](../../examples/native-tcp-batch/README.md)
+经由 `ckexec/native` 使用 `ckexec.NewInsertBlock`、Go 1.27 泛型 `ib.Col(col)`、`AppendSlice`、`Flush` 写入两个列块，演示对齐校验与 `Reset`，并用 `ckexec.StreamMapped` / `QueryMapped` 读回。[native-tcp-batch](../../examples/native-tcp-batch/README.md)
 
 
 [Example source: native-tcp-batch](../../examples/native-tcp-batch/)
@@ -4439,10 +3840,9 @@ DROP TEMPORARY TABLE IF EXISTS `bluesky`
 
 ```sql
 CREATE TABLE `ckom_example_native_readings` (
-  `id` UInt64,
-  `units` UInt64
-)
-ENGINE = MergeTree
+    `id` UInt64,
+    `units` UInt64
+) ENGINE = MergeTree()
 ORDER BY `id`
 ```
 
@@ -4453,7 +3853,7 @@ INSERT INTO `ckom_example_native_readings` (`id`, `units`) FORMAT Native
 -- format = Native
 ```
 
-**insert an atomic row**
+**insert an aligned row**
 
 ```sql
 INSERT INTO `ckom_example_native_readings` (`id`, `units`) FORMAT Native
@@ -4463,8 +3863,8 @@ INSERT INTO `ckom_example_native_readings` (`id`, `units`) FORMAT Native
 **stream readings**
 
 ```sql
-SELECT `ckom_example_native_readings`.`id`, `ckom_example_native_readings`.`units` FROM `ckom_example_native_readings` WHERE (`ckom_example_native_readings`.`id` >= {orm_param1:UInt64}) ORDER BY `ckom_example_native_readings`.`id` ASC
--- param orm_param1 = 1
+SELECT `ckom_example_native_readings`.`id`, `ckom_example_native_readings`.`units` FROM `ckom_example_native_readings` WHERE `ckom_example_native_readings`.`id` >= {ckp_1:UInt64} ORDER BY `ckom_example_native_readings`.`id` ASC
+-- param ckp_1 = 1
 -- setting max_block_size = 2
 -- format = Native
 ```
@@ -4479,13 +3879,13 @@ SELECT count(), sum(`ckom_example_native_readings`.`units`) FROM `ckom_example_n
 **drop readings**
 
 ```sql
-DROP TABLE `ckom_example_native_readings` SYNC
+DROP TABLE IF EXISTS `ckom_example_native_readings` SYNC
 ```
 
 
-#### 生成带类型的批处理代码
+#### 生成的类型化批写绑定
 
-生成批量插入器和行结构体，再经 HTTP 写入 Native 格式的批次。数量字段可以省略，也可以显式赋值。[生成带类型的批处理代码](../../examples/codegen-typed-batch/README.md)
+在 HTTP Native 批次上演示类型化 `InsertBlock` 封装与 `RowPlan` 绑定，对比省略走服务端 `DEFAULT` 与显式传入 `cktype.Some(...)`。[codegen-typed-batch](../../examples/codegen-typed-batch/README.md)
 
 
 [Example source: codegen-typed-batch](../../examples/codegen-typed-batch/)
@@ -4494,44 +3894,28 @@ DROP TABLE `ckom_example_native_readings` SYNC
 
 ```sql
 CREATE TABLE `ckom_example_codegen_orders` (
-  `id` UInt64,
-  `quantity` UInt32 DEFAULT 2,
-  `amount` Decimal(18, 2),
-  `created_at` DateTime64(3, 'UTC'),
-  `channel` LowCardinality(String),
-  `channel_upper` String MATERIALIZED upper(`channel`)
-)
-ENGINE = MergeTree
+    `id` UInt64,
+    `quantity` UInt32 DEFAULT 2,
+    `amount` Decimal(18, 2),
+    `created_at` DateTime64(3, 'UTC'),
+    `channel` LowCardinality(String),
+    `channel_upper` String MATERIALIZED upper(`channel`)
+) ENGINE = MergeTree()
 ORDER BY `id`
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **inspect schema**
 
 ```sql
-SELECT name, type, default_kind FROM system.columns WHERE database = currentDatabase() AND table = {orm_param1:String} ORDER BY position
--- param orm_param1 = ckom_example_codegen_orders
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = JSON
+SELECT name, type, default_kind FROM system.columns WHERE database = currentDatabase() AND table = {ckp_1:String} ORDER BY position
+-- param ckp_1 = ckom_example_codegen_orders
+-- format = Native
 ```
 
 **insert with server default**
 
 ```sql
 INSERT INTO `ckom_example_codegen_orders` (`id`, `amount`, `created_at`, `channel`) FORMAT Native
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = Native
 ```
 
@@ -4539,53 +3923,33 @@ INSERT INTO `ckom_example_codegen_orders` (`id`, `amount`, `created_at`, `channe
 
 ```sql
 INSERT INTO `ckom_example_codegen_orders` (`id`, `quantity`, `amount`, `created_at`, `channel`) FORMAT Native
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = Native
 ```
 
-**read with RowBinder**
+**read with RowPlan**
 
 ```sql
-SELECT `ckom_example_codegen_orders`.`id` AS `ID`, `ckom_example_codegen_orders`.`quantity`, `ckom_example_codegen_orders`.`amount`, `ckom_example_codegen_orders`.`created_at`, `ckom_example_codegen_orders`.`channel`, `ckom_example_codegen_orders`.`channel_upper` FROM `ckom_example_codegen_orders` ORDER BY `ckom_example_codegen_orders`.`id` ASC
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = JSON
+SELECT `ckom_example_codegen_orders`.`id`, `ckom_example_codegen_orders`.`quantity`, `ckom_example_codegen_orders`.`amount`, `ckom_example_codegen_orders`.`created_at`, `ckom_example_codegen_orders`.`channel`, `ckom_example_codegen_orders`.`channel_upper` FROM `ckom_example_codegen_orders` ORDER BY `ckom_example_codegen_orders`.`id` ASC
+-- format = Native
 ```
 
-**scan generated struct**
+**scan typed struct**
 
 ```sql
-SELECT `ckom_example_codegen_orders`.`id` AS `ID`, `ckom_example_codegen_orders`.`quantity`, `ckom_example_codegen_orders`.`amount`, `ckom_example_codegen_orders`.`created_at`, `ckom_example_codegen_orders`.`channel`, `ckom_example_codegen_orders`.`channel_upper` FROM `ckom_example_codegen_orders` ORDER BY `ckom_example_codegen_orders`.`id` ASC
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = JSON
+SELECT `ckom_example_codegen_orders`.`id`, `ckom_example_codegen_orders`.`quantity`, `ckom_example_codegen_orders`.`amount`, `ckom_example_codegen_orders`.`created_at`, `ckom_example_codegen_orders`.`channel`, `ckom_example_codegen_orders`.`channel_upper` FROM `ckom_example_codegen_orders` ORDER BY `ckom_example_codegen_orders`.`id` ASC
+-- format = Native
 ```
 
 **drop orders**
 
 ```sql
-DROP TABLE `ckom_example_codegen_orders` SYNC
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
+DROP TABLE IF EXISTS `ckom_example_codegen_orders` SYNC
 ```
 
 
 #### CDC 汇总
 
-用 `FINAL` 处理带版本的订单和删除标记，再用 `INSERT SELECT` 汇总剩余记录。[CDC 汇总](../../examples/cdc-rollup/README.md)
+通过 `query.From(ordersCDC).Pipe(query.Final)` 解析版本化订单与删除墓碑，再通过 `InsertInto(...).FromSelect(...)` 生成每日营收汇总。[cdc-rollup](../../examples/cdc-rollup/README.md)
 
 
 [Example source: cdc-rollup](../../examples/cdc-rollup/)
@@ -4594,123 +3958,74 @@ DROP TABLE `ckom_example_codegen_orders` SYNC
 
 ```sql
 CREATE TEMPORARY TABLE `orders_cdc` (
-  `order_id` UInt32,
-  `customer_id` String,
-  `status` String,
-  `amount` Decimal(18, 2),
-  `created_at` DateTime64(3, 'UTC'),
-  `_peerdb_is_deleted` Int8,
-  `_peerdb_version` UInt64
-)
-ENGINE = ReplacingMergeTree(`_peerdb_version`)
+    `order_id` UInt32,
+    `customer_id` String,
+    `status` String,
+    `amount` Decimal(18, 2),
+    `created_at` DateTime64(3, 'UTC'),
+    `_peerdb_is_deleted` Int8,
+    `_peerdb_version` UInt64
+) ENGINE = ReplacingMergeTree(`_peerdb_version`)
 ORDER BY `order_id`
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **create current_orders**
 
 ```sql
 CREATE TEMPORARY TABLE `current_orders` (
-  `order_id` UInt32,
-  `customer_id` String,
-  `status` String,
-  `amount` Decimal(18, 2),
-  `day` Date
-)
-ENGINE = Memory
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
+    `order_id` UInt32,
+    `customer_id` String,
+    `status` String,
+    `amount` Decimal(18, 2),
+    `day` Date
+) ENGINE = Memory
 ```
 
 **create daily_revenue**
 
 ```sql
 CREATE TEMPORARY TABLE `daily_revenue` (
-  `day` Date,
-  `orders` UInt64,
-  `revenue` Decimal(38, 2)
-)
-ENGINE = Memory
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
+    `day` Date,
+    `orders` UInt64,
+    `revenue` Decimal(38, 2)
+) ENGINE = Memory
 ```
 
 **insert orders_cdc**
 
 ```sql
-INSERT INTO `orders_cdc` (`order_id`, `customer_id`, `status`, `amount`, `created_at`, `_peerdb_is_deleted`, `_peerdb_version`) FORMAT Values
+INSERT INTO `orders_cdc` (`order_id`, `customer_id`, `status`, `amount`, `created_at`, `_peerdb_is_deleted`, `_peerdb_version`) VALUES (1, 'c1', 'paid', CAST('120.00' AS Decimal(18, 2)), toDateTime64('2026-02-01 09:00:00.000', 3, 'UTC'), 0, 1), (2, 'c2', 'paid', CAST('80.50' AS Decimal(18, 2)), toDateTime64('2026-02-01 15:30:00.000', 3, 'UTC'), 0, 1), (3, 'c1', 'paid', CAST('42.00' AS Decimal(18, 2)), toDateTime64('2026-02-02 08:00:00.000', 3, 'UTC'), 0, 1), (4, 'c3', 'pending', CAST('10.00' AS Decimal(18, 2)), toDateTime64('2026-02-02 23:59:59.999', 3, 'UTC'), 0, 1)
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert orders_cdc**
 
 ```sql
-INSERT INTO `orders_cdc` (`order_id`, `customer_id`, `status`, `amount`, `created_at`, `_peerdb_is_deleted`, `_peerdb_version`) FORMAT Values
+INSERT INTO `orders_cdc` (`order_id`, `customer_id`, `status`, `amount`, `created_at`, `_peerdb_is_deleted`, `_peerdb_version`) VALUES (2, 'c2', 'refunded', CAST('80.50' AS Decimal(18, 2)), toDateTime64('2026-02-01 15:30:00.000', 3, 'UTC'), 0, 2), (3, 'c1', 'paid', CAST('42.00' AS Decimal(18, 2)), toDateTime64('2026-02-02 08:00:00.000', 3, 'UTC'), 1, 2), (4, 'c3', 'paid', CAST('10.00' AS Decimal(18, 2)), toDateTime64('2026-02-02 23:59:59.999', 3, 'UTC'), 0, 2)
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert current_orders**
 
 ```sql
-INSERT INTO `current_orders` (`order_id`, `customer_id`, `status`, `amount`, `day`) SELECT `orders_cdc`.`order_id`, `orders_cdc`.`customer_id`, `orders_cdc`.`status`, `orders_cdc`.`amount`, toDate(`orders_cdc`.`created_at`, 'UTC') AS `day` FROM `orders_cdc` FINAL WHERE (`orders_cdc`.`_peerdb_is_deleted` = {orm_param1:Int8})
--- param orm_param1 = 0
+INSERT INTO `current_orders` SELECT `orders_cdc`.`order_id`, `orders_cdc`.`customer_id`, `orders_cdc`.`status`, `orders_cdc`.`amount`, toDate(`orders_cdc`.`created_at`, 'UTC') AS `day` FROM `orders_cdc` FINAL WHERE `orders_cdc`.`_peerdb_is_deleted` = {ckp_1:Int8}
+-- param ckp_1 = 0
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
 -- setting optimize_move_to_prewhere_if_final = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **insert daily_revenue**
 
 ```sql
-INSERT INTO `daily_revenue` (`day`, `orders`, `revenue`) SELECT `current_orders`.`day`, count() AS `orders`, CAST(sum(`current_orders`.`amount`) AS Decimal(38, 2)) AS `revenue` FROM `current_orders` WHERE (`current_orders`.`status` = {orm_param1:String}) GROUP BY `current_orders`.`day`
--- param orm_param1 = paid
+INSERT INTO `daily_revenue` SELECT `current_orders`.`day`, count() AS `orders`, CAST(sum(`current_orders`.`amount`) AS Decimal(38, 2)) AS `revenue` FROM `current_orders` WHERE `current_orders`.`status` = {ckp_1:String} GROUP BY `current_orders`.`day`
+-- param ckp_1 = paid
 -- setting async_insert = 0
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **select daily_revenue**
 
 ```sql
 SELECT `daily_revenue`.`day`, `daily_revenue`.`orders`, `daily_revenue`.`revenue` FROM `daily_revenue` ORDER BY `daily_revenue`.`day` ASC
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
@@ -4718,39 +4033,24 @@ SELECT `daily_revenue`.`day`, `daily_revenue`.`orders`, `daily_revenue`.`revenue
 
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `daily_revenue`
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **drop current_orders**
 
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `current_orders`
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 **drop orders_cdc**
 
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `orders_cdc`
--- setting date_time_output_format = iso
--- setting http_write_exception_in_output_format = 0
--- setting output_format_json_quote_64bit_integers = 1
--- setting output_format_json_quote_decimals = 1
--- setting wait_end_of_query = 1
 ```
 
 
 #### 用量计量
 
-同步插入事件，为物化视图提供数据，再合并每分钟的计数和求和状态。[用量计量](../../examples/usage-metering/README.md)
+同步写入触发物化视图，并使用 `expr.SumMerge` 与 `expr.Merge` 合并 `AggregatingMergeTree` 分钟级状态。[usage-metering](../../examples/usage-metering/README.md)
 
 
 [Example source: usage-metering](../../examples/usage-metering/)
@@ -4759,13 +4059,12 @@ DROP TEMPORARY TABLE IF EXISTS `orders_cdc`
 
 ```sql
 CREATE TABLE `ckom_example_usage_events` (
-  `tenant_id` String,
-  `user_id` String,
-  `meter` String,
-  `occurred_at` DateTime64(3, 'UTC'),
-  `units` UInt64
-)
-ENGINE = MergeTree
+    `tenant_id` String,
+    `user_id` String,
+    `meter` String,
+    `occurred_at` DateTime64(3, 'UTC'),
+    `units` UInt64
+) ENGINE = MergeTree()
 ORDER BY (`tenant_id`, `user_id`, `meter`, `occurred_at`)
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -4778,14 +4077,13 @@ ORDER BY (`tenant_id`, `user_id`, `meter`, `occurred_at`)
 
 ```sql
 CREATE TABLE `ckom_example_usage_minutes` (
-  `tenant_id` String,
-  `user_id` String,
-  `meter` String,
-  `minute` DateTime64(3, 'UTC'),
-  `usage_state` AggregateFunction(sum, UInt64),
-  `events_state` AggregateFunction(count)
-)
-ENGINE = AggregatingMergeTree
+    `tenant_id` String,
+    `user_id` String,
+    `meter` String,
+    `minute` DateTime64(3, 'UTC'),
+    `usage_state` AggregateFunction(sum, UInt64),
+    `events_state` AggregateFunction(count)
+) ENGINE = AggregatingMergeTree()
 ORDER BY (`tenant_id`, `user_id`, `meter`, `minute`)
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -4797,8 +4095,7 @@ ORDER BY (`tenant_id`, `user_id`, `meter`, `minute`)
 **create ckom_example_usage_mv**
 
 ```sql
-CREATE MATERIALIZED VIEW `ckom_example_usage_mv` TO `ckom_example_usage_minutes`
-AS SELECT `ckom_example_usage_events`.`tenant_id`, `ckom_example_usage_events`.`user_id`, `ckom_example_usage_events`.`meter`, CAST(toStartOfInterval(`ckom_example_usage_events`.`occurred_at`, INTERVAL 1 MINUTE, 'UTC') AS DateTime64(3, 'UTC')) AS `minute`, sumState(`ckom_example_usage_events`.`units`) AS `usage_state`, countState() AS `events_state` FROM `ckom_example_usage_events` GROUP BY `ckom_example_usage_events`.`tenant_id`, `ckom_example_usage_events`.`user_id`, `ckom_example_usage_events`.`meter`, CAST(toStartOfInterval(`ckom_example_usage_events`.`occurred_at`, INTERVAL 1 MINUTE, 'UTC') AS DateTime64(3, 'UTC'))
+CREATE MATERIALIZED VIEW `ckom_example_usage_mv` TO `ckom_example_usage_minutes` AS SELECT `ckom_example_usage_events`.`tenant_id`, `ckom_example_usage_events`.`user_id`, `ckom_example_usage_events`.`meter`, CAST(toStartOfInterval(`ckom_example_usage_events`.`occurred_at`, INTERVAL 1 Minute, 'UTC') AS DateTime64(3, 'UTC')) AS `minute`, sumState(`ckom_example_usage_events`.`units`) AS `usage_state`, countState() AS `events_state` FROM `ckom_example_usage_events` GROUP BY `ckom_example_usage_events`.`tenant_id`, `ckom_example_usage_events`.`user_id`, `ckom_example_usage_events`.`meter`, CAST(toStartOfInterval(`ckom_example_usage_events`.`occurred_at`, INTERVAL 1 Minute, 'UTC') AS DateTime64(3, 'UTC'))
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -4809,40 +4106,34 @@ AS SELECT `ckom_example_usage_events`.`tenant_id`, `ckom_example_usage_events`.`
 **insert ckom_example_usage_events**
 
 ```sql
-INSERT INTO `ckom_example_usage_events` (`tenant_id`, `user_id`, `meter`, `occurred_at`, `units`) FORMAT Values
+INSERT INTO `ckom_example_usage_events` (`tenant_id`, `user_id`, `meter`, `occurred_at`, `units`) VALUES ('alpha', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 2), ('alpha', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:00:59.999', 3, 'UTC'), 3), ('alpha', 'blair', 'api_tokens', toDateTime64('2026-01-01 00:00:15.000', 3, 'UTC'), 7), ('beta', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:00:20.000', 3, 'UTC'), 11), ('alpha', 'alex', 'storage_bytes', toDateTime64('2026-01-01 00:00:30.000', 3, 'UTC'), 13), ('alpha', 'alex', 'api_tokens', toDateTime64('2025-12-31 23:59:59.999', 3, 'UTC'), 1000)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert ckom_example_usage_events**
 
 ```sql
-INSERT INTO `ckom_example_usage_events` (`tenant_id`, `user_id`, `meter`, `occurred_at`, `units`) FORMAT Values
+INSERT INTO `ckom_example_usage_events` (`tenant_id`, `user_id`, `meter`, `occurred_at`, `units`) VALUES ('alpha', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:00:30.000', 3, 'UTC'), 5), ('alpha', 'blair', 'api_tokens', toDateTime64('2026-01-01 00:01:00.000', 3, 'UTC'), 17), ('beta', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:01:59.999', 3, 'UTC'), 19), ('alpha', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:01:00.000', 3, 'UTC'), 23), ('alpha', 'alex', 'api_tokens', toDateTime64('2026-01-01 00:02:00.000', 3, 'UTC'), 2000)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select ckom_example_usage_minutes**
 
 ```sql
-SELECT `ckom_example_usage_minutes`.`tenant_id`, `ckom_example_usage_minutes`.`user_id`, `ckom_example_usage_minutes`.`minute`, sumMerge(`ckom_example_usage_minutes`.`usage_state`) AS `usage`, countMerge(`ckom_example_usage_minutes`.`events_state`) AS `events` FROM `ckom_example_usage_minutes` WHERE ((`ckom_example_usage_minutes`.`meter` = {orm_param1:String}) AND (`ckom_example_usage_minutes`.`minute` >= {orm_param2:DateTime64(3, 'UTC')}) AND (`ckom_example_usage_minutes`.`minute` < {orm_param3:DateTime64(3, 'UTC')})) GROUP BY `ckom_example_usage_minutes`.`tenant_id`, `ckom_example_usage_minutes`.`user_id`, `ckom_example_usage_minutes`.`minute` ORDER BY `ckom_example_usage_minutes`.`tenant_id` ASC, `ckom_example_usage_minutes`.`user_id` ASC, `ckom_example_usage_minutes`.`minute` ASC
--- param orm_param1 = api_tokens
--- param orm_param2 = 2026-01-01 00:00:00.000
--- param orm_param3 = 2026-01-01 00:02:00.000
+SELECT `ckom_example_usage_minutes`.`tenant_id`, `ckom_example_usage_minutes`.`user_id`, `ckom_example_usage_minutes`.`minute`, sumMerge(`ckom_example_usage_minutes`.`usage_state`) AS `usage`, countMerge(`ckom_example_usage_minutes`.`events_state`) AS `events` FROM `ckom_example_usage_minutes` WHERE (`ckom_example_usage_minutes`.`meter` = {ckp_1:String}) AND (`ckom_example_usage_minutes`.`minute` >= {ckp_2:DateTime64(3, 'UTC')}) AND (`ckom_example_usage_minutes`.`minute` < {ckp_3:DateTime64(3, 'UTC')}) GROUP BY `ckom_example_usage_minutes`.`tenant_id`, `ckom_example_usage_minutes`.`user_id`, `ckom_example_usage_minutes`.`minute` ORDER BY `ckom_example_usage_minutes`.`tenant_id` ASC, `ckom_example_usage_minutes`.`user_id` ASC, `ckom_example_usage_minutes`.`minute` ASC
+-- param ckp_1 = api_tokens
+-- param ckp_2 = 2026-01-01 00:00:00.000
+-- param ckp_3 = 2026-01-01 00:02:00.000
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -4887,7 +4178,7 @@ DROP TABLE IF EXISTS `ckom_example_usage_events` SYNC
 
 #### 请求延迟
 
-在物化视图中筛选成功的请求，合并平均值和精确分位数的聚合状态，生成延迟报表。[请求延迟](../../examples/request-latency/README.md)
+在物化视图中过滤 HTTP 2xx 请求，并用 `expr.Merge` 合并计数、平均值与精确分位数状态。[request-latency](../../examples/request-latency/README.md)
 
 
 [Example source: request-latency](../../examples/request-latency/)
@@ -4896,13 +4187,12 @@ DROP TABLE IF EXISTS `ckom_example_usage_events` SYNC
 
 ```sql
 CREATE TABLE `ckom_example_latency_requests` (
-  `tenant_id` String,
-  `operation` String,
-  `occurred_at` DateTime64(3, 'UTC'),
-  `status` UInt16,
-  `latency_ms` Float64
-)
-ENGINE = MergeTree
+    `tenant_id` String,
+    `operation` String,
+    `occurred_at` DateTime64(3, 'UTC'),
+    `status` UInt16,
+    `latency_ms` Float64
+) ENGINE = MergeTree()
 ORDER BY (`tenant_id`, `operation`, `occurred_at`)
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -4915,14 +4205,13 @@ ORDER BY (`tenant_id`, `operation`, `occurred_at`)
 
 ```sql
 CREATE TABLE `ckom_example_latency_minutes` (
-  `tenant_id` String,
-  `operation` String,
-  `minute` DateTime64(3, 'UTC'),
-  `requests_state` AggregateFunction(count),
-  `average_state` AggregateFunction(avg, Float64),
-  `latency_state` AggregateFunction(quantilesExact(0.95, 0.99), Float64)
-)
-ENGINE = AggregatingMergeTree
+    `tenant_id` String,
+    `operation` String,
+    `minute` DateTime64(3, 'UTC'),
+    `requests_state` AggregateFunction(count),
+    `average_state` AggregateFunction(avg, Float64),
+    `latency_state` AggregateFunction(quantilesExact(0.95, 0.99), Float64)
+) ENGINE = AggregatingMergeTree()
 ORDER BY (`tenant_id`, `operation`, `minute`)
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -4934,8 +4223,7 @@ ORDER BY (`tenant_id`, `operation`, `minute`)
 **create ckom_example_latency_mv**
 
 ```sql
-CREATE MATERIALIZED VIEW `ckom_example_latency_mv` TO `ckom_example_latency_minutes`
-AS SELECT `ckom_example_latency_requests`.`tenant_id`, `ckom_example_latency_requests`.`operation`, CAST(toStartOfInterval(`ckom_example_latency_requests`.`occurred_at`, INTERVAL 1 MINUTE, 'UTC') AS DateTime64(3, 'UTC')) AS `minute`, countState() AS `requests_state`, avgState(`ckom_example_latency_requests`.`latency_ms`) AS `average_state`, quantilesExactState(0.95, 0.99)(`ckom_example_latency_requests`.`latency_ms`) AS `latency_state` FROM `ckom_example_latency_requests` WHERE ((`ckom_example_latency_requests`.`status` >= 200) AND (`ckom_example_latency_requests`.`status` < 300)) GROUP BY `ckom_example_latency_requests`.`tenant_id`, `ckom_example_latency_requests`.`operation`, CAST(toStartOfInterval(`ckom_example_latency_requests`.`occurred_at`, INTERVAL 1 MINUTE, 'UTC') AS DateTime64(3, 'UTC'))
+CREATE MATERIALIZED VIEW `ckom_example_latency_mv` TO `ckom_example_latency_minutes` AS SELECT `ckom_example_latency_requests`.`tenant_id`, `ckom_example_latency_requests`.`operation`, CAST(toStartOfInterval(`ckom_example_latency_requests`.`occurred_at`, INTERVAL 1 Minute, 'UTC') AS DateTime64(3, 'UTC')) AS `minute`, countState() AS `requests_state`, avgState(`ckom_example_latency_requests`.`latency_ms`) AS `average_state`, quantilesExactState(0.95, 0.99)(`ckom_example_latency_requests`.`latency_ms`) AS `latency_state` FROM `ckom_example_latency_requests` WHERE (`ckom_example_latency_requests`.`status` >= 200) AND (`ckom_example_latency_requests`.`status` < 300) GROUP BY `ckom_example_latency_requests`.`tenant_id`, `ckom_example_latency_requests`.`operation`, CAST(toStartOfInterval(`ckom_example_latency_requests`.`occurred_at`, INTERVAL 1 Minute, 'UTC') AS DateTime64(3, 'UTC'))
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -4946,39 +4234,33 @@ AS SELECT `ckom_example_latency_requests`.`tenant_id`, `ckom_example_latency_req
 **insert ckom_example_latency_requests**
 
 ```sql
-INSERT INTO `ckom_example_latency_requests` (`tenant_id`, `operation`, `occurred_at`, `status`, `latency_ms`) FORMAT Values
+INSERT INTO `ckom_example_latency_requests` (`tenant_id`, `operation`, `occurred_at`, `status`, `latency_ms`) VALUES ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 1.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 2.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 3.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 4.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 5.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 6.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 7.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 8.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 9.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 10.0), ('alpha', 'GetUser', toDateTime64('2026-01-01 00:00:15.000', 3, 'UTC'), 200, 100.0), ('beta', 'Search', toDateTime64('2026-01-01 00:00:20.000', 3, 'UTC'), 200, 500.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:01:00.000', 3, 'UTC'), 200, 5.0), ('alpha', 'Search', toDateTime64('2025-12-31 23:59:59.999', 3, 'UTC'), 200, 9999.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:30.000', 3, 'UTC'), 199, 9999.0)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **insert ckom_example_latency_requests**
 
 ```sql
-INSERT INTO `ckom_example_latency_requests` (`tenant_id`, `operation`, `occurred_at`, `status`, `latency_ms`) FORMAT Values
+INSERT INTO `ckom_example_latency_requests` (`tenant_id`, `operation`, `occurred_at`, `status`, `latency_ms`) VALUES ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 11.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 12.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 13.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 14.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 15.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 16.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 17.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 18.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 19.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC'), 200, 20.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:59.999', 3, 'UTC'), 299, 21.0), ('alpha', 'GetUser', toDateTime64('2026-01-01 00:00:45.000', 3, 'UTC'), 200, 200.0), ('beta', 'Search', toDateTime64('2026-01-01 00:00:50.000', 3, 'UTC'), 200, 700.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:01:59.999', 3, 'UTC'), 200, 15.0), ('beta', 'Search', toDateTime64('2026-01-01 00:01:00.000', 3, 'UTC'), 200, 40.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:02:00.000', 3, 'UTC'), 200, 9999.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:30.000', 3, 'UTC'), 300, 9999.0), ('alpha', 'Search', toDateTime64('2026-01-01 00:00:30.000', 3, 'UTC'), 500, 9999.0)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select ckom_example_latency_minutes**
 
 ```sql
-SELECT `ckom_example_latency_minutes`.`tenant_id`, `ckom_example_latency_minutes`.`operation`, `ckom_example_latency_minutes`.`minute`, countMerge(`ckom_example_latency_minutes`.`requests_state`) AS `requests`, avgMerge(`ckom_example_latency_minutes`.`average_state`) AS `average_ms`, arrayElement(quantilesExactMerge(0.95, 0.99)(`ckom_example_latency_minutes`.`latency_state`), 1) AS `p95_ms`, arrayElement(quantilesExactMerge(0.95, 0.99)(`ckom_example_latency_minutes`.`latency_state`), 2) AS `p99_ms` FROM `ckom_example_latency_minutes` WHERE ((`ckom_example_latency_minutes`.`minute` >= {orm_param1:DateTime64(3, 'UTC')}) AND (`ckom_example_latency_minutes`.`minute` < {orm_param2:DateTime64(3, 'UTC')})) GROUP BY `ckom_example_latency_minutes`.`tenant_id`, `ckom_example_latency_minutes`.`operation`, `ckom_example_latency_minutes`.`minute` ORDER BY `ckom_example_latency_minutes`.`tenant_id` ASC, `ckom_example_latency_minutes`.`operation` ASC, `ckom_example_latency_minutes`.`minute` ASC
--- param orm_param1 = 2026-01-01 00:00:00.000
--- param orm_param2 = 2026-01-01 00:02:00.000
+SELECT `ckom_example_latency_minutes`.`tenant_id`, `ckom_example_latency_minutes`.`operation`, `ckom_example_latency_minutes`.`minute`, countMerge(`ckom_example_latency_minutes`.`requests_state`) AS `requests`, avgMerge(`ckom_example_latency_minutes`.`average_state`) AS `average_ms`, arrayElement(quantilesExactMerge(0.95, 0.99)(`ckom_example_latency_minutes`.`latency_state`), 1) AS `p95_ms`, arrayElement(quantilesExactMerge(0.95, 0.99)(`ckom_example_latency_minutes`.`latency_state`), 2) AS `p99_ms` FROM `ckom_example_latency_minutes` WHERE (`ckom_example_latency_minutes`.`minute` >= {ckp_1:DateTime64(3, 'UTC')}) AND (`ckom_example_latency_minutes`.`minute` < {ckp_2:DateTime64(3, 'UTC')}) GROUP BY `ckom_example_latency_minutes`.`tenant_id`, `ckom_example_latency_minutes`.`operation`, `ckom_example_latency_minutes`.`minute` ORDER BY `ckom_example_latency_minutes`.`tenant_id` ASC, `ckom_example_latency_minutes`.`operation` ASC, `ckom_example_latency_minutes`.`minute` ASC
+-- param ckp_1 = 2026-01-01 00:00:00.000
+-- param ckp_2 = 2026-01-01 00:02:00.000
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -5021,11 +4303,11 @@ DROP TABLE IF EXISTS `ckom_example_latency_requests` SYNC
 ```
 
 
-### 可观测性与容错
+### 可观测性与高可用
 
 #### 查询插件
 
-记录查询生命周期事件，关联 HTTP 会话报表流程中的结构化日志。[查询插件](../../examples/query-plugins/README.md)
+在 HTTP 临时表会话中组合自定义 `ckexec.QueryPlugin`、`ckexec.NewSlogPlugin` 与 `ckotel.NewMetricsPlugin`。[query-plugins](../../examples/query-plugins/README.md)
 
 
 [Example source: query-plugins](../../examples/query-plugins/)
@@ -5034,10 +4316,9 @@ DROP TABLE IF EXISTS `ckom_example_latency_requests` SYNC
 
 ```sql
 CREATE TEMPORARY TABLE `readings` (
-  `probe_id` String,
-  `signal` Float64
-)
-ENGINE = Memory
+    `probe_id` String,
+    `signal` Float64
+) ENGINE = Memory
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -5048,16 +4329,13 @@ ENGINE = Memory
 **insert readings**
 
 ```sql
-INSERT INTO `readings` (`probe_id`, `signal`) FORMAT Values
+INSERT INTO `readings` (`probe_id`, `signal`) VALUES ('alpha', 1.5), ('alpha', 2.5), ('beta', 4.0)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select readings**
@@ -5086,7 +4364,7 @@ DROP TEMPORARY TABLE IF EXISTS `readings`
 
 #### OpenTelemetry 追踪
 
-用根模块的遥测适配器创建子 span，传播已采样的 W3C 追踪上下文，并采集延迟样本。[OpenTelemetry 追踪](../../examples/otel-tracing/README.md)
+通过 `ckexec/ckotel` 创建子 Span、沿 HTTP 透传 W3C `traceparent` 请求头，并在 `log/slog` 中关联 `trace_id`/`span_id`。[otel-tracing](../../examples/otel-tracing/README.md)
 
 
 [Example source: otel-tracing](../../examples/otel-tracing/)
@@ -5095,10 +4373,9 @@ DROP TEMPORARY TABLE IF EXISTS `readings`
 
 ```sql
 CREATE TEMPORARY TABLE `readings` (
-  `probe_id` String,
-  `signal` Float64
-)
-ENGINE = Memory
+    `probe_id` String,
+    `signal` Float64
+) ENGINE = Memory
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -5109,16 +4386,13 @@ ENGINE = Memory
 **insert readings**
 
 ```sql
-INSERT INTO `readings` (`probe_id`, `signal`) FORMAT Values
+INSERT INTO `readings` (`probe_id`, `signal`) VALUES ('alpha', 1.5), ('alpha', 2.5), ('beta', 4.0)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **select readings**
@@ -5147,7 +4421,7 @@ DROP TEMPORARY TABLE IF EXISTS `readings`
 
 #### 会话临时表
 
-把会话内暂存的数据行与永久查找表连接，并检查临时表的可见性和清理结果。[会话临时表](../../examples/session-temp-table/README.md)
+在 `ckexec.RunInSession` 中建立两张临时表、通过 `query.CTE` 与持久查找表连接，并验证隔离性与 LIFO 清理。[session-temp-table](../../examples/session-temp-table/README.md)
 
 
 [Example source: session-temp-table](../../examples/session-temp-table/)
@@ -5156,10 +4430,9 @@ DROP TEMPORARY TABLE IF EXISTS `readings`
 
 ```sql
 CREATE TABLE `ckom_example_session_products` (
-  `product_id` UInt64,
-  `product_name` String
-)
-ENGINE = MergeTree
+    `product_id` UInt64,
+    `product_name` String
+) ENGINE = MergeTree()
 ORDER BY `product_id`
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
@@ -5171,26 +4444,36 @@ ORDER BY `product_id`
 **insert products**
 
 ```sql
-INSERT INTO `ckom_example_session_products` (`product_id`, `product_name`) FORMAT Values
+INSERT INTO `ckom_example_session_products` (`product_id`, `product_name`) VALUES (10, 'pencil'), (20, 'eraser')
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
 ```
 
 **create temporary staging**
 
 ```sql
 CREATE TEMPORARY TABLE `ckom_example_session_staging` (
-  `product_id` UInt64,
-  `units` UInt32
-)
-ENGINE = Memory
+    `product_id` UInt64,
+    `units` UInt32
+) ENGINE = Memory
+-- setting date_time_output_format = iso
+-- setting http_write_exception_in_output_format = 0
+-- setting output_format_json_quote_64bit_integers = 1
+-- setting output_format_json_quote_decimals = 1
+-- setting wait_end_of_query = 1
+```
+
+**create temporary adjustments**
+
+```sql
+CREATE TEMPORARY TABLE `ckom_example_session_adjustments` (
+    `product_id` UInt64,
+    `delta` UInt32
+) ENGINE = Memory
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -5201,16 +4484,25 @@ ENGINE = Memory
 **insert staging rows**
 
 ```sql
-INSERT INTO `ckom_example_session_staging` (`product_id`, `units`) FORMAT Values
+INSERT INTO `ckom_example_session_staging` (`product_id`, `units`) VALUES (10, 3), (20, 1), (99, 5)
 -- setting async_insert = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
--- setting input_format_values_deduce_templates_of_expressions = 0
--- setting input_format_values_interpret_expressions = 0
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
--- format = Values
+```
+
+**insert adjustment rows**
+
+```sql
+INSERT INTO `ckom_example_session_adjustments` (`product_id`, `delta`) VALUES (10, 1)
+-- setting async_insert = 0
+-- setting date_time_output_format = iso
+-- setting http_write_exception_in_output_format = 0
+-- setting output_format_json_quote_64bit_integers = 1
+-- setting output_format_json_quote_decimals = 1
+-- setting wait_end_of_query = 1
 ```
 
 **check independent visibility**
@@ -5225,19 +4517,32 @@ EXISTS TEMPORARY TABLE `ckom_example_session_staging`
 -- format = JSON
 ```
 
-**join lookup and staging**
+**join CTE and lookup**
 
 ```sql
-SELECT `p`.`product_name`, `s`.`units` FROM `ckom_example_session_staging` AS `s` INNER JOIN `ckom_example_session_products` AS `p` ON (`s`.`product_id` = `p`.`product_id`) ORDER BY `s`.`product_id` ASC
+WITH `staged_orders` AS (SELECT `s`.`product_id` AS `product_id`, CAST(plus(`s`.`units`, ifNull(`a`.`delta`, {ckp_1:UInt32})) AS UInt32) AS `units` FROM `ckom_example_session_staging` AS `s` LEFT JOIN `ckom_example_session_adjustments` AS `a` ON `s`.`product_id` = `a`.`product_id`) SELECT `p`.`product_name`, `staged_orders`.`units` FROM `staged_orders` INNER JOIN `ckom_example_session_products` AS `p` ON `staged_orders`.`product_id` = `p`.`product_id` ORDER BY `staged_orders`.`product_id` ASC
+-- param ckp_1 = 0
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
+-- setting join_use_nulls = 1
 -- setting output_format_json_quote_64bit_integers = 1
 -- setting output_format_json_quote_decimals = 1
 -- setting wait_end_of_query = 1
 -- format = JSON
 ```
 
-**drop temporary staging**
+**drop temporary adjustments (LIFO)**
+
+```sql
+DROP TEMPORARY TABLE IF EXISTS `ckom_example_session_adjustments`
+-- setting date_time_output_format = iso
+-- setting http_write_exception_in_output_format = 0
+-- setting output_format_json_quote_64bit_integers = 1
+-- setting output_format_json_quote_decimals = 1
+-- setting wait_end_of_query = 1
+```
+
+**drop temporary staging (LIFO)**
 
 ```sql
 DROP TEMPORARY TABLE IF EXISTS `ckom_example_session_staging`
@@ -5263,7 +4568,7 @@ EXISTS TEMPORARY TABLE `ckom_example_session_staging`
 **drop lookup**
 
 ```sql
-DROP TABLE `ckom_example_session_products` SYNC
+DROP TABLE IF EXISTS `ckom_example_session_products` SYNC
 -- setting date_time_output_format = iso
 -- setting http_write_exception_in_output_format = 0
 -- setting output_format_json_quote_64bit_integers = 1
@@ -5274,7 +4579,7 @@ DROP TABLE `ckom_example_session_products` SYNC
 
 #### 连接池故障转移
 
-发送请求前拨号失败时，改用备用 HTTP 端点。收到 503 后，由应用选择健康端点。[连接池故障转移](../../examples/pool-failover/README.md)
+利用 `ckhttp.FailoverInOrder` 自动绕过关闭端口，并演示应用层借助 `client.Ping` 绕过返回 HTTP 503 的节点。[pool-failover](../../examples/pool-failover/README.md)
 
 
 [Example source: pool-failover](../../examples/pool-failover/)
@@ -5293,97 +4598,71 @@ SELECT toUInt8(1) AS ready, hostName() AS node, currentDatabase() AS database
 
 ## 兼容性与基准测试
 
-go-ckom 面向 ClickHouse 24.x–26.x，Native TCP 客户端的协议修订版基线为 `54460`。根模块要求 Go 1.27，没有外部模块依赖。要确认某项特性是否可用，查看服务器版本、传输方式和序列化模式。此前的端到端测试使用 ClickHouse `26.3.76.2`。服务器协议修订版为 `54583`，镜像为 `clickhouse/clickhouse-server:26.3`。
+go-ckom v2 要求 Go 1.27+（根 `go.mod` 零外部模块依赖），面向 ClickHouse 24.x–26.x，Native TCP 客户端协议修订号为 `54460`。具体引擎、类型、序列化模式与显式事务的可用性取决于服务端版本与配置。
 
 
 ### 协议兼容性
 
-| 特性 | 协议修订版或模式 | 行为 |
+| 特性 | 修订号或模式 | 行为 |
 | --- | --- | --- |
-| `ClientHello` 和 `ServerHello` | 客户端声明 `54460` | 协商后采用客户端和服务器修订版中较低的一个，要求对端达到基线。Hello 交互发送客户端版本、数据库和认证信息。按基线协议，服务器返回版本、时区、显示名称和补丁版本。 |
-| 客户端附加信息 | `54458+` | Hello 之后发送连接配额键字符串。 |
-| Native 数据块 | 基线使用 `BlockInfo`，每列的 `has_custom_serialization` 适用于 `54454+` | `BlockInfo` 位于列数和行数之前。编解码器写入默认序列化标记，并拒绝不支持的自定义布局。 |
-| `Progress` | `54460+` | 包含以纳秒计的已用时间。 |
-| `query_parameters` | `54459+` | 在 Native Query 交互中发送带类型的查询参数。 |
-| TCP 数据包分块 | `54470` | 所需修订版高于客户端声明的修订版。Native 数据包交互按基线格式分帧。 |
-| HTTP Native 格式 | 读取用修订版 `54460`，写入用修订版 `0` | 读取请求指定 `client_protocol_version=54460`。插入的数据块省略 TCP 数据包封装、`BlockInfo` 和按协议修订版决定是否写入的序列化标记。 |
-| HTTP 带内异常 | 25.11+ 支持带标签格式 | 验证响应声明的标签和帧边界。旧版响应走范围受限的兼容检测。 |
+| `ClientHello` 与 `ServerHello` | 客户端声明 `54460` | 协商 `min(peer, client)` 并拒绝低于基线的服务端。 |
+| Client Addendum | `54458+` | 握手后发送连接配额键。 |
+| Native 数据块 | 基线 `BlockInfo`，`54454+` 支持 `has_custom_serialization` | 写入默认序列化标记并拒绝不支持的自定义布局。 |
+| `Progress` | `54460+` | 包含纳秒级耗时并驱动 `ckexec.WithProgress`。 |
+| `query_parameters` | `54459+` | 以 `{ckp_N:Type}` 带外发送预格式化 FieldDump `NativeText` 参数。 |
+| HTTP Native 格式 | 读修订号 `54460`，写修订号 `0` | 读请求携带 `client_protocol_version=54460`；`FORMAT Native` 写入体省略 TCP 包封与 `BlockInfo`。 |
+| HTTP 流内异常 | 25.11+ 带标签格式 | 校验 `X-ClickHouse-Exception-Tag`、尾标签与字节长度，旧版使用 64 KiB 锚点尾部检测。 |
 
 #### 压缩帧
 
-ClickHouse 压缩帧由 16 字节的 CityHash128 校验和（`CH128`，低位字在前、高位字在后，均用小端序）、一个压缩方法字节、压缩后与未压缩的大小，以及载荷组成。LZ4 使用独立的裸数据块。写入器把每个压缩帧的未压缩输入限制在 1 MiB，以解决 ClickHouse #135099 记录的大块数据互操作问题。传输时帧本身也占字节，帧边界可能落在 Native 值或数据包载荷的中间。读取器默认将压缩载荷和解压后的大小分别限制在 128 MiB，并验证校验和与解码长度。[ClickHouse 问题 #135099](https://github.com/ClickHouse/ClickHouse/issues/135099)
+ClickHouse 压缩帧包含 16 字节纯 Go CityHash128 校验和（`CH128`，低 64 位在前、高 64 位在后，小端序）、1 字节方法（`0x02` 无压缩、`0x82` LZ4、`0x90` ZSTD）、压缩长度、未压缩长度与载荷。写入端每帧上限 1 MiB 未压缩输入（[ClickHouse #135099](https://github.com/ClickHouse/ClickHouse/issues/135099)），读取端单帧默认上限 128 MiB。在 `ckexec/native` 或 `ckexec/ckhttp` 上通过 `WithZSTDCodecs` 传入可选 ZSTD 钩子。[THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)
 
-用 `Config.ZSTDCompress` 和 `Config.ZSTDDecompress` 配置可选的 ZSTD 支持。HTTP 内容编码 gzip 和 deflate 使用标准库，独立于 ClickHouse 的线协议压缩。改编的编解码器和测试数据的署名及许可证详见第三方声明清单。[第三方声明（THIRD_PARTY_NOTICES.md）](../../THIRD_PARTY_NOTICES.md)
+### 类型、引擎与事务兼容性
 
-### 类型与引擎兼容性
-
-除了服务器版本，还要检查特性设置。Native 输出的列序列化模式可能取决于客户端的协议修订版和输出设置。兼容性承诺涵盖下表列出的编解码模式。[架构](../architecture.md)
-
-| 类型或引擎 | 服务器端启用条件 | go-ckom 支持范围 |
+| 特性 | 服务端门控 | go-ckom v2 边界 |
 | --- | --- | --- |
-| `BFloat16` | 测试最低版本为 24.11 | 在二进制格式中保留 16 位表示。 |
-| `Variant` | 24.1 引入，25.3 起可用于生产环境 | 支持 Native 模式 `0`，包括带类型的候选值、标识候选类型的标签和 NULL。[ClickHouse 24.1](https://clickhouse.com/blog/clickhouse-release-24-01)、[ClickHouse 25.3](https://clickhouse.com/blog/clickhouse-release-25-03) |
-| `Dynamic` | 24.5 引入，25.3 起可用于生产环境，25.6 起提供扁平化 Native 模式 | 支持旧版模式 `1` 和扁平化模式 `3`。旧版模式不支持共享成员中的值。V2 模式 `2` 要求服务器使用协议修订版 `54473`，超出客户端基线。服务器支持时，用 `output_format_native_use_flattened_dynamic_and_json_serialization=1` 读取扁平化输出。[ClickHouse 24.5](https://clickhouse.com/blog/clickhouse-release-24-05) |
-| `JSON` | 24.8 引入，25.3 起可用于生产环境，25.6 起提供扁平化 Native 模式 | 支持旧版对象模式 `0`、String 模式 `1` 和扁平化模式 `3`。旧版模式不支持溢出路径。V2 对象模式 `2` 要求协议修订版 `54473`，超出客户端基线。服务器支持时，用 `output_format_native_write_json_as_string=1` 选择 String 模式。RowBinary 有独立的 JSON 设置。[ClickHouse 24.8](https://clickhouse.com/blog/clickhouse-release-24-08)、[ClickHouse 25.3](https://clickhouse.com/blog/clickhouse-release-25-03) |
-| `QBit` | 25.10 为实验性特性，26.2 起可用于生产环境，已在 26.3 上验证 | 支持双参数 `QBit(T,N)`，元素类型可以是 `BFloat16`、`Float32` 或 `Float64`。较旧的实验版本可能需要 `allow_experimental_qbit_type`。较新服务器提供的三参数步长布局和 `Int8` 超出编解码器的支持基线。[ClickHouse 25.10](https://presentations.clickhouse.com/2025-release-25.10/)、[ClickHouse 26.2](https://clickhouse.com/blog/clickhouse-release-26-02)、[ClickHouse 26.7](https://clickhouse.com/blog/clickhouse-release-26-07) |
-| `Time` 和 `Time64` | 25.6 引入，使用 `enable_time_time64_type` 设置 | 要求服务器支持该类型和所用格式。编解码器支持时刻值，包括负值和按指定小数位数表示的 `Time64` 小数部分。[ClickHouse 25.6](https://clickhouse.com/blog/clickhouse-release-25-06) |
-| `FinalizableEngine` | 表引擎决定构建器能使用哪些功能 | `ReplacingMergeTree` 和 `AggregatingMergeTree` 等引擎支持 `FINAL`。普通 `MergeTree` 支持 `PREWHERE` 等 MergeTree 系列的查询特性，但构建器会拒绝对它使用 `FINAL`。 |
+| `BFloat16` | 24.11+ | 二进制格式保留精确 16 位位型。 |
+| `Variant` | 24.1 引入（25.3 GA） | 支持 Native 模式 `0` 规范判别子与 NULL。 |
+| `Dynamic` | 24.5 引入（25.3 GA，25.6+ 扁平模式） | 支持旧模式 `1` 与扁平模式 `3`（`output_format_native_use_flattened_dynamic_and_json_serialization=1`）。 |
+| `JSON` | 24.8 引入（25.3 GA，25.6+ 扁平模式） | 支持旧对象模式 `0`、String 模式 `1` 与扁平模式 `3`；`expr.JSONPath` 变参支持 OTel 路径段。 |
+| `QBit` | 25.10 实验性，26.2+ GA | `schema.QBit[E](elem, dim, stride...)`；Native 位平面编解码覆盖双参浮点 `QBit(T, N)`。 |
+| `Time` / `Time64` | 25.6+（`enable_time_time64_type`） | `cktype` 提供精确有符号时钟与亚秒刻度表示。 |
+| 3 档 `schema.Cap` | 编译期引擎能力 | `CapPlain`、`CapMergeTree`（`PREWHERE`/`SAMPLE`）、`CapFinalizable`（`FINAL`，含 `CoalescingMergeTree`、`Shared*MergeTree` 与能力透传 `Distributed[C]`）。 |
+| 显式事务 | ClickHouse 实验性服务端特性 | 严格挂在固定 `*ckexec.Session`（`RunInTx`/`BeginTx`）下；需服务端启用事务且限定非复制 MergeTree 表。 |
 
-### 已验证的测试与覆盖率
+### v2 工程验证门禁
 
-下表记录此前的端到端测试结果。实机测试脚本先探测测试服务器的 HTTP 和 Native 能力，再填充初始数据。测试覆盖两种协议、取消与恢复、行业场景的测试数据和示例。[端到端测试指南](../../e2e/README.md)
+| 检查项 | 命令 | 强制不变量 |
+| --- | --- | --- |
+| 零外部依赖 | `make check-zerodep` | 根 `go.mod` 零 `require`、`GOWORK=off go list -m all` 仅含根模块、`CGO_ENABLED=0 go build ./...`。 |
+| 严格 4 层 DAG | `make check-dag` | Layers 1–3（`cktype`、`expr`、`schema`、`query`、`cksql`、`ckadmin`）零 `net`、`net/http`、`crypto/tls`、`database/sql`、`log/slog`、`ckexec` 或 `internal/pool` 依赖。 |
+| 静态分析与 `depguard` | `make lint` | `golangci-lint` v2 规则全仓 0 issue。 |
+| 离线单测与 purego | `make test:unit` | `go test -race ./...` 与 `CGO_ENABLED=0 go test -tags=purego ./...`（验证 `purego` 下 `ckexec` 零 `unsafe` 及 `testdata/exported_api.txt` 锁定的 12 个根模块公共包共 1,648 个符号）。 |
+| 文档与 Go 代码块 | `make docs-check` | `cmd/docgen --check`、`cmd/docgen --check-i18n` 与 `go test ./docs/...`（编译所有文档 Go 代码块并验证全部相对链接）。 |
+| 实机 ClickHouse E2E | `make test:e2e` / `make e2e-proxy` | Native TCP 与 HTTP(S) 双传输实机套件、TLS/mTLS/代理路由与百万行流式内存校验。 |
 
-| 测试套件 | 记录结果 |
-| --- | --- |
-| 根模块的单元测试与集成测试 | 19 个包共通过 1,819 项检查，语句总覆盖率为 96.7% |
-| `contrib/otel` | 通过 16 项检查，覆盖率为 100.0% |
-| 实机端到端测试，`CKOM_E2E_LOAD=1 bash ./e2e/run.sh` | 77.75 秒内通过 1,014 项断言（104 项顶层测试，910 项子测试） |
-| `TestLoadStreamingMillion`，HTTP | 耗时 3.94 秒，采样到的堆内存增长峰值为 2.76 MB，总分配量为 122.77 MB |
-| `TestLoadStreamingMillion`，Native | 耗时 6.68 秒，采样到的堆内存增长峰值为 2.54 MB，总分配量为 158.03 MB |
-| 代理、HTTPS、Native TLS 和 mTLS，`bash ./e2e/run-proxy.sh` | 通过 23 项断言（4 项顶层测试，19 项子测试） |
+### 100,000 行五库对比基准
 
-### 100,000 行基准对比
+五库基准测试位于独立的 `e2e/bench` 模块，在同一套 100,000 行 `Memory` 负载下对比 go-ckom、`ch-go`、`clickhouse-go/v2`、`uptrace/go-clickhouse` 与 `gorm.io/driver/clickhouse`。
 
-五库实机基准测试在 Apple M1 Max 上对比了五个 Go 库，使用 Go `1.27.4` 和 Docker ClickHouse `26.3.77.6`（修订版 `54584`）。各个用例使用同一套 `Memory` 表结构和测试数据，每次操作处理 100,000 行。每组运行三次，每次运行迭代三轮，表中取耗时居中的样本。 [基准测试指南和原始数据](../../e2e/bench/README.md)
+下表保留 `e2e/bench/README.md` 记录的 v1 基线快照（Apple M1 Max、Go `1.27.4`、ClickHouse `26.3.77.6` 修订号 `54584`，三组每组三轮取中位数）。v2 已用预编译 `ckexec.Bind` + `ReadInto` / 零拷贝 `ReadBlocks` 取代 v1 每行回调的 `RowBinder`（原 504,813 allocs/op），并用可复用 `ckexec.InsertBlock` 取代 `TypedBatch`。运行 `make bench` 可在目标硬件上采集最新 v2 实测数据。[完整基准指南与 v1 原始记录](../../e2e/bench/README.md)
 
-#### 写入 100,000 行
-
-| 测试项 | 行/秒 | 纳秒/次 | 字节/次 | 分配次数/次 |
-| --- | ---: | ---: | ---: | ---: |
-| `go-ckom/Native-TypedBatch` | 1,293,266 | 77,323,625 | 4,626,018 | 188 |
-| `go-ckom/Native-BatchWriter` | 968,686 | 103,232,625 | 29,702,986 | 487,253 |
-| `go-ckom/HTTP-Native` | 985,512 | 101,470,097 | 29,814,770 | 487,492 |
-| `go-ckom/HTTP-JSONEachRow` | 67,439 | 1,482,824,055 | 21,728,152 | 1,800,353 |
-| `go-ckom/sqlcompat-Native-TxBatch` | 817,533 | 122,319,208 | 55,305,138 | 787,294 |
-| `go-ckom/sqlcompat-Values` | 15,388 | 6,498,404,139 | 37,764,237 | 601,382 |
-| `ch-go/Proto` | 1,179,543 | 84,778,583 | 8,992 | 102 |
-| `ch-go/Proto-LZ4` | 1,366,468 | 73,181,361 | 9,304 | 99 |
-| `clickhouse-go-v2/Native-Batch` | 1,100,826 | 90,840,875 | 42,806,192 | 587,340 |
-| `clickhouse-go-v2/AppendStruct` | 964,334 | 103,698,472 | 42,910,298 | 600,408 |
-| `clickhouse-go-v2/OpenDB` | 900,801 | 111,012,305 | 76,406,160 | 987,346 |
-| `uptrace-go-clickhouse/Insert` | 1,153,230 | 86,712,958 | 36,604,064 | 100,189 |
-| `gorm-clickhouse/CreateInBatches` | 701,343 | 142,583,597 | 96,722,370 | 1,100,459 |
-
-每个用例先完整预热一轮。每轮写入后在计时之外通过 `count()` 核对行数，再清空测试表。`sqlcompat-Values` 的计时包含构造和执行 100 条语句，每条写入 1,000 行。两个 `database/sql` 批量写入用例都通过事务提交批次。 [插入与批量写入](../src/zh-hans/09-inserts-and-batches.md)
-
-#### 读取 100,000 行
-
-| 测试项 | 行/秒 | 纳秒/次 | 字节/次 | 分配次数/次 |
-| --- | ---: | ---: | ---: | ---: |
-| `go-ckom/Native-RowBinder` | 952,239 | 105,015,680 | 367,380,450 | 504,813 |
-| `go-ckom/Native-ScanStructs` | 2,477,912 | 40,356,555 | 64,624,834 | 1,814 |
-| `go-ckom/HTTP-JSON` | 470,970 | 212,327,917 | 424,961,784 | 504,812 |
-| `go-ckom/sqlcompat-Native` | 1,303,808 | 76,698,431 | 61,770,400 | 1,568,986 |
-| `ch-go/Proto` | 4,414,153 | 22,654,403 | 6,856 | 91 |
-| `ch-go/Proto-LZ4` | 9,007,792 | 11,101,500 | 7,672 | 92 |
-| `clickhouse-go-v2/Native-Query` | 3,419,128 | 29,247,222 | 15,448,978 | 200,203 |
-| `clickhouse-go-v2/Native-Select` | 1,980,446 | 50,493,681 | 58,760,781 | 400,233 |
-| `clickhouse-go-v2/OpenDB` | 2,287,352 | 43,718,667 | 28,144,688 | 1,187,139 |
-| `uptrace-go-clickhouse/Select` | 2,711,562 | 36,879,111 | 45,038,984 | 300,195 |
-| `gorm-clickhouse/Find` | 1,146,667 | 87,209,305 | 69,898,386 | 1,787,266 |
-
-各个用例读取同一个已填充的表，完整消费结果并校验行数。ch-go 将结果解码到可复用的列缓冲区。Native Query 和 `database/sql` 逐行扫描，复用目标变量。RowBinder、ScanStructs、Native Select、Uptrace Select、GORM Find 和 HTTP JSON 将结果读入结构体切片。
+| 基线路径（v1 记录快照） | 写入行数/秒 | 读取行数/秒 |
+| --- | ---: | ---: |
+| go-ckom Native 列式批写 / ScanStructs | 1,293,266 | 2,477,912 |
+| ch-go Proto（无压缩） | 1,179,543 | 4,414,153 |
+| clickhouse-go/v2 Native Batch / Select | 1,100,826 | 1,980,446 |
+| Uptrace Insert / Select | 1,153,230 | 2,711,562 |
+| GORM CreateInBatches / Find | 701,343 | 1,146,667 |
 
 ### 复现基准测试
 
-从仓库根目录运行 `make bench` 或 `bash ./e2e/bench/run.sh`。脚本启动独立的 Docker Compose 项目，检查 HTTP 和 Native 端点，记录完整输出与环境信息，并在退出时清理该项目。离线基准无需 ClickHouse，运行五次。实机基准使用 `-benchtime=3x -count=3`。独立模块 `e2e/bench` 固定了对照库版本。 [指定服务器、镜像摘要与离线基线的复现步骤](../../e2e/bench/README.md)
+在仓库根目录执行：
+
+```sh
+make bench
+# 或直接执行：
+bash ./e2e/bench/run.sh
+```
+
+脚本会拉起一次性 ClickHouse 容器，在 `GOWORK=off` 下带 `-benchmem` 运行离线与实机基准，校验实际写入行数并在退出时清理资源。[基准测试指南](../../e2e/bench/README.md)

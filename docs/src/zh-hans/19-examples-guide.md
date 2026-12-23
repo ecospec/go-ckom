@@ -1,36 +1,36 @@
 # 示例指南
 
-运行示例，看看如何用公共 API 构建、发送 ClickHouse 查询并扫描结果。18 个示例命令都支持离线捕获 SQL。带构建标签的测试会在真实服务器上运行这些流程。各示例的 README 分别说明所需输入和配置步骤。
+`examples/` 中的 18 个可运行示例均基于 v2 分层公共包编写（`cktype`、`expr`、`schema`、`query`、`cksql`、`ckexec`、`ckexec/native`、`ckexec/ckhttp`、`ckexec/ckotel`）。每个示例都支持 `-capture-json` 离线 SQL 捕获、带竞态检测的离线单元测试，以及带构建标签的实机 ClickHouse 端到端测试。
 
-<!-- src:docs/src/en/19-examples-guide.md:ccb3ee63 -->
+<!-- src:docs/src/en/19-examples-guide.md:950a23d6 -->
 
 ## 运行示例
 
-在仓库根目录运行离线测试并启用竞态检测器。这些测试无需 ClickHouse 服务器。
+在仓库根目录运行全部离线示例测试（无需容器或服务器）：
 
 ```sh
-go test -count=1 -race ./examples/...
+GOWORK=off go test -count=1 -race ./examples/...
 ```
 
-用 `go run ./examples/<dir> -capture-json` 捕获任意示例的 JSON 输出。同一命令每次输出相同的结果。下面的命令会打印 Decimal 报表发出的请求。
+使用 `-capture-json` 输出任意示例的确定性 SQL 捕获：
 
 ```sh
-go run ./examples/decimal-sum -capture-json
+GOWORK=off go run ./examples/decimal-sum -capture-json
 ```
 
-用 Docker 测试环境运行端到端测试，也可以让带构建标签的测试连接到已有的临时 ClickHouse 实例。为实例设置 `CKOM_E2E_HTTP_URL`、`CKOM_E2E_NATIVE_ADDR`、`CKOM_E2E_USER` 和 `CKOM_E2E_PASSWORD`。Native TCP 批处理示例需要 Native 地址。有多项测试会创建并删除临时使用的数据库。[端到端测试指南](../../../e2e/README.md)
+运行针对真实 ClickHouse 的端到端测试：
 
 ```sh
-make e2e
-# With live endpoints and credentials already configured:
+make test:e2e
+# 或指向既有一次性 ClickHouse 实例：
 CKOM_E2E=1 go test -tags=e2e -v ./examples/...
 ```
 
-<a name="capture-sql-offline"></a>
+环境变量与凭据说明见[端到端测试指南](../../../e2e/README.md)。
 
 ## 离线捕获 SQL
 
-用 `ckom.NewRecordingTransport` 包装传输，就能检查客户端发送的内容。下面的程序把内部传输设为 nil，离线返回命令成功的结果，并打印对应的 SQL。需要扫描结果行的示例可以包装按脚本响应的传输，或用本地 HTTP 测试服务提供响应。
+由于 Layer 4 `ckexec.Executor` 是开放接口，只需几行代码即可在不连接网络的情况下记录每个 `query.CompiledPlan`：
 
 ```go id="ch19-capture-pattern" kind="program"
 package main
@@ -40,52 +40,71 @@ import (
 	"fmt"
 	"log"
 
-	ckom "github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/query"
+	"github.com/ecospec/go-ckom/schema"
 )
 
+type probeTable struct {
+	schema.Table[probeTable, schema.CapPlain]
+	ID schema.Col[string]
+}
+
+var probes = schema.Define("probes", func(t *probeTable, d *schema.Def[schema.CapPlain]) {
+	t.ID = d.Col("id", schema.String())
+	d.Engine(schema.Memory())
+})
+
+type recorder struct{ plans []query.CompiledPlan }
+
+func (r *recorder) Capabilities() ckexec.DriverCap   { return ckexec.CapNativeParams }
+func (r *recorder) CompileTarget() query.CompileTarget { return query.DefaultTarget() }
+func (r *recorder) QueryBlocks(context.Context, query.CompiledPlan, ...ckexec.ExecOption) (ckexec.BlockStream, error) {
+	return nil, ckexec.ErrNoRows
+}
+func (r *recorder) ExecPlan(_ context.Context, p query.CompiledPlan, _ ...ckexec.ExecOption) (ckexec.ExecSummary, error) {
+	r.plans = append(r.plans, p)
+	return ckexec.ExecSummary{}, nil
+}
+
 func main() {
-	recorder := ckom.NewRecordingTransport(nil)
-	client, err := ckom.Open(ckom.Config{
-		Protocol:  ckom.ProtocolHTTP,
-		Transport: recorder,
-	})
+	plan, err := query.InsertInto(probes).Row(probes.ID.Set("alpha")).ToSQL()
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer client.Close()
-
-	if err := client.Exec(context.Background(), "SELECT 1"); err != nil {
+	rec := &recorder{}
+	if _, err := ckexec.Run(context.Background(), rec, plan); err != nil {
 		log.Fatal(err)
 	}
-	for _, request := range recorder.Requests() {
-		fmt.Println(request.SQL)
+	for _, p := range rec.plans {
+		fmt.Println(p.Statement)
 	}
 }
 ```
 
-## 常用 SQL 与类型
+## 核心 SQL 与类型
 
-### 精确的十进制合计
+### 精确十进制合计
 
-用 `fn.SumDecimal` 对活跃探针的读数求和，再扫描精确的 `Decimal(38, 5)` 结果。[十进制求和](../../../examples/decimal-sum/README.md)
+使用 `expr.Sum` + `.Cast(schema.Decimal(38, 5))` 统计活跃探针读数，并通过 `ckexec.Bind` + `QueryMapped` 解码精确 `cktype.Decimal`。[decimal-sum](../../../examples/decimal-sum/README.md)
 
 <!-- docgen:example name="decimal-sum" -->
 
-### 按字面量搜索
+### 字面量搜索
 
-搜索包含通配符和反斜杠的子串，匹配时区分大小写。UTC 时间戳单独作为参数传入。[字面量搜索](../../../examples/literal-search/README.md)
+用 `expr.Contains` 匹配包含 `%`、`_` 和 `\` 的区分大小写子串，并绑定 `DateTime64(3, 'UTC')` `time.Time` 参数。[literal-search](../../../examples/literal-search/README.md)
 
 <!-- docgen:example name="literal-search" -->
 
 ### 追踪列表
 
-按页读取项目中的追踪记录。支持可选的过滤条件和稳定排序，再单独统计所有符合条件的行数。[追踪列表](../../../examples/trace-list/README.md)
+结合 `expr.Opt`、`expr.Has` 与稳定排序分页浏览追踪记录，并从同一不可变基础查询派生 `ckexec.Scalar[uint64]` 总数查询。[trace-list](../../../examples/trace-list/README.md)
 
 <!-- docgen:example name="trace-list" -->
 
 ### 网站分析
 
-在 UTC 半开时间区间内按路径分组，统计页面浏览次数和精确的去重访客数。[网站分析](../../../examples/website-analytics/README.md)
+在半开 UTC 时间窗内使用 `expr.Count()`、`expr.UniqExact(...)` 与 `ckexec.ScanStructs` 按路径统计浏览量与精确独立访客。[website-analytics](../../../examples/website-analytics/README.md)
 
 <!-- docgen:example name="website-analytics" -->
 
@@ -93,88 +112,88 @@ func main() {
 
 ### 左连接
 
-保留没有匹配项的探针。用允许 NULL 的值和匹配标记，区分没有匹配到任务和匹配到名称为空的任务。[左连接](../../../examples/left-join/README.md)
+在 `join_use_nulls = 1` 下保留未匹配探针，用 `expr.Nullable` 将右表列抬升为 2 态 `cktype.Nullable[string]`，并用 `missions.ProbeID.IsNotNull()` 投影匹配标记。[left-join](../../../examples/left-join/README.md)
 
 <!-- docgen:example name="left-join" -->
 
-### 用 ASOF 匹配价格
+### ASOF 报价匹配
 
-为每笔成交匹配时间不晚于成交时刻的最新报价，保留精确的十进制价格。[ASOF 价格匹配](../../../examples/asof-price/README.md)
+通过 `AsofLeftJoin` 将每笔成交匹配到成交时刻及之前的最新报价，并保留精确 `cktype.Nullable[cktype.Decimal]` 价格。[asof-price](../../../examples/asof-price/README.md)
 
 <!-- docgen:example name="asof-price" -->
 
-### 支持工单
+### 工单队列
 
-用枚举表示优先级和状态，结合规范化后的邮件地址和带类型的 JSON 套餐路径，构建待处理工单队列。[支持工单](../../../examples/support-tickets/README.md)
+构建基于 `Enum8` 优先级与状态、规范化邮箱以及类型化 `expr.JSONPath` 提取的待处理工单队列。[support-tickets](../../../examples/support-tickets/README.md)
 
 <!-- docgen:example name="support-tickets" -->
 
 ### 动态信号
 
-按键和阈值筛选 Map 中的模型分数。查询分数时也检查键是否存在，区分没有分数和分数为 0。[动态信号](../../../examples/dynamic-signals/README.md)
+组合 `expr.MapContains` 与 `expr.MapAt` 过滤 `Map(String, Float64)` 分数，清晰区分缺失键与显式 0 分。[dynamic-signals](../../../examples/dynamic-signals/README.md)
 
 <!-- docgen:example name="dynamic-signals" -->
 
 ### Bluesky 事件
 
-按集合对创建操作对应的提交分组，投影带类型提示的 JSON 路径、动态类型的帖子文本和提交的子对象。[Bluesky 事件](../../../examples/bluesky-events/README.md)
+按集合分组创建提交，结合提示路径、`expr.JSONPath` 动态字符串子类型与 `expr.JSONSubobject` 完整子对象投影。[bluesky-events](../../../examples/bluesky-events/README.md)
 
 <!-- docgen:example name="bluesky-events" -->
 
-## 批处理与汇总
+## 批量写入与汇总
 
-### Native TCP 批处理
+### Native TCP 批写
 
-在一次 Native 插入中分次发送两个列式数据块，用批处理检查点回滚尚未写完整的一行，然后流式读回已插入的行。[Native TCP 批处理](../../../examples/native-tcp-batch/README.md)
+经由 `ckexec/native` 使用 `ckexec.NewInsertBlock`、Go 1.27 泛型 `ib.Col(col)`、`AppendSlice`、`Flush` 写入两个列块，演示对齐校验与 `Reset`，并用 `ckexec.StreamMapped` / `QueryMapped` 读回。[native-tcp-batch](../../../examples/native-tcp-batch/README.md)
 
 <!-- docgen:example name="native-tcp-batch" -->
 
-### 生成带类型的批处理代码
+### 生成的类型化批写绑定
 
-生成批量插入器和行结构体，再经 HTTP 写入 Native 格式的批次。数量字段可以省略，也可以显式赋值。[生成带类型的批处理代码](../../../examples/codegen-typed-batch/README.md)
+在 HTTP Native 批次上演示类型化 `InsertBlock` 封装与 `RowPlan` 绑定，对比省略走服务端 `DEFAULT` 与显式传入 `cktype.Some(...)`。[codegen-typed-batch](../../../examples/codegen-typed-batch/README.md)
 
 <!-- docgen:example name="codegen-typed-batch" -->
 
 ### CDC 汇总
 
-用 `FINAL` 处理带版本的订单和删除标记，再用 `INSERT SELECT` 汇总剩余记录。[CDC 汇总](../../../examples/cdc-rollup/README.md)
+通过 `query.From(ordersCDC).Pipe(query.Final)` 解析版本化订单与删除墓碑，再通过 `InsertInto(...).FromSelect(...)` 生成每日营收汇总。[cdc-rollup](../../../examples/cdc-rollup/README.md)
 
 <!-- docgen:example name="cdc-rollup" -->
 
 ### 用量计量
 
-同步插入事件，为物化视图提供数据，再合并每分钟的计数和求和状态。[用量计量](../../../examples/usage-metering/README.md)
+同步写入触发物化视图，并使用 `expr.SumMerge` 与 `expr.Merge` 合并 `AggregatingMergeTree` 分钟级状态。[usage-metering](../../../examples/usage-metering/README.md)
 
 <!-- docgen:example name="usage-metering" -->
 
 ### 请求延迟
 
-在物化视图中筛选成功的请求，合并平均值和精确分位数的聚合状态，生成延迟报表。[请求延迟](../../../examples/request-latency/README.md)
+在物化视图中过滤 HTTP 2xx 请求，并用 `expr.Merge` 合并计数、平均值与精确分位数状态。[request-latency](../../../examples/request-latency/README.md)
 
 <!-- docgen:example name="request-latency" -->
 
-## 可观测性与容错
+## 可观测性与高可用
 
 ### 查询插件
 
-记录查询生命周期事件，关联 HTTP 会话报表流程中的结构化日志。[查询插件](../../../examples/query-plugins/README.md)
+在 HTTP 临时表会话中组合自定义 `ckexec.QueryPlugin`、`ckexec.NewSlogPlugin` 与 `ckotel.NewMetricsPlugin`。[query-plugins](../../../examples/query-plugins/README.md)
 
 <!-- docgen:example name="query-plugins" -->
 
 ### OpenTelemetry 追踪
 
-用根模块的遥测适配器创建子 span，传播已采样的 W3C 追踪上下文，并采集延迟样本。[OpenTelemetry 追踪](../../../examples/otel-tracing/README.md)
+通过 `ckexec/ckotel` 创建子 Span、沿 HTTP 透传 W3C `traceparent` 请求头，并在 `log/slog` 中关联 `trace_id`/`span_id`。[otel-tracing](../../../examples/otel-tracing/README.md)
 
 <!-- docgen:example name="otel-tracing" -->
 
 ### 会话临时表
 
-把会话内暂存的数据行与永久查找表连接，并检查临时表的可见性和清理结果。[会话临时表](../../../examples/session-temp-table/README.md)
+在 `ckexec.RunInSession` 中建立两张临时表、通过 `query.CTE` 与持久查找表连接，并验证隔离性与 LIFO 清理。[session-temp-table](../../../examples/session-temp-table/README.md)
 
 <!-- docgen:example name="session-temp-table" -->
 
 ### 连接池故障转移
 
-发送请求前拨号失败时，改用备用 HTTP 端点。收到 503 后，由应用选择健康端点。[连接池故障转移](../../../examples/pool-failover/README.md)
+利用 `ckhttp.FailoverInOrder` 自动绕过关闭端口，并演示应用层借助 `client.Ping` 绕过返回 HTTP 503 的节点。[pool-failover](../../../examples/pool-failover/README.md)
 
 <!-- docgen:example name="pool-failover" -->

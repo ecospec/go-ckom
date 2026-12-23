@@ -2,11 +2,13 @@
 
 # Schemas and engines
 
-Define each ClickHouse table once and reuse its typed column handles in DDL, queries, and inserts. The table's engine type controls which query methods Go allows, and each column's role controls where you can use it.
+Layer 2b (`schema`) defines ClickHouse tables as plain Go structs with zero reflection, compile-time column read/write roles, unified ClickHouse type descriptors, 3-tier open engine capabilities, and deterministic `CREATE` / `DROP` DDL compilers. `schema` imports zero `query`, `ckexec`, networking, or `database/sql` packages.
 
 ## Define a table
 
-Use `NewTableBuilder(name, engine)` or `NewTableBuilderIn(database, name, engine)`. Call `AddColumn(builder, column)` for each column and keep the returned bound handle. Supply up to one `TableOptions` value to `builder.Build`. The result is a `Table[E]` that carries the engine type `E` and can be passed to `From`, `Insert`, or DDL helpers.
+Embed `schema.Table[Self, C]` inside a Go struct with typed column fields, then instantiate it with `schema.Define`, `schema.DefineIn`, or `schema.DefineTemporary`. Pointer promotion binds the embedded `Table` automatically — no manual `d.Build()` assignment is required, and omitting the embedded `schema.Table` fails at compile time.
+
+Inside the initializer, `*schema.Def[C]` provides Go 1.27 concrete generic methods (`Col[T any]`, `Materialized[T any]`, `Alias[T any]`, `Ephemeral[T any]`) that infer `T` directly from the `schema` type descriptor.
 
 ```go
 package main
@@ -15,107 +17,91 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/ecospec/go-ckom"
-	"github.com/ecospec/go-ckom/fn"
+	"github.com/ecospec/go-ckom/expr"
+	"github.com/ecospec/go-ckom/schema"
 )
 
-func main() {
-	builder := ckom.NewTableBuilderIn("telemetry", "probes",
-		ckom.NewReplacingMergeTree("version", ""))
-	id := ckom.AddColumn(builder, ckom.Column("probe_id", ckom.String()))
-	ckom.AddColumn(builder, ckom.Column("version", ckom.UInt64()))
-	source := ckom.AddColumn(builder, ckom.Column("source", ckom.String()).Ephemeral())
-	ckom.AddColumn(builder, ckom.Column("normalized_source", ckom.String()).
-		Materialized(fn.Lower(source.Ref())))
+type probesTable struct {
+	schema.Table[probesTable, schema.CapFinalizable]
+	ProbeID          schema.Col[string]
+	Version          schema.Col[uint64]
+	Source           schema.EphemeralCol[string]
+	NormalizedSource schema.ComputedCol[string]
+}
 
-	probes := builder.Build(ckom.TableOptions{OrderBy: []ckom.AnyExpr{id}})
-	schema := ckom.NewSchema()
-	if err := schema.RegisterTable(probes); err != nil {
-		log.Fatal(err)
-	}
-	ddl, err := ckom.ExportDDL(schema, ckom.ExportOptions{})
+var probes = schema.DefineIn("telemetry", "probes", func(t *probesTable, d *schema.Def[schema.CapFinalizable]) {
+	t.ProbeID = d.Col("probe_id", schema.LowCardinality(schema.String()))
+	t.Version = d.Col("version", schema.UInt64())
+	t.Source = d.Ephemeral("source", schema.String())
+	t.NormalizedSource = d.Materialized("normalized_source", schema.String(), expr.Lower(t.ProbeID))
+	d.Engine(schema.ReplacingMergeTree(t.Version))
+	d.OrderBy(t.ProbeID)
+})
+
+func main() {
+	ddl, err := probes.CreateDDL(true)
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Print(string(ddl))
+	fmt.Println(ddl)
 }
 ```
 
-`NewTable(name, engine, opts ...TableOptions)` and `NewTableIn(database, name, engine, opts ...TableOptions)` construct a table directly. Set `TableOptions.Columns` to supply declarations. Use `ColFrom(table, col)` to bind a column handle when you did not obtain it from `AddColumn`. `BindWritable`, `BindComputed`, and `BindEphemeral` are role-specific forms of `ColFrom`.
-
-`table.WithOptions(opts)` returns a table with the same identity and replacement options. A nil `opts.Columns` keeps the existing columns. Validation is surfaced by consumers such as DDL compilation and schema registration. Creating or exporting a definition does not alter existing tables. [DDL and migrations](12-ddl-and-migrations.md)
-
-Use `Alias(table, name)` or `table.As(name)` when the same table appears more than once in a query. Rebind the original columns to the aliased source with `ColFrom(alias, col)` before referencing that occurrence. A column bound to one table cannot be rebound to an unrelated table. [Joins and nullability](08-joins-and-nullability.md)
+When a table appears more than once in a query (such as a self-join), call `t.As("alias")`. It returns a fresh `Self` with every column field rebound to `"alias"` and a distinct `SourceID` with zero reflection. [Joins and nullability](08-joins-and-nullability.md)
 
 ## Column roles and modifiers
 
-| Go type | How to declare it | Where to use it |
+| Go type | Declared via (`*schema.Def[C]`) | Compile-time permissions |
 | --- | --- | --- |
-| `WritableCol[T]` | Start with `Column(name, DataType[T])`. Use `.Default(v T)` for a literal default or `.DefaultExpr(e Expr[T])` for an expression default. | Select it or pass it to insert helpers. |
-| `ComputedCol[T]` | Call `.Materialized(e Expr[T])` or `.Alias(e Expr[T])` on a writable declaration. | Select it. The insert column interface excludes it at compile time. |
-| `EphemeralCol[T]` | Call `.Ephemeral()` or `.Ephemeral(e Expr[T])` with a single default expression. | Supply it on insert. Use `.Ref()` to reference it from another column's DDL expression. It is unavailable as a readable projection. |
+| `schema.Col[T]` | `d.Col[T any](name, typ, opts...)` | Readable (`expr.Expr[T]` embedded: `.Eq`, `.Gt`, `.As`, `.Asc`, `.Cast[U]`) AND writable (`schema.InsertCol[T]`, `.Set`, `.SetDefault`, `.SetOptional`). |
+| `schema.ComputedCol[T]` | `d.Materialized[T any](name, typ, ex, opts...)` · `d.Alias[T any](name, typ, ex, opts...)` | Readable (`expr.Expr[T]` embedded). Does NOT implement `schema.InsertColumn` and has no `.Set` — rejected by `InsertInto` and `InsertBlock.Col` at compile time. |
+| `schema.EphemeralCol[T]` | `d.Ephemeral[T any](name, typ)` | Writable (`schema.InsertCol[T]`, `.Set`, `.SetDefault`, `.SetOptional`). Does NOT embed `expr.Expr[T]` or implement `expr.AnyExpr` — rejected by `Select`, `Where`, and `OrderBy` at compile time. |
 
-`Insert(...).Values` and `InsertFromSelect` require every ordinary column without a declared default. A `DEFAULT` value or expression makes the column optional and describes what ClickHouse supplies for omitted data. `.RequiredOnInsert()` also requires a defaulted, `Nested`, or ephemeral column, rejects an explicit `DEFAULT`, and keeps the column mandatory in a batch projection. [Inserts and batches](09-inserts-and-batches.md)
+Attach column DDL modifiers via `schema.ColOption`:
 
-`.Key(key string)` sets the logical projection key while keeping the physical ClickHouse column name. `.TTL(expr AnyExpr)` and `.Comment(text string)` attach column DDL metadata. `.Codec(codecs ...CodecSpec)` declares a storage codec chain in order. Use `CodecDelta`, `CodecDoubleDelta`, or `CodecGorilla` with an optional integer width, `CodecLZ4HC` or `CodecZSTD` with an optional level, or the no-argument constructors `CodecLZ4()`, `CodecNone()`, and `CodecT64()`. Use `NewCodec(name string, args ...AnyExpr)` for an explicit codec name and DDL arguments. ClickHouse determines which codec and column combinations it supports.
+- `schema.Default(expr.AnyExpr)`: Declares a column `DEFAULT` expression (use `expr.Lit` for inline DDL constants).
+- `schema.Codec(codecs...)`: Declares a compression codec chain using `schema.DoubleDelta`, `Delta`, `Gorilla`, `FPC`, `T64`, `LZ4`, `LZ4HC`, `ZSTD(level...)`, or `CustomCodec(name, args...)`.
 
-## Engines and capabilities
+## Engines and 3-tier open capabilities
 
-Keep the concrete engine type through `Table[E]` and `Query[E]` so Go can check the available methods.
+Rather than encoding dozens of rigid engine types into `Query`, `schema` classifies engines into 3 open capability tags implementing `schema.Cap`:
 
-| Interface | Capability |
+| Capability tag | Constraint | Allowed query modifiers | Representative engines |
+| --- | --- | --- | --- |
+| `schema.CapPlain` | `Cap` | Standard SQL only (`PREWHERE`, `SAMPLE`, `FINAL` rejected at compile time) | `Memory()`, `View()`, `LogEngine()`, `TinyLog()`, `StripeLog()`, `NullEngine()` |
+| `schema.CapMergeTree` | `MergeTreeCap` | `Pipe(query.Prewhere, ...)` and `Pipe(query.Sample, ...)` (`FINAL` rejected at compile time) | `MergeTree()`, `ReplicatedMergeTree(zkPath, replica)`, `SharedMergeTree()`, `Distributed(MergeTree(), cfg)` |
+| `schema.CapFinalizable` | `MergeTreeCap` & `FinalizableCap` | `Pipe(query.Prewhere, ...)`, `Pipe(query.Sample, ...)`, AND `Pipe(query.Final)` | `ReplacingMergeTree`, `SummingMergeTree`, `AggregatingMergeTree`, `CollapsingMergeTree`, `VersionedCollapsingMergeTree`, `CoalescingMergeTree` (plus `Replicated*`, `Shared*`, and `Distributed[CapFinalizable]`) |
+
+### Capability-preserving `Distributed` and `CustomEngine`
+
+- **`schema.Distributed[C Cap](local Engine[C], cfg DistConfig) Engine[C]`**: Preserves the exact capability tag `C` of the underlying local engine. A local dev table using `ReplacingMergeTree()` and a production table using `Distributed(SharedReplacingMergeTree(), cfg)` share the identical Go type `schema.Table[MyTable, schema.CapFinalizable]`.
+- **`schema.CustomEngine[C Cap](engineSQL string, colRefs ...EngineColRef) Engine[C]`**: Opens the type system to any specialized or future ClickHouse engine while still enforcing capability tag `C` and validating column references.
+
+Per-source modifiers `schema.Final(tbl)` (requires `FinalizableCap`) and `schema.Sample(tbl, ratio, offset...)` (requires `MergeTreeCap`) return a `schema.ModifiedTable[C]` that preserves `FINAL`/`SAMPLE` across JOINs and `cksql` templates without reflection.
+
+## Table clauses, indexes, projections, and TTL
+
+Call these methods on `*schema.Def[C]` inside `schema.Define`:
+
+| Method on `*schema.Def[C]` | ClickHouse DDL clause |
 | --- | --- |
-| `Engine` | A supported table engine. |
-| `MergeTreeFamily` | Enables `Prewhere` and `Sample` or `SampleExpr`. The server still needs a sampling key for sampling. |
-| `FinalizableEngine` | Enables `Final` for the supported Replacing, Summing, Aggregating, Collapsing, and VersionedCollapsing engines and their replicated forms. |
-| `AlterableEngine` | Marks the MergeTree-family engines as eligible for column alteration. |
-| `ReplicatedEngine` | Marks the replicated MergeTree variants. |
+| `d.Engine(e Engine[C])` | `ENGINE = ...` (engine column arguments validated against the table schema) |
+| `d.OrderBy(cols...)` | `ORDER BY ...` |
+| `d.PartitionBy(ex)` | `PARTITION BY ...` |
+| `d.PrimaryKey(cols...)` | `PRIMARY KEY ...` |
+| `d.SampleBy(ex)` | `SAMPLE BY ...` |
+| `d.Index(idx IndexDef)` | `INDEX ...` via `schema.SkipIndex(...)`, `schema.TextIndex(name, col, TextIndexConfig{...})` (ClickHouse 26.x native `TYPE text`), or `schema.VectorIndex(name, col, VectorIndexConfig{...})` (`TYPE vector_similarity`) |
+| `d.Projection(p ProjectionDef)` | `PROJECTION name (SELECT ... [GROUP BY ...] [ORDER BY ...])` via `schema.Projection(name, exprs...)` (supports virtual `schema.PartOffset()` `_part_offset`) |
+| `d.TTL(rules...)` | `TTL ...` via `schema.TTLDelete`, `TTLToDisk`, `TTLToVolume`, `TTLRecompress` |
+| `d.Settings(kvs...)` | `SETTINGS ...` via `schema.Setting(key, val)` |
 
-### MergeTree family
+## DDL methods on `Table`
 
-| Engine | Constructor and role |
-| --- | --- |
-| `MergeTree` | `NewMergeTree()` stores sorted parts. |
-| `ReplacingMergeTree` | `NewReplacingMergeTree(versionColumn, isDeletedColumn)` supports replacement by sorting key. Pass empty strings to omit both arguments. The deletion flag requires a version column. Supply physical column names, including `is_deleted` when that is the name of your deletion flag. |
-| `SummingMergeTree` | `NewSummingMergeTree(columns ...string)` optionally names columns to sum during merges. |
-| `AggregatingMergeTree` | `NewAggregatingMergeTree()` merges aggregate state columns. |
-| `CollapsingMergeTree` | `NewCollapsingMergeTree(signColumn)` uses a sign column to collapse rows. |
-| `VersionedCollapsingMergeTree` | `NewVersionedCollapsingMergeTree(signColumn, versionColumn)` adds a version column to the collapse rules. |
-| `CoalescingMergeTree` | `NewCoalescingMergeTree(columns ...string)` optionally names columns to coalesce during merges. Check server support. |
-| `GraphiteMergeTree` | `NewGraphiteMergeTree(configName)` names a server-side Graphite rollup configuration. |
+Every table struct inherits these methods from `schema.Table[Self, C]`:
 
-Each replicated constructor takes `zooKeeperPath, replicaName string` first, followed by the corresponding engine arguments. The types are `ReplicatedMergeTree`, `ReplicatedReplacingMergeTree`, `ReplicatedSummingMergeTree`, `ReplicatedAggregatingMergeTree`, `ReplicatedCollapsingMergeTree`, `ReplicatedVersionedCollapsingMergeTree`, `ReplicatedCoalescingMergeTree`, and `ReplicatedGraphiteMergeTree`. The DDL compiler requires a nonempty coordination path and replica name.
+- `CreateDDL(ifNotExists ...bool) (string, error)`
+- `CreateTemporaryDDL(ifNotExists ...bool) (string, error)` (rejects database-qualified tables because ClickHouse temporary tables are session-scoped)
+- `DropDDL(ifExists ...bool) (string, error)`
+- `Validate() error`, `Columns() []ColumnMeta`, `TableName()`, `Database()`, `AliasName()`, `Temporary()`, `SourceID()`
 
-### Other engines
-
-| Engine | Constructor and role |
-| --- | --- |
-| `Memory` | `NewMemory()` keeps rows in memory. Use it for the temporary-table workflow in the [quickstart](02-quickstart.md). |
-| `Log`, `TinyLog`, `StripeLog` | `NewLog()`, `NewTinyLog()`, and `NewStripeLog()` select the corresponding log-family storage engine. |
-| `Buffer` | `NewBuffer(database, table, numLayers, minTime, maxTime, minRows, maxRows, minBytes, maxBytes)` buffers writes to a destination. The layer count and all thresholds are `uint64`. |
-| `Distributed` | `NewDistributed(cluster, database, table, shardingKey, policy)` addresses a cluster table. The sharding key is an `AnyExpr`. Pass `nil` and an empty policy to omit both. A policy requires a sharding key. |
-| `NullEngine` | `NewNullEngine()` renders ClickHouse's `Null` engine, which discards stored rows. |
-
-## Table options
-
-| Field | Type and use |
-| --- | --- |
-| `Columns` | `[]AnyColumn` supplies declarations. `Build` places columns registered with `AddColumn` first. |
-| `OrderBy`, `PartitionBy`, `PrimaryKey` | `[]AnyExpr` describes the MergeTree sorting, partition, and primary-key expressions. A non-nil empty `OrderBy` emits `ORDER BY tuple()`. The compiler also emits that clause when both sorting and primary keys are absent. |
-| `SampleBy` | `AnyExpr` defines the MergeTree sampling key. |
-| `TTL` | `[]AnyExpr` specifies table-level MergeTree TTL rules. |
-| `Settings` | `[]Setting` supplies engine settings. Construct entries with `SettingKV` or `SettingExpr`. |
-| `OnCluster` | `string` names the cluster for table DDL. |
-| `Indices` | `[]IndexDef` declares data-skipping indexes. Use `Index(name, expr, kind, granularity, args...)`, where granularity is `uint64` and extra arguments are `AnyExpr` values. |
-| `Projections` | `[]ProjectionDef` declares stored projections, each with a `Name string` and a `Select AnyQuery` over columns of this table. |
-| `Comment` | `string` attaches a table comment. |
-| `Temporary` | `bool` marks a session-local table. Use an unqualified name and an engine supported for temporary tables. |
-| `DependsOn` | `[]TableRef` records explicit dependencies for ordering during schema export. |
-
-## Registry and views
-
-Create a registry with `NewSchema()`. `RegisterTable(AnyTable) error` and `RegisterMaterializedView(MaterializedView) error` register definitions and reject duplicate database and object names. `MustRegisterTable` and `MustRegisterMaterializedView` panic on invalid registration. Export the registry with `ExportDDL` or `ExportSchemaSQL`. [DDL and migrations](12-ddl-and-migrations.md)
-
-Use `NewMaterializedView(name, opts)` or `NewMaterializedViewIn(database, name, opts)` for a materialized view. Provide `Select AnyQuery` and choose either `To MaterializedViewTarget` (a table or `TableRef`) or `Engine Engine` for view-owned storage. Set `Populate` only with view-owned storage. `MaterializedViewOptions` also accepts `IfNotExists bool`, `OnCluster string`, `Settings []Setting`, and `Comment string`. When using `To`, alias each computed SELECT expression to its physical destination column name.
-
-For an ordinary ClickHouse view, issue `CREATE VIEW` with a command. Describe its readable columns with `NewTable` or `NewTableIn` for SELECT queries, and use commands for the view's DDL. The typed view constructor and registry entry are for `MaterializedView`. [Raw SQL with cksql](13-raw-sql-cksql.md)
+Execute compiled DDL strings with `ckexec.Run(ctx, drv, query.CompiledPlan{Statement: ddl})` or create managed temporary tables with `session.CreateTemporaryTable(ctx, tbl)`. [DDL and migrations](12-ddl-and-migrations.md)

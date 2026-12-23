@@ -140,7 +140,7 @@ func (c *Conn) Ping(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	unwatch := pool.AfterFuncWait(ctx, func() { c.raw.SetDeadline(time.Now()) })
+	unwatch := pool.AfterFuncWait(ctx, func() { _ = c.raw.SetDeadline(time.Now()) })
 	_, err := wire.WriteFull(c.raw, []byte{ClientCodePing})
 	if err == nil {
 		err = expectPacket(c.r, ServerCodePong, "Pong")
@@ -185,7 +185,7 @@ func (c *Client) Query(ctx context.Context, req QueryRequest, onBlock func(*nati
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next(ctx) {
 		if onBlock != nil {
 			if err := onBlock(rows.Block()); err != nil {
@@ -216,18 +216,18 @@ type Rows struct {
 func (r *Rows) Next(ctx context.Context) bool {
 	r.block = nil
 	if ctx == nil {
-		r.x.finish(errMissingContext, true)
+		_ = r.x.finish(errMissingContext, true)
 		return false
 	}
 	unwatch := r.x.watch(ctx)
 	defer unwatch()
 	block, err := r.x.next(ctx)
 	if err != nil || block == nil {
-		r.x.finishOperation(ctx, err)
+		_ = r.x.finishOperation(ctx, err)
 		return false
 	}
 	if err := ctx.Err(); err != nil {
-		r.x.finishOperation(ctx, err)
+		_ = r.x.finishOperation(ctx, err)
 		return false
 	}
 	if done, _ := r.x.status(); done {

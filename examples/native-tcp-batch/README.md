@@ -1,6 +1,6 @@
 # Native TCP batches
 
-Open a Native connection and stream two columnar blocks with `Batch`, `AppendColumn`, and `Flush`. `Send` waits for the server to acknowledge the insert. A second batch uses a checkpoint to reject and roll back an incomplete row, then commits a complete row. The example streams five structs back and verifies a count of 5 and a sum of 150.
+Open a Native TCP connection via `ckexec/native` and stream two columnar blocks using `ckexec.NewInsertBlock`, Go 1.27 generic `ib.Col(col)`, `AppendSlice`, and `Flush`. `Commit` waits for the server to acknowledge the insert. A second `InsertBlock` demonstrates row-alignment validation rejecting a partial row before `Reset`, then commits a complete row. The example streams five structs back with `ckexec.StreamMapped` and verifies a count of 5 and a sum of 150 with `ckexec.QueryMapped`.
 
 Run from the repository root.
 

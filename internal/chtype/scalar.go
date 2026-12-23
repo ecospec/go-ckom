@@ -150,8 +150,11 @@ func enumValue(d TypeDesc, val any) (EnumMember, error) {
 }
 
 func time64Value(d TypeDesc, val any) (cktype.Time64, error) {
-	if v, ok := val.(cktype.Time64); ok {
+	switch v := val.(type) {
+	case cktype.Time64:
 		return cktype.ParseTime64(v.String(), d.precision)
+	case string:
+		return cktype.ParseTime64(v, d.precision)
 	}
 	return cktype.Time64{}, valueError(d, val)
 }
@@ -170,11 +173,31 @@ func datetimeText(d TypeDesc, val any, sql bool) (string, error) {
 	}
 	switch v := val.(type) {
 	case time.Time:
+		if d.Kind() == DateTime64 {
+			if err := cktype.ValidateDateTime64Time(v); err != nil {
+				return "", err
+			}
+			tz := ""
+			if sql {
+				tz = d.timezone
+			}
+			return cktype.FormatTime64Param(v, d.precision, tz)
+		}
 		layout := "2006-01-02 15:04:05"
 		if d.precision != 0 {
 			layout += "." + strings.Repeat("0", int(d.precision))
 		}
 		return v.In(loc).Format(layout), nil
+	case cktype.Ticks64:
+		tm, err := v.Time()
+		if err != nil {
+			return "", err
+		}
+		tz := ""
+		if sql {
+			tz = d.timezone
+		}
+		return cktype.FormatTime64Param(tm, d.precision, tz)
 	case cktype.DateTime64:
 		day, clock, _ := strings.Cut(v.In(loc).String(), "T")
 		// The remaining suffix is the fractional part followed by the UTC offset.
@@ -300,22 +323,40 @@ func scalarValue(d TypeDesc, val any) (any, error) {
 			return v.Bool(), nil
 		}
 	case Date:
-		if v, ok := val.(cktype.Date); ok {
+		switch v := val.(type) {
+		case cktype.Date:
 			return v, nil
+		case time.Time:
+			return cktype.DateFromTime(v)
+		case string:
+			return cktype.ParseDate(v)
 		}
 	case Date32:
-		if v, ok := val.(cktype.Date32); ok {
+		switch v := val.(type) {
+		case cktype.Date32:
 			return cktype.Date32FromTime(v.Time())
+		case time.Time:
+			return cktype.Date32FromTime(v)
+		case string:
+			return cktype.ParseDate32(v)
 		}
 	case Time:
-		if v, ok := val.(cktype.Time); ok {
+		switch v := val.(type) {
+		case cktype.Time:
 			return cktype.NewTime(v.Seconds())
+		case string:
+			return cktype.ParseTime(v)
 		}
 	case Time64:
 		return time64Value(d, val)
 	case JSON, Object:
-		if v, ok := val.(cktype.JSONDoc); ok {
+		switch v := val.(type) {
+		case cktype.JSONDoc:
 			return v, nil
+		case string:
+			return cktype.ParseJSONDoc([]byte(v))
+		case []byte:
+			return cktype.ParseJSONDoc(v)
 		}
 	case Point:
 		return pointValue(d, val)

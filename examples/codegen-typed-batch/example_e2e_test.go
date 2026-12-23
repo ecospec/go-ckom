@@ -9,9 +9,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ecospec/go-ckom"
+	"github.com/ecospec/go-ckom/ckexec"
+	"github.com/ecospec/go-ckom/ckexec/ckhttp"
 	"github.com/ecospec/go-ckom/cksql"
 )
+
+func execDDL(ctx context.Context, exec ckexec.Executor, frag cksql.Fragment) error {
+	plan, err := frag.ToSQL()
+	if err != nil {
+		return err
+	}
+	_, err = ckexec.Run(ctx, exec, plan)
+	return err
+}
 
 func TestCodegenTypedBatchE2E(t *testing.T) {
 	if os.Getenv("CKOM_E2E") != "1" {
@@ -23,19 +33,19 @@ func TestCodegenTypedBatchE2E(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	cfg := ckom.Config{
+	cfg := ckhttp.Config{
 		Endpoints: []string{endpoint}, Database: "default", DisableProxy: true,
-		Auth: ckom.Auth{Username: os.Getenv("CKOM_E2E_USER"), Password: os.Getenv("CKOM_E2E_PASSWORD")},
+		Auth: ckhttp.Auth{Username: os.Getenv("CKOM_E2E_USER"), Password: os.Getenv("CKOM_E2E_PASSWORD")},
 	}
 	admin := openExampleClient(t, cfg)
 	database := fmt.Sprintf("ckom_ex_codegen_typed_batch_%d", time.Now().UnixNano())
-	if err := admin.ExecFragment(ctx, cksql.Build("CREATE DATABASE ", cksql.Identifier(database))); err != nil {
+	if err := execDDL(ctx, admin, cksql.SQL("CREATE DATABASE ?", cksql.Ident(database))); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if err := admin.ExecFragment(cleanup, cksql.Build("DROP DATABASE ", cksql.Identifier(database), " SYNC")); err != nil {
+		if err := execDDL(cleanup, admin, cksql.SQL("DROP DATABASE IF EXISTS ? SYNC", cksql.Ident(database))); err != nil {
 			t.Error(err)
 		}
 	})
@@ -46,9 +56,9 @@ func TestCodegenTypedBatchE2E(t *testing.T) {
 	}
 }
 
-func openExampleClient(t *testing.T, cfg ckom.Config) *ckom.Client {
+func openExampleClient(t *testing.T, cfg ckhttp.Config) *ckhttp.Client {
 	t.Helper()
-	client, err := ckom.Open(cfg)
+	client, err := ckhttp.Open(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

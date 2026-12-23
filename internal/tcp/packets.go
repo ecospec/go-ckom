@@ -105,7 +105,8 @@ func (c *Conn) readBlock(compressible bool) (*nativeblock.Block, error) {
 
 // next reads auxiliary packets until a Data block or EndOfStream is reached.
 func (x *exchange) next(ctx context.Context) (*nativeblock.Block, error) {
-	r := x.conn.r
+	x.reader.Lock()
+	defer x.reader.Unlock()
 	for {
 		if done, err := x.status(); done {
 			return nil, err
@@ -113,79 +114,97 @@ func (x *exchange) next(ctx context.Context) (*nativeblock.Block, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		code, err := r.ReadUVarInt()
+		block, eos, err := x.readPacket(true)
 		if err != nil {
-			return nil, fmt.Errorf("tcp: read query packet: %w", err)
+			return nil, err
 		}
-		switch code {
-		case ServerCodeEndOfStream:
-			if x.conn.fr != nil && x.conn.fr.Buffered() != 0 {
-				return nil, fmt.Errorf("tcp: %d decompressed bytes remain at EndOfStream", x.conn.fr.Buffered())
-			}
+		if eos {
 			return nil, nil
-		case ServerCodeException:
-			return nil, readException(r)
-		case ServerCodeData, ServerCodeTotals, ServerCodeExtremes, ServerCodeLog, ServerCodeProfileEvents:
-			block, err := x.conn.readBlock(code != ServerCodeLog && code != ServerCodeProfileEvents)
-			if err != nil {
-				return nil, fmt.Errorf("tcp: decode server block (packet %d): %w", code, err)
-			}
-			var handler func(*nativeblock.Block)
-			switch code {
-			case ServerCodeData:
-				// A schema-less empty block can precede EndOfStream.
-				if len(block.Columns) == 0 && block.Rows == 0 {
-					continue
-				}
-				return block, nil
-			case ServerCodeTotals:
-				x.totals, handler = block, x.handlers.OnTotals
-			case ServerCodeExtremes:
-				x.extremes, handler = block, x.handlers.OnExtremes
-			case ServerCodeLog:
-				handler = x.handlers.OnLogs
-			case ServerCodeProfileEvents:
-				handler = x.handlers.OnProfileEvents
-			}
-			if handler != nil {
-				handler(block)
-			}
-		case ServerCodeProgress:
-			p := Progress{
-				Rows:       readField(&err, r.ReadUVarInt),
-				Bytes:      readField(&err, r.ReadUVarInt),
-				TotalRows:  readField(&err, r.ReadUVarInt),
-				WroteRows:  readField(&err, r.ReadUVarInt),
-				WroteBytes: readField(&err, r.ReadUVarInt),
-			}
-			if x.conn.server.EffectiveRevision >= FeatureServerQueryTimeInProgress {
-				p.ElapsedNs = readField(&err, r.ReadUVarInt)
-			}
-			if err == nil && x.handlers.OnProgress != nil {
-				x.handlers.OnProgress(p)
-			}
-		case ServerCodeProfileInfo:
-			p := ProfileInfo{
-				Rows:                      readField(&err, r.ReadUVarInt),
-				Blocks:                    readField(&err, r.ReadUVarInt),
-				Bytes:                     readField(&err, r.ReadUVarInt),
-				AppliedLimit:              readField(&err, r.ReadBool),
-				RowsBeforeLimit:           readField(&err, r.ReadUVarInt),
-				CalculatedRowsBeforeLimit: readField(&err, r.ReadBool),
-			}
-			if err == nil && x.handlers.OnProfileInfo != nil {
-				x.handlers.OnProfileInfo(p)
-			}
-		case ServerCodeTableColumns:
-			p := TableColumns{First: readField(&err, r.ReadString), Second: readField(&err, r.ReadString)}
-			if err == nil && x.handlers.OnTableColumns != nil {
-				x.handlers.OnTableColumns(p)
-			}
-		default:
-			return nil, unexpectedPacket("query response", code)
 		}
-		if err != nil {
-			return nil, fmt.Errorf("tcp: decode server packet %d: %w", code, err)
+		if block != nil {
+			return block, nil
 		}
 	}
+}
+
+func (x *exchange) readPacket(dispatch bool) (*nativeblock.Block, bool, error) {
+	r := x.conn.r
+	code, err := r.ReadUVarInt()
+	if err != nil {
+		return nil, false, fmt.Errorf("tcp: read query packet: %w", err)
+	}
+	switch code {
+	case ServerCodeEndOfStream:
+		if x.conn.fr != nil && x.conn.fr.Buffered() != 0 {
+			return nil, false, fmt.Errorf("tcp: %d decompressed bytes remain at EndOfStream", x.conn.fr.Buffered())
+		}
+		return nil, true, nil
+	case ServerCodeException:
+		return nil, false, readException(r)
+	case ServerCodeData, ServerCodeTotals, ServerCodeExtremes, ServerCodeLog, ServerCodeProfileEvents:
+		block, err := x.conn.readBlock(code != ServerCodeLog && code != ServerCodeProfileEvents)
+		if err != nil {
+			return nil, false, fmt.Errorf("tcp: decode server block (packet %d): %w", code, err)
+		}
+		if !dispatch {
+			return nil, false, nil
+		}
+		var handler func(*nativeblock.Block)
+		switch code {
+		case ServerCodeData:
+			// A schema-less empty block can precede EndOfStream.
+			if len(block.Columns) == 0 && block.Rows == 0 {
+				return nil, false, nil
+			}
+			return block, false, nil
+		case ServerCodeTotals:
+			x.totals, handler = block, x.handlers.OnTotals
+		case ServerCodeExtremes:
+			x.extremes, handler = block, x.handlers.OnExtremes
+		case ServerCodeLog:
+			handler = x.handlers.OnLogs
+		case ServerCodeProfileEvents:
+			handler = x.handlers.OnProfileEvents
+		}
+		if handler != nil {
+			handler(block)
+		}
+	case ServerCodeProgress:
+		p := Progress{
+			Rows:       readField(&err, r.ReadUVarInt),
+			Bytes:      readField(&err, r.ReadUVarInt),
+			TotalRows:  readField(&err, r.ReadUVarInt),
+			WroteRows:  readField(&err, r.ReadUVarInt),
+			WroteBytes: readField(&err, r.ReadUVarInt),
+		}
+		if x.conn.server.EffectiveRevision >= FeatureServerQueryTimeInProgress {
+			p.ElapsedNs = readField(&err, r.ReadUVarInt)
+		}
+		if err == nil && dispatch && x.handlers.OnProgress != nil {
+			x.handlers.OnProgress(p)
+		}
+	case ServerCodeProfileInfo:
+		p := ProfileInfo{
+			Rows:                      readField(&err, r.ReadUVarInt),
+			Blocks:                    readField(&err, r.ReadUVarInt),
+			Bytes:                     readField(&err, r.ReadUVarInt),
+			AppliedLimit:              readField(&err, r.ReadBool),
+			RowsBeforeLimit:           readField(&err, r.ReadUVarInt),
+			CalculatedRowsBeforeLimit: readField(&err, r.ReadBool),
+		}
+		if err == nil && dispatch && x.handlers.OnProfileInfo != nil {
+			x.handlers.OnProfileInfo(p)
+		}
+	case ServerCodeTableColumns:
+		p := TableColumns{First: readField(&err, r.ReadString), Second: readField(&err, r.ReadString)}
+		if err == nil && dispatch && x.handlers.OnTableColumns != nil {
+			x.handlers.OnTableColumns(p)
+		}
+	default:
+		return nil, false, unexpectedPacket("query response", code)
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("tcp: decode server packet %d: %w", code, err)
+	}
+	return nil, false, nil
 }
