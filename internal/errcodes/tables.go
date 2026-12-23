@@ -1,10 +1,5 @@
 package errcodes
 
-import (
-	"strconv"
-	"strings"
-)
-
 // ClickHouse v26.3.48.2, src/Common/ErrorCodes.cpp, in canonical order.
 const clickHouseData = `
 0:OK 1:UNSUPPORTED_METHOD 2:UNSUPPORTED_PARAMETER 3:UNEXPECTED_END_OF_FILE
@@ -172,47 +167,3 @@ const clickHouseData = `
 
 // IANA HTTP Status Code Registry snapshot dated 2025-09-15.
 const httpData = `100 101 102 103 104 200 201 202 203 204 205 206 207 208 226 300 301 302 303 304 305 306 307 308 400 401 402 403 404 405 406 407 408 409 410 411 412 413 414 415 416 417 418 421 422 423 424 425 426 428 429 431 451 500 501 502 503 504 505 506 507 508 510 511`
-
-var clickHouseEntries, clickHouseErrorNames = parseClickHouse()
-var assignedHTTPStatuses, httpStatusCodes = parseHTTP()
-
-func registryCode(text string) int {
-	code, err := strconv.Atoi(text)
-	if err != nil {
-		panic(err)
-	}
-	return code
-}
-
-func parseClickHouse() ([ClickHouseErrorCount]ErrorEntry, map[int]string) {
-	var entries [ClickHouseErrorCount]ErrorEntry
-	names := make(map[int]string, len(entries))
-	i := 0
-	for pair := range strings.FieldsSeq(clickHouseData) {
-		code, name, _ := strings.Cut(pair, ":")
-		n := registryCode(code)
-		entries[i] = ErrorEntry{n, name}
-		names[n] = name
-		i++
-	}
-	if len(names) != len(entries) {
-		panic("errcodes: invalid ClickHouse registry")
-	}
-	return entries, names
-}
-
-func parseHTTP() ([HTTPStatusCount]int, map[int]bool) {
-	var entries [HTTPStatusCount]int
-	assigned := make(map[int]bool, len(entries))
-	i := 0
-	for status := range strings.FieldsSeq(httpData) {
-		n := registryCode(status)
-		entries[i] = n
-		assigned[n] = true
-		i++
-	}
-	if len(assigned) != len(entries) {
-		panic("errcodes: invalid HTTP registry")
-	}
-	return entries, assigned
-}

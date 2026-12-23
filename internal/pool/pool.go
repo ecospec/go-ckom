@@ -373,38 +373,10 @@ func (l *Lease) Retire(err error) error {
 	return err
 }
 
-// Pool retains at most size idle objects. A miss constructs an object
-// immediately, so exhaustion never blocks an exchange.
-type Pool[T any] struct {
-	idle chan T
-	new  func() T
-}
+// Pool retains at most size idle objects without blocking on exhaustion.
+type Pool[T any] = bufpool.Pool[T]
 
-func NewPool[T any](size int, create func() T) *Pool[T] {
-	return &Pool[T]{idle: make(chan T, size), new: create}
-}
-
-func (p *Pool[T]) Get() T {
-	select {
-	case v := <-p.idle:
-		return v
-	default:
-		return p.new()
-	}
-}
-
-func (p *Pool[T]) Put(v T) {
-	select {
-	case p.idle <- v:
-	default:
-	}
-}
-
-// PutClean resets v before making it available to another borrower.
-func (p *Pool[T]) PutClean(v T, clean func(T)) {
-	clean(v)
-	p.Put(v)
-}
+func NewPool[T any](size int, create func() T) *Pool[T] { return bufpool.New(size, create) }
 
 var frames = NewPool(8, func() *chframe.FrameReader { return chframe.NewFrameReader(nil) })
 

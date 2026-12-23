@@ -135,7 +135,7 @@ var typeSpecs = [...]typeSpec{
 	IPv4:                    {name: "IPv4"},
 	IPv6:                    {name: "IPv6"},
 	Date:                    {name: "Date"},
-	Date32:                  {name: "Date32", bits: 32, read: fixedRead(readDate32)},
+	Date32:                  {name: "Date32", bits: 32, read: fixedRead(func(b []byte) (cktype.Date32, int, error) { return cktype.ReadDate32Binary(b) })},
 	DateTime:                {name: "DateTime", flags: instant},
 	DateTime64:              {name: "DateTime64", flags: requiresArgs | instant},
 	Time:                    {name: "Time"},
@@ -165,38 +165,22 @@ var typeSpecs = [...]typeSpec{
 	DateTime32:              {name: "DateTime32", flags: instant},
 	MultiPoint:              {name: "MultiPoint"},
 	Geometry:                {name: "Geometry", flags: noNullable | noLowCardinality | acceptsNull},
-	IntervalNanosecond:      {name: "IntervalNanosecond", bits: 64, signed: true, read: readInterval(cktype.Nanosecond)},
-	IntervalMicrosecond:     {name: "IntervalMicrosecond", bits: 64, signed: true, read: readInterval(cktype.Microsecond)},
-	IntervalMillisecond:     {name: "IntervalMillisecond", bits: 64, signed: true, read: readInterval(cktype.Millisecond)},
-	IntervalSecond:          {name: "IntervalSecond", bits: 64, signed: true, read: readInterval(cktype.Second)},
-	IntervalMinute:          {name: "IntervalMinute", bits: 64, signed: true, read: readInterval(cktype.Minute)},
-	IntervalHour:            {name: "IntervalHour", bits: 64, signed: true, read: readInterval(cktype.Hour)},
-	IntervalDay:             {name: "IntervalDay", bits: 64, signed: true, read: readInterval(cktype.Day)},
-	IntervalWeek:            {name: "IntervalWeek", bits: 64, signed: true, read: readInterval(cktype.Week)},
-	IntervalMonth:           {name: "IntervalMonth", bits: 64, signed: true, read: readInterval(cktype.Month)},
-	IntervalQuarter:         {name: "IntervalQuarter", bits: 64, signed: true, read: readInterval(cktype.Quarter)},
-	IntervalYear:            {name: "IntervalYear", bits: 64, signed: true, read: readInterval(cktype.Year)},
 	Identifier:              {name: "Identifier", flags: noNullable | noLowCardinality},
 }
 
 func (k Kind) has(flags typeFlags) bool { return typeSpecs[k].flags&flags != 0 }
-
-// IntervalUnit returns the cktype.IntervalUnit corresponding to an Interval* kind.
 func (k Kind) IntervalUnit() (cktype.IntervalUnit, bool) {
 	if k >= IntervalNanosecond && k <= IntervalYear {
 		return cktype.IntervalUnit(k - IntervalNanosecond + 1), true
 	}
 	return 0, false
 }
-
-// IntervalKind returns the chtype.Kind corresponding to u.
 func IntervalKind(u cktype.IntervalUnit) (Kind, bool) {
 	if !u.Valid() {
 		return Invalid, false
 	}
 	return IntervalNanosecond + Kind(u-cktype.Nanosecond), true
 }
-
 func (k Kind) String() string {
 	if int(k) >= len(typeSpecs) {
 		return ""
@@ -211,7 +195,6 @@ var primitiveKinds = [...]Kind{
 	reflect.Float32: Float32, reflect.Float64: Float64,
 }
 
-// GoScalarKind identifies Go primitive carriers and the named numeric types.
 func GoScalarKind[T any]() Kind {
 	var zero T
 	switch any(zero).(type) {
@@ -230,8 +213,6 @@ func GoScalarKind[T any]() Kind {
 	}
 	return GoPrimitiveKind(reflect.TypeFor[T]().Kind())
 }
-
-// GoPrimitiveKind identifies the ClickHouse carrier for a Go primitive kind.
 func GoPrimitiveKind(k reflect.Kind) Kind {
 	if int(k) < len(primitiveKinds) {
 		return primitiveKinds[k]
@@ -240,43 +221,35 @@ func GoPrimitiveKind(k reflect.Kind) Kind {
 }
 
 type Field struct {
-	Name string // Empty for an unnamed tuple position.
+	Name string
 	Type TypeDesc
 }
-
 type EnumMember struct {
 	Name  string
 	Value int16
 }
-
 type JSONHint struct {
 	Path string
 	Type TypeDesc
 }
 
 // TypeDesc is an immutable type declaration. Its zero value is invalid.
-// Slice accessors return copies that the caller can modify.
 type TypeDesc struct{ *typeNode }
 
 type typeNode struct {
-	kind           Kind
-	formatted      string
-	decimalAlias   string
-	precision      uint8
-	scale          uint8
-	timezone       string
-	loadLocation   func() (*time.Location, error)
-	number         int // FixedString length or QBit dimension.
-	enum           []EnumMember
-	args           []TypeDesc
-	fields         []Field
-	agg            string
-	dynamicTypes   int // Zero when omitted.
-	dynamicPaths   int
-	hasDynamicPath bool
-	hints          []JSONHint
-	skips          []string
-	regexps        []string
+	kind                        Kind
+	formatted, canonical        string
+	decimalAlias, timezone, agg string
+	precision, scale            uint8
+	loadLocation                func() (*time.Location, error)
+	number                      int // FixedString length or QBit dimension.
+	enum                        []EnumMember
+	args                        []TypeDesc
+	fields                      []Field
+	dynamicTypes, dynamicPaths  int
+	hasDynamicPath              bool
+	hints                       []JSONHint
+	skips, regexps              []string
 }
 
 var invalidNode typeNode
@@ -287,62 +260,79 @@ func (d TypeDesc) node() *typeNode {
 	}
 	return d.typeNode
 }
-
-func (d TypeDesc) Valid() bool      { return d.Kind() != Invalid }
-func (d TypeDesc) Kind() Kind       { return d.node().kind }
-func (d TypeDesc) Precision() uint8 { return d.node().precision }
-
-func (d TypeDesc) Scale() uint8 { return d.node().scale }
-
+func (d TypeDesc) Valid() bool               { return d.Kind() != Invalid }
+func (d TypeDesc) Kind() Kind                { return d.node().kind }
+func (d TypeDesc) Precision() uint8          { return d.node().precision }
+func (d TypeDesc) Scale() uint8              { return d.node().scale }
+func (d TypeDesc) Timezone() string          { return d.node().timezone }
+func (d TypeDesc) EnumMembers() []EnumMember { return slices.Clone(d.node().enum) }
+func (d TypeDesc) MaxDynamicTypes() int      { return d.node().dynamicTypes }
+func (d TypeDesc) MaxDynamicPaths() int      { return d.node().dynamicPaths }
+func (d TypeDesc) HasMaxDynamicPaths() bool  { return d.Kind() == JSON && d.hasDynamicPath }
+func (d TypeDesc) JSONHints() []JSONHint     { return slices.Clone(d.node().hints) }
+func (d TypeDesc) JSONSkips() []string       { return slices.Clone(d.node().skips) }
+func (d TypeDesc) JSONSkipRegexps() []string { return slices.Clone(d.node().regexps) }
+func (d TypeDesc) AggFunc() string           { return d.node().agg }
+func (d TypeDesc) String() string            { return d.Format() }
+func (d TypeDesc) Format() string            { return d.formatString(false) }
+func (d TypeDesc) canonicalFormat() string   { return d.formatString(true) }
+func (d TypeDesc) Equal(other TypeDesc) bool {
+	return d == other || d.canonicalFormat() == other.canonicalFormat()
+}
+func (d TypeDesc) FixedLen() int         { return d.numOf(FixedString) }
+func (d TypeDesc) QBitDim() int          { return d.numOf(QBit) }
+func (d TypeDesc) Key() TypeDesc         { return d.argAt(Map, 0) }
+func (d TypeDesc) Value() TypeDesc       { return d.argAt(Map, 1) }
+func (d TypeDesc) TupleFields() []Field  { return d.fieldsOf(Tuple) }
+func (d TypeDesc) NestedFields() []Field { return d.fieldsOf(Nested) }
+func (d TypeDesc) numOf(k Kind) int {
+	if d.Kind() == k {
+		return d.number
+	}
+	return 0
+}
+func (d TypeDesc) argAt(k Kind, i int) TypeDesc {
+	if d.Kind() == k {
+		return d.args[i]
+	}
+	return TypeDesc{}
+}
+func (d TypeDesc) fieldsOf(k Kind) []Field {
+	if d.Kind() == k {
+		return slices.Clone(d.fields)
+	}
+	return nil
+}
 func (d TypeDesc) DecimalSpec() cktype.DecimalSpec {
 	if d.Kind() == Decimal {
 		return cktype.DecimalSpec{Precision: d.precision, Scale: d.scale}
 	}
 	return cktype.DecimalSpec{}
 }
-
 func (d TypeDesc) CanonicalDecimal() TypeDesc {
 	if d.Kind() != Decimal || d.decimalAlias == "" {
 		return d
 	}
 	n := *d.typeNode
-	n.decimalAlias, n.formatted = "", ""
+	n.decimalAlias, n.formatted, n.canonical = "", "", ""
 	return TypeDesc{&n}
 }
-
-func (d TypeDesc) FixedLen() int {
-	if d.Kind() != FixedString {
-		return 0
-	}
-	return d.number
-}
-
-func (d TypeDesc) Timezone() string { return d.node().timezone }
-
 func (d TypeDesc) Location() (*time.Location, error) {
 	if d.typeNode == nil || d.loadLocation == nil {
 		return time.UTC, nil
 	}
 	return d.loadLocation()
 }
-
 func (n *typeNode) setTimezone(zone string) {
-	n.timezone = zone
-	n.loadLocation = nil
+	n.timezone, n.loadLocation = zone, nil
 	if zone != "UTC" && zone != "" {
-		n.loadLocation = sync.OnceValues(func() (*time.Location, error) {
-			return time.LoadLocation(zone)
-		})
+		n.loadLocation = sync.OnceValues(func() (*time.Location, error) { return time.LoadLocation(zone) })
 	}
 }
-
 func (d TypeDesc) DateTime64Spec() (cktype.DateTime64Spec, error) {
 	loc, err := d.Location()
 	return cktype.DateTime64Spec{Precision: d.Precision(), Location: loc}, err
 }
-
-func (d TypeDesc) EnumMembers() []EnumMember { return slices.Clone(d.node().enum) }
-
 func (d TypeDesc) Elem() TypeDesc {
 	switch d.Kind() {
 	case Array, Nullable, LowCardinality, QBit:
@@ -350,94 +340,24 @@ func (d TypeDesc) Elem() TypeDesc {
 	}
 	return TypeDesc{}
 }
-
-func (d TypeDesc) Key() TypeDesc {
-	if d.Kind() != Map {
-		return TypeDesc{}
-	}
-	return d.args[0]
-}
-
-func (d TypeDesc) Value() TypeDesc {
-	if d.Kind() != Map {
-		return TypeDesc{}
-	}
-	return d.args[1]
-}
-
-func (d TypeDesc) TupleFields() []Field {
-	if d.Kind() != Tuple {
-		return nil
-	}
-	return slices.Clone(d.fields)
-}
-
-func (d TypeDesc) NestedFields() []Field {
-	if d.Kind() != Nested {
-		return nil
-	}
-	return slices.Clone(d.fields)
-}
-
-// NestedRecord returns the named tuple that ClickHouse stores per Nested
-// element: Nested(a A, b B) reads as Array(Tuple(a A, b B)).
 func (d TypeDesc) NestedRecord() TypeDesc {
-	if d.Kind() != Nested {
-		return TypeDesc{}
+	if d.Kind() == Nested {
+		return TypeDesc{&typeNode{kind: Tuple, fields: d.fields}}
 	}
-	return TypeDesc{&typeNode{kind: Tuple, fields: d.fields}}
+	return TypeDesc{}
 }
-
 func (d TypeDesc) Variants() []TypeDesc {
-	if d.Kind() != Variant {
-		return nil
-	}
-	return slices.Clone(d.args)
-}
-
-// MaxDynamicTypes returns the configured limit, or zero when it is omitted.
-func (d TypeDesc) MaxDynamicTypes() int { return d.node().dynamicTypes }
-
-// MaxDynamicPaths returns the configured limit, or zero when it is omitted.
-func (d TypeDesc) MaxDynamicPaths() int { return d.node().dynamicPaths }
-
-func (d TypeDesc) HasMaxDynamicPaths() bool {
-	return d.Kind() == JSON && d.hasDynamicPath
-}
-
-func (d TypeDesc) JSONHints() []JSONHint { return slices.Clone(d.node().hints) }
-
-func (d TypeDesc) JSONSkips() []string { return slices.Clone(d.node().skips) }
-
-func (d TypeDesc) JSONSkipRegexps() []string { return slices.Clone(d.node().regexps) }
-
-func (d TypeDesc) QBitDim() int {
-	if d.Kind() != QBit {
-		return 0
-	}
-	return d.number
-}
-
-func (d TypeDesc) AggFunc() string { return d.node().agg }
-
-func (d TypeDesc) AggArgs() []TypeDesc {
-	switch d.Kind() {
-	case SimpleAggregateFunction, AggregateFunction:
+	if d.Kind() == Variant {
 		return slices.Clone(d.args)
 	}
 	return nil
 }
-
-func (d TypeDesc) String() string { return d.Format() }
-
-// Equal compares canonical declarations after normalizing decimal aliases.
-func (d TypeDesc) Equal(other TypeDesc) bool {
-	return d == other || d.canonicalFormat() == other.canonicalFormat()
+func (d TypeDesc) AggArgs() []TypeDesc {
+	if d.Kind() == SimpleAggregateFunction || d.Kind() == AggregateFunction {
+		return slices.Clone(d.args)
+	}
+	return nil
 }
-
-func (d TypeDesc) Format() string { return d.formatString(false) }
-
-func (d TypeDesc) canonicalFormat() string { return d.formatString(true) }
 
 func (d TypeDesc) formatString(canonical bool) string {
 	k := d.Kind()
@@ -446,6 +366,9 @@ func (d TypeDesc) formatString(canonical bool) string {
 			return DateTime.String()
 		}
 		return k.String()
+	}
+	if canonical && d.node().canonical != "" {
+		return d.canonical
 	}
 	if !canonical && d.node().formatted != "" {
 		return d.formatted
@@ -457,13 +380,13 @@ func (d TypeDesc) formatString(canonical bool) string {
 
 func (d TypeDesc) format(out *strings.Builder, canonical bool) {
 	k := d.Kind()
+	name := k.String()
 	if k == Decimal && d.decimalAlias != "" && !canonical {
-		out.WriteString(d.decimalAlias)
+		name = d.decimalAlias
 	} else if k == DateTime32 && canonical {
-		out.WriteString(DateTime.String())
-	} else {
-		out.WriteString(k.String())
+		name = DateTime.String()
 	}
+	out.WriteString(name)
 	count := 0
 	arg := func() {
 		if count == 0 {
@@ -473,14 +396,8 @@ func (d TypeDesc) format(out *strings.Builder, canonical bool) {
 		}
 		count++
 	}
-	num := func(n int) {
-		arg()
-		out.WriteString(strconv.Itoa(n))
-	}
-	lit := func(s string) {
-		arg()
-		out.WriteString(QuoteTypeLiteral(s))
-	}
+	num := func(n int) { arg(); out.WriteString(strconv.Itoa(n)) }
+	lit := func(s string) { arg(); out.WriteString(QuoteTypeLiteral(s)) }
 	switch k {
 	case FixedString:
 		num(d.number)
@@ -499,18 +416,17 @@ func (d TypeDesc) format(out *strings.Builder, canonical bool) {
 	case Object:
 		lit("json")
 	case Enum8, Enum16:
-		for _, member := range d.enum {
-			lit(member.Name)
-			fmt.Fprintf(out, " = %d", member.Value)
+		for _, m := range d.enum {
+			lit(m.Name)
+			fmt.Fprintf(out, " = %d", m.Value)
 		}
 	case Tuple, Nested:
-		for _, field := range d.fields {
+		for _, f := range d.fields {
 			arg()
-			if field.Name != "" {
-				out.WriteString(formatFieldName(field.Name))
-				out.WriteByte(' ')
+			if f.Name != "" {
+				out.WriteString(quoteIfNeeded(f.Name, sqllex.ValidateIdentifier(f.Name) == nil) + " ")
 			}
-			field.Type.format(out, canonical)
+			f.Type.format(out, canonical)
 		}
 	case Dynamic, JSON:
 		if d.hasDynamicPath {
@@ -525,21 +441,18 @@ func (d TypeDesc) format(out *strings.Builder, canonical bool) {
 			}
 			fmt.Fprintf(out, "%s=%d", key, d.dynamicTypes)
 		}
-		for _, hint := range d.hints {
+		for _, h := range d.hints {
 			arg()
-			out.WriteString(formatJSONPath(hint.Path, "SKIP"))
-			out.WriteByte(' ')
-			hint.Type.format(out, canonical)
+			out.WriteString(quoteIfNeeded(h.Path, h.Path != "SKIP" && validateUnquotedJSONPath(h.Path) == nil) + " ")
+			h.Type.format(out, canonical)
 		}
 		for _, skip := range d.skips {
 			arg()
-			out.WriteString("SKIP ")
-			out.WriteString(formatJSONPath(skip, "REGEXP"))
+			out.WriteString("SKIP " + quoteIfNeeded(skip, skip != "REGEXP" && validateUnquotedJSONPath(skip) == nil))
 		}
 		for _, pattern := range d.regexps {
 			arg()
-			out.WriteString("SKIP REGEXP ")
-			out.WriteString(QuoteTypeLiteral(pattern))
+			out.WriteString("SKIP REGEXP " + QuoteTypeLiteral(pattern))
 		}
 	case Array, Nullable, LowCardinality, Map, Variant, QBit, SimpleAggregateFunction, AggregateFunction:
 		if d.agg != "" {
@@ -547,14 +460,14 @@ func (d TypeDesc) format(out *strings.Builder, canonical bool) {
 			out.WriteString(d.agg)
 		}
 		if k == Variant && canonical {
-			members := make([]string, 0, len(d.args))
-			for _, typ := range d.args {
-				members = append(members, typ.canonicalFormat())
+			members := make([]string, len(d.args))
+			for i, typ := range d.args {
+				members[i] = typ.canonicalFormat()
 			}
 			slices.Sort(members)
-			for _, member := range members {
+			for _, m := range members {
 				arg()
-				out.WriteString(member)
+				out.WriteString(m)
 			}
 		} else {
 			for _, typ := range d.args {
@@ -571,20 +484,12 @@ func (d TypeDesc) format(out *strings.Builder, canonical bool) {
 	}
 }
 
-func formatFieldName(name string) string {
-	if sqllex.ValidateIdentifier(name) == nil {
-		return name
+func quoteIfNeeded(s string, valid bool) string {
+	if valid {
+		return s
 	}
-	quoted, _ := sqllex.QuoteBacktick(name)
-	return quoted
-}
-
-func formatJSONPath(path, keyword string) string {
-	if path != keyword && validateUnquotedJSONPath(path) == nil {
-		return path
-	}
-	quoted, _ := sqllex.QuoteBacktick(path) // The parser rejects empty paths and controls.
-	return quoted
+	q, _ := sqllex.QuoteBacktick(s)
+	return q
 }
 
 // QuoteTypeLiteral escapes decoded controls and invalid UTF-8 bytes for type declarations.

@@ -21,50 +21,38 @@ import (
 )
 
 type Config struct {
-	Addrs                      []string
-	DialStrategy               pool.DialStrategy
-	MaxOpenConns, MaxIdleConns int
-	ConnMaxLifetime            time.Duration
-	ConnMaxIdleTime            time.Duration
-	DialTimeout                time.Duration
-	ReadTimeout                time.Duration // Bounds explicit and idle-validation pings.
-	DialContext                func(context.Context, string, string) (net.Conn, error)
-	TLSConfig                  *tls.Config
-	Pinned                     bool
-
+	Addrs                                  []string
+	DialStrategy                           pool.DialStrategy
+	MaxOpenConns, MaxIdleConns             int
+	ConnMaxLifetime, ConnMaxIdleTime       time.Duration
+	DialTimeout, ReadTimeout               time.Duration
+	DialContext                            func(context.Context, string, string) (net.Conn, error)
+	TLSConfig                              *tls.Config
+	Pinned                                 bool
 	Database, Username, Password, QuotaKey string
-	JWT                                    string
+	JWT, ClientName                        string
 	GetJWT                                 func(context.Context) (string, error)
-	ClientName, OSUser, ClientHostname     string
-	Major, Minor, Patch                    uint64
-
-	Compression   chframe.Method // Zero and MethodNone both mean plain TCP.
-	ReaderOptions []chframe.ReaderOption
-	WriterOptions []chframe.WriterOption
+	Compression                            chframe.Method
+	ReaderOptions                          []chframe.ReaderOption
+	WriterOptions                          []chframe.WriterOption
 }
 
 type Client struct {
-	cfg  Config
-	pool *pool.ConnPool
+	cfg      Config
+	hostname string
+	pool     *pool.ConnPool
 }
 
 func New(cfg Config) (*Client, error) {
 	if !sqllex.ValidPlainText(cfg.ClientName) || !sqllex.ValidPlainText(cfg.QuotaKey) {
 		return nil, errors.New("tcp: invalid client name or quota key")
 	}
-	switch cfg.Compression {
-	case 0, chframe.MethodNone, chframe.MethodLZ4, chframe.MethodZSTD:
-	default:
+	if cfg.Compression != 0 && cfg.Compression != chframe.MethodNone && cfg.Compression != chframe.MethodLZ4 && cfg.Compression != chframe.MethodZSTD {
 		return nil, fmt.Errorf("tcp: unsupported compression %s", cfg.Compression)
 	}
-	cfg.Database = cmp.Or(cfg.Database, "default")
-	cfg.Username = cmp.Or(cfg.Username, "default")
-	cfg.ClientName = cmp.Or(cfg.ClientName, "go-ckom")
-	if cfg.ClientHostname == "" {
-		cfg.ClientHostname, _ = os.Hostname()
-	}
-	cfg.ReaderOptions = slices.Clone(cfg.ReaderOptions)
-	cfg.WriterOptions = slices.Clone(cfg.WriterOptions)
+	cfg.Database, cfg.Username, cfg.ClientName = cmp.Or(cfg.Database, "default"), cmp.Or(cfg.Username, "default"), cmp.Or(cfg.ClientName, "go-ckom")
+	hostname, _ := os.Hostname()
+	cfg.ReaderOptions, cfg.WriterOptions = slices.Clone(cfg.ReaderOptions), slices.Clone(cfg.WriterOptions)
 	if cfg.TLSConfig != nil {
 		cfg.TLSConfig = cfg.TLSConfig.Clone()
 	}
@@ -76,17 +64,13 @@ func New(cfg Config) (*Client, error) {
 		MaxOpenConns: cfg.MaxOpenConns, MaxIdleConns: cfg.MaxIdleConns,
 		ConnMaxLifetime: cfg.ConnMaxLifetime, ConnMaxIdleTime: cfg.ConnMaxIdleTime,
 		Handshake: func(ctx context.Context, raw net.Conn, _ string) (pool.Conn, error) {
-			conn, err := connect(ctx, raw, cfg, hello)
-			if err != nil {
-				return nil, err
-			}
-			return conn, nil
+			return connect(ctx, raw, cfg, hello)
 		},
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &Client{cfg: cfg, pool: p}, nil
+	return &Client{cfg: cfg, hostname: hostname, pool: p}, nil
 }
 
 func (c *Client) Close() error {
@@ -99,23 +83,22 @@ func (c *Client) Close() error {
 var (
 	errMissingContext = errors.New("tcp: missing context")
 	errMissingClient  = errors.New("tcp: missing client")
+	errAbandoned      = errors.New("tcp: exchange closed before EndOfStream")
+	errBatchDone      = errors.New("tcp: batch is finished")
 )
 
-// Conn is a handshaken socket. The pool grants exclusive access to it.
 type Conn struct {
-	raw    net.Conn
-	r      *wire.Reader
-	fr     *chframe.FrameReader
-	frWire *wire.Reader
-	fw     *chframe.FrameWriter
-	server ServerHello
-
+	raw          net.Conn
+	r, frWire    *wire.Reader
+	fr           *chframe.FrameReader
+	fw           *chframe.FrameWriter
+	server       ServerHello
 	rolesApplied bool
 	activeRoles  []string
 	tainted      bool
 }
 
-func connect(ctx context.Context, raw net.Conn, cfg Config, hello func() ([]byte, error)) (*Conn, error) {
+func connect(ctx context.Context, raw net.Conn, cfg Config, hello func() ([]byte, error)) (pool.Conn, error) {
 	input := bufio.NewReader(raw)
 	c := &Conn{raw: raw, r: wire.NewReader(input)}
 	if err := c.handshake(ctx, cfg, hello); err != nil {
@@ -124,14 +107,12 @@ func connect(ctx context.Context, raw net.Conn, cfg Config, hello func() ([]byte
 	if cfg.Compression != 0 && cfg.Compression != chframe.MethodNone {
 		c.fr = chframe.NewFrameReader(input, cfg.ReaderOptions...)
 		c.frWire = wire.NewReader(c.fr)
-		opts := append(slices.Clone(cfg.WriterOptions), chframe.WithMaxChunkSize(chframe.DefaultMaxChunkSize))
-		c.fw = chframe.NewFrameWriter(cfg.Compression, opts...)
+		c.fw = chframe.NewFrameWriter(cfg.Compression, append(slices.Clone(cfg.WriterOptions), chframe.WithMaxChunkSize(chframe.DefaultMaxChunkSize))...)
 	}
 	return c, nil
 }
 
-func (c *Conn) Close() error            { return c.raw.Close() }
-func (c *Conn) ServerInfo() ServerHello { return c.server }
+func (c *Conn) Close() error { return c.raw.Close() }
 
 func (c *Conn) Ping(ctx context.Context) error {
 	if ctx == nil {
@@ -177,26 +158,16 @@ func (c *Client) acquire(ctx context.Context) (*pool.Lease, error) {
 }
 
 func (c *Client) Exec(ctx context.Context, req QueryRequest) error {
-	return c.Query(ctx, req, nil)
-}
-
-func (c *Client) Query(ctx context.Context, req QueryRequest, onBlock func(*nativeblock.Block) error) error {
 	rows, err := c.QueryRows(ctx, req)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next(ctx) {
-		if onBlock != nil {
-			if err := onBlock(rows.Block()); err != nil {
-				return rows.x.finish(err, true)
-			}
-		}
 	}
 	return rows.Err()
 }
 
-// QueryRows starts a stream. Its context governs the lease until exhaustion or Close.
 func (c *Client) QueryRows(ctx context.Context, req QueryRequest) (*Rows, error) {
 	x, err := c.start(ctx, req)
 	if err != nil {
@@ -205,9 +176,6 @@ func (c *Client) QueryRows(ctx context.Context, req QueryRequest) (*Rows, error)
 	return &Rows{x: x}, nil
 }
 
-// Rows streams Data blocks, including zero-row blocks that carry the schema.
-// Close may interrupt a pending Next. A single caller owns iteration and access
-// to the result blocks.
 type Rows struct {
 	x     *exchange
 	block *nativeblock.Block
@@ -219,8 +187,7 @@ func (r *Rows) Next(ctx context.Context) bool {
 		_ = r.x.finish(errMissingContext, true)
 		return false
 	}
-	unwatch := r.x.watch(ctx)
-	defer unwatch()
+	defer r.x.watch(ctx)()
 	block, err := r.x.next(ctx)
 	if err != nil || block == nil {
 		_ = r.x.finishOperation(ctx, err)
@@ -241,15 +208,84 @@ func (r *Rows) Block() *nativeblock.Block    { return r.block }
 func (r *Rows) Totals() *nativeblock.Block   { return r.x.totals }
 func (r *Rows) Extremes() *nativeblock.Block { return r.x.extremes }
 func (r *Rows) Err() error                   { _, err := r.x.status(); return err }
+func (r *Rows) Close() error                 { return r.x.abandon() }
 
-var errAbandoned = errors.New("tcp: exchange closed before EndOfStream")
+type Batch struct {
+	x     *exchange
+	mu    sync.Mutex
+	tuple nativeblock.ColTuple
+}
 
-func (r *Rows) Close() error { return r.x.abandon() }
+func (c *Client) PrepareBatch(ctx context.Context, req QueryRequest) (*Batch, error) {
+	req.SQL = sqllex.NativeBatchSQL(req.SQL)
+	x, err := c.start(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	sample, err := x.next(ctx)
+	if err = cmp.Or(err, ctx.Err()); err == nil && (sample == nil || sample.Rows != 0) {
+		err = errors.New("tcp: expected an empty INSERT sample schema")
+	}
+	if err != nil {
+		return nil, x.finishOperation(ctx, err)
+	}
+	return &Batch{x: x, tuple: nativeblock.ColTuple{Fields: sample.Columns}}, nil
+}
 
-func (x *exchange) abandon() error {
-	err := x.finish(errAbandoned, true)
-	if errors.Is(err, errAbandoned) {
+func (b *Batch) Columns() []nativeblock.NamedColumn { return slices.Clone(b.tuple.Fields) }
+func (b *Batch) Abort() error                       { return b.x.abandon() }
+
+func (b *Batch) Column(idx int) nativeblock.Column {
+	if idx < 0 || idx >= len(b.tuple.Fields) {
 		return nil
 	}
+	return b.tuple.Fields[idx].Column
+}
+
+func (b *Batch) Flush(ctx context.Context) error {
+	if ctx == nil {
+		return errMissingContext
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	defer b.x.watch(ctx)()
+	return b.flush(ctx)
+}
+
+func (b *Batch) flush(ctx context.Context) error {
+	if done, err := b.x.status(); done {
+		return cmp.Or(err, errBatchDone)
+	}
+	if ctx.Err() != nil {
+		return b.x.finishOperation(ctx, ctx.Err())
+	}
+	block, err := nativeblock.NewBlock(b.tuple.Fields...)
+	if err != nil || block.Rows == 0 {
+		return err
+	}
+	if err := b.x.sendData("", block); err != nil {
+		return b.x.finishOperation(ctx, fmt.Errorf("tcp: flush batch: %w", err))
+	}
+	b.tuple.Reset()
+	_, err = b.x.status()
 	return err
+}
+
+func (b *Batch) Send(ctx context.Context) error {
+	if ctx == nil {
+		return errMissingContext
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if done, err := b.x.status(); done {
+		return err
+	}
+	defer b.x.watch(ctx)()
+	if err := b.flush(ctx); err != nil {
+		return b.x.finish(err, true)
+	}
+	if err := b.x.sendData("", &nativeblock.Block{}); err != nil {
+		return b.x.finishOperation(ctx, fmt.Errorf("tcp: end batch: %w", err))
+	}
+	return b.x.drain(ctx)
 }

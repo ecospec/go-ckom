@@ -3,6 +3,7 @@ package expr
 import (
 	"fmt"
 	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 
@@ -11,466 +12,212 @@ import (
 	"github.com/ecospec/go-ckom/internal/chtype"
 )
 
+func binExpr[R any](op string, l, r ast.Expr, ret chtype.TypeDesc) Expr[R]        { return FromAST[R](ast.BinaryExpr{Left: l, Op: op, Right: r, Type: ret, Parens: true}, ret) }
+func sameBin[T any](op string, a, b TypedExpr[T]) Expr[T]                         { return binExpr[T](op, a.ExprAST(), b.ExprAST(), a.TypeDesc()) }
+func fnExpr[R any](name string, ret chtype.TypeDesc, args ...ast.Expr) Expr[R]    { return FromAST[R](ast.FuncExpr{Name: name, Args: args, Type: ret}, ret) }
+func fn1[R any](name string, ret chtype.TypeDesc, ex AnyExpr) Expr[R]             { return fnExpr[R](name, ret, ex.ExprAST()) }
+func fnBool(name string, args ...ast.Expr) Bool                                   { return Bool{node: ast.FuncExpr{Name: name, Args: args, Type: boolDesc}} }
+func fnBool2(name string, a, b AnyExpr) Bool                                      { return fnBool(name, a.ExprAST(), b.ExprAST()) }
+func barrierFn[R any](name string, ret chtype.TypeDesc, args ...ast.Expr) Expr[R] { return FromAST[R](ast.FuncExpr{Name: name, Args: args, Type: ret, NullBarrier: true}, ret) }
+func validOr(d, def chtype.TypeDesc) chtype.TypeDesc {
+	if d.Valid() {
+		return d
+	}
+	return def
+}
+
 // Kind-constrained arithmetic (Number ONLY — rejects Decimal, string, bool at compile time).
 
-func Add[T Number](a, b TypedExpr[T]) Expr[T] {
-	return FromAST[T](ast.BinaryExpr{Left: a.ExprAST(), Op: "+", Right: b.ExprAST(), Type: a.TypeDesc(), Parens: true}, a.TypeDesc())
-}
-
-func Sub[T Number](a, b TypedExpr[T]) Expr[T] {
-	return FromAST[T](ast.BinaryExpr{Left: a.ExprAST(), Op: "-", Right: b.ExprAST(), Type: a.TypeDesc(), Parens: true}, a.TypeDesc())
-}
-
-func Mul[T Number](a, b TypedExpr[T]) Expr[T] {
-	return FromAST[T](ast.BinaryExpr{Left: a.ExprAST(), Op: "*", Right: b.ExprAST(), Type: a.TypeDesc(), Parens: true}, a.TypeDesc())
-}
-
-func Div[T Number](a, b TypedExpr[T]) Expr[float64] {
-	return FromAST[float64](ast.BinaryExpr{Left: a.ExprAST(), Op: "/", Right: b.ExprAST(), Type: float64Desc, Parens: true}, float64Desc)
-}
-
-// Abs emits ClickHouse `abs(ex)` for numeric expressions.
-func Abs[T Number](ex TypedExpr[T]) Expr[T] {
-	return FromAST[T](ast.FuncExpr{Name: "abs", Args: []ast.Expr{ex.ExprAST()}, Type: ex.TypeDesc()}, ex.TypeDesc())
-}
-
-// AbsDecimal emits ClickHouse `abs(ex)` for exact Decimal expressions.
-func AbsDecimal[T DecimalLike](ex TypedExpr[T]) Expr[cktype.Decimal] {
-	d := chtype.UnwrapValueType(ex.TypeDesc())
-	return FromAST[cktype.Decimal](ast.FuncExpr{Name: "abs", Args: []ast.Expr{ex.ExprAST()}, Type: d}, d)
-}
-
-// Sqrt emits ClickHouse `sqrt(ex)` returning Float64.
-func Sqrt[T Number](ex TypedExpr[T]) Expr[float64] {
-	return FromAST[float64](ast.FuncExpr{Name: "sqrt", Args: []ast.Expr{ex.ExprAST()}, Type: float64Desc}, float64Desc)
-}
-
-// SafeDiv emits `(a / nullIf(b, 0))` returning 2-state Expr[cktype.Nullable[float64]].
+func Add[T Number](a, b TypedExpr[T]) Expr[T]                        { return sameBin("+", a, b) }
+func Sub[T Number](a, b TypedExpr[T]) Expr[T]                        { return sameBin("-", a, b) }
+func Mul[T Number](a, b TypedExpr[T]) Expr[T]                        { return sameBin("*", a, b) }
+func Div[T Number](a, b TypedExpr[T]) Expr[float64]                  { return binExpr[float64]("/", a.ExprAST(), b.ExprAST(), float64Desc) }
+func Abs[T Number](ex TypedExpr[T]) Expr[T]                          { return fn1[T]("abs", ex.TypeDesc(), ex) }
+func Sqrt[T Number](ex TypedExpr[T]) Expr[float64]                   { return fn1[float64]("sqrt", float64Desc, ex) }
+func AbsDecimal[T DecimalLike](ex TypedExpr[T]) Expr[cktype.Decimal] { return fn1[cktype.Decimal]("abs", chtype.UnwrapValueType(ex.TypeDesc()), ex) }
 func SafeDiv[T Number](a, b TypedExpr[T]) Expr[cktype.Nullable[float64]] {
-	nullIfNode := ast.FuncExpr{
-		Name: "nullIf",
-		Args: []ast.Expr{b.ExprAST(), ast.LiteralExpr{Type: uint8Desc, Value: uint8(0)}},
-		Type: ast.WrapNullableDesc(b.TypeDesc()),
-	}
-	nd := ast.WrapNullableDesc(float64Desc)
-	return FromAST[cktype.Nullable[float64]](ast.BinaryExpr{
-		Left:   a.ExprAST(),
-		Op:     "/",
-		Right:  nullIfNode,
-		Type:   nd,
-		Parens: true,
-	}, nd)
+	nullIf := ast.FuncExpr{Name: "nullIf", Args: []ast.Expr{b.ExprAST(), ast.LiteralExpr{Type: uint8Desc, Value: uint8(0)}}, Type: ast.WrapNullableDesc(b.TypeDesc())}
+	return binExpr[cktype.Nullable[float64]]("/", a.ExprAST(), nullIf, ast.WrapNullableDesc(float64Desc))
 }
 
-// Exact ClickHouse Decimal arithmetic (never coerces to Float64).
-
+// Exact ClickHouse Decimal arithmetic.
 func decimalDesc(prec, scale uint8) (chtype.TypeDesc, error) {
 	if prec == 0 {
 		prec = 38
 	}
-	if scale > prec {
-		prec = scale
-	}
+	prec = max(prec, scale)
 	if prec > 76 {
 		return chtype.TypeDesc{}, fmt.Errorf("expr: invalid Decimal(%d, %d)", prec, scale)
 	}
-	return chtype.Parse(fmt.Sprintf("Decimal(%d, %d)", prec, scale))
+	return chtype.Parse("Decimal(" + strconv.Itoa(int(prec)) + ", " + strconv.Itoa(int(scale)) + ")")
 }
-
-func decimalPrecision(d chtype.TypeDesc) uint8 {
-	return chtype.UnwrapValueType(d).Precision()
-}
-
-func decimalScale(d chtype.TypeDesc) uint8 {
-	return chtype.UnwrapValueType(d).Scale()
-}
-
-func decimalAddSub(op string, a, b TypedExpr[cktype.Decimal], scale []uint8) Expr[cktype.Decimal] {
+func decPrec(a, b AnyExpr) uint8 { return max(chtype.UnwrapValueType(a.TypeDesc()).Precision(), chtype.UnwrapValueType(b.TypeDesc()).Precision()) }
+func decAddSub(op string, a, b AnyExpr, scale []uint8, nullable bool) (ast.Expr, chtype.TypeDesc) {
 	if len(scale) > 1 {
-		return FromAST[cktype.Decimal](ast.ErrExpr{
-			Err: fmt.Errorf("expr: decimal %q accepts at most one scale argument, got %d", op, len(scale)),
-		}, chtype.TypeDesc{})
+		return ast.ErrExpr{Err: fmt.Errorf("expr: decimal %q accepts at most one scale argument, got %d", op, len(scale))}, chtype.TypeDesc{}
 	}
-	prec := max(decimalPrecision(a.TypeDesc()), decimalPrecision(b.TypeDesc()))
-	if prec == 0 {
-		prec = 38
-	}
-	natScale := max(decimalScale(a.TypeDesc()), decimalScale(b.TypeDesc()))
+	natScale := max(chtype.UnwrapValueType(a.TypeDesc()).Scale(), chtype.UnwrapValueType(b.TypeDesc()).Scale())
 	targetScale := natScale
-	explicitScale := len(scale) == 1
-	if explicitScale {
+	if len(scale) == 1 {
 		targetScale = scale[0]
 	}
-	d, err := decimalDesc(prec, targetScale)
+	d, err := decimalDesc(decPrec(a, b), targetScale)
 	if err != nil {
-		return FromAST[cktype.Decimal](ast.ErrExpr{Err: err}, chtype.TypeDesc{})
+		return ast.ErrExpr{Err: err}, chtype.TypeDesc{}
 	}
+	d = maybeNullable(d, nullable)
 	bin := ast.BinaryExpr{Left: a.ExprAST(), Op: op, Right: b.ExprAST(), Type: d, Parens: true}
-	if explicitScale && targetScale != natScale {
-		return FromAST[cktype.Decimal](ast.CastExpr{Inner: bin, Target: d}, d)
+	if len(scale) == 1 && targetScale != natScale {
+		return ast.CastExpr{Inner: bin, Target: d}, d
 	}
-	return FromAST[cktype.Decimal](bin, d)
+	return bin, d
 }
-
-// AddDecimal adds two exact ClickHouse Decimal expressions without coercing to Float64.
-// An optional scale argument rescales the result when it differs from max(scale_a, scale_b).
-func AddDecimal(a, b TypedExpr[cktype.Decimal], scale ...uint8) Expr[cktype.Decimal] {
-	return decimalAddSub("+", a, b, scale)
-}
-
-// SubDecimal subtracts two exact ClickHouse Decimal expressions without coercing to Float64.
-// An optional scale argument rescales the result when it differs from max(scale_a, scale_b).
-func SubDecimal(a, b TypedExpr[cktype.Decimal], scale ...uint8) Expr[cktype.Decimal] {
-	return decimalAddSub("-", a, b, scale)
-}
-
-// AddDecimalOpt adds Decimal or 2-state Nullable[Decimal] operands returning Nullable[Decimal].
-func AddDecimalOpt[A, B DecimalLike](a TypedExpr[A], b TypedExpr[B], scale ...uint8) Expr[cktype.Nullable[cktype.Decimal]] {
-	return decimalAddSubOpt("+", a, b, scale)
-}
-
-// SubDecimalOpt subtracts Decimal or 2-state Nullable[Decimal] operands returning Nullable[Decimal].
-func SubDecimalOpt[A, B DecimalLike](a TypedExpr[A], b TypedExpr[B], scale ...uint8) Expr[cktype.Nullable[cktype.Decimal]] {
-	return decimalAddSubOpt("-", a, b, scale)
-}
-
-func decimalAddSubOpt[A, B DecimalLike](op string, a TypedExpr[A], b TypedExpr[B], scale []uint8) Expr[cktype.Nullable[cktype.Decimal]] {
-	if len(scale) > 1 {
-		return FromAST[cktype.Nullable[cktype.Decimal]](ast.ErrExpr{
-			Err: fmt.Errorf("expr: decimal %q accepts at most one scale argument, got %d", op, len(scale)),
-		}, chtype.TypeDesc{})
-	}
-	prec := max(decimalPrecision(a.TypeDesc()), decimalPrecision(b.TypeDesc()))
-	if prec == 0 {
-		prec = 38
-	}
-	natScale := max(decimalScale(a.TypeDesc()), decimalScale(b.TypeDesc()))
-	targetScale := natScale
-	explicitScale := len(scale) == 1
-	if explicitScale {
-		targetScale = scale[0]
-	}
-	base, err := decimalDesc(prec, targetScale)
+func decMulDiv(fnName string, a, b AnyExpr, scale uint8, nullable bool) (ast.Expr, chtype.TypeDesc) {
+	d, err := decimalDesc(decPrec(a, b), scale)
 	if err != nil {
-		return FromAST[cktype.Nullable[cktype.Decimal]](ast.ErrExpr{Err: err}, chtype.TypeDesc{})
+		return ast.ErrExpr{Err: err}, chtype.TypeDesc{}
 	}
-	d := ast.WrapNullableDesc(base)
-	bin := ast.BinaryExpr{Left: a.ExprAST(), Op: op, Right: b.ExprAST(), Type: d, Parens: true}
-	if explicitScale && targetScale != natScale {
-		return FromAST[cktype.Nullable[cktype.Decimal]](ast.CastExpr{Inner: bin, Target: d}, d)
-	}
-	return FromAST[cktype.Nullable[cktype.Decimal]](bin, d)
+	d = maybeNullable(d, nullable)
+	return ast.FuncExpr{Name: fnName, Args: []ast.Expr{a.ExprAST(), b.ExprAST(), ast.LiteralExpr{Type: uint8Desc, Value: scale}}, Type: d}, d
 }
-
-func MultiplyDecimal(a, b TypedExpr[cktype.Decimal], scale uint8) Expr[cktype.Decimal] {
-	prec := max(decimalPrecision(a.TypeDesc()), decimalPrecision(b.TypeDesc()))
-	d, err := decimalDesc(prec, scale)
-	if err != nil {
-		return FromAST[cktype.Decimal](ast.ErrExpr{Err: err}, chtype.TypeDesc{})
-	}
-	return FromAST[cktype.Decimal](ast.FuncExpr{
-		Name: "multiplyDecimal",
-		Args: []ast.Expr{a.ExprAST(), b.ExprAST(), ast.LiteralExpr{Type: uint8Desc, Value: scale}},
-		Type: d,
-	}, d)
-}
-
-// MultiplyDecimalOpt multiplies Decimal or Nullable[Decimal] operands returning Nullable[Decimal].
-func MultiplyDecimalOpt[A, B DecimalLike](a TypedExpr[A], b TypedExpr[B], scale uint8) Expr[cktype.Nullable[cktype.Decimal]] {
-	prec := max(decimalPrecision(a.TypeDesc()), decimalPrecision(b.TypeDesc()))
-	base, err := decimalDesc(prec, scale)
-	if err != nil {
-		return FromAST[cktype.Nullable[cktype.Decimal]](ast.ErrExpr{Err: err}, chtype.TypeDesc{})
-	}
-	d := ast.WrapNullableDesc(base)
-	return FromAST[cktype.Nullable[cktype.Decimal]](ast.FuncExpr{
-		Name: "multiplyDecimal",
-		Args: []ast.Expr{a.ExprAST(), b.ExprAST(), ast.LiteralExpr{Type: uint8Desc, Value: scale}},
-		Type: d,
-	}, d)
-}
-
-func DivideDecimal(a, b TypedExpr[cktype.Decimal], scale uint8) Expr[cktype.Decimal] {
-	prec := max(decimalPrecision(a.TypeDesc()), decimalPrecision(b.TypeDesc()))
-	d, err := decimalDesc(prec, scale)
-	if err != nil {
-		return FromAST[cktype.Decimal](ast.ErrExpr{Err: err}, chtype.TypeDesc{})
-	}
-	return FromAST[cktype.Decimal](ast.FuncExpr{
-		Name: "divideDecimal",
-		Args: []ast.Expr{a.ExprAST(), b.ExprAST(), ast.LiteralExpr{Type: uint8Desc, Value: scale}},
-		Type: d,
-	}, d)
-}
-
-// DivideDecimalOpt accepts Decimal or 2-state Nullable[Decimal] operands (e.g., NullIf(denom, 0))
-// and guards against ClickHouse vectorized division-by-zero / NULL denominator crashes (Code 153).
-func DivideDecimalOpt[A, B DecimalLike](a TypedExpr[A], b TypedExpr[B], scale uint8) Expr[cktype.Nullable[cktype.Decimal]] {
-	return SafeDivideDecimal(a, b, scale)
-}
-
-// SafeDivideDecimal guards against ClickHouse vectorized division-by-zero (Code 153)
-// by emitting `if(ifNull(b = 0, 1), NULL, divideDecimal(a, if(ifNull(b = 0, 1), 1, assumeNotNull(b)), scale))`.
-// Accepts both Decimal and Nullable[Decimal] operands and returns SQL NULL when b is 0 or NULL.
+func AddDecimal(a, b TypedExpr[cktype.Decimal], scale ...uint8) Expr[cktype.Decimal]                                       { return FromAST[cktype.Decimal](decAddSub("+", a, b, scale, false)) }
+func SubDecimal(a, b TypedExpr[cktype.Decimal], scale ...uint8) Expr[cktype.Decimal]                                       { return FromAST[cktype.Decimal](decAddSub("-", a, b, scale, false)) }
+func AddDecimalOpt[A, B DecimalLike](a TypedExpr[A], b TypedExpr[B], scale ...uint8) Expr[cktype.Nullable[cktype.Decimal]] { return FromAST[cktype.Nullable[cktype.Decimal]](decAddSub("+", a, b, scale, true)) }
+func SubDecimalOpt[A, B DecimalLike](a TypedExpr[A], b TypedExpr[B], scale ...uint8) Expr[cktype.Nullable[cktype.Decimal]] { return FromAST[cktype.Nullable[cktype.Decimal]](decAddSub("-", a, b, scale, true)) }
+func MultiplyDecimal(a, b TypedExpr[cktype.Decimal], scale uint8) Expr[cktype.Decimal]                                     { return FromAST[cktype.Decimal](decMulDiv("multiplyDecimal", a, b, scale, false)) }
+func MultiplyDecimalOpt[A, B DecimalLike](a TypedExpr[A], b TypedExpr[B], scale uint8) Expr[cktype.Nullable[cktype.Decimal]] { return FromAST[cktype.Nullable[cktype.Decimal]](decMulDiv("multiplyDecimal", a, b, scale, true)) }
+func DivideDecimal(a, b TypedExpr[cktype.Decimal], scale uint8) Expr[cktype.Decimal]                                       { return FromAST[cktype.Decimal](decMulDiv("divideDecimal", a, b, scale, false)) }
+func DivideDecimalOpt[A, B DecimalLike](a TypedExpr[A], b TypedExpr[B], scale uint8) Expr[cktype.Nullable[cktype.Decimal]] { return SafeDivideDecimal(a, b, scale) }
 func SafeDivideDecimal[A, B DecimalLike](a TypedExpr[A], b TypedExpr[B], scale uint8) Expr[cktype.Nullable[cktype.Decimal]] {
-	prec := max(decimalPrecision(a.TypeDesc()), decimalPrecision(b.TypeDesc()))
-	base, err := decimalDesc(prec, scale)
+	base, err := decimalDesc(decPrec(a, b), scale)
 	if err != nil {
-		return FromAST[cktype.Nullable[cktype.Decimal]](ast.ErrExpr{Err: err}, chtype.TypeDesc{})
+		return errExpr[cktype.Nullable[cktype.Decimal]](err, chtype.TypeDesc{})
 	}
-	bNode := b.ExprAST()
-	isZeroOrNull := ast.FuncExpr{
-		Name: "ifNull",
-		Args: []ast.Expr{
-			ast.BinaryExpr{Left: bNode, Op: "=", Right: ast.LiteralExpr{Type: uint8Desc, Value: uint8(0)}, Type: boolDesc},
-			ast.LiteralExpr{Type: uint8Desc, Value: uint8(1)},
-		},
-		Type:        uint8Desc,
-		NullBarrier: true,
-	}
-	safeDenom := ast.FuncExpr{
-		Name: "if",
-		Args: []ast.Expr{
-			isZeroOrNull,
-			ast.LiteralExpr{Type: uint8Desc, Value: uint8(1)},
-			ast.FuncExpr{Name: "assumeNotNull", Args: []ast.Expr{bNode}, Type: chtype.UnwrapValueType(b.TypeDesc())},
-		},
-		Type: chtype.UnwrapValueType(b.TypeDesc()),
-	}
+	bNode, bValType := b.ExprAST(), chtype.UnwrapValueType(b.TypeDesc())
+	zeroLit, oneLit := ast.LiteralExpr{Type: uint8Desc, Value: uint8(0)}, ast.LiteralExpr{Type: uint8Desc, Value: uint8(1)}
+	isZeroOrNull := ast.FuncExpr{Name: "ifNull", Args: []ast.Expr{ast.BinaryExpr{Left: bNode, Op: "=", Right: zeroLit, Type: boolDesc}, oneLit}, Type: uint8Desc, NullBarrier: true}
+	safeDenom := ast.FuncExpr{Name: "if", Args: []ast.Expr{isZeroOrNull, oneLit, ast.FuncExpr{Name: "assumeNotNull", Args: []ast.Expr{bNode}, Type: bValType}}, Type: bValType}
 	d := ast.WrapNullableDesc(base)
-	divNode := ast.FuncExpr{
-		Name: "divideDecimal",
-		Args: []ast.Expr{a.ExprAST(), safeDenom, ast.LiteralExpr{Type: uint8Desc, Value: scale}},
-		Type: d,
-	}
-	return FromAST[cktype.Nullable[cktype.Decimal]](ast.FuncExpr{
-		Name: "if",
-		Args: []ast.Expr{
-			isZeroOrNull,
-			ast.RawTokenExpr{Token: "NULL", Type: d},
-			divNode,
-		},
-		Type: d,
-	}, d)
+	divNode := ast.FuncExpr{Name: "divideDecimal", Args: []ast.Expr{a.ExprAST(), safeDenom, ast.LiteralExpr{Type: uint8Desc, Value: scale}}, Type: d}
+	return fnExpr[cktype.Nullable[cktype.Decimal]]("if", d, isZeroOrNull, ast.RawTokenExpr{Token: "NULL", Type: d}, divNode)
 }
-
-func ToDecimal128(ex AnyExpr, scale uint8) Expr[cktype.Decimal] {
-	d, err := chtype.Parse(fmt.Sprintf("Decimal128(%d)", scale))
+func toDec(bits int, ex AnyExpr, scale uint8) Expr[cktype.Decimal] {
+	bs := strconv.Itoa(bits)
+	d, err := chtype.Parse("Decimal" + bs + "(" + strconv.Itoa(int(scale)) + ")")
 	if err != nil {
-		return FromAST[cktype.Decimal](ast.ErrExpr{Err: err}, chtype.TypeDesc{})
+		return errExpr[cktype.Decimal](err, chtype.TypeDesc{})
 	}
-	return FromAST[cktype.Decimal](ast.FuncExpr{
-		Name: "toDecimal128",
-		Args: []ast.Expr{ex.ExprAST(), ast.LiteralExpr{Type: uint8Desc, Value: scale}},
-		Type: d,
-	}, d)
+	return fnExpr[cktype.Decimal]("toDecimal"+bs, d, ex.ExprAST(), ast.LiteralExpr{Type: uint8Desc, Value: scale})
 }
+func ToDecimal128(ex AnyExpr, scale uint8) Expr[cktype.Decimal]     { return toDec(128, ex, scale) }
+func ToDecimal256(ex AnyExpr, scale uint8) Expr[cktype.Decimal]     { return toDec(256, ex, scale) }
+func NullIf[T any](ex TypedExpr[T], val T) Expr[cktype.Nullable[T]] { return fnExpr[cktype.Nullable[T]]("nullIf", ast.WrapNullableDesc(ex.TypeDesc()), ex.ExprAST(), ast.ParamExpr{Type: ex.TypeDesc(), Value: val}) }
+func NullIfExpr[T any](a, b TypedExpr[T]) Expr[cktype.Nullable[T]]  { return fnExpr[cktype.Nullable[T]]("nullIf", ast.WrapNullableDesc(a.TypeDesc()), a.ExprAST(), b.ExprAST()) }
 
-func ToDecimal256(ex AnyExpr, scale uint8) Expr[cktype.Decimal] {
-	d, err := chtype.Parse(fmt.Sprintf("Decimal256(%d)", scale))
-	if err != nil {
-		return FromAST[cktype.Decimal](ast.ErrExpr{Err: err}, chtype.TypeDesc{})
-	}
-	return FromAST[cktype.Decimal](ast.FuncExpr{
-		Name: "toDecimal256",
-		Args: []ast.Expr{ex.ExprAST(), ast.LiteralExpr{Type: uint8Desc, Value: scale}},
-		Type: d,
-	}, d)
-}
-
-// NullIf emits `nullIf(ex, val)` returning 2-state Expr[cktype.Nullable[T]].
-func NullIf[T any](ex TypedExpr[T], val T) Expr[cktype.Nullable[T]] {
-	d := ast.WrapNullableDesc(ex.TypeDesc())
-	return FromAST[cktype.Nullable[T]](ast.FuncExpr{
-		Name: "nullIf",
-		Args: []ast.Expr{ex.ExprAST(), ast.ParamExpr{Type: ex.TypeDesc(), Value: val}},
-		Type: d,
-	}, d)
-}
-
-// NullIfExpr emits `nullIf(a, b)` returning 2-state Expr[cktype.Nullable[T]].
-func NullIfExpr[T any](a, b TypedExpr[T]) Expr[cktype.Nullable[T]] {
-	d := ast.WrapNullableDesc(a.TypeDesc())
-	return FromAST[cktype.Nullable[T]](ast.FuncExpr{
-		Name: "nullIf",
-		Args: []ast.Expr{a.ExprAST(), b.ExprAST()},
-		Type: d,
-	}, d)
-}
-
-// Native ClickHouse JSON path extraction (constrained to JSONDoc).
-
-// JSONPath extracts a typed dynamic subcolumn from a JSON column using explicit
-// variadic segments, disambiguating nested objects from flat dotted OTel keys:
-//
-//	expr.JSONPath(payload, schema.Int64(), "attributes", "http.response.status_code")
-//	=> `payload`.`attributes`.`http.response.status_code`.:Int64
-func JSONPath[U any](doc TypedExpr[cktype.JSONDoc], typ cktype.Type[U], segments ...string) Expr[cktype.Nullable[U]] {
+// Native ClickHouse JSON / Dynamic / Variant extraction.
+func typedExtract[U any](target ast.Expr, typ cktype.Type[U], isJSON bool, segments []string) Expr[cktype.Nullable[U]] {
 	td, err := parseTypeDesc(typ)
 	if err != nil {
-		return FromAST[cktype.Nullable[U]](ast.ErrExpr{Err: err}, chtype.TypeDesc{})
+		return errExpr[cktype.Nullable[U]](err, chtype.TypeDesc{})
 	}
-	nd := ast.WrapNullableDesc(td)
-	return FromAST[cktype.Nullable[U]](ast.JSONSubcolExpr{
-		Target:     doc.ExprAST(),
-		Segments:   append([]string(nil), segments...),
-		TargetType: td,
-	}, nd)
-}
-
-// JSONSubobject extracts a nested subobject (`doc.^`seg1`.`seg2``) as JSONDoc.
-func JSONSubobject(doc TypedExpr[cktype.JSONDoc], segments ...string) Expr[cktype.JSONDoc] {
-	return FromAST[cktype.JSONDoc](ast.JSONSubcolExpr{
-		Target:    doc.ExprAST(),
-		Segments:  append([]string(nil), segments...),
-		Subobject: true,
-	}, jsonDesc)
-}
-
-// ExtractType extracts a typed member from Dynamic or Variant (`col.String` / ``col.`Array(Int64)` ``).
-func ExtractType[D DynamicLike, U any](col TypedExpr[D], typ cktype.Type[U]) Expr[cktype.Nullable[U]] {
-	td, err := parseTypeDesc(typ)
-	if err != nil {
-		return FromAST[cktype.Nullable[U]](ast.ErrExpr{Err: err}, chtype.TypeDesc{})
+	if isJSON {
+		return FromAST[cktype.Nullable[U]](ast.JSONSubcolExpr{Target: target, Segments: append([]string(nil), segments...), TargetType: td}, ast.WrapNullableDesc(td))
 	}
-	nd := ast.WrapNullableDesc(td)
-	return FromAST[cktype.Nullable[U]](ast.DynamicExtractExpr{
-		Target:     col.ExprAST(),
-		TargetType: td,
-	}, nd)
+	return FromAST[cktype.Nullable[U]](ast.DynamicExtractExpr{Target: target, TargetType: td}, ast.WrapNullableDesc(td))
 }
+func JSONPath[U any](doc TypedExpr[cktype.JSONDoc], typ cktype.Type[U], segments ...string) Expr[cktype.Nullable[U]] { return typedExtract(doc.ExprAST(), typ, true, segments) }
+func JSONSubobject(doc TypedExpr[cktype.JSONDoc], segments ...string) Expr[cktype.JSONDoc]                           { return FromAST[cktype.JSONDoc](ast.JSONSubcolExpr{Target: doc.ExprAST(), Segments: append([]string(nil), segments...), Subobject: true}, jsonDesc) }
+func ExtractType[D DynamicLike, U any](col TypedExpr[D], typ cktype.Type[U]) Expr[cktype.Nullable[U]]                { return typedExtract(col.ExprAST(), typ, false, nil) }
 
-// Temporal functions (constrained to Temporal).
-
-func AddInterval[T Temporal](ts TypedExpr[T], iv cktype.Interval) Expr[T] {
+// Temporal functions.
+func ivOp[T Temporal](caller, op string, ts TypedExpr[T], iv cktype.Interval) Expr[T] {
 	if !iv.Unit().Valid() {
-		return FromAST[T](ast.ErrExpr{Err: fmt.Errorf("expr.AddInterval: invalid interval unit %v", iv.Unit()), Type: ts.TypeDesc()}, ts.TypeDesc())
+		return errExpr[T](fmt.Errorf("%s: invalid interval unit %v", caller, iv.Unit()), ts.TypeDesc())
 	}
-	return FromAST[T](ast.BinaryExpr{
-		Left:   ts.ExprAST(),
-		Op:     "+",
-		Right:  ast.IntervalExpr{Value: iv.Int64(), Unit: iv.Unit()},
-		Type:   ts.TypeDesc(),
-		Parens: true,
-	}, ts.TypeDesc())
+	return binExpr[T](op, ts.ExprAST(), ast.IntervalExpr{Value: iv.Int64(), Unit: iv.Unit()}, ts.TypeDesc())
 }
+func AddInterval[T Temporal](ts TypedExpr[T], iv cktype.Interval) Expr[T] { return ivOp("expr.AddInterval", "+", ts, iv) }
+func SubInterval[T Temporal](ts TypedExpr[T], iv cktype.Interval) Expr[T] { return ivOp("expr.SubInterval", "-", ts, iv) }
+func ToDate[T Temporal](ts TypedExpr[T]) Expr[cktype.Date]                { return fn1[cktype.Date]("toDate", dateDesc, ts) }
+func ToYYYYMM[T Temporal](ts TypedExpr[T]) Expr[uint32]                   { return fn1[uint32]("toYYYYMM", uint32Desc, ts) }
 
-func SubInterval[T Temporal](ts TypedExpr[T], iv cktype.Interval) Expr[T] {
-	if !iv.Unit().Valid() {
-		return FromAST[T](ast.ErrExpr{Err: fmt.Errorf("expr.SubInterval: invalid interval unit %v", iv.Unit()), Type: ts.TypeDesc()}, ts.TypeDesc())
+func parseDTDesc(hasPrec bool, prec uint8, tz string) (chtype.TypeDesc, error) {
+	if hasPrec && prec > 9 {
+		return chtype.TypeDesc{}, fmt.Errorf("expr: invalid DateTime64 precision %d (must be 0..9)", prec)
 	}
-	return FromAST[T](ast.BinaryExpr{
-		Left:   ts.ExprAST(),
-		Op:     "-",
-		Right:  ast.IntervalExpr{Value: iv.Int64(), Unit: iv.Unit()},
-		Type:   ts.TypeDesc(),
-		Parens: true,
-	}, ts.TypeDesc())
-}
-
-func ToDate[T Temporal](ts TypedExpr[T]) Expr[cktype.Date] {
-	return FromAST[cktype.Date](ast.FuncExpr{Name: "toDate", Args: []ast.Expr{ts.ExprAST()}, Type: dateDesc}, dateDesc)
-}
-
-func parseDateTimeDesc(tz []string) (chtype.TypeDesc, error) {
-	if len(tz) > 1 {
-		return chtype.TypeDesc{}, fmt.Errorf("expr: DateTime accepts at most one timezone argument, got %d", len(tz))
+	if tz != "" {
+		tz = chtype.QuoteTypeLiteral(tz)
 	}
-	if len(tz) == 1 && tz[0] != "" {
-		return chtype.Parse("DateTime(" + chtype.QuoteTypeLiteral(tz[0]) + ")")
+	if hasPrec {
+		if tz != "" {
+			return chtype.Parse("DateTime64(" + strconv.Itoa(int(prec)) + ", " + tz + ")")
+		}
+		return chtype.Parse("DateTime64(" + strconv.Itoa(int(prec)) + ")")
+	}
+	if tz != "" {
+		return chtype.Parse("DateTime(" + tz + ")")
 	}
 	return chtype.Parse("DateTime")
 }
-
-func parseDateTime64Desc(prec uint8, tz []string) (chtype.TypeDesc, error) {
-	if prec > 9 {
-		return chtype.TypeDesc{}, fmt.Errorf("expr: invalid DateTime64 precision %d (must be 0..9)", prec)
-	}
+func singleTZ(caller string, tz []string) (string, error) {
 	if len(tz) > 1 {
-		return chtype.TypeDesc{}, fmt.Errorf("expr: DateTime64 accepts at most one timezone argument, got %d", len(tz))
+		return "", fmt.Errorf("%s: accepts at most one timezone argument, got %d", caller, len(tz))
 	}
-	if len(tz) == 1 && tz[0] != "" {
-		return chtype.Parse(fmt.Sprintf("DateTime64(%d, %s)", prec, chtype.QuoteTypeLiteral(tz[0])))
+	if len(tz) == 1 {
+		return tz[0], nil
 	}
-	return chtype.Parse(fmt.Sprintf("DateTime64(%d)", prec))
+	return "", nil
 }
-
-func ToDateTime[T Temporal](ts TypedExpr[T], tz ...string) Expr[time.Time] {
-	d, err := parseDateTimeDesc(tz)
+func appendTZ(args []ast.Expr, tz string) []ast.Expr {
+	if tz != "" {
+		return append(args, ast.LiteralExpr{Type: stringDesc, Value: tz})
+	}
+	return args
+}
+func dtFn(name string, hasPrec bool, prec uint8, ts AnyExpr, tz []string) Expr[time.Time] {
+	zone, err := singleTZ("expr.DateTime", tz)
 	if err != nil {
-		return FromAST[time.Time](ast.ErrExpr{Err: err}, chtype.TypeDesc{})
+		return errExpr[time.Time](err, chtype.TypeDesc{})
 	}
-	args := []ast.Expr{ts.ExprAST()}
-	if len(tz) == 1 && tz[0] != "" {
-		args = append(args, ast.LiteralExpr{Type: stringDesc, Value: tz[0]})
-	}
-	return FromAST[time.Time](ast.FuncExpr{Name: "toDateTime", Args: args, Type: d}, d)
-}
-
-// ToDateTime64 emits `toDateTime64(ts, prec[, 'tz'])`, preserving sub-second precision.
-func ToDateTime64[T Temporal](ts TypedExpr[T], prec uint8, tz ...string) Expr[time.Time] {
-	d, err := parseDateTime64Desc(prec, tz)
+	d, err := parseDTDesc(hasPrec, prec, zone)
 	if err != nil {
-		return FromAST[time.Time](ast.ErrExpr{Err: err}, chtype.TypeDesc{})
+		return errExpr[time.Time](err, chtype.TypeDesc{})
 	}
-	args := []ast.Expr{ts.ExprAST(), ast.LiteralExpr{Type: uint8Desc, Value: prec}}
-	if len(tz) == 1 && tz[0] != "" {
-		args = append(args, ast.LiteralExpr{Type: stringDesc, Value: tz[0]})
+	var args []ast.Expr
+	if ts != nil {
+		args = append(args, ts.ExprAST())
 	}
-	return FromAST[time.Time](ast.FuncExpr{Name: "toDateTime64", Args: args, Type: d}, d)
+	if hasPrec {
+		args = append(args, ast.LiteralExpr{Type: uint8Desc, Value: prec})
+	}
+	return fnExpr[time.Time](name, d, appendTZ(args, zone)...)
 }
-
-// ToYYYYMM emits ClickHouse `toYYYYMM(ts)` returning UInt32.
-func ToYYYYMM[T Temporal](ts TypedExpr[T]) Expr[uint32] {
-	return FromAST[uint32](ast.FuncExpr{Name: "toYYYYMM", Args: []ast.Expr{ts.ExprAST()}, Type: uint32Desc}, uint32Desc)
-}
-
-// IntervalOpt configures optional origin and timezone arguments on ToStartOfInterval.
+func ToDateTime[T Temporal](ts TypedExpr[T], tz ...string) Expr[time.Time]              { return dtFn("toDateTime", false, 0, ts, tz) }
+func ToDateTime64[T Temporal](ts TypedExpr[T], prec uint8, tz ...string) Expr[time.Time] { return dtFn("toDateTime64", true, prec, ts, tz) }
+func Now(tz ...string) Expr[time.Time]                                                  { return dtFn("now", false, 0, nil, tz) }
+func Now64(prec uint8, tz ...string) Expr[time.Time]                                    { return dtFn("now64", true, prec, nil, tz) }
 type IntervalOpt func(*intervalCfg)
-
 type intervalCfg struct {
 	origin     ast.Expr
 	originTime *time.Time
 	tz         string
 }
-
-// Origin sets an explicit origin expression on toStartOfInterval(ts, INTERVAL ..., origin[, tz]).
-func Origin(ex AnyExpr) IntervalOpt {
-	return func(c *intervalCfg) {
-		c.origin = ex.ExprAST()
-		c.originTime = nil
-	}
-}
-
-// OriginTime sets an explicit time.Time origin parameter bound with ts's temporal TypeDesc.
-func OriginTime(t time.Time) IntervalOpt {
-	return func(c *intervalCfg) {
-		tc := t
-		c.originTime = &tc
-		c.origin = nil
-	}
-}
-
-// IntervalTZ sets an explicit timezone string on toStartOfInterval.
-func IntervalTZ(tz string) IntervalOpt { return func(c *intervalCfg) { c.tz = tz } }
-
+func Origin(ex AnyExpr) IntervalOpt      { return func(c *intervalCfg) { c.origin, c.originTime = ex.ExprAST(), nil } }
+func OriginTime(t time.Time) IntervalOpt { return func(c *intervalCfg) { tc := t; c.originTime, c.origin = &tc, nil } }
+func IntervalTZ(tz string) IntervalOpt   { return func(c *intervalCfg) { c.tz = tz } }
 func ToStartOfInterval[T Temporal](ts TypedExpr[T], iv cktype.Interval, opts ...IntervalOpt) Expr[T] {
 	if !iv.Unit().Valid() {
-		return FromAST[T](ast.ErrExpr{Err: fmt.Errorf("expr.ToStartOfInterval: invalid interval unit %v", iv.Unit()), Type: ts.TypeDesc()}, ts.TypeDesc())
+		return errExpr[T](fmt.Errorf("expr.ToStartOfInterval: invalid interval unit %v", iv.Unit()), ts.TypeDesc())
 	}
-	cfg := &intervalCfg{}
+	var cfg intervalCfg
 	for _, opt := range opts {
 		if opt != nil {
-			opt(cfg)
+			opt(&cfg)
 		}
 	}
 	args := []ast.Expr{ts.ExprAST(), ast.IntervalExpr{Value: iv.Int64(), Unit: iv.Unit()}}
 	if cfg.originTime != nil {
-		originDesc := chtype.UnwrapValueType(ts.TypeDesc())
-		if !originDesc.Valid() {
-			originDesc = chtype.MustParse("DateTime64(3, 'UTC')")
-		}
-		args = append(args, ast.ParamExpr{Type: originDesc, Value: *cfg.originTime})
+		args = append(args, ast.ParamExpr{Type: validOr(chtype.UnwrapValueType(ts.TypeDesc()), chtype.MustParse("DateTime64(3, 'UTC')")), Value: *cfg.originTime})
 	} else if cfg.origin != nil {
 		args = append(args, cfg.origin)
 	}
@@ -479,697 +226,238 @@ func ToStartOfInterval[T Temporal](ts TypedExpr[T], iv cktype.Interval, opts ...
 		args = append(args, ast.LiteralExpr{Type: stringDesc, Value: cfg.tz})
 		updated, err := withTimezoneDesc(outDesc, cfg.tz)
 		if err != nil {
-			return FromAST[T](ast.ErrExpr{Err: err, Type: outDesc}, outDesc)
+			return errExpr[T](err, outDesc)
 		}
 		outDesc = updated
 	}
-	return FromAST[T](ast.FuncExpr{Name: "toStartOfInterval", Args: args, Type: outDesc}, outDesc)
+	return fnExpr[T]("toStartOfInterval", outDesc, args...)
 }
-
 func withTimezoneDesc(d chtype.TypeDesc, tz string) (chtype.TypeDesc, error) {
 	if tz == "" || !d.Valid() {
 		return d, nil
 	}
 	inner := chtype.UnwrapValueType(d)
-	var base chtype.TypeDesc
-	var err error
-	switch inner.Kind() {
-	case chtype.DateTime, chtype.DateTime32:
-		base, err = parseDateTimeDesc([]string{tz})
-	case chtype.DateTime64:
-		base, err = parseDateTime64Desc(inner.Precision(), []string{tz})
-	default:
+	if k := inner.Kind(); k != chtype.DateTime && k != chtype.DateTime32 && k != chtype.DateTime64 {
 		return d, nil
 	}
+	base, err := parseDTDesc(inner.Kind() == chtype.DateTime64, inner.Precision(), tz)
 	if err != nil {
 		return chtype.TypeDesc{}, err
 	}
-	if chtype.IsNullable(d) {
-		return chtype.Parse("Nullable(" + base.Format() + ")")
-	}
-	return base, nil
+	return maybeNullable(base, chtype.IsNullable(d)), nil
 }
-
-// ToStartOfFiveMinutes emits ClickHouse `toStartOfFiveMinutes(ts)`.
 func ToStartOfFiveMinutes[T Temporal](ts TypedExpr[T]) Expr[time.Time] {
-	var tz []string
-	if t := chtype.UnwrapValueType(ts.TypeDesc()).Timezone(); t != "" {
-		tz = []string{t}
-	}
-	d, err := parseDateTimeDesc(tz)
+	d, err := parseDTDesc(false, 0, chtype.UnwrapValueType(ts.TypeDesc()).Timezone())
 	if err != nil {
-		return FromAST[time.Time](ast.ErrExpr{Err: err}, chtype.TypeDesc{})
+		return errExpr[time.Time](err, chtype.TypeDesc{})
 	}
-	return FromAST[time.Time](ast.FuncExpr{
-		Name: "toStartOfFiveMinutes",
-		Args: []ast.Expr{ts.ExprAST()},
-		Type: d,
-	}, d)
+	return fn1[time.Time]("toStartOfFiveMinutes", d, ts)
 }
-
-var dateDiffUnits = map[string]string{
-	"nanosecond":  "nanosecond",
-	"microsecond": "microsecond",
-	"millisecond": "millisecond",
-	"second":      "second",
-	"minute":      "minute",
-	"hour":        "hour",
-	"day":         "day",
-	"week":        "week",
-	"month":       "month",
-	"quarter":     "quarter",
-	"year":        "year",
-}
-
-// DateDiff emits ClickHouse `dateDiff('unit', start, end[, 'tz'])` returning Int64.
 func DateDiff[A, B Temporal](unit string, start TypedExpr[A], end TypedExpr[B], tz ...string) Expr[int64] {
-	canon, ok := dateDiffUnits[strings.ToLower(strings.TrimSpace(unit))]
-	if !ok {
-		return FromAST[int64](ast.ErrExpr{
-			Err:  fmt.Errorf("expr.DateDiff: unsupported unit %q", unit),
-			Type: int64Desc,
-		}, int64Desc)
+	canon := strings.ToLower(strings.TrimSpace(unit))
+	switch canon {
+	case "nanosecond", "microsecond", "millisecond", "second", "minute", "hour", "day", "week", "month", "quarter", "year":
+	default:
+		return errExpr[int64](fmt.Errorf("expr.DateDiff: unsupported unit %q", unit), int64Desc)
 	}
-	if len(tz) > 1 {
-		return FromAST[int64](ast.ErrExpr{
-			Err:  fmt.Errorf("expr.DateDiff: accepts at most one timezone argument, got %d", len(tz)),
-			Type: int64Desc,
-		}, int64Desc)
-	}
-	args := []ast.Expr{
-		ast.LiteralExpr{Type: stringDesc, Value: canon},
-		start.ExprAST(),
-		end.ExprAST(),
-	}
-	if len(tz) == 1 && tz[0] != "" {
-		args = append(args, ast.LiteralExpr{Type: stringDesc, Value: tz[0]})
-	}
-	return FromAST[int64](ast.FuncExpr{Name: "dateDiff", Args: args, Type: int64Desc}, int64Desc)
-}
-
-func Now(tz ...string) Expr[time.Time] {
-	d, err := parseDateTimeDesc(tz)
+	zone, err := singleTZ("expr.DateDiff", tz)
 	if err != nil {
-		return FromAST[time.Time](ast.ErrExpr{Err: err}, chtype.TypeDesc{})
+		return errExpr[int64](err, int64Desc)
 	}
-	var args []ast.Expr
-	if len(tz) == 1 && tz[0] != "" {
-		args = append(args, ast.LiteralExpr{Type: stringDesc, Value: tz[0]})
-	}
-	return FromAST[time.Time](ast.FuncExpr{Name: "now", Args: args, Type: d}, d)
+	return fnExpr[int64]("dateDiff", int64Desc, appendTZ([]ast.Expr{ast.LiteralExpr{Type: stringDesc, Value: canon}, start.ExprAST(), end.ExprAST()}, zone)...)
 }
 
-// Now64 emits `now64(prec[, 'tz'])` returning sub-second DateTime64.
-func Now64(prec uint8, tz ...string) Expr[time.Time] {
-	d, err := parseDateTime64Desc(prec, tz)
-	if err != nil {
-		return FromAST[time.Time](ast.ErrExpr{Err: err}, chtype.TypeDesc{})
-	}
-	args := []ast.Expr{ast.LiteralExpr{Type: uint8Desc, Value: prec}}
-	if len(tz) == 1 && tz[0] != "" {
-		args = append(args, ast.LiteralExpr{Type: stringDesc, Value: tz[0]})
-	}
-	return FromAST[time.Time](ast.FuncExpr{Name: "now64", Args: args, Type: d}, d)
-}
-
-// Outer-join & Nullable null-barrier helpers (uniform bare=value, *Expr=expression polarity).
-
-// IfNull emits `ifNull(col, fallback)` and acts as a 1-call outer-join NullBarrier.
-func IfNull[T any](col TypedExpr[T], fallback T) Expr[T] {
-	return FromAST[T](ast.FuncExpr{
-		Name:        "ifNull",
-		Args:        []ast.Expr{col.ExprAST(), ast.ParamExpr{Type: col.TypeDesc(), Value: fallback}},
-		Type:        col.TypeDesc(),
-		NullBarrier: true,
-	}, col.TypeDesc())
-}
-
-// IfNullExpr emits `ifNull(col, fbExpr)` and acts as a 1-call outer-join NullBarrier.
-func IfNullExpr[T any](col, fbExpr TypedExpr[T]) Expr[T] {
-	return FromAST[T](ast.FuncExpr{
-		Name:        "ifNull",
-		Args:        []ast.Expr{col.ExprAST(), fbExpr.ExprAST()},
-		Type:        col.TypeDesc(),
-		NullBarrier: true,
-	}, col.TypeDesc())
-}
-
-// IfNullOpt unwraps a 2-state Nullable[T] expression with a concrete Go fallback value.
-func IfNullOpt[T any](opt TypedExpr[cktype.Nullable[T]], fallback T) Expr[T] {
-	innerDesc := chtype.UnwrapValueType(opt.TypeDesc())
-	return FromAST[T](ast.FuncExpr{
-		Name:        "ifNull",
-		Args:        []ast.Expr{opt.ExprAST(), ast.ParamExpr{Type: innerDesc, Value: fallback}},
-		Type:        innerDesc,
-		NullBarrier: true,
-	}, innerDesc)
-}
-
-// IfNullOptExpr unwraps a 2-state Nullable[T] expression with a concrete fallback expression.
-func IfNullOptExpr[T any](opt TypedExpr[cktype.Nullable[T]], fbExpr TypedExpr[T]) Expr[T] {
-	return FromAST[T](ast.FuncExpr{
-		Name:        "ifNull",
-		Args:        []ast.Expr{opt.ExprAST(), fbExpr.ExprAST()},
-		Type:        fbExpr.TypeDesc(),
-		NullBarrier: true,
-	}, fbExpr.TypeDesc())
-}
-
-// Nullable lifts a non-nullable outer-join column to 2-state Expr[cktype.Nullable[T]]
-// and marks it explicitly handled for full-tree outer-join nullability validation.
-func Nullable[T any](col TypedExpr[T]) Expr[cktype.Nullable[T]] {
-	nd := ast.WrapNullableDesc(col.TypeDesc())
-	return FromAST[cktype.Nullable[T]](ast.LiftedNullExpr{Inner: col.ExprAST(), Type: nd}, nd)
-}
-
-// Coalesce emits `coalesce(first, more...)` and acts as an outer-join NullBarrier.
+// Outer-join & Nullable null-barrier helpers.
+func ifNullVal[T any](col AnyExpr, d chtype.TypeDesc, fb T) Expr[T]                         { return barrierFn[T]("ifNull", d, col.ExprAST(), ast.ParamExpr{Type: d, Value: fb}) }
+func IfNull[T any](col TypedExpr[T], fallback T) Expr[T]                                    { return ifNullVal(col, col.TypeDesc(), fallback) }
+func IfNullExpr[T any](col, fbExpr TypedExpr[T]) Expr[T]                                    { return barrierFn[T]("ifNull", col.TypeDesc(), col.ExprAST(), fbExpr.ExprAST()) }
+func IfNullOpt[T any](opt TypedExpr[cktype.Nullable[T]], fallback T) Expr[T]                { return ifNullVal(opt, chtype.UnwrapValueType(opt.TypeDesc()), fallback) }
+func IfNullOptExpr[T any](opt TypedExpr[cktype.Nullable[T]], fbExpr TypedExpr[T]) Expr[T]   { return barrierFn[T]("ifNull", fbExpr.TypeDesc(), opt.ExprAST(), fbExpr.ExprAST()) }
+func Nullable[T any](col TypedExpr[T]) Expr[cktype.Nullable[T]]                             { nd := ast.WrapNullableDesc(col.TypeDesc()); return FromAST[cktype.Nullable[T]](ast.LiftedNullExpr{Inner: col.ExprAST(), Type: nd}, nd) }
+func CoalesceOpt[T any](first TypedExpr[cktype.Nullable[T]], fallback TypedExpr[T]) Expr[T] { return barrierFn[T]("coalesce", fallback.TypeDesc(), first.ExprAST(), fallback.ExprAST()) }
 func Coalesce[T any](first TypedExpr[T], more ...TypedExpr[T]) Expr[T] {
-	args := make([]ast.Expr, 0, 1+len(more))
-	args = append(args, first.ExprAST())
-	for _, m := range more {
-		args = append(args, m.ExprAST())
+	args := make([]ast.Expr, 1+len(more))
+	args[0] = first.ExprAST()
+	for i, m := range more {
+		args[i+1] = m.ExprAST()
 	}
-	return FromAST[T](ast.FuncExpr{
-		Name:        "coalesce",
-		Args:        args,
-		Type:        first.TypeDesc(),
-		NullBarrier: true,
-	}, first.TypeDesc())
+	return barrierFn[T]("coalesce", first.TypeDesc(), args...)
 }
 
-// CoalesceOpt emits `coalesce(first, fallback)` unwrapping Nullable[T] -> T.
-func CoalesceOpt[T any](first TypedExpr[cktype.Nullable[T]], fallback TypedExpr[T]) Expr[T] {
-	return FromAST[T](ast.FuncExpr{
-		Name:        "coalesce",
-		Args:        []ast.Expr{first.ExprAST(), fallback.ExprAST()},
-		Type:        fallback.TypeDesc(),
-		NullBarrier: true,
-	}, fallback.TypeDesc())
-}
+// String & full-text search functions.
+func sBin(op string, col AnyExpr, p string) Bool                { return binaryBool(col.ExprAST(), op, ast.ParamExpr{Type: stringDesc, Value: p}) }
+func sFn(fn string, col AnyExpr, p string) Bool                 { return fnBool(fn, col.ExprAST(), ast.ParamExpr{Type: stringDesc, Value: p}) }
+func sArr(fn string, col AnyExpr, p []string) Bool              { return fnBool(fn, col.ExprAST(), ast.ParamExpr{Type: arrStrDesc, Value: p}) }
+func sOpt(fn string, col AnyExpr) Expr[cktype.Nullable[string]] { return fn1[cktype.Nullable[string]](fn, ast.WrapNullableDesc(stringDesc), col) }
+func Like(col TypedExpr[string], pattern string) Bool                               { return sBin("LIKE", col, pattern) }
+func ILike(col TypedExpr[string], pattern string) Bool                              { return sBin("ILIKE", col, pattern) }
+func LikeOpt(col TypedExpr[cktype.Nullable[string]], pat string) Bool               { return sBin("LIKE", col, pat) }
+func ILikeOpt(col TypedExpr[cktype.Nullable[string]], pat string) Bool              { return sBin("ILIKE", col, pat) }
+func StartsWith(col TypedExpr[string], prefix string) Bool                          { return sFn("startsWith", col, prefix) }
+func EndsWith(col TypedExpr[string], suffix string) Bool                            { return sFn("endsWith", col, suffix) }
+func Regexp(col TypedExpr[string], pattern string) Bool                             { return sFn("match", col, pattern) }
+func HasToken(col TypedExpr[string], token string) Bool                             { return sFn("hasToken", col, token) }
+func HasTokenCaseInsensitive(col TypedExpr[string], token string) Bool              { return sFn("hasTokenCaseInsensitive", col, token) }
+func HasAnyTokens(col TypedExpr[string], tokens ...string) Bool                     { return sArr("hasAnyTokens", col, tokens) }
+func HasAllTokens(col TypedExpr[string], tokens ...string) Bool                     { return sArr("hasAllTokens", col, tokens) }
+func MultiSearchAnyCaseInsensitive(col TypedExpr[string], n ...string) Bool         { return sArr("multiSearchAnyCaseInsensitive", col, n) }
+func Upper(col TypedExpr[string]) Expr[string]                                      { return fn1[string]("upper", stringDesc, col) }
+func Lower(col TypedExpr[string]) Expr[string]                                      { return fn1[string]("lower", stringDesc, col) }
+func UpperOpt(col TypedExpr[cktype.Nullable[string]]) Expr[cktype.Nullable[string]] { return sOpt("upper", col) }
+func LowerOpt(col TypedExpr[cktype.Nullable[string]]) Expr[cktype.Nullable[string]] { return sOpt("lower", col) }
+func Contains(col TypedExpr[string], needle string) Bool                            { return binaryBool(ast.FuncExpr{Name: "position", Args: []ast.Expr{col.ExprAST(), ast.ParamExpr{Type: stringDesc, Value: needle}}, Type: uint64Desc}, ">", ast.LiteralExpr{Type: uint64Desc, Value: uint64(0)}) }
 
-// String & ClickHouse native full-text search functions.
-
-func Like(col TypedExpr[string], pattern string) Bool {
-	return binaryBool(col.ExprAST(), "LIKE", ast.ParamExpr{Type: stringDesc, Value: pattern})
-}
-
-func ILike(col TypedExpr[string], pattern string) Bool {
-	return binaryBool(col.ExprAST(), "ILIKE", ast.ParamExpr{Type: stringDesc, Value: pattern})
-}
-
-func LikeOpt(col TypedExpr[cktype.Nullable[string]], pattern string) Bool {
-	return binaryBool(col.ExprAST(), "LIKE", ast.ParamExpr{Type: stringDesc, Value: pattern})
-}
-
-func ILikeOpt(col TypedExpr[cktype.Nullable[string]], pattern string) Bool {
-	return binaryBool(col.ExprAST(), "ILIKE", ast.ParamExpr{Type: stringDesc, Value: pattern})
-}
-
-func StartsWith(col TypedExpr[string], prefix string) Bool {
-	return Bool{node: ast.FuncExpr{
-		Name: "startsWith",
-		Args: []ast.Expr{col.ExprAST(), ast.ParamExpr{Type: stringDesc, Value: prefix}},
-		Type: boolDesc,
-	}}
-}
-
-func EndsWith(col TypedExpr[string], suffix string) Bool {
-	return Bool{node: ast.FuncExpr{
-		Name: "endsWith",
-		Args: []ast.Expr{col.ExprAST(), ast.ParamExpr{Type: stringDesc, Value: suffix}},
-		Type: boolDesc,
-	}}
-}
-
-func Contains(col TypedExpr[string], needle string) Bool {
-	posNode := ast.FuncExpr{
-		Name: "position",
-		Args: []ast.Expr{col.ExprAST(), ast.ParamExpr{Type: stringDesc, Value: needle}},
-		Type: uint64Desc,
-	}
-	return binaryBool(posNode, ">", ast.LiteralExpr{Type: uint64Desc, Value: uint64(0)})
-}
-
-func Regexp(col TypedExpr[string], pattern string) Bool {
-	return Bool{node: ast.FuncExpr{
-		Name: "match",
-		Args: []ast.Expr{col.ExprAST(), ast.ParamExpr{Type: stringDesc, Value: pattern}},
-		Type: boolDesc,
-	}}
-}
-
-func Upper(col TypedExpr[string]) Expr[string] {
-	return FromAST[string](ast.FuncExpr{Name: "upper", Args: []ast.Expr{col.ExprAST()}, Type: stringDesc}, stringDesc)
-}
-
-func Lower(col TypedExpr[string]) Expr[string] {
-	return FromAST[string](ast.FuncExpr{Name: "lower", Args: []ast.Expr{col.ExprAST()}, Type: stringDesc}, stringDesc)
-}
-
-func UpperOpt(col TypedExpr[cktype.Nullable[string]]) Expr[cktype.Nullable[string]] {
-	d := ast.WrapNullableDesc(stringDesc)
-	return FromAST[cktype.Nullable[string]](ast.FuncExpr{Name: "upper", Args: []ast.Expr{col.ExprAST()}, Type: d}, d)
-}
-
-func LowerOpt(col TypedExpr[cktype.Nullable[string]]) Expr[cktype.Nullable[string]] {
-	d := ast.WrapNullableDesc(stringDesc)
-	return FromAST[cktype.Nullable[string]](ast.FuncExpr{Name: "lower", Args: []ast.Expr{col.ExprAST()}, Type: d}, d)
-}
-
-func HasToken(col TypedExpr[string], token string) Bool {
-	return Bool{node: ast.FuncExpr{
-		Name: "hasToken",
-		Args: []ast.Expr{col.ExprAST(), ast.ParamExpr{Type: stringDesc, Value: token}},
-		Type: boolDesc,
-	}}
-}
-
-func HasTokenCaseInsensitive(col TypedExpr[string], token string) Bool {
-	return Bool{node: ast.FuncExpr{
-		Name: "hasTokenCaseInsensitive",
-		Args: []ast.Expr{col.ExprAST(), ast.ParamExpr{Type: stringDesc, Value: token}},
-		Type: boolDesc,
-	}}
-}
-
-func HasAnyTokens(col TypedExpr[string], tokens ...string) Bool {
-	return Bool{node: ast.FuncExpr{
-		Name: "hasAnyTokens",
-		Args: []ast.Expr{col.ExprAST(), ast.ParamExpr{Type: arrStrDesc, Value: tokens}},
-		Type: boolDesc,
-	}}
-}
-
-func HasAllTokens(col TypedExpr[string], tokens ...string) Bool {
-	return Bool{node: ast.FuncExpr{
-		Name: "hasAllTokens",
-		Args: []ast.Expr{col.ExprAST(), ast.ParamExpr{Type: arrStrDesc, Value: tokens}},
-		Type: boolDesc,
-	}}
-}
-
-func MultiSearchAnyCaseInsensitive(col TypedExpr[string], needles ...string) Bool {
-	return Bool{node: ast.FuncExpr{
-		Name: "multiSearchAnyCaseInsensitive",
-		Args: []ast.Expr{col.ExprAST(), ast.ParamExpr{Type: arrStrDesc, Value: needles}},
-		Type: boolDesc,
-	}}
-}
-
-// Map functions.
+// Map & Array functions.
 
 func MapAt[K comparable, V any](m TypedExpr[map[K]V], key K) Expr[V] {
-	keyDesc := stringDesc
-	valDesc := stringDesc
 	md := chtype.UnwrapValueType(m.TypeDesc())
-	if k := md.Key(); k.Valid() {
-		keyDesc = k
-	}
-	if v := md.Value(); v.Valid() {
-		valDesc = v
-	}
-	return FromAST[V](ast.IndexExpr{
-		Target: m.ExprAST(),
-		Key:    ast.ParamExpr{Type: keyDesc, Value: key},
-		Type:   valDesc,
-	}, valDesc)
+	kd, vd := validOr(md.Key(), stringDesc), validOr(md.Value(), stringDesc)
+	return FromAST[V](ast.IndexExpr{Target: m.ExprAST(), Key: ast.ParamExpr{Type: kd, Value: key}, Type: vd}, vd)
 }
-
-func MapContains[K comparable, V any](m TypedExpr[map[K]V], key K) Bool {
-	keyDesc := stringDesc
-	if k := chtype.UnwrapValueType(m.TypeDesc()).Key(); k.Valid() {
-		keyDesc = k
-	}
-	return Bool{node: ast.FuncExpr{
-		Name: "mapContains",
-		Args: []ast.Expr{m.ExprAST(), ast.ParamExpr{Type: keyDesc, Value: key}},
-		Type: boolDesc,
-	}}
-}
-
-// Array functions (supporting parallel arrays on ArraySort and ArrayFold).
-
-func Has[T any](arr TypedExpr[[]T], val T) Bool {
-	elemDesc := stringDesc
-	if el := chtype.UnwrapValueType(arr.TypeDesc()).Elem(); el.Valid() {
-		elemDesc = el
-	}
-	return Bool{node: ast.FuncExpr{
-		Name: "has",
-		Args: []ast.Expr{arr.ExprAST(), ast.ParamExpr{Type: elemDesc, Value: val}},
-		Type: boolDesc,
-	}}
-}
-
-func HasExpr[T any](arr TypedExpr[[]T], elem TypedExpr[T]) Bool {
-	return Bool{node: ast.FuncExpr{
-		Name: "has",
-		Args: []ast.Expr{arr.ExprAST(), elem.ExprAST()},
-		Type: boolDesc,
-	}}
-}
-
-func HasAny[T any](a, b TypedExpr[[]T]) Bool {
-	return Bool{node: ast.FuncExpr{
-		Name: "hasAny",
-		Args: []ast.Expr{a.ExprAST(), b.ExprAST()},
-		Type: boolDesc,
-	}}
-}
-
-func HasAll[T any](a, b TypedExpr[[]T]) Bool {
-	return Bool{node: ast.FuncExpr{
-		Name: "hasAll",
-		Args: []ast.Expr{a.ExprAST(), b.ExprAST()},
-		Type: boolDesc,
-	}}
-}
-
-func ArraySort[T any](fn Lambda, primary TypedExpr[[]T], parallel ...AnyExpr) Expr[[]T] {
-	return arraySortFunc("arraySort", fn, primary, parallel)
-}
-
-func ArrayReverseSort[T any](fn Lambda, primary TypedExpr[[]T], parallel ...AnyExpr) Expr[[]T] {
-	return arraySortFunc("arrayReverseSort", fn, primary, parallel)
-}
-
-func arraySortFunc[T any](name string, fn Lambda, primary TypedExpr[[]T], parallel []AnyExpr) Expr[[]T] {
+func MapContains[K comparable, V any](m TypedExpr[map[K]V], key K) Bool                        { return fnBool("mapContains", m.ExprAST(), ast.ParamExpr{Type: validOr(chtype.UnwrapValueType(m.TypeDesc()).Key(), stringDesc), Value: key}) }
+func Has[T any](arr TypedExpr[[]T], val T) Bool                                                { return fnBool("has", arr.ExprAST(), ast.ParamExpr{Type: validOr(chtype.UnwrapValueType(arr.TypeDesc()).Elem(), stringDesc), Value: val}) }
+func HasExpr[T any](arr TypedExpr[[]T], elem TypedExpr[T]) Bool                                { return fnBool2("has", arr, elem) }
+func HasAny[T any](a, b TypedExpr[[]T]) Bool                                                   { return fnBool2("hasAny", a, b) }
+func HasAll[T any](a, b TypedExpr[[]T]) Bool                                                   { return fnBool2("hasAll", a, b) }
+func ArrayDistinct[T any](arr TypedExpr[[]T]) Expr[[]T]                                        { return fn1[[]T]("arrayDistinct", arr.TypeDesc(), arr) }
+func ArrayAt[T any, I Integer](arr TypedExpr[[]T], idx TypedExpr[I]) Expr[T]                   { return fnExpr[T]("arrayElement", chtype.UnwrapValueType(arr.TypeDesc()).Elem(), arr.ExprAST(), idx.ExprAST()) }
+func arrayLambda[T any](caller, fnName, role string, fn Lambda, ret chtype.TypeDesc, pre ast.Expr, rest []AnyExpr, suf ast.Expr) Expr[T] {
 	if fn.ExprAST() == nil {
-		return FromAST[[]T](ast.ErrExpr{Err: fmt.Errorf("expr.%s: lambda is empty", name), Type: primary.TypeDesc()}, primary.TypeDesc())
+		return errExpr[T](fmt.Errorf("%s: lambda is empty", caller), ret)
 	}
-	args := make([]ast.Expr, 0, 2+len(parallel))
-	args = append(args, fn.LambdaAST(), primary.ExprAST())
-	for i, p := range parallel {
-		if p == nil || p.ExprAST() == nil {
-			return FromAST[[]T](ast.ErrExpr{Err: fmt.Errorf("expr.%s: parallel array %d is nil or omitted", name, i), Type: primary.TypeDesc()}, primary.TypeDesc())
-		}
-		args = append(args, p.ExprAST())
+	nodes, _, err := collectASTArgs(caller, role, rest)
+	if err != nil {
+		return errExpr[T](err, ret)
 	}
-	return FromAST[[]T](ast.FuncExpr{Name: name, Args: args, Type: primary.TypeDesc()}, primary.TypeDesc())
+	args := append(make([]ast.Expr, 0, 3+len(nodes)), fn.LambdaAST())
+	if pre != nil {
+		args = append(args, pre)
+	}
+	args = append(args, nodes...)
+	if suf != nil {
+		args = append(args, suf)
+	}
+	return fnExpr[T](fnName, ret, args...)
 }
-
+func ArraySort[T any](fn Lambda, primary TypedExpr[[]T], parallel ...AnyExpr) Expr[[]T]        { return arrayLambda[[]T]("expr.arraySort", "arraySort", "parallel", fn, primary.TypeDesc(), primary.ExprAST(), parallel, nil) }
+func ArrayReverseSort[T any](fn Lambda, primary TypedExpr[[]T], parallel ...AnyExpr) Expr[[]T] { return arrayLambda[[]T]("expr.arrayReverseSort", "arrayReverseSort", "parallel", fn, primary.TypeDesc(), primary.ExprAST(), parallel, nil) }
+func ArrayFilter[T any](fn Lambda, arr TypedExpr[[]T]) Expr[[]T]                               { return arrayLambda[[]T]("expr.ArrayFilter", "arrayFilter", "", fn, arr.TypeDesc(), arr.ExprAST(), nil, nil) }
 func ArrayMap[T any](fn Lambda, elemType cktype.Type[T], arrays ...AnyExpr) Expr[[]T] {
 	ed, err := parseTypeDesc(elemType)
 	if err != nil {
-		return FromAST[[]T](ast.ErrExpr{Err: err}, chtype.TypeDesc{})
+		return errExpr[[]T](err, chtype.TypeDesc{})
 	}
 	arrDesc := arrayOfDesc(ed)
 	if !arrDesc.Valid() {
-		return FromAST[[]T](ast.ErrExpr{Err: fmt.Errorf("expr.ArrayMap: cannot construct Array(%s)", ed.Format())}, chtype.TypeDesc{})
-	}
-	if fn.ExprAST() == nil {
-		return FromAST[[]T](ast.ErrExpr{Err: fmt.Errorf("expr.ArrayMap: lambda is empty"), Type: arrDesc}, arrDesc)
+		return errExpr[[]T](fmt.Errorf("expr.ArrayMap: cannot construct Array(%s)", ed.Format()), chtype.TypeDesc{})
 	}
 	if len(arrays) == 0 {
-		return FromAST[[]T](ast.ErrExpr{Err: fmt.Errorf("expr.ArrayMap: at least one array is required"), Type: arrDesc}, arrDesc)
+		return errExpr[[]T](fmt.Errorf("expr.ArrayMap: lambda and at least one array are required"), arrDesc)
 	}
-	args := make([]ast.Expr, 0, 1+len(arrays))
-	args = append(args, fn.LambdaAST())
-	for i, a := range arrays {
-		if a == nil || a.ExprAST() == nil {
-			return FromAST[[]T](ast.ErrExpr{Err: fmt.Errorf("expr.ArrayMap: array %d is nil or omitted", i), Type: arrDesc}, arrDesc)
-		}
-		args = append(args, a.ExprAST())
-	}
-	return FromAST[[]T](ast.FuncExpr{Name: "arrayMap", Args: args, Type: arrDesc}, arrDesc)
+	return arrayLambda[[]T]("expr.ArrayMap", "arrayMap", "array", fn, arrDesc, nil, arrays, nil)
 }
-
-func ArrayFilter[T any](fn Lambda, arr TypedExpr[[]T]) Expr[[]T] {
-	if fn.ExprAST() == nil {
-		return FromAST[[]T](ast.ErrExpr{Err: fmt.Errorf("expr.ArrayFilter: lambda is empty"), Type: arr.TypeDesc()}, arr.TypeDesc())
-	}
-	return FromAST[[]T](ast.FuncExpr{
-		Name: "arrayFilter",
-		Args: []ast.Expr{fn.LambdaAST(), arr.ExprAST()},
-		Type: arr.TypeDesc(),
-	}, arr.TypeDesc())
-}
-
 func ArrayFold[Acc any](fn Lambda, init TypedExpr[Acc], arrs ...AnyExpr) Expr[Acc] {
-	if fn.ExprAST() == nil {
-		return FromAST[Acc](ast.ErrExpr{Err: fmt.Errorf("expr.ArrayFold: lambda is empty"), Type: init.TypeDesc()}, init.TypeDesc())
-	}
-	args := make([]ast.Expr, 0, 2+len(arrs))
-	args = append(args, fn.LambdaAST())
-	for i, a := range arrs {
-		if a == nil || a.ExprAST() == nil {
-			return FromAST[Acc](ast.ErrExpr{Err: fmt.Errorf("expr.ArrayFold: array %d is nil or omitted", i), Type: init.TypeDesc()}, init.TypeDesc())
-		}
-		args = append(args, a.ExprAST())
-	}
 	initNode := init.ExprAST()
 	if lit, ok := initNode.(ast.LiteralExpr); ok {
 		switch chtype.UnwrapValueType(lit.Type).Kind() {
-		case chtype.Int8, chtype.Int16, chtype.Int32, chtype.Int64,
-			chtype.UInt8, chtype.UInt16, chtype.UInt32, chtype.UInt64:
+		case chtype.Int8, chtype.Int16, chtype.Int32, chtype.Int64, chtype.UInt8, chtype.UInt16, chtype.UInt32, chtype.UInt64:
 			initNode = ast.CastExpr{Inner: lit, Target: lit.Type}
 		}
 	}
-	args = append(args, initNode)
-	return FromAST[Acc](ast.FuncExpr{Name: "arrayFold", Args: args, Type: init.TypeDesc()}, init.TypeDesc())
+	return arrayLambda[Acc]("expr.ArrayFold", "arrayFold", "array", fn, init.TypeDesc(), nil, arrs, initNode)
 }
-
-func ArrayConcat[T any](arrs ...TypedExpr[[]T]) Expr[[]T] {
-	args := make([]ast.Expr, len(arrs))
+func arrayMulti[T any](name, caller string, requireNonEmpty bool, arrays []TypedExpr[[]T]) Expr[[]T] {
+	if requireNonEmpty && len(arrays) == 0 {
+		return errExpr[[]T](fmt.Errorf("%s: at least one array is required", caller), chtype.TypeDesc{})
+	}
 	var d chtype.TypeDesc
-	for i, a := range arrs {
-		args[i] = a.ExprAST()
-		if i == 0 {
-			d = a.TypeDesc()
-		}
-	}
-	return FromAST[[]T](ast.FuncExpr{Name: "arrayConcat", Args: args, Type: d}, d)
-}
-
-func ArrayIntersect[T any](arrays ...TypedExpr[[]T]) Expr[[]T] {
-	if len(arrays) == 0 {
-		return FromAST[[]T](ast.ErrExpr{Err: fmt.Errorf("expr.ArrayIntersect: at least one array is required")}, chtype.TypeDesc{})
-	}
-	d := arrays[0].TypeDesc()
 	args := make([]ast.Expr, len(arrays))
 	for i, a := range arrays {
 		if a == nil || a.ExprAST() == nil {
-			return FromAST[[]T](ast.ErrExpr{Err: fmt.Errorf("expr.ArrayIntersect: array %d is nil or omitted", i), Type: d}, d)
+			return errExpr[[]T](fmt.Errorf("%s: array %d is nil or omitted", caller, i), d)
+		}
+		if i == 0 {
+			d = a.TypeDesc()
 		}
 		args[i] = a.ExprAST()
 	}
-	return FromAST[[]T](ast.FuncExpr{Name: "arrayIntersect", Args: args, Type: d}, d)
+	return fnExpr[[]T](name, d, args...)
 }
+func ArrayConcat[T any](arrs ...TypedExpr[[]T]) Expr[[]T]      { return arrayMulti("arrayConcat", "expr.ArrayConcat", false, arrs) }
+func ArrayIntersect[T any](arrays ...TypedExpr[[]T]) Expr[[]T] { return arrayMulti("arrayIntersect", "expr.ArrayIntersect", true, arrays) }
 
-func ArrayDistinct[T any](arr TypedExpr[[]T]) Expr[[]T] {
-	return FromAST[[]T](ast.FuncExpr{Name: "arrayDistinct", Args: []ast.Expr{arr.ExprAST()}, Type: arr.TypeDesc()}, arr.TypeDesc())
-}
-
-func ArrayAt[T any, I Integer](arr TypedExpr[[]T], idx TypedExpr[I]) Expr[T] {
-	elemDesc := chtype.UnwrapValueType(arr.TypeDesc()).Elem()
-	return FromAST[T](ast.FuncExpr{
-		Name: "arrayElement",
-		Args: []ast.Expr{arr.ExprAST(), idx.ExprAST()},
-		Type: elemDesc,
-	}, elemDesc)
-}
-
-// Tuple helpers.
-
-// TupleElement extracts a 1-based positional element from a ClickHouse Tuple (`tupleElement(tup, idx)`).
-func TupleElement[T any](tup AnyExpr, index int, typ cktype.Type[T]) Expr[T] {
+// Tuple, Geo, IP, Vector, and Grouping helpers.
+func tupleElem[T any](tup AnyExpr, key ast.Expr, invalid bool, errMsg string, typ cktype.Type[T]) Expr[T] {
 	d, err := parseTypeDesc(typ)
 	if err != nil {
-		return FromAST[T](ast.ErrExpr{Err: err}, d)
+		return errExpr[T](err, d)
 	}
-	if tup == nil || tup.ExprAST() == nil {
-		return FromAST[T](ast.ErrExpr{Err: fmt.Errorf("expr.TupleElement: tuple expression is nil or omitted"), Type: d}, d)
+	if tup == nil || tup.ExprAST() == nil || invalid {
+		return errExpr[T](fmt.Errorf("%s", errMsg), d)
 	}
-	if index < 1 {
-		return FromAST[T](ast.ErrExpr{Err: fmt.Errorf("expr.TupleElement: index %d must be >= 1", index), Type: d}, d)
-	}
-	return FromAST[T](ast.FuncExpr{
-		Name: "tupleElement",
-		Args: []ast.Expr{tup.ExprAST(), ast.LiteralExpr{Type: uint64Desc, Value: uint64(index)}},
-		Type: d,
-	}, d)
+	return fnExpr[T]("tupleElement", d, tup.ExprAST(), key)
 }
-
-// TupleField extracts a named element from a ClickHouse Tuple (`tupleElement(tup, 'field')`).
-func TupleField[T any](tup AnyExpr, field string, typ cktype.Type[T]) Expr[T] {
-	d, err := parseTypeDesc(typ)
-	if err != nil {
-		return FromAST[T](ast.ErrExpr{Err: err}, d)
-	}
-	if tup == nil || tup.ExprAST() == nil {
-		return FromAST[T](ast.ErrExpr{Err: fmt.Errorf("expr.TupleField: tuple expression is nil or omitted"), Type: d}, d)
-	}
-	if field == "" {
-		return FromAST[T](ast.ErrExpr{Err: fmt.Errorf("expr.TupleField: field name must not be empty"), Type: d}, d)
-	}
-	return FromAST[T](ast.FuncExpr{
-		Name: "tupleElement",
-		Args: []ast.Expr{tup.ExprAST(), ast.LiteralExpr{Type: stringDesc, Value: field}},
-		Type: d,
-	}, d)
-}
-
-// Geo functions.
-
-// PointInPolygon emits ClickHouse `pointInPolygon(pt, poly)`.
+func TupleElement[T any](tup AnyExpr, index int, typ cktype.Type[T]) Expr[T]  { return tupleElem(tup, ast.LiteralExpr{Type: uint64Desc, Value: uint64(index)}, index < 1, "expr.TupleElement: non-nil tuple and index >= 1 required", typ) }
+func TupleField[T any](tup AnyExpr, field string, typ cktype.Type[T]) Expr[T] { return tupleElem(tup, ast.LiteralExpr{Type: stringDesc, Value: field}, field == "", "expr.TupleField: non-nil tuple and non-empty field name required", typ) }
 func PointInPolygon(pt TypedExpr[cktype.Point], poly AnyExpr) Bool {
 	if pt == nil || pt.ExprAST() == nil || poly == nil || poly.ExprAST() == nil {
-		return Bool{node: ast.ErrExpr{Err: fmt.Errorf("expr.PointInPolygon: point and polygon expressions are required"), Type: boolDesc}}
+		return errBool(fmt.Errorf("expr.PointInPolygon: point and polygon expressions are required"))
 	}
-	return Bool{node: ast.FuncExpr{
-		Name: "pointInPolygon",
-		Args: []ast.Expr{pt.ExprAST(), poly.ExprAST()},
-		Type: boolDesc,
-	}}
+	return fnBool2("pointInPolygon", pt, poly)
 }
-
-// GeoDistance emits ClickHouse `geoDistance(lon1, lat1, lon2, lat2)` returning distance in meters.
-func GeoDistance(lon1, lat1, lon2, lat2 TypedExpr[float64]) Expr[float64] {
-	return FromAST[float64](ast.FuncExpr{
-		Name: "geoDistance",
-		Args: []ast.Expr{lon1.ExprAST(), lat1.ExprAST(), lon2.ExprAST(), lat2.ExprAST()},
-		Type: float64Desc,
-	}, float64Desc)
-}
-
-// GreatCircleDistance emits ClickHouse `greatCircleDistance(lon1, lat1, lon2, lat2)` returning distance in meters.
-func GreatCircleDistance(lon1, lat1, lon2, lat2 TypedExpr[float64]) Expr[float64] {
-	return FromAST[float64](ast.FuncExpr{
-		Name: "greatCircleDistance",
-		Args: []ast.Expr{lon1.ExprAST(), lat1.ExprAST(), lon2.ExprAST(), lat2.ExprAST()},
-		Type: float64Desc,
-	}, float64Desc)
-}
-
-// IP address functions.
-
-// IsIPAddressInRange emits ClickHouse `isIPAddressInRange(addr, cidr)`, automatically converting
-// IPv4/IPv6 columns via IPv4NumToString/IPv6NumToString because ClickHouse requires a String address.
+func geoFn(name string, lon1, lat1, lon2, lat2 AnyExpr) Expr[float64]             { return fnExpr[float64](name, float64Desc, lon1.ExprAST(), lat1.ExprAST(), lon2.ExprAST(), lat2.ExprAST()) }
+func GeoDistance(lon1, lat1, lon2, lat2 TypedExpr[float64]) Expr[float64]         { return geoFn("geoDistance", lon1, lat1, lon2, lat2) }
+func GreatCircleDistance(lon1, lat1, lon2, lat2 TypedExpr[float64]) Expr[float64] { return geoFn("greatCircleDistance", lon1, lat1, lon2, lat2) }
 func IsIPAddressInRange(ip AnyExpr, cidr string) Bool {
 	if ip == nil || ip.ExprAST() == nil {
-		return Bool{node: ast.ErrExpr{Err: fmt.Errorf("expr.IsIPAddressInRange: ip expression is nil or omitted"), Type: boolDesc}}
+		return errBool(fmt.Errorf("expr.IsIPAddressInRange: ip expression is nil or omitted"))
 	}
-	var addrExpr ast.Expr
-	switch k := chtype.UnwrapValueType(ip.TypeDesc()).Kind(); k {
+	addr := ip.ExprAST()
+	switch chtype.UnwrapValueType(ip.TypeDesc()).Kind() {
 	case chtype.IPv4:
-		addrExpr = ast.FuncExpr{Name: "IPv4NumToString", Args: []ast.Expr{ip.ExprAST()}, Type: stringDesc}
+		addr = ast.FuncExpr{Name: "IPv4NumToString", Args: []ast.Expr{addr}, Type: stringDesc}
 	case chtype.IPv6:
-		addrExpr = ast.FuncExpr{Name: "IPv6NumToString", Args: []ast.Expr{ip.ExprAST()}, Type: stringDesc}
+		addr = ast.FuncExpr{Name: "IPv6NumToString", Args: []ast.Expr{addr}, Type: stringDesc}
 	case chtype.String, chtype.FixedString:
-		addrExpr = ip.ExprAST()
 	default:
-		return Bool{node: ast.ErrExpr{
-			Err:  fmt.Errorf("expr.IsIPAddressInRange: expected IPv4, IPv6, or String column, got %s", ip.TypeDesc().Format()),
-			Type: boolDesc,
-		}}
+		return errBool(fmt.Errorf("expr.IsIPAddressInRange: expected IPv4, IPv6, or String column, got %s", ip.TypeDesc().Format()))
 	}
-	return Bool{node: ast.FuncExpr{
-		Name: "isIPAddressInRange",
-		Args: []ast.Expr{addrExpr, ast.ParamExpr{Type: stringDesc, Value: cidr}},
-		Type: boolDesc,
-	}}
+	return fnBool("isIPAddressInRange", addr, ast.ParamExpr{Type: stringDesc, Value: cidr})
 }
+func IPv4NumToString(ip TypedExpr[netip.Addr]) Expr[string] { return fn1[string]("IPv4NumToString", stringDesc, ip) }
+func IPv6NumToString(ip TypedExpr[netip.Addr]) Expr[string] { return fn1[string]("IPv6NumToString", stringDesc, ip) }
+func ToIPv4(s TypedExpr[string]) Expr[netip.Addr]           { return fn1[netip.Addr]("toIPv4", ipv4Desc, s) }
+func ToIPv6(s TypedExpr[string]) Expr[netip.Addr]           { return fn1[netip.Addr]("toIPv6", ipv6Desc, s) }
 
-func IPv4NumToString(ip TypedExpr[netip.Addr]) Expr[string] {
-	return FromAST[string](ast.FuncExpr{Name: "IPv4NumToString", Args: []ast.Expr{ip.ExprAST()}, Type: stringDesc}, stringDesc)
-}
-
-func IPv6NumToString(ip TypedExpr[netip.Addr]) Expr[string] {
-	return FromAST[string](ast.FuncExpr{Name: "IPv6NumToString", Args: []ast.Expr{ip.ExprAST()}, Type: stringDesc}, stringDesc)
-}
-
-func ToIPv4(s TypedExpr[string]) Expr[netip.Addr] {
-	return FromAST[netip.Addr](ast.FuncExpr{Name: "toIPv4", Args: []ast.Expr{s.ExprAST()}, Type: ipv4Desc}, ipv4Desc)
-}
-
-func ToIPv6(s TypedExpr[string]) Expr[netip.Addr] {
-	return FromAST[netip.Addr](ast.FuncExpr{Name: "toIPv6", Args: []ast.Expr{s.ExprAST()}, Type: ipv6Desc}, ipv6Desc)
-}
-
-// Vector search functions (Float32/Float64 arrays and ClickHouse QBit).
-
-func floatDescs[V Float]() (elemDesc, arrDesc chtype.TypeDesc) {
+func floatDescs[V Float]() (chtype.TypeDesc, chtype.TypeDesc) {
 	if chtype.GoScalarKind[V]() == chtype.Float32 {
 		return float32Desc, arrF32Desc
 	}
 	return float64Desc, arrF64Desc
 }
-
-func arrayVectorFunc[V Float](name string, col TypedExpr[[]V], target []V) Expr[V] {
+func vecFn[V Float](name string, col TypedExpr[[]V], target []V) Expr[V] {
 	elemDesc, arrDesc := floatDescs[V]()
-	return FromAST[V](ast.FuncExpr{
-		Name: name,
-		Args: []ast.Expr{col.ExprAST(), ast.ParamExpr{Type: arrDesc, Value: target}},
-		Type: elemDesc,
-	}, elemDesc)
+	return fnExpr[V](name, elemDesc, col.ExprAST(), ast.ParamExpr{Type: arrDesc, Value: target})
 }
-
-func transposedVectorFunc[E cktype.QBitElement, V Float](name string, col TypedExpr[cktype.QBit[E]], target []V, bits uint8) Expr[float64] {
+func vecTrans[E cktype.QBitElement, V Float](name string, col TypedExpr[cktype.QBit[E]], target []V, bits uint8) Expr[float64] {
 	var zero cktype.QBit[E]
-	maxBits := uint8(zero.ElementBits())
-	if bits == 0 || bits > maxBits {
-		return FromAST[float64](ast.ErrExpr{
-			Err:  fmt.Errorf("expr.%s: bits %d out of range 1..%d", name, bits, maxBits),
-			Type: float64Desc,
-		}, float64Desc)
+	if maxBits := uint8(zero.ElementBits()); bits == 0 || bits > maxBits {
+		return errExpr[float64](fmt.Errorf("expr.%s: bits %d out of range 1..%d", name, bits, maxBits), float64Desc)
 	}
 	_, arrDesc := floatDescs[V]()
-	return FromAST[float64](ast.FuncExpr{
-		Name: name,
-		Args: []ast.Expr{
-			col.ExprAST(),
-			ast.ParamExpr{Type: arrDesc, Value: target},
-			ast.LiteralExpr{Type: uint8Desc, Value: bits},
-		},
-		Type: float64Desc,
-	}, float64Desc)
+	return fnExpr[float64](name, float64Desc, col.ExprAST(), ast.ParamExpr{Type: arrDesc, Value: target}, ast.LiteralExpr{Type: uint8Desc, Value: bits})
 }
-
-func CosineDistance[V Float](col TypedExpr[[]V], target []V) Expr[V] {
-	return arrayVectorFunc("cosineDistance", col, target)
-}
-
-func CosineDistanceTransposed[E cktype.QBitElement, V Float](col TypedExpr[cktype.QBit[E]], target []V, bits uint8) Expr[float64] {
-	return transposedVectorFunc("cosineDistanceTransposed", col, target, bits)
-}
-
-func L2Distance[V Float](col TypedExpr[[]V], target []V) Expr[V] {
-	return arrayVectorFunc("L2Distance", col, target)
-}
-
-func L2DistanceTransposed[E cktype.QBitElement, V Float](col TypedExpr[cktype.QBit[E]], target []V, bits uint8) Expr[float64] {
-	return transposedVectorFunc("L2DistanceTransposed", col, target, bits)
-}
-
-func L1Distance[V Float](col TypedExpr[[]V], target []V) Expr[V] {
-	return arrayVectorFunc("L1Distance", col, target)
-}
-
-func L2SquaredDistance[V Float](col TypedExpr[[]V], target []V) Expr[V] {
-	return arrayVectorFunc("L2SquaredDistance", col, target)
-}
-
-func DotProduct[V Float](col TypedExpr[[]V], target []V) Expr[V] {
-	return arrayVectorFunc("dotProduct", col, target)
-}
-
-// Grouping emits ClickHouse `grouping(col1, col2, ...)` for ROLLUP / CUBE / GROUPING SETS,
-// referencing declared SELECT aliases so aliased grouping keys match GROUP BY.
+func CosineDistance[V Float](col TypedExpr[[]V], target []V) Expr[V]                                                            { return vecFn("cosineDistance", col, target) }
+func L2Distance[V Float](col TypedExpr[[]V], target []V) Expr[V]                                                                { return vecFn("L2Distance", col, target) }
+func L1Distance[V Float](col TypedExpr[[]V], target []V) Expr[V]                                                                { return vecFn("L1Distance", col, target) }
+func L2SquaredDistance[V Float](col TypedExpr[[]V], target []V) Expr[V]                                                         { return vecFn("L2SquaredDistance", col, target) }
+func DotProduct[V Float](col TypedExpr[[]V], target []V) Expr[V]                                                                { return vecFn("dotProduct", col, target) }
+func CosineDistanceTransposed[E cktype.QBitElement, V Float](col TypedExpr[cktype.QBit[E]], target []V, bits uint8) Expr[float64] { return vecTrans("cosineDistanceTransposed", col, target, bits) }
+func L2DistanceTransposed[E cktype.QBitElement, V Float](col TypedExpr[cktype.QBit[E]], target []V, bits uint8) Expr[float64]     { return vecTrans("L2DistanceTransposed", col, target, bits) }
 func Grouping(cols ...AnyExpr) Expr[uint64] {
-	args := make([]ast.Expr, len(cols))
-	for i, c := range cols {
-		if c == nil || c.ExprAST() == nil {
-			return FromAST[uint64](ast.ErrExpr{
-				Err:  fmt.Errorf("expr.Grouping: argument %d is nil or omitted", i),
-				Type: uint64Desc,
-			}, uint64Desc)
-		}
-		args[i] = c.ExprAST()
+	nodes, _, err := collectASTArgs("expr.Grouping", "grouping", cols)
+	if err != nil {
+		return errExpr[uint64](err, uint64Desc)
 	}
-	return FromAST[uint64](ast.FuncExpr{
-		Name:               "grouping",
-		Args:               args,
-		Type:               uint64Desc,
-		UseDeclaredAliases: true,
-	}, uint64Desc)
+	return FromAST[uint64](ast.FuncExpr{Name: "grouping", Args: nodes, Type: uint64Desc, UseDeclaredAliases: true}, uint64Desc)
 }

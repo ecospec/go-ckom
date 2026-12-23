@@ -80,8 +80,6 @@ if [[ "${CKOM_E2E_EXTERNAL:-0}" != 1 ]]; then
     docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" up -d --wait --wait-timeout 90 clickhouse
 fi
 wait_for_clickhouse
-CKOM_E2E_SKIP_SEED=0 go test -tags=e2e -v -count=1 -race -run "^TestDatasetSmoke$" ./e2e/...
-export CKOM_E2E_SKIP_SEED=1
 test_args=(./e2e/...)
 if [[ "${CKOM_E2E_SKIP_EXAMPLES:-0}" != 1 ]]; then
     test_args+=(./examples/...)

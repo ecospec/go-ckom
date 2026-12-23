@@ -14,7 +14,6 @@ import (
 	"cmp"
 	"encoding/json/jsontext"
 	"fmt"
-	"iter"
 	"slices"
 	"strings"
 
@@ -31,7 +30,6 @@ const (
 )
 
 type denseRef struct{ member, row int32 }
-
 type denseColumns struct {
 	columns []Column
 	refs    []denseRef
@@ -67,8 +65,7 @@ func (d *denseColumns) appendMember(i int, v any) error {
 	c := d.columns[i]
 	if raw, ok := v.(jsontext.Value); ok {
 		var err error
-		v, err = jsonValue(c, raw)
-		if err != nil {
+		if v, err = jsonValue(c, raw); err != nil {
 			return err
 		}
 	}
@@ -93,29 +90,28 @@ func (d *denseColumns) row(row int) (string, any) {
 }
 
 type denseLayout struct {
-	// order maps wire indexes to members. -1 marks implicit SharedVariant.
-	// A nil order uses the member order directly.
-	order       []int
+	order       []int // wire index -> member; -1 marks implicit SharedVariant.
 	indexes     []int
 	null, width uint64
 }
 
-func (l denseLayout) members(count int) iter.Seq[int] {
-	return func(yield func(int) bool) {
-		if l.order == nil {
-			for i := range count {
-				if !yield(i) {
-					return
-				}
+func (l denseLayout) forEach(count int, fn func(int) error) error {
+	if l.order == nil {
+		for i := range count {
+			if err := fn(i); err != nil {
+				return err
 			}
-		} else {
-			for _, i := range l.order {
-				if i >= 0 && !yield(i) {
-					return
-				}
+		}
+		return nil
+	}
+	for _, i := range l.order {
+		if i >= 0 {
+			if err := fn(i); err != nil {
+				return err
 			}
 		}
 	}
+	return nil
 }
 
 func variantLayout() denseLayout   { return denseLayout{null: variantNull} }
@@ -157,21 +153,18 @@ func (d *denseColumns) encodeBody(w output, l denseLayout) error {
 	}); err != nil {
 		return err
 	}
-	for i := range l.members(len(d.columns)) {
-		if err := writeColumn(w, d.columns[i]); err != nil {
-			return err
-		}
+	if err := l.forEach(len(d.columns), func(i int) error { return writeColumn(w, d.columns[i]) }); err != nil {
+		return err
 	}
-
 	return w.Err()
 }
+
 func (d *denseColumns) decodeBody(r *wire.Reader, rows int, l denseLayout) error {
 	if err := checkCount(rows, maxItems); err != nil {
 		return err
 	}
 	d.refs = d.refs[:0]
-	counts := make([]int, len(d.columns))
-	n := len(d.columns)
+	counts, n := make([]int, len(d.columns)), len(d.columns)
 	if l.order != nil {
 		n = len(l.order)
 	}
@@ -189,20 +182,46 @@ func (d *denseColumns) decodeBody(r *wire.Reader, rows int, l denseLayout) error
 		}
 		i := int(index)
 		if l.order != nil {
-			i = l.order[i]
-			if i < 0 {
+			if i = l.order[i]; i < 0 {
 				return fmt.Errorf("nativeblock: unsupported Dynamic SharedVariant data")
 			}
 		}
 		d.refs = append(d.refs, denseRef{member: int32(i), row: int32(counts[i])})
 		counts[i]++
 	}
-	for i := range l.members(n) {
-		if err := d.columns[i].DecodeColumn(r, counts[i]); err != nil {
-			return err
-		}
+	return l.forEach(n, func(i int) error { return d.columns[i].DecodeColumn(r, counts[i]) })
+}
+
+func findTypeIndex(types []chtype.TypeDesc, target chtype.TypeDesc) int {
+	return slices.IndexFunc(types, func(kind chtype.TypeDesc) bool { return kind.Equal(target) })
+}
+
+type taggedVal interface {
+	IsNull() bool
+	Type() string
+	Value() any
+}
+
+func appendTagged[T taggedVal](d *denseColumns, colType string, types []chtype.TypeDesc, v any) (chtype.TypeDesc, T, bool, error) {
+	var zero T
+	if v == nil {
+		return chtype.TypeDesc{}, zero, true, d.appendDefault()
 	}
-	return nil
+	x, ok := v.(T)
+	if !ok {
+		return chtype.TypeDesc{}, zero, true, badValue(colType, v)
+	}
+	if x.IsNull() {
+		return chtype.TypeDesc{}, zero, true, d.appendDefault()
+	}
+	desc, err := parseType(x.Type())
+	if err != nil {
+		return chtype.TypeDesc{}, zero, true, err
+	}
+	if i := findTypeIndex(types, desc); i >= 0 {
+		return desc, x, true, d.appendMember(i, x.Value())
+	}
+	return desc, x, false, nil
 }
 
 type ColVariant struct {
@@ -218,26 +237,11 @@ func (c *ColVariant) Type() string {
 	return "Variant(" + strings.Join(names, ", ") + ")"
 }
 func (c *ColVariant) AppendAny(v any) error {
-	if v == nil {
-		return c.appendDefault()
-	}
-	x, ok := v.(cktype.Variant)
-	if !ok {
-		return badValue(c.Type(), v)
-	}
-	if x.IsNull() {
-		return c.appendDefault()
-	}
-	t, err := parseType(x.Type())
-	if err != nil {
+	if _, x, done, err := appendTagged[cktype.Variant](&c.denseColumns, c.Type(), c.types, v); done {
 		return err
+	} else {
+		return fmt.Errorf("nativeblock: %q is not a member of %s", x.Type(), c.Type())
 	}
-	for i, kind := range c.types {
-		if kind.Equal(t) {
-			return c.appendMember(i, x.Value())
-		}
-	}
-	return fmt.Errorf("nativeblock: %q is not a member of %s", x.Type(), c.Type())
 }
 func (c *ColVariant) RowAny(row int) any {
 	t, v := c.row(row)
@@ -248,18 +252,14 @@ func (c *ColVariant) RowAny(row int) any {
 	return result
 }
 func (c *ColVariant) encode(w output) error { return c.encodeBody(w, variantLayout()) }
-func (c *ColVariant) DecodeColumn(r *wire.Reader, rows int) error {
-	return c.decodeBody(r, rows, variantLayout())
+func (c *ColVariant) DecodeColumn(r *wire.Reader, n int) error {
+	return c.decodeBody(r, n, variantLayout())
 }
-func (c *ColVariant) encodeState(w output) error {
-	return encodeStateMode(w, 0, c.columns...)
-}
-func (c *ColVariant) decodeState(r *wire.Reader, depth int) error {
-	return decodeStateMode(r, depth, "Variant", 0, c.columns...)
+func (c *ColVariant) encodeState(w output) error { return encodeStateMode(w, 0, c.columns...) }
+func (c *ColVariant) decodeState(r *wire.Reader, d int) error {
+	return decodeStateMode(r, d, "Variant", 0, c.columns...)
 }
 
-// A legacy container may introduce Dynamic descendants through a runtime
-// type name. They inherit the older layout unless explicitly configured.
 func defaultLegacyDynamic(c Column) {
 	if d, ok := c.(*ColDynamic); ok && d.Mode == 0 {
 		d.Mode = DynamicLegacy
@@ -288,52 +288,34 @@ func (c *ColDynamic) Type() string {
 	}
 	return "Dynamic"
 }
-func (c *ColDynamic) mode() uint64 { return cmp.Or(c.Mode, uint64(DynamicFlattened)) }
+func (c *ColDynamic) mode() uint64   { return cmp.Or(c.Mode, uint64(DynamicFlattened)) }
+func (c *ColDynamic) legacyMax() int { return cmp.Or(c.wireMax, c.MaxTypes, 32) }
 func (c *ColDynamic) limit() int {
 	if c.mode() == DynamicLegacy {
 		return min(c.legacyMax(), variantNull-1)
 	}
 	return maxTypes
 }
-func (c *ColDynamic) legacyMax() int { return cmp.Or(c.wireMax, c.MaxTypes, 32) }
+func (c *ColDynamic) layout() denseLayout {
+	if c.mode() == DynamicLegacy {
+		return legacyLayout(c.names)
+	}
+	return flatLayout(len(c.columns))
+}
 func (c *ColDynamic) Reset() {
-	c.refs = c.refs[:0]
-	c.columns = nil
-	c.types = nil
-	c.names = nil
-	c.typeBirth = nil
-	c.wireMax = 0
+	c.refs, c.columns, c.types, c.names, c.typeBirth, c.wireMax = c.refs[:0], nil, nil, nil, nil, 0
 }
 func (c *ColDynamic) truncate(n int) {
 	c.denseColumns.truncate(n)
 	for i := len(c.typeBirth) - 1; i >= 0 && c.typeBirth[i] >= n; i-- {
-		c.columns[i] = nil
-		c.types[i] = chtype.TypeDesc{}
-		c.columns = c.columns[:i]
-		c.types = c.types[:i]
-		c.names = c.names[:i]
-		c.typeBirth = c.typeBirth[:i]
+		c.columns[i], c.types[i] = nil, chtype.TypeDesc{}
+		c.columns, c.types, c.names, c.typeBirth = c.columns[:i], c.types[:i], c.names[:i], c.typeBirth[:i]
 	}
 }
 func (c *ColDynamic) AppendAny(v any) error {
-	if v == nil {
-		return c.appendDefault()
-	}
-	x, ok := v.(cktype.Dynamic)
-	if !ok {
-		return badValue(c.Type(), v)
-	}
-	if x.IsNull() {
-		return c.appendDefault()
-	}
-	d, err := parseType(x.Type())
-	if err != nil {
+	d, x, done, err := appendTagged[cktype.Dynamic](&c.denseColumns, c.Type(), c.types, v)
+	if done {
 		return err
-	}
-	for i, kind := range c.types {
-		if kind.Equal(d) {
-			return c.appendMember(i, x.Value())
-		}
 	}
 	if len(c.columns) >= c.limit() {
 		return fmt.Errorf("nativeblock: Dynamic type limit reached: %w", wire.ErrSizeLimitExceeded)
@@ -354,9 +336,7 @@ func (c *ColDynamic) AppendAny(v any) error {
 		c.columns = c.columns[:i]
 		return err
 	}
-	c.types = append(c.types, d)
-	c.names = append(c.names, col.Type())
-	c.typeBirth = append(c.typeBirth, c.Rows()-1)
+	c.types, c.names, c.typeBirth = append(c.types, d), append(c.names, col.Type()), append(c.typeBirth, c.Rows()-1)
 	return nil
 }
 func (c *ColDynamic) RowAny(row int) any {
@@ -367,54 +347,37 @@ func (c *ColDynamic) RowAny(row int) any {
 	result, _ := cktype.NewDynamic(t, v)
 	return result
 }
-func (c *ColDynamic) layout() denseLayout {
-	if c.mode() == DynamicLegacy {
-		return legacyLayout(c.names)
-	}
-	return flatLayout(len(c.columns))
-}
-func (c *ColDynamic) encode(w output) error { return c.encodeBody(w, c.layout()) }
-func (c *ColDynamic) DecodeColumn(r *wire.Reader, rows int) error {
-	return c.decodeBody(r, rows, c.layout())
-}
-func (c *ColDynamic) encodeState(w output) error {
+func (c *ColDynamic) encode(w output) error                    { return c.encodeBody(w, c.layout()) }
+func (c *ColDynamic) DecodeColumn(r *wire.Reader, n int) error { return c.decodeBody(r, n, c.layout()) }
+func (c *ColDynamic) validateEncode() error {
 	mode := c.mode()
 	if mode != DynamicLegacy && mode != DynamicFlattened {
 		return fmt.Errorf("nativeblock: unsupported Dynamic mode %d", mode)
 	}
-	limit := c.limit()
-	if (mode == DynamicLegacy && c.legacyMax() > variantNull) || checkCount(len(c.columns), limit) != nil {
+	if (mode == DynamicLegacy && c.legacyMax() > variantNull) || checkCount(len(c.columns), c.limit()) != nil {
 		return wire.ErrSizeLimitExceeded
 	}
-	if err := w.WriteUInt64(mode); err != nil {
+	return nil
+}
+func (c *ColDynamic) encodeState(w output) error {
+	if err := c.validateEncode(); err != nil {
 		return err
 	}
+	mode, layout := c.mode(), c.layout()
+	_ = w.WriteUInt64(mode)
 	if mode == DynamicLegacy {
-		if err := w.WriteLen(c.legacyMax()); err != nil {
-			return err
-		}
+		_ = w.WriteLen(c.legacyMax())
 	}
-	layout := c.layout()
 	if err := w.WriteLen(len(c.names)); err != nil {
 		return err
 	}
-	for i := range layout.members(len(c.names)) {
-		if err := w.str(c.names[i]); err != nil {
-			return err
-		}
+	if err := layout.forEach(len(c.names), func(i int) error { return w.str(c.names[i]) }); err != nil {
+		return err
 	}
-
 	if mode == DynamicLegacy {
-		if err := w.WriteUInt64(0); err != nil {
-			return err
-		}
+		_ = w.WriteUInt64(0)
 	}
-	for i := range layout.members(len(c.columns)) {
-		if err := encodeStates(w, c.columns[i]); err != nil {
-			return err
-		}
-	}
-	return nil
+	return layout.forEach(len(c.columns), func(i int) error { return encodeStates(w, c.columns[i]) })
 }
 func (c *ColDynamic) decodeState(r *wire.Reader, depth int) error {
 	mode, err := r.ReadUInt64()
@@ -425,8 +388,7 @@ func (c *ColDynamic) decodeState(r *wire.Reader, depth int) error {
 	limit := maxTypes
 	switch mode {
 	case DynamicLegacy:
-		wireMax, err = readCount(r, variantNull, false)
-		if err != nil {
+		if wireMax, err = readCount(r, variantNull, false); err != nil {
 			return err
 		}
 		limit = min(wireMax, variantNull-1)
@@ -440,7 +402,7 @@ func (c *ColDynamic) decodeState(r *wire.Reader, depth int) error {
 	}
 	c.Reset()
 	c.Mode, c.wireMax = mode, wireMax
-	seen := make(map[string]struct{})
+	seen := make(map[string]bool, n)
 	for range n {
 		t, err := readText(r, maxTypeLen)
 		if err != nil {
@@ -457,15 +419,12 @@ func (c *ColDynamic) decodeState(r *wire.Reader, depth int) error {
 		if err != nil {
 			return err
 		}
-		key := col.Type()
-		if _, ok := seen[key]; ok {
+		if key := col.Type(); seen[key] {
 			return fmt.Errorf("nativeblock: duplicate Dynamic member %s", t)
+		} else {
+			seen[key] = true
 		}
-		seen[key] = struct{}{}
-		c.columns = append(c.columns, col)
-		c.types = append(c.types, desc)
-		c.names = append(c.names, t)
-		c.typeBirth = append(c.typeBirth, -1)
+		c.columns, c.types, c.names, c.typeBirth = append(c.columns, col), append(c.types, desc), append(c.names, t), append(c.typeBirth, -1)
 	}
 	if mode == DynamicLegacy {
 		if err := readStateMode(r, "Dynamic Variant", 0); err != nil {
@@ -475,10 +434,5 @@ func (c *ColDynamic) decodeState(r *wire.Reader, depth int) error {
 	if len(c.columns) == 0 {
 		return decodeStates(r, depth)
 	}
-	for i := range c.layout().members(len(c.columns)) {
-		if err := decodeStates(r, depth, c.columns[i]); err != nil {
-			return err
-		}
-	}
-	return nil
+	return c.layout().forEach(len(c.columns), func(i int) error { return decodeStates(r, depth, c.columns[i]) })
 }

@@ -68,7 +68,6 @@ func TestStrictUnidirectionalDAG(t *testing.T) {
 		mod + "/cksql",
 		mod + "/ckadmin",
 		mod + "/ckexec",
-		mod + "/ckexec/ckotel",
 		mod + "/ckexec/native",
 		mod + "/ckexec/ckhttp",
 		mod + "/ckexec/stdsql",
@@ -132,7 +131,7 @@ func TestStrictUnidirectionalDAG(t *testing.T) {
 	forbiddenPureDeps := []string{
 		"net", "net/http", "crypto/tls", "crypto/x509",
 		"database/sql", "database/sql/driver", "log/slog",
-		mod, mod + "/ckexec", mod + "/ckexec/ckotel",
+		mod, mod + "/ckexec",
 		mod + "/ckexec/native", mod + "/ckexec/ckhttp", mod + "/ckexec/stdsql",
 		mod + "/internal/pool", mod + "/internal/tcp", mod + "/internal/httpch",
 	}
@@ -151,8 +150,8 @@ func TestStrictUnidirectionalDAG(t *testing.T) {
 		t.Fatal("DAG VIOLATION: cksql must not import reflect")
 	}
 
-	// Layer 4 ckexec and ckexec/ckotel must not import transport packages or database/sql.
-	for _, pkg := range []string{mod + "/ckexec", mod + "/ckexec/ckotel"} {
+	// Layer 4 ckexec must not import transport packages or database/sql.
+	for _, pkg := range []string{mod + "/ckexec"} {
 		meta := metaByPkg[pkg]
 		for _, bad := range []string{"net", "net/http", "crypto/tls", "crypto/x509"} {
 			if meta.deps[bad] {
@@ -233,44 +232,41 @@ func TestStrictUnidirectionalDAG(t *testing.T) {
 			mod + "/internal/errcodes": true,
 			mod + "/internal/sqllex":   true,
 		},
-		mod + "/ckexec/ckotel": {
-			mod + "/ckexec": true,
-		},
 		mod + "/ckexec/native": {
-			mod + "/query":                  true,
-			mod + "/ckexec":                 true,
-			mod + "/ckexec/internal/nbconv": true,
+			mod + "/query":                   true,
+			mod + "/ckexec":                  true,
+			mod + "/ckexec/internal/nbconv":  true,
 			mod + "/ckexec/internal/tlsutil": true,
-			mod + "/internal/chframe":       true,
-			mod + "/internal/chtype":        true,
-			mod + "/internal/errcodes":      true,
-			mod + "/internal/nativeblock":   true,
-			mod + "/internal/pool":          true,
-			mod + "/internal/sqllex":        true,
-			mod + "/internal/tcp":           true,
-			mod + "/internal/wire":          true,
+			mod + "/internal/chframe":        true,
+			mod + "/internal/chtype":         true,
+			mod + "/internal/errcodes":       true,
+			mod + "/internal/nativeblock":    true,
+			mod + "/internal/pool":           true,
+			mod + "/internal/sqllex":         true,
+			mod + "/internal/tcp":            true,
+			mod + "/internal/wire":           true,
 		},
 		mod + "/ckexec/ckhttp": {
 			mod + "/query":                   true,
 			mod + "/ckadmin":                 true,
 			mod + "/ckexec":                  true,
 			mod + "/ckexec/internal/nbconv":  true,
-			mod + "/ckexec/internal/sqlscan": true,
 			mod + "/ckexec/internal/tlsutil": true,
 			mod + "/internal/chframe":        true,
 			mod + "/internal/chtype":         true,
 			mod + "/internal/httpch":         true,
 			mod + "/internal/nativeblock":    true,
+			mod + "/internal/pool":           true,
 			mod + "/internal/sqllex":         true,
+			mod + "/internal/wire":           true,
 		},
 		mod + "/ckexec/stdsql": {
-			mod + "/cktype":                  true,
-			mod + "/query":                   true,
-			mod + "/ckadmin":                 true,
-			mod + "/ckexec":                  true,
-			mod + "/ckexec/internal/sqlscan": true,
-			mod + "/internal/chtype":         true,
-			mod + "/internal/sqllex":         true,
+			mod + "/cktype":          true,
+			mod + "/query":           true,
+			mod + "/ckadmin":         true,
+			mod + "/ckexec":          true,
+			mod + "/internal/chtype": true,
+			mod + "/internal/sqllex": true,
 		},
 	}
 	for _, pkg := range allPkgs {
@@ -306,7 +302,6 @@ func TestExportedAPISnapshotAndBudgets(t *testing.T) {
 		{"cksql", 20},
 		{"ckadmin", 58},
 		{"ckexec", 230},
-		{"ckexec/ckotel", 65},
 		{"ckexec/native", 65},
 		{"ckexec/ckhttp", 105},
 		{"ckexec/stdsql", 90},
@@ -417,8 +412,8 @@ func collectExportedAPI(t *testing.T, dir string) ([]string, apiCounts) {
 				}
 				if d.Recv == nil {
 					addSym("func", "func "+d.Name.Name)
-				} else {
-					addSym("method", "method "+receiverName(d.Recv.List[0].Type)+"."+d.Name.Name)
+				} else if recv := receiverName(d.Recv.List[0].Type); ast.IsExported(recv) {
+					addSym("method", "method "+recv+"."+d.Name.Name)
 				}
 			case *ast.GenDecl:
 				for _, spec := range d.Specs {

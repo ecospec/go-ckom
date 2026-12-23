@@ -4,7 +4,6 @@ package nativeblock
 import (
 	"fmt"
 	"reflect"
-	"slices"
 
 	"github.com/ecospec/go-ckom/cktype"
 	"github.com/ecospec/go-ckom/internal/chtype"
@@ -19,6 +18,7 @@ const (
 	maxPathLen   = 1 << 16
 	maxTypeLen   = 1 << 16
 	maxColumnDim = 1 << 20
+	flushSize    = 64 << 10
 )
 
 type Column interface {
@@ -32,21 +32,14 @@ type Column interface {
 
 type StateEncoder interface{ EncodeState(*wire.Writer) error }
 type StateDecoder interface{ DecodeState(*wire.Reader) error }
-
-// maskedColumn is implemented by columns that validate decoded values so
-// Nullable and LowCardinality(Nullable(...)) can skip domain/range checks on
-// NULL placeholder slots.
 type maskedColumn interface {
 	decodeColumnMasked(r *wire.Reader, rows int, nulls []byte) error
 }
 
 type output struct {
 	*wire.Writer
-	stream     bool
-	validating bool
+	stream bool
 }
-
-const flushSize = 64 << 10
 
 func (w output) progress() error {
 	if w.stream && w.Len() >= flushSize {
@@ -54,14 +47,22 @@ func (w output) progress() error {
 	}
 	return w.Err()
 }
-
 func (w output) raw(b []byte) error       { return writeChunks(w, b, w.WriteRaw) }
 func (w output) rawString(s string) error { return writeChunks(w, s, w.WriteRawString) }
+func (w output) str(s string) error {
+	if !w.stream {
+		return w.WriteString(s)
+	}
+	if len(s) > wire.DefaultMaxStringLen {
+		return wire.ErrSizeLimitExceeded
+	}
+	if err := w.WriteLen(len(s)); err != nil {
+		return err
+	}
+	return w.rawString(s)
+}
 
 func writeChunks[S []byte | string](w output, data S, write func(S) error) error {
-	if w.validating {
-		return w.Err()
-	}
 	if !w.stream {
 		return write(data)
 	}
@@ -78,47 +79,31 @@ func writeChunks[S []byte | string](w output, data S, write func(S) error) error
 	return w.progress()
 }
 
-func (w output) str(s string) error {
-	if !w.stream {
-		return w.WriteString(s)
-	}
-	if len(s) > wire.DefaultMaxStringLen {
-		return wire.ErrSizeLimitExceeded
-	}
-	if !w.validating {
-		if err := w.WriteLen(len(s)); err != nil {
-			return err
-		}
-	}
-	return w.rawString(s)
-}
-
 func writeColumn(w output, c Column) error {
 	if x, ok := c.(interface{ encode(output) error }); ok {
 		return x.encode(w)
 	}
-	encoder, ok := c.(interface{ EncodeColumn(*wire.Writer) error })
-	if !ok {
-		return fmt.Errorf("nativeblock: column %s has no encoder", c.Type())
+	if enc, ok := c.(interface{ EncodeColumn(*wire.Writer) error }); ok {
+		if err := enc.EncodeColumn(w.Writer); err != nil {
+			return err
+		}
+		return w.progress()
 	}
-	if err := encoder.EncodeColumn(w.Writer); err != nil {
-		return err
-	}
-	return w.progress()
+	return fmt.Errorf("nativeblock: column %s has no encoder", c.Type())
 }
 
 func encodeStates(w output, cols ...Column) error {
 	for _, c := range cols {
+		var err error
 		if x, ok := c.(interface{ encodeState(output) error }); ok {
-			if err := x.encodeState(w); err != nil {
-				return err
-			}
+			err = x.encodeState(w)
 		} else if x, ok := c.(StateEncoder); ok {
-			if err := x.EncodeState(w.Writer); err != nil {
-				return err
-			}
+			err = x.EncodeState(w.Writer)
 		}
-		if err := w.progress(); err != nil {
+		if err != nil {
+			return err
+		}
+		if err = w.progress(); err != nil {
 			return err
 		}
 	}
@@ -130,14 +115,14 @@ func decodeStates(r *wire.Reader, depth int, cols ...Column) error {
 		return fmt.Errorf("nativeblock: state nesting exceeds %d", chtype.MaxNestingDepth)
 	}
 	for _, c := range cols {
+		var err error
 		if x, ok := c.(interface{ decodeState(*wire.Reader, int) error }); ok {
-			if err := x.decodeState(r, depth+1); err != nil {
-				return err
-			}
+			err = x.decodeState(r, depth+1)
 		} else if x, ok := c.(StateDecoder); ok {
-			if err := x.DecodeState(r); err != nil {
-				return err
-			}
+			err = x.DecodeState(r)
+		}
+		if err != nil {
+			return err
 		}
 	}
 	return nil
@@ -149,7 +134,14 @@ func encodeStateMode(w output, mode uint64, cols ...Column) error {
 	}
 	return encodeStates(w, cols...)
 }
-
+func readStateMode(r *wire.Reader, kind string, want uint64) error {
+	if got, err := r.ReadUInt64(); err != nil {
+		return err
+	} else if got != want {
+		return fmt.Errorf("nativeblock: unsupported %s mode %d", kind, got)
+	}
+	return nil
+}
 func decodeStateMode(r *wire.Reader, depth int, kind string, mode uint64, cols ...Column) error {
 	if err := readStateMode(r, kind, mode); err != nil {
 		return err
@@ -157,19 +149,18 @@ func decodeStateMode(r *wire.Reader, depth int, kind string, mode uint64, cols .
 	return decodeStates(r, depth, cols...)
 }
 
-func visitNamedColumns(visit func(Column) error, groups ...[]NamedColumn) error {
+func visitNamed(visit func(Column) error, groups ...[]NamedColumn) error {
 	for _, fields := range groups {
-		for _, field := range fields {
-			if err := visit(field.Column); err != nil {
+		for _, f := range fields {
+			if err := visit(f.Column); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
 }
-
-func writeNamedColumns(w output, rows int, groups ...[]NamedColumn) error {
-	if err := visitNamedColumns(func(col Column) error {
+func writeNamed(w output, rows int, groups ...[]NamedColumn) error {
+	if err := visitNamed(func(col Column) error {
 		if err := checkChildren(rows, col); err != nil {
 			return err
 		}
@@ -180,36 +171,12 @@ func writeNamedColumns(w output, rows int, groups ...[]NamedColumn) error {
 	return w.Err()
 }
 
-func readNamedColumns(r *wire.Reader, rows int, groups ...[]NamedColumn) error {
-	return visitNamedColumns(func(col Column) error { return col.DecodeColumn(r, rows) }, groups...)
-}
-
-func encodeNamedStates(w output, groups ...[]NamedColumn) error {
-	return visitNamedColumns(func(col Column) error { return encodeStates(w, col) }, groups...)
-}
-
-func decodeNamedStates(r *wire.Reader, depth int, groups ...[]NamedColumn) error {
-	return visitNamedColumns(func(col Column) error { return decodeStates(r, depth, col) }, groups...)
-}
-
-func readStateMode(r *wire.Reader, kind string, want uint64) error {
-	got, err := r.ReadUInt64()
-	if err != nil {
-		return err
-	}
-	if got != want {
-		return fmt.Errorf("nativeblock: unsupported %s mode %d", kind, got)
-	}
-	return nil
-}
-
 func checkCount(n, limit int) error {
 	if n < 0 || n > limit {
 		return fmt.Errorf("nativeblock: count %d outside [0,%d]: %w", n, limit, wire.ErrSizeLimitExceeded)
 	}
 	return nil
 }
-
 func readCount(r *wire.Reader, limit int, fixed bool) (int, error) {
 	read := r.ReadUVarInt
 	if fixed {
@@ -224,7 +191,6 @@ func readCount(r *wire.Reader, limit int, fixed bool) (int, error) {
 	}
 	return int(n), nil
 }
-
 func readText(r *wire.Reader, limit int) (string, error) {
 	n, err := readCount(r, limit, false)
 	if err != nil {
@@ -233,11 +199,9 @@ func readText(r *wire.Reader, limit int) (string, error) {
 	b, err := r.ReadRaw(n)
 	return string(b), err
 }
-
 func badValue(kind string, v any) error {
 	return fmt.Errorf("nativeblock: %s cannot append %T", kind, v)
 }
-
 func checkChildren(rows int, cols ...Column) error {
 	for _, c := range cols {
 		if isNilColumn(c) || c.Rows() != rows {
@@ -246,7 +210,6 @@ func checkChildren(rows int, cols ...Column) error {
 	}
 	return nil
 }
-
 func isNilColumn(c Column) bool {
 	if c == nil {
 		return true
@@ -254,7 +217,6 @@ func isNilColumn(c Column) bool {
 	v := reflect.ValueOf(c)
 	return v.Kind() == reflect.Pointer && v.IsNil()
 }
-
 func appendDefault(c Column) error {
 	if x, ok := c.(interface{ appendDefault() error }); ok {
 		return x.appendDefault()
@@ -273,7 +235,6 @@ func truncate(c Column, n int) {
 		x.truncate(n)
 		return
 	}
-	// Custom columns can still participate in rollback through the public API.
 	rows := make([]any, n)
 	for i := range rows {
 		rows[i] = c.RowAny(i)
@@ -286,37 +247,10 @@ func truncate(c Column, n int) {
 	}
 }
 
-// ReusableColumns bounds the retained memory for pooled batch columns.
-func ReusableColumns(cols []NamedColumn) bool {
-	if len(cols) > 32 {
-		return false
-	}
-	for _, col := range cols {
-		if !reusableColumn(col.Column) {
-			return false
-		}
-	}
-	return true
-}
-
-func reusableColumn(col Column) bool {
-	switch c := col.(type) {
-	case *ColArray:
-		return cap(c.Offsets) <= 16384 && reusableColumn(c.Values)
-	case interface{ capacity() int }:
-		return c.capacity() <= 32768
-	default:
-		return false
-	}
-}
-
 func nullableValue(v any) (any, error) {
-	for depth := range chtype.MaxNestingDepth + 1 {
+	for range chtype.MaxNestingDepth {
 		if v == nil {
 			return nil, nil
-		}
-		if depth == chtype.MaxNestingDepth {
-			break
 		}
 		p := reflect.ValueOf(v)
 		if p.Kind() == reflect.Pointer {
@@ -326,21 +260,27 @@ func nullableValue(v any) (any, error) {
 			v = p.Elem().Interface()
 			continue
 		}
-		if opt, ok := v.(interface{ State() cktype.OptionState }); ok {
-			switch opt.State() {
-			case cktype.NullState:
-				return nil, nil
-			case cktype.Present:
-				// Option.Get has a different signature for each T.
-				get := p.MethodByName("Get")
-				if get.IsValid() && get.Type().NumIn() == 0 && get.Type().NumOut() == 2 {
-					v = get.Call(nil)[0].Interface()
-					continue
-				}
-			}
-			return nil, fmt.Errorf("nativeblock: unset or invalid Option has no column value")
+		opt, ok := v.(interface{ State() cktype.OptionState })
+		if !ok {
+			return v, nil
 		}
-		return v, nil
+		switch opt.State() {
+		case cktype.NullState:
+			return nil, nil
+		case cktype.Present:
+			if av, ok := v.(interface{ AnyValue() (any, bool) }); ok {
+				v, _ = av.AnyValue()
+				continue
+			}
+			if get := p.MethodByName("Get"); get.IsValid() && get.Type().NumIn() == 0 && get.Type().NumOut() == 2 {
+				v = get.Call(nil)[0].Interface()
+				continue
+			}
+		}
+		return nil, fmt.Errorf("nativeblock: unset or invalid Option has no column value")
+	}
+	if v == nil {
+		return nil, nil
 	}
 	return nil, fmt.Errorf("nativeblock: excessive nullable value indirection")
 }
@@ -348,18 +288,12 @@ func nullableValue(v any) (any, error) {
 type values[T any] struct{ Data []T }
 
 // Values returns the typed backing slice, valid until the column is modified.
-func (v *values[T]) Values() []T  { return v.Data }
-func (v *values[T]) At(row int) T { return v.Data[row] }
-
-func (v *values[T]) capacity() int { return cap(v.Data) }
-
+func (v *values[T]) Values() []T        { return v.Data }
+func (v *values[T]) At(row int) T       { return v.Data[row] }
 func (v *values[T]) Rows() int          { return len(v.Data) }
 func (v *values[T]) Reset()             { v.truncate(0) }
 func (v *values[T]) RowAny(row int) any { return v.Data[row] }
-func (v *values[T]) truncate(n int) {
-	clear(v.Data[n:])
-	v.Data = v.Data[:n]
-}
+func (v *values[T]) truncate(n int)     { clear(v.Data[n:]); v.Data = v.Data[:n] }
 func (v *values[T]) appendDefault() error {
 	var zero T
 	v.Data = append(v.Data, zero)
@@ -375,8 +309,8 @@ func (v *values[T]) AppendAny(x any) error {
 	return nil
 }
 
-func encodeValues[T any](w output, values []T, write func(output, T) error) error {
-	for _, v := range values {
+func encodeValues[T any](w output, data []T, write func(output, T) error) error {
+	for _, v := range data {
 		if err := write(w, v); err != nil {
 			return err
 		}
@@ -387,18 +321,161 @@ func encodeValues[T any](w output, values []T, write func(output, T) error) erro
 	return w.Err()
 }
 
-func decodeValues[T any](v *values[T], r *wire.Reader, rows int, read func(*wire.Reader) (T, error)) error {
-	if err := checkCount(rows, maxItems); err != nil {
-		return err
+func parseType(typeExpr string) (chtype.TypeDesc, error) {
+	if len(typeExpr) > maxTypeLen {
+		return chtype.TypeDesc{}, wire.ErrSizeLimitExceeded
 	}
-	v.Reset()
-	v.Data = slices.Grow(v.Data, min(rows, 256))
-	for range rows {
-		x, err := read(r)
+	return chtype.Parse(typeExpr)
+}
+func InferColumn(typeExpr string) (Column, error) {
+	desc, err := parseType(typeExpr)
+	if err != nil {
+		return nil, err
+	}
+	return InferColumnDesc(desc)
+}
+func makeColumn[C any, P interface {
+	*C
+	Column
+}]() Column {
+	return P(new(C))
+}
+
+var simpleColumns = [...]func() Column{
+	chtype.Int8: makeColumn[ColInt8], chtype.Int16: makeColumn[ColInt16],
+	chtype.Int32: makeColumn[ColInt32], chtype.Int64: makeColumn[ColInt64],
+	chtype.Int128: makeColumn[ColInt128], chtype.Int256: makeColumn[ColInt256],
+	chtype.UInt8: makeColumn[ColUInt8], chtype.UInt16: makeColumn[ColUInt16],
+	chtype.UInt32: makeColumn[ColUInt32], chtype.UInt64: makeColumn[ColUInt64],
+	chtype.UInt128: makeColumn[ColUInt128], chtype.UInt256: makeColumn[ColUInt256],
+	chtype.Float32: makeColumn[ColFloat32], chtype.Float64: makeColumn[ColFloat64],
+	chtype.BFloat16: makeColumn[ColBFloat16], chtype.Bool: makeColumn[ColBool],
+	chtype.String: makeColumn[ColString], chtype.UUID: makeColumn[ColUUID],
+	chtype.IPv4: makeColumn[ColIPv4], chtype.IPv6: makeColumn[ColIPv6],
+	chtype.Date: makeColumn[ColDate], chtype.Date32: makeColumn[ColDate32],
+	chtype.Time: makeColumn[ColTime], chtype.Point: makeColumn[ColPoint],
+	chtype.Ring: makeColumn[ColRing], chtype.LineString: makeColumn[ColLineString],
+	chtype.MultiPoint: makeColumn[ColMultiPoint], chtype.MultiLineString: makeColumn[ColMultiLineString],
+	chtype.Polygon: makeColumn[ColPolygon], chtype.MultiPolygon: makeColumn[ColMultiPolygon],
+	chtype.Nothing: makeColumn[ColNothing], chtype.Null: makeColumn[ColNothing],
+}
+
+func InferColumnDesc(d chtype.TypeDesc) (Column, error) {
+	if k := int(d.Kind()); k < len(simpleColumns) && simpleColumns[k] != nil {
+		return simpleColumns[k](), nil
+	}
+	if unit, ok := d.Kind().IntervalUnit(); ok {
+		return &ColInterval{Unit: unit}, nil
+	}
+	switch d.Kind() {
+	case chtype.FixedString:
+		c := &ColFixedString{Size: d.FixedLen()}
+		return c, c.size()
+	case chtype.DateTime, chtype.DateTime32:
+		loc, err := descriptorLocation(d)
+		return &ColDateTime{Location: loc, decl: d.String()}, err
+	case chtype.Geometry:
+		c := &ColGeometry{}
+		c.init()
+		return c, nil
+	case chtype.DateTime64:
+		loc, err := descriptorLocation(d)
+		return &ColDateTime64{Precision: d.Precision(), Location: loc, zone: d.Timezone(), decl: d.String()}, err
+	case chtype.Time64:
+		return &ColTime64{Precision: d.Precision()}, nil
+	case chtype.Decimal:
+		spec := d.DecimalSpec()
+		width, err := spec.ByteWidth()
 		if err != nil {
-			return err
+			return nil, err
 		}
-		v.Data = append(v.Data, x)
+		switch width {
+		case 4:
+			return &ColDecimal32{newDecimal[int32](d, spec)}, nil
+		case 8:
+			return &ColDecimal64{newDecimal[int64](d, spec)}, nil
+		case 16:
+			return &ColDecimal128{newDecimal[cktype.Int128](d, spec)}, nil
+		default:
+			return &ColDecimal256{newDecimal[cktype.Int256](d, spec)}, nil
+		}
+	case chtype.Enum8:
+		c := &ColEnum8{}
+		c.setMembers(d.EnumMembers())
+		return c, nil
+	case chtype.Enum16:
+		c := &ColEnum16{}
+		c.setMembers(d.EnumMembers())
+		return c, nil
+	case chtype.Nullable, chtype.LowCardinality, chtype.Array:
+		elem := d.Elem()
+		nullableDict := d.Kind() == chtype.LowCardinality && elem.Kind() == chtype.Nullable
+		if nullableDict {
+			elem = elem.Elem()
+		}
+		inner, err := InferColumnDesc(elem)
+		if err != nil {
+			return nil, err
+		}
+		switch d.Kind() {
+		case chtype.Nullable:
+			return &ColNullable{Inner: inner}, nil
+		case chtype.LowCardinality:
+			return &ColLowCardinality{Dictionary: inner, Nullable: nullableDict}, nil
+		default:
+			return &ColArray{Values: inner, decl: d.String()}, nil
+		}
+	case chtype.Tuple:
+		return inferTuple(d.TupleFields())
+	case chtype.Nested:
+		t, err := inferTuple(d.NestedFields())
+		return &ColArray{Values: t, decl: d.String()}, err
+	case chtype.Map:
+		k, err := InferColumnDesc(d.Key())
+		if err != nil {
+			return nil, err
+		}
+		v, err := InferColumnDesc(d.Value())
+		return &ColMap{Keys: k, Values: v}, err
+	case chtype.SimpleAggregateFunction:
+		inner, err := InferColumnDesc(d.AggArgs()[0])
+		return &ColSimpleAggregate{Function: d.AggFunc(), Column: inner}, err
+	case chtype.Variant:
+		c := &ColVariant{types: d.Variants()}
+		if err := checkCount(len(c.types), variantNull); err != nil {
+			return nil, err
+		}
+		for _, t := range c.types {
+			col, err := InferColumnDesc(t)
+			if err != nil {
+				return nil, err
+			}
+			c.columns = append(c.columns, col)
+		}
+		return c, nil
+	case chtype.Dynamic:
+		return &ColDynamic{MaxTypes: d.MaxDynamicTypes(), decl: d.String()}, nil
+	case chtype.JSON:
+		return newJSON(d)
+	case chtype.QBit:
+		return NewColQBit(d.Elem().Kind(), d.QBitDim())
 	}
-	return nil
+	return nil, fmt.Errorf("nativeblock: unsupported type %q", d.String())
+}
+func newDecimal[T coefficient](d chtype.TypeDesc, s cktype.DecimalSpec) decimalColumn[T] {
+	return decimalColumn[T]{Precision: s.Precision, Scale: s.Scale, decl: d.String()}
+}
+func inferTuple(fields []chtype.Field) (*ColTuple, error) {
+	if err := checkCount(len(fields), maxColumns); err != nil {
+		return nil, err
+	}
+	c := &ColTuple{Fields: make([]NamedColumn, 0, len(fields))}
+	for _, f := range fields {
+		col, err := InferColumnDesc(f.Type)
+		if err != nil {
+			return nil, err
+		}
+		c.Fields = append(c.Fields, NamedColumn{Name: f.Name, Column: col})
+	}
+	return c, nil
 }

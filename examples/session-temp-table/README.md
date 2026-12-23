@@ -5,7 +5,6 @@ Seed a permanent MergeTree lookup table and create two temporary Memory tables (
 Run from the repository root.
 
 ```sh
-go run ./examples/session-temp-table -capture-json
 CKOM_URL=http://localhost:8123 go run ./examples/session-temp-table
 go test -race ./examples/session-temp-table
 ```

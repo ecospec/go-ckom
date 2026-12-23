@@ -23,7 +23,6 @@ func TestLayer4DependencyIsolation(t *testing.T) {
 		"github.com/ecospec/go-ckom/cksql",
 		"github.com/ecospec/go-ckom/ckadmin",
 		"github.com/ecospec/go-ckom/ckexec",
-		"github.com/ecospec/go-ckom/ckexec/ckotel",
 		"github.com/ecospec/go-ckom/ckexec/native",
 		"github.com/ecospec/go-ckom/ckexec/ckhttp",
 	}
@@ -40,7 +39,7 @@ func TestLayer4DependencyIsolation(t *testing.T) {
 			if dep == "database/sql" || dep == "database/sql/driver" {
 				t.Fatalf("ISOLATION VIOLATION: %s imports %s (only ckexec/stdsql may)", pkg, dep)
 			}
-			if (pkg == "github.com/ecospec/go-ckom/ckexec" || pkg == "github.com/ecospec/go-ckom/ckexec/ckotel") &&
+			if pkg == "github.com/ecospec/go-ckom/ckexec" &&
 				(dep == "net" || dep == "net/http" || dep == "crypto/tls") {
 				t.Fatalf("ISOLATION VIOLATION: %s must not import transport package %s", pkg, dep)
 			}

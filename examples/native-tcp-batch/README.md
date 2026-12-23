@@ -5,7 +5,6 @@ Open a Native TCP connection via `ckexec/native` and stream two columnar blocks 
 Run from the repository root.
 
 ```sh
-go run ./examples/native-tcp-batch -capture-json
 CKOM_NATIVE_ADDR=localhost:9000 go run ./examples/native-tcp-batch
 go test -race ./examples/native-tcp-batch
 ```

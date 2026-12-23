@@ -49,7 +49,7 @@ const (
 	minMatch = 4
 	winSize  = 1 << 16
 	winMask  = winSize - 1
-	hashLog  = 16
+	hashLog  = 13
 	htSize   = 1 << hashLog
 	mfLimit  = 10 + minMatch // The last match cannot start in the final 14 bytes.
 )
@@ -75,35 +75,27 @@ func CompressBlockBound(n int) int {
 // Compressor reuses its match table across independent raw blocks.
 // A Compressor is ready to use at its zero value and is not safe for concurrent use.
 type Compressor struct {
-	table [htSize]uint16      // Low 16 bits of a position, interpreted relative to the current window.
-	inUse [htSize / 32]uint32 // Occupancy bitmap allows resetting without clearing table.
+	table [htSize]uint16 // Low 16 bits of a position, interpreted relative to the current window.
 }
 
 // get returns the position of a presumptive match for the hash h.
 // The match may be a false positive due to a hash collision or an old entry.
 // If si < winSize, the return value may be negative.
 func (c *Compressor) get(h uint32, si int) int {
-	h &= htSize - 1
-	i := 0
-	if c.inUse[h/32]&(1<<(h%32)) != 0 {
-		i = int(c.table[h])
-	}
-	i += si &^ winMask
+	i := int(c.table[h&(htSize-1)]) + (si &^ winMask)
 	if i >= si {
-		// Try previous 64kiB block (negative when in first block).
+		// Try previous 64KiB block (negative when in first block).
 		i -= winSize
 	}
 	return i
 }
 
 func (c *Compressor) put(h uint32, si int) {
-	h &= htSize - 1
-	c.table[h] = uint16(si)
-	c.inUse[h/32] |= 1 << (h % 32)
+	c.table[h&(htSize-1)] = uint16(si)
 }
 
 // Reset clears the reusable match table.
-func (c *Compressor) Reset() { clear(c.inUse[:]) }
+func (c *Compressor) Reset() { clear(c.table[:]) }
 
 var compressorPool = sync.Pool{New: func() any { return new(Compressor) }}
 
@@ -263,7 +255,7 @@ func (c *Compressor) CompressBlock(src, dst []byte) (int, error) {
 }
 
 func validMatch(src []byte, pos, offset int, sample uint32) bool {
-	return offset > 0 && offset < winSize && sample == binary.LittleEndian.Uint32(src[pos:])
+	return pos >= 0 && offset > 0 && offset < winSize && sample == binary.LittleEndian.Uint32(src[pos:])
 }
 
 // writeLength emits the LZ4 extension for a saturated token nibble.

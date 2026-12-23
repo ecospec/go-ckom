@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"uuid"
 
@@ -18,178 +19,120 @@ import (
 	"github.com/ecospec/go-ckom/schema"
 )
 
-// CreateSessionID generates a valid, unique ClickHouse session identifier.
-func CreateSessionID() string {
-	return "ckom_" + strings.ReplaceAll(uuid.NewV4().String(), "-", "_")
-}
+func CreateSessionID() string { return "ckom_" + strings.ReplaceAll(uuid.NewV4().String(), "-", "_") }
 
-// SessionConfig holds resolved configuration passed to SessionExecutor.OpenSession.
 type SessionConfig struct {
 	ID             string
-	Timeout        int // ClickHouse session_timeout in seconds
+	Timeout        int
 	Check          bool
 	Settings       []query.SettingKV
 	CleanupTimeout time.Duration
 	OnCleanupError func([]error, string)
 }
-
-// SessionOption configures RunInSession.
 type SessionOption func(*SessionConfig)
 
-// WithSessionID sets an explicit ClickHouse session_id.
-func WithSessionID(id string) SessionOption {
-	return func(c *SessionConfig) { c.ID = id }
+func WithSessionID(id string) SessionOption     { return func(c *SessionConfig) { c.ID = id } }
+func WithSessionTimeout(sec int) SessionOption  { return func(c *SessionConfig) { c.Timeout = sec } }
+func WithSessionCheck(check bool) SessionOption { return func(c *SessionConfig) { c.Check = check } }
+func WithSessionCleanupTimeout(d time.Duration) SessionOption {
+	return func(c *SessionConfig) { c.CleanupTimeout = d }
 }
-
-// WithSessionTimeout sets the ClickHouse session_timeout in seconds.
-func WithSessionTimeout(seconds int) SessionOption {
-	return func(c *SessionConfig) { c.Timeout = seconds }
+func WithSessionOnCleanupError(fn func([]error, string)) SessionOption {
+	return func(c *SessionConfig) { c.OnCleanupError = fn }
 }
-
-// WithSessionCheck enables ClickHouse session_check=1 (requires explicit WithSessionID).
-func WithSessionCheck(check bool) SessionOption {
-	return func(c *SessionConfig) { c.Check = check }
-}
-
-// WithSessionSettings attaches default ClickHouse settings to all operations in the session.
 func WithSessionSettings(kvs ...query.SettingKV) SessionOption {
 	cloned := slices.Clone(kvs)
 	return func(c *SessionConfig) { c.Settings = append(c.Settings, cloned...) }
 }
 
-// WithSessionCleanupTimeout sets the independent deadline for LIFO temp-table cleanup on exit.
-func WithSessionCleanupTimeout(d time.Duration) SessionOption {
-	return func(c *SessionConfig) { c.CleanupTimeout = d }
-}
-
-// WithSessionOnCleanupError registers a hook invoked if LIFO temp-table cleanup encounters errors.
-func WithSessionOnCleanupError(fn func(errs []error, sessionID string)) SessionOption {
-	return func(c *SessionConfig) { c.OnCleanupError = fn }
-}
-
 type cleanupContextKey struct{}
-
-// Session represents a pinned ClickHouse session scope (physical TCP lease or pinned HTTP
-// endpoint + session_id + FIFO queue) supporting LIFO temporary table cleanup and
-// ClickHouse explicit transactions (BeginTx / RunInTx).
 type Session struct {
-	id             string
-	parent         *Session
-	root           SessionExecutor
-	handle         SessionHandle
-	cleanupTimeout time.Duration
-
-	mu         sync.Mutex
-	closed     bool
-	retired    bool
-	activeTx   *Tx
-	tables     []string
-	registered map[string]struct{}
+	id              string
+	parent          *Session
+	root            SessionExecutor
+	handle          SessionHandle
+	cleanupTimeout  time.Duration
+	mu              sync.Mutex
+	closed, retired bool
+	activeTx        *Tx
+	tables          []string
 }
 
-var (
-	_ Executor           = (*Session)(nil)
-	_ BatchExecutor      = (*Session)(nil)
-	_ JSONStreamExecutor = (*Session)(nil)
-	_ SessionExecutor    = (*Session)(nil)
-)
-
-// ID returns the session's ClickHouse session_id.
 func (s *Session) ID() string {
-	if s == nil {
-		return ""
+	if s != nil {
+		return s.id
 	}
-	return s.id
+	return ""
 }
-
-func (s *Session) usable(ctx context.Context) bool {
-	if s == nil || ctx == nil {
-		return false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.retired {
-		return false
-	}
-	return !s.closed || ctx.Value(cleanupContextKey{}) == s
-}
-
-func (s *Session) retireLocked() error {
-	s.retired = true
-	if s.handle != nil {
-		return s.handle.Retire()
-	}
-	return nil
-}
-
-// Capabilities forwards the underlying pinned SessionHandle's capabilities.
 func (s *Session) Capabilities() DriverCap {
-	if s == nil || s.handle == nil {
-		return 0
+	if s != nil && s.handle != nil {
+		return s.handle.Capabilities()
 	}
-	return s.handle.Capabilities()
+	return 0
 }
-
-// CompileTarget forwards the underlying pinned SessionHandle's CompileTarget.
 func (s *Session) CompileTarget() query.CompileTarget {
-	if s == nil || s.handle == nil {
-		return query.DefaultTarget()
+	if s != nil && s.handle != nil {
+		return s.handle.CompileTarget()
 	}
-	return s.handle.CompileTarget()
+	return query.DefaultTarget()
 }
-
-// QueryBlocks executes plan on this pinned session.
+func (s *Session) checkUsable(ctx context.Context) error {
+	if s != nil && ctx != nil {
+		s.mu.Lock()
+		ok := !s.retired && (!s.closed || ctx.Value(cleanupContextKey{}) == s)
+		s.mu.Unlock()
+		if ok {
+			return nil
+		}
+	}
+	return sessionError("session is closed or retired", nil)
+}
+func (s *Session) retire() {
+	s.mu.Lock()
+	s.retired = true
+	h := s.handle
+	s.mu.Unlock()
+	if h != nil {
+		_ = h.Retire()
+	}
+}
+func sessCall[T any](ctx context.Context, s *Session, fn func() (T, error)) (zero T, err error) {
+	if err = s.checkUsable(ctx); err != nil {
+		return zero, err
+	}
+	return fn()
+}
 func (s *Session) QueryBlocks(ctx context.Context, plan query.CompiledPlan, opts ...ExecOption) (BlockStream, error) {
-	if !s.usable(ctx) {
-		return nil, sessionError("session is closed or retired", nil)
-	}
-	return s.handle.QueryBlocks(ctx, plan, opts...)
+	return sessCall(ctx, s, func() (BlockStream, error) { return s.handle.QueryBlocks(ctx, plan, opts...) })
 }
-
-// ExecPlan executes a command/DDL/admin plan on this pinned session.
 func (s *Session) ExecPlan(ctx context.Context, plan query.CompiledPlan, opts ...ExecOption) (ExecSummary, error) {
-	if !s.usable(ctx) {
-		return ExecSummary{}, sessionError("session is closed or retired", nil)
-	}
-	return s.handle.ExecPlan(ctx, plan, opts...)
+	return sessCall(ctx, s, func() (ExecSummary, error) { return s.handle.ExecPlan(ctx, plan, opts...) })
 }
-
-// OpenInsert opens a columnar batch sink on this pinned session when supported by the driver.
 func (s *Session) OpenInsert(ctx context.Context, spec query.InsertSpec, opts ...ExecOption) (ColumnSliceSink, error) {
-	if !s.usable(ctx) {
-		return nil, sessionError("session is closed or retired", nil)
-	}
-	bx, ok := s.handle.(BatchExecutor)
-	if !ok {
+	return sessCall(ctx, s, func() (ColumnSliceSink, error) {
+		if bx, ok := s.handle.(BatchExecutor); ok {
+			return bx.OpenInsert(ctx, spec, opts...)
+		}
 		return nil, fmt.Errorf("%w: session handle does not support columnar batch inserts", ErrMissingCapability)
-	}
-	return bx.OpenInsert(ctx, spec, opts...)
+	})
 }
-
-// InsertJSONEachRowStream streams newline-delimited JSONEachRow records into this pinned session.
 func (s *Session) InsertJSONEachRowStream(ctx context.Context, spec query.InsertSpec, r io.Reader, chunkRows int, opts ...ExecOption) error {
-	if !s.usable(ctx) {
-		return sessionError("session is closed or retired", nil)
+	if err := s.checkUsable(ctx); err != nil {
+		return err
 	}
-	je, ok := s.handle.(JSONStreamExecutor)
-	if !ok {
-		return fmt.Errorf("%w: session handle does not support JSONEachRow streaming", ErrMissingCapability)
+	if je, ok := s.handle.(JSONStreamExecutor); ok {
+		return je.InsertJSONEachRowStream(ctx, spec, r, chunkRows, opts...)
 	}
-	return je.InsertJSONEachRowStream(ctx, spec, r, chunkRows, opts...)
+	return fmt.Errorf("%w: session handle does not support JSONEachRow streaming", ErrMissingCapability)
 }
-
-// OpenSession allows opening a nested child session on the root SessionExecutor.
 func (s *Session) OpenSession(ctx context.Context, cfg SessionConfig) (SessionHandle, error) {
-	if !s.usable(ctx) {
-		return nil, sessionError("session is closed or retired", nil)
-	}
-	if s.root == nil {
-		return nil, sessionError("missing root session executor", nil)
-	}
-	return s.root.OpenSession(ctx, cfg)
+	return sessCall(ctx, s, func() (SessionHandle, error) {
+		if s.root == nil {
+			return nil, sessionError("missing root session executor", nil)
+		}
+		return s.root.OpenSession(ctx, cfg)
+	})
 }
-
-// RegisterTempTable registers an already-created temporary table name for LIFO cleanup on session exit.
 func (s *Session) RegisterTempTable(name string) error {
 	if s == nil {
 		return sessionError("missing session", nil)
@@ -202,86 +145,58 @@ func (s *Session) RegisterTempTable(name string) error {
 	if s.closed || s.retired {
 		return sessionError("session is closed", nil)
 	}
-	if s.registered == nil {
-		s.registered = make(map[string]struct{})
-	}
-	if _, exists := s.registered[name]; !exists {
-		s.registered[name] = struct{}{}
+	if !slices.Contains(s.tables, name) {
 		s.tables = append(s.tables, name)
 	}
 	return nil
 }
 
-// TempTableDDLSource is satisfied by any schema.Table[Self, C] struct.
 type TempTableDDLSource interface {
 	TableMetaInfo() schema.TableInfo
 	CreateTemporaryDDL(ifNotExists ...bool) (string, error)
 }
 
-// CreateTemporaryTable compiles CREATE TEMPORARY TABLE DDL from tbl, registers it for
-// LIFO cleanup, and executes it on this pinned session.
 func (s *Session) CreateTemporaryTable(ctx context.Context, tbl TempTableDDLSource, opts ...ExecOption) error {
-	if ctx == nil {
-		return validationError("create_temporary_table", "missing context", nil)
+	if ctx == nil || tbl == nil {
+		return validationError("create_temporary_table", "missing context or temporary table schema", nil)
 	}
-	if s == nil {
-		return sessionError("missing session", nil)
-	}
-	if tbl == nil {
-		return validationError("create_temporary_table", "nil temporary table schema", nil)
-	}
-	info := tbl.TableMetaInfo()
-	if info.Err != nil {
+	if info := tbl.TableMetaInfo(); info.Err != nil {
 		return validationError("create_temporary_table", info.Err.Error(), info.Err)
-	}
-	ddl, err := tbl.CreateTemporaryDDL()
-	if err != nil {
+	} else if ddl, err := tbl.CreateTemporaryDDL(); err != nil {
 		return validationError("create_temporary_table", err.Error(), err)
+	} else {
+		return s.CreateTemporaryTableRaw(ctx, info.Name, ddl, opts...)
 	}
-	return s.CreateTemporaryTableRaw(ctx, info.Name, ddl, opts...)
 }
-
-// CreateTemporaryTableRaw registers name for LIFO cleanup before executing ddl on this session.
 func (s *Session) CreateTemporaryTableRaw(ctx context.Context, name, ddl string, opts ...ExecOption) error {
 	if ctx == nil {
 		return validationError("create_temporary_table", "missing context", nil)
-	}
-	if s == nil {
-		return sessionError("missing session", nil)
 	}
 	stmt, err := sqllex.ValidateSingleStatement(ddl)
 	if err != nil {
 		return validationError("create_temporary_table", err.Error(), err)
 	}
-	if err := s.RegisterTempTable(name); err != nil {
+	if err = s.RegisterTempTable(name); err != nil {
 		return err
 	}
 	_, err = s.ExecPlan(ctx, query.CompiledPlan{Statement: stmt}, opts...)
 	return err
 }
-
-func (s *Session) cleanup() []error {
+func (s *Session) cleanup() (errs []error) {
 	s.mu.Lock()
-	s.closed = true
-	tables := s.tables
-	s.tables, s.registered = nil, nil
-	retired := s.retired
+	tables, retired, tx := s.tables, s.retired, s.activeTx
+	s.closed, s.tables = true, nil
 	s.mu.Unlock()
-
-	var errs []error
+	if tx != nil {
+		tx.rollbackBg(cmp.Or(s.cleanupTimeout, 10*time.Second))
+	}
 	if len(tables) > 0 && !retired {
-		timeout := cmp.Or(s.cleanupTimeout, 30*time.Second)
-		cleanupCtx, cancel := context.WithTimeout(context.WithValue(context.Background(), cleanupContextKey{}, s), timeout)
+		cleanupCtx, cancel := context.WithTimeout(context.WithValue(context.Background(), cleanupContextKey{}, s), cmp.Or(s.cleanupTimeout, 30*time.Second))
 		defer cancel()
-
 		for i := len(tables) - 1; i >= 0; i-- {
-			quoted, err := sqllex.QuoteBacktick(tables[i])
-			if err != nil {
+			if q, err := sqllex.QuoteBacktick(tables[i]); err != nil {
 				errs = append(errs, err)
-				continue
-			}
-			stmt := "DROP TEMPORARY TABLE IF EXISTS " + quoted
-			if _, err := s.handle.ExecPlan(cleanupCtx, query.CompiledPlan{Statement: stmt}); err != nil {
+			} else if _, err = s.handle.ExecPlan(cleanupCtx, query.CompiledPlan{Statement: "DROP TEMPORARY TABLE IF EXISTS " + q}); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -293,9 +208,6 @@ func (s *Session) cleanup() []error {
 	}
 	return errs
 }
-
-// RunInSession pins a ClickHouse session on drv, invokes fn, and guarantees LIFO cleanup of
-// all registered temporary tables under an independent deadline while preserving the primary error.
 func RunInSession[T any](ctx context.Context, drv Executor, fn func(ctx context.Context, s *Session) (T, error), opts ...SessionOption) (result T, err error) {
 	if ctx == nil {
 		return result, validationError("session", "missing context", nil)
@@ -303,182 +215,110 @@ func RunInSession[T any](ctx context.Context, drv Executor, fn func(ctx context.
 	if drv == nil || fn == nil {
 		return result, sessionError("session requires a driver and callback", nil)
 	}
-	if err := ctx.Err(); err != nil {
-		return result, ctxError(ctx, ExecutionStateNotSent, err)
+	if ctx.Err() != nil {
+		return result, ctxError(ctx, ExecutionStateNotSent, ctx.Err())
 	}
-
 	var parent *Session
 	var root SessionExecutor
 	if ps, ok := drv.(*Session); ok {
-		if !ps.usable(ctx) {
-			return result, sessionError("parent session is closed", nil)
+		if err = ps.checkUsable(ctx); err != nil {
+			return result, err
 		}
-		parent = ps
-		root = ps.root
-	} else {
-		se, ok := drv.(SessionExecutor)
-		if !ok || !drv.Capabilities().Has(CapSessions) {
-			return result, fmt.Errorf("%w: driver does not support pinned sessions", ErrMissingCapability)
-		}
+		parent, root = ps, ps.root
+	} else if se, ok := drv.(SessionExecutor); ok && drv.Capabilities().Has(CapSessions) {
 		root = se
+	} else {
+		return result, fmt.Errorf("%w: driver does not support pinned sessions", ErrMissingCapability)
 	}
-
 	var cfg SessionConfig
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
+	applyOpts(&cfg, opts)
 	if cfg.Timeout < 0 || cfg.CleanupTimeout < 0 || (cfg.Check && (cfg.ID == "" || parent != nil)) {
 		return result, sessionError("invalid session check or timeout", nil)
 	}
-	if err := query.ValidateSettings(cfg.Settings); err != nil {
+	if err = query.ValidateSettings(cfg.Settings); err != nil {
 		return result, validationError("session", err.Error(), err)
 	}
-	id := cmp.Or(cfg.ID, CreateSessionID())
-	if err := sqllex.ValidateSessionID(id); err != nil {
-		return result, sessionError("invalid session ID", err)
+	if cfg.ID = cmp.Or(cfg.ID, CreateSessionID()); sqllex.ValidateSessionID(cfg.ID) != nil {
+		return result, sessionError("invalid session ID", sqllex.ValidateSessionID(cfg.ID))
 	}
 	for p := parent; p != nil; p = p.parent {
-		if id == p.id {
+		if cfg.ID == p.id {
 			return result, sessionError("nested session reuses an ancestor session ID", nil)
 		}
 	}
-	cfg.ID = id
-
 	handle, err := root.OpenSession(ctx, cfg)
 	if err != nil {
 		return result, err
 	}
-	sess := &Session{
-		id:             cmp.Or(handle.SessionID(), id),
-		parent:         parent,
-		root:           root,
-		handle:         handle,
-		cleanupTimeout: cfg.CleanupTimeout,
-	}
-
+	sess := &Session{id: cmp.Or(handle.SessionID(), cfg.ID), parent: parent, root: root, handle: handle, cleanupTimeout: cfg.CleanupTimeout}
 	defer func() {
-		// If a transaction was left dangling on return/panic, roll back & retire if needed.
-		sess.mu.Lock()
-		danglingTx := sess.activeTx
-		sess.mu.Unlock()
-		if danglingTx != nil {
-			rbCtx, rbCancel := context.WithTimeout(context.Background(), cmp.Or(cfg.CleanupTimeout, 10*time.Second))
-			_ = danglingTx.Rollback(rbCtx)
-			rbCancel()
-		}
-
-		errs := sess.cleanup()
-		if len(errs) == 0 {
-			return
-		}
-		if cfg.OnCleanupError != nil {
-			func() {
-				defer func() { _ = recover() }()
-				cfg.OnCleanupError(errs, sess.id)
-			}()
-		} else if err == nil {
+		if errs := sess.cleanup(); len(errs) > 0 && cfg.OnCleanupError != nil {
+			func() { defer func() { _ = recover() }(); cfg.OnCleanupError(errs, sess.id) }()
+		} else if len(errs) > 0 && err == nil {
 			err = sessionError("temporary session cleanup failed", errors.Join(errs...))
 		}
 	}()
-
 	return fn(ctx, sess)
 }
 
-// TxOption configures BeginTx / RunInTx.
 type TxOption func(*txConfig)
-
 type txConfig struct {
 	snapshotCSN uint64
 	settings    []query.SettingKV
 }
 
-// WithTxSnapshot runs `SET TRANSACTION SNAPSHOT <csn>` right after `BEGIN TRANSACTION`.
-func WithTxSnapshot(csn uint64) TxOption {
-	return func(c *txConfig) { c.snapshotCSN = csn }
-}
-
-// WithTxSettings attaches settings to the `BEGIN TRANSACTION` statement.
+func WithTxSnapshot(csn uint64) TxOption { return func(c *txConfig) { c.snapshotCSN = csn } }
 func WithTxSettings(kvs ...query.SettingKV) TxOption {
 	cloned := slices.Clone(kvs)
 	return func(c *txConfig) { c.settings = append(c.settings, cloned...) }
 }
 
-// Tx represents an explicit ClickHouse transaction strictly scoped to a pinned *Session.
-// ClickHouse transactions are experimental and engine-constrained; Tx faithfully propagates
-// ClickHouse server errors and retires the physical lease on mid-flight cancel/disconnect.
 type Tx struct {
-	sess *Session
-
-	mu     sync.Mutex
-	closed bool
+	sess   *Session
+	closed atomic.Bool
 }
 
-var (
-	_ Executor           = (*Tx)(nil)
-	_ BatchExecutor      = (*Tx)(nil)
-	_ JSONStreamExecutor = (*Tx)(nil)
-)
-
-// BeginTx begins an explicit ClickHouse transaction on this pinned Session.
+func (s *Session) execAdmin(ctx context.Context, op string, stmt ckadmin.Statement) error {
+	plan, err := stmt.ToSQL(query.WithTarget(s.CompileTarget()))
+	if err != nil {
+		return validationError(op, err.Error(), err)
+	}
+	_, err = s.handle.ExecPlan(ctx, plan)
+	return s.maybeRetireOnUncertainError(ctx, err)
+}
 func (s *Session) BeginTx(ctx context.Context, opts ...TxOption) (*Tx, error) {
 	if ctx == nil {
 		return nil, validationError("begin_tx", "missing context", nil)
 	}
-	if !s.usable(ctx) {
+	if s == nil {
 		return nil, sessionError("session is closed or retired", nil)
 	}
 	if !s.Capabilities().Has(CapTransactions) {
 		return nil, fmt.Errorf("%w: driver does not advertise CapTransactions", ErrTransactionsUnsupported)
 	}
 	var cfg txConfig
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
-
+	applyOpts(&cfg, opts)
 	s.mu.Lock()
-	if s.closed || s.retired {
+	if s.closed || s.retired || s.activeTx != nil {
 		s.mu.Unlock()
-		return nil, sessionError("session is closed or retired", nil)
-	}
-	if s.activeTx != nil {
-		s.mu.Unlock()
-		return nil, sessionError("session already has an active transaction", nil)
+		return nil, sessionError("session is closed, retired, or already has an active transaction", nil)
 	}
 	tx := &Tx{sess: s}
 	s.activeTx = tx
 	s.mu.Unlock()
-
-	beginStmt := ckadmin.BeginTransaction()
-	if len(cfg.settings) > 0 {
-		beginStmt = beginStmt.Settings(cfg.settings...)
-	}
-	plan, err := beginStmt.ToSQL(query.WithTarget(s.CompileTarget()))
-	if err != nil {
+	if err := s.execAdmin(ctx, "begin_tx", ckadmin.BeginTransaction().Settings(cfg.settings...)); err != nil {
 		s.clearTx(tx)
-		return nil, validationError("begin_tx", err.Error(), err)
-	}
-	if _, err := s.handle.ExecPlan(ctx, plan); err != nil {
-		s.clearTx(tx)
-		return nil, s.maybeRetireOnUncertainError(ctx, err)
+		return nil, err
 	}
 	if cfg.snapshotCSN > 0 {
 		if err := tx.SetSnapshot(ctx, cfg.snapshotCSN); err != nil {
-			rbCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			_ = tx.Rollback(rbCtx)
-			cancel()
+			tx.rollbackBg(10 * time.Second)
 			return nil, err
 		}
 	}
 	return tx, nil
 }
-
-// RunInTx runs fn inside an explicit ClickHouse transaction scoped to this pinned Session.
-// It automatically rolls back on error or panic, and commits when fn returns nil.
-func (s *Session) RunInTx(ctx context.Context, fn func(ctx context.Context, tx *Tx) error, opts ...TxOption) (err error) {
+func (s *Session) RunInTx(ctx context.Context, fn func(ctx context.Context, tx *Tx) error, opts ...TxOption) error {
 	if fn == nil {
 		return validationError("run_in_tx", "missing transaction callback", nil)
 	}
@@ -486,28 +326,12 @@ func (s *Session) RunInTx(ctx context.Context, fn func(ctx context.Context, tx *
 	if err != nil {
 		return err
 	}
-	panicked := true
-	defer func() {
-		if panicked {
-			rbCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			_ = tx.Rollback(rbCtx)
-			cancel()
-			return
-		}
-		if err != nil {
-			rbCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			_ = tx.Rollback(rbCtx)
-			cancel()
-		}
-	}()
-	err = fn(ctx, tx)
-	panicked = false
-	if err != nil {
+	defer tx.rollbackBg(10 * time.Second)
+	if err = fn(ctx, tx); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
 }
-
 func (s *Session) clearTx(tx *Tx) {
 	s.mu.Lock()
 	if s.activeTx == tx {
@@ -515,206 +339,109 @@ func (s *Session) clearTx(tx *Tx) {
 	}
 	s.mu.Unlock()
 }
-
 func (s *Session) maybeRetireOnUncertainError(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
 	}
 	if e, ok := AsClickHouseError(err); ok {
-		if e.ExecutionState == ExecutionStateRejected || e.ExecutionState == ExecutionStateNotSent {
-			return err
+		if e.ExecutionState != ExecutionStateRejected && e.ExecutionState != ExecutionStateNotSent {
+			s.retire()
 		}
-		// ExecutionStateUnknown, timeout, abort, or disconnect mid-transaction: retire physical lease.
-		s.mu.Lock()
-		_ = s.retireLocked()
-		s.mu.Unlock()
 		return err
 	}
+	s.retire()
 	if ctx != nil && ctx.Err() != nil {
-		s.mu.Lock()
-		_ = s.retireLocked()
-		s.mu.Unlock()
 		return ctxError(ctx, ExecutionStateUnknown, err)
 	}
-	// Unknown non-ckexec error mid-flight (e.g. broken pipe / EOF): mark unknown and retire.
-	s.mu.Lock()
-	_ = s.retireLocked()
-	s.mu.Unlock()
 	return NewError(ErrorKindRequestFailed, ExecutionStateUnknown, err.Error(), err)
 }
-
-func (tx *Tx) checkActive(ctx context.Context) error {
-	if tx == nil || tx.sess == nil {
-		return sessionError("missing transaction", nil)
+func (tx *Tx) rollbackBg(timeout time.Duration) {
+	if !tx.closed.Load() {
+		rbCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		_ = tx.Rollback(rbCtx)
 	}
-	tx.mu.Lock()
-	closed := tx.closed
-	tx.mu.Unlock()
-	if closed {
-		return sessionError("transaction is already finished", nil)
-	}
-	if !tx.sess.usable(ctx) {
-		return sessionError("transaction session is closed or retired", nil)
-	}
-	return nil
 }
-
-// Capabilities forwards the parent Session's capabilities.
+func (tx *Tx) checkActive(ctx context.Context) error {
+	if tx == nil || tx.sess == nil || tx.closed.Load() {
+		return sessionError("transaction is missing or finished", nil)
+	}
+	return tx.sess.checkUsable(ctx)
+}
+func txCall[T any](ctx context.Context, tx *Tx, fn func() (T, error)) (zero T, err error) {
+	if err = tx.checkActive(ctx); err != nil {
+		return zero, err
+	}
+	v, err := fn()
+	return v, tx.sess.maybeRetireOnUncertainError(ctx, err)
+}
+func txDo(ctx context.Context, tx *Tx, fn func() error) error {
+	if err := tx.checkActive(ctx); err != nil {
+		return err
+	}
+	return fn()
+}
 func (tx *Tx) Capabilities() DriverCap {
-	if tx == nil || tx.sess == nil {
+	if tx == nil {
 		return 0
 	}
 	return tx.sess.Capabilities()
 }
-
-// CompileTarget forwards the parent Session's CompileTarget.
 func (tx *Tx) CompileTarget() query.CompileTarget {
-	if tx == nil || tx.sess == nil {
+	if tx == nil {
 		return query.DefaultTarget()
 	}
 	return tx.sess.CompileTarget()
 }
-
-// QueryBlocks executes a read query inside the transaction on the pinned session.
 func (tx *Tx) QueryBlocks(ctx context.Context, plan query.CompiledPlan, opts ...ExecOption) (BlockStream, error) {
-	if err := tx.checkActive(ctx); err != nil {
-		return nil, err
-	}
-	stream, err := tx.sess.handle.QueryBlocks(ctx, plan, opts...)
-	if err != nil {
-		return nil, tx.sess.maybeRetireOnUncertainError(ctx, err)
-	}
-	return stream, nil
+	return txCall(ctx, tx, func() (BlockStream, error) { return tx.sess.handle.QueryBlocks(ctx, plan, opts...) })
 }
-
-// ExecPlan executes a statement inside the transaction on the pinned session.
 func (tx *Tx) ExecPlan(ctx context.Context, plan query.CompiledPlan, opts ...ExecOption) (ExecSummary, error) {
-	if err := tx.checkActive(ctx); err != nil {
-		return ExecSummary{}, err
-	}
-	sum, err := tx.sess.handle.ExecPlan(ctx, plan, opts...)
-	if err != nil {
-		return ExecSummary{}, tx.sess.maybeRetireOnUncertainError(ctx, err)
-	}
-	return sum, nil
+	return txCall(ctx, tx, func() (ExecSummary, error) { return tx.sess.handle.ExecPlan(ctx, plan, opts...) })
 }
-
-// OpenInsert opens a columnar InsertBlock sink inside the transaction on the pinned session.
 func (tx *Tx) OpenInsert(ctx context.Context, spec query.InsertSpec, opts ...ExecOption) (ColumnSliceSink, error) {
-	if err := tx.checkActive(ctx); err != nil {
-		return nil, err
-	}
-	sink, err := tx.sess.OpenInsert(ctx, spec, opts...)
-	if err != nil {
-		return nil, tx.sess.maybeRetireOnUncertainError(ctx, err)
-	}
-	return sink, nil
+	return txCall(ctx, tx, func() (ColumnSliceSink, error) { return tx.sess.OpenInsert(ctx, spec, opts...) })
 }
-
-// InsertJSONEachRowStream streams newline-delimited JSONEachRow records inside the transaction on the pinned session.
 func (tx *Tx) InsertJSONEachRowStream(ctx context.Context, spec query.InsertSpec, r io.Reader, chunkRows int, opts ...ExecOption) error {
-	if err := tx.checkActive(ctx); err != nil {
-		return err
-	}
-	if err := tx.sess.InsertJSONEachRowStream(ctx, spec, r, chunkRows, opts...); err != nil {
-		return tx.sess.maybeRetireOnUncertainError(ctx, err)
-	}
-	return nil
+	return txDo(ctx, tx, func() error {
+		return tx.sess.maybeRetireOnUncertainError(ctx, tx.sess.InsertJSONEachRowStream(ctx, spec, r, chunkRows, opts...))
+	})
 }
-
-// CreateTemporaryTable creates and registers a temporary table on the owning pinned Session.
 func (tx *Tx) CreateTemporaryTable(ctx context.Context, tbl TempTableDDLSource, opts ...ExecOption) error {
-	if err := tx.checkActive(ctx); err != nil {
-		return err
-	}
-	return tx.sess.CreateTemporaryTable(ctx, tbl, opts...)
+	return txDo(ctx, tx, func() error { return tx.sess.CreateTemporaryTable(ctx, tbl, opts...) })
 }
-
-// CreateTemporaryTableRaw creates and registers a raw temporary table on the owning pinned Session.
 func (tx *Tx) CreateTemporaryTableRaw(ctx context.Context, name, ddl string, opts ...ExecOption) error {
-	if err := tx.checkActive(ctx); err != nil {
-		return err
-	}
-	return tx.sess.CreateTemporaryTableRaw(ctx, name, ddl, opts...)
+	return txDo(ctx, tx, func() error { return tx.sess.CreateTemporaryTableRaw(ctx, name, ddl, opts...) })
 }
-
-// SetSnapshot executes `SET TRANSACTION SNAPSHOT <csn>` inside the active transaction.
 func (tx *Tx) SetSnapshot(ctx context.Context, csn uint64) error {
-	if err := tx.checkActive(ctx); err != nil {
+	return txDo(ctx, tx, func() error {
+		return tx.sess.execAdmin(ctx, "set_transaction_snapshot", ckadmin.SetTransactionSnapshot(csn))
+	})
+}
+func (tx *Tx) Commit(ctx context.Context) error   { return tx.finish(ctx, true) }
+func (tx *Tx) Rollback(ctx context.Context) error { return tx.finish(ctx, false) }
+func condErr(keep bool, err error) error {
+	if keep {
 		return err
-	}
-	plan, err := ckadmin.SetTransactionSnapshot(csn).ToSQL(query.WithTarget(tx.sess.CompileTarget()))
-	if err != nil {
-		return validationError("set_transaction_snapshot", err.Error(), err)
-	}
-	_, err = tx.sess.handle.ExecPlan(ctx, plan)
-	if err != nil {
-		return tx.sess.maybeRetireOnUncertainError(ctx, err)
 	}
 	return nil
 }
-
-// Commit commits the ClickHouse transaction. If ctx cancels or connection drops mid-commit,
-// the error carries ExecutionStateUnknown and the physical lease is retired.
-func (tx *Tx) Commit(ctx context.Context) error {
-	if ctx == nil {
+func (tx *Tx) finish(ctx context.Context, commit bool) error {
+	if commit && ctx == nil {
 		return validationError("commit", "missing context", nil)
 	}
-	if tx == nil || tx.sess == nil {
-		return sessionError("missing transaction", nil)
+	if tx == nil || tx.sess == nil || tx.closed.Swap(true) {
+		return condErr(commit, sessionError("transaction is missing or already finished", nil))
 	}
-	tx.mu.Lock()
-	if tx.closed {
-		tx.mu.Unlock()
-		return sessionError("transaction is already finished", nil)
-	}
-	tx.closed = true
-	tx.mu.Unlock()
 	defer tx.sess.clearTx(tx)
-
-	if !tx.sess.usable(ctx) {
-		return NewError(ErrorKindSession, ExecutionStateUnknown, "session closed or retired before commit", nil)
+	if ctx = cmp.Or(ctx, context.Background()); tx.sess.checkUsable(ctx) != nil {
+		return condErr(commit, NewError(ErrorKindSession, ExecutionStateUnknown, "session closed or retired before commit", nil))
 	}
-	plan, err := ckadmin.Commit().ToSQL(query.WithTarget(tx.sess.CompileTarget()))
-	if err != nil {
-		return validationError("commit", err.Error(), err)
+	if commit {
+		return tx.sess.execAdmin(ctx, "commit", ckadmin.Commit())
 	}
-	if _, err := tx.sess.handle.ExecPlan(ctx, plan); err != nil {
-		return tx.sess.maybeRetireOnUncertainError(ctx, err)
-	}
-	return nil
+	return tx.sess.execAdmin(ctx, "rollback", ckadmin.Rollback())
 }
-
-// Rollback rolls back the ClickHouse transaction. Idempotent after Commit/Rollback.
-func (tx *Tx) Rollback(ctx context.Context) error {
-	if tx == nil || tx.sess == nil {
-		return nil
-	}
-	tx.mu.Lock()
-	if tx.closed {
-		tx.mu.Unlock()
-		return nil
-	}
-	tx.closed = true
-	tx.mu.Unlock()
-	defer tx.sess.clearTx(tx)
-
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if !tx.sess.usable(ctx) {
-		return nil
-	}
-	plan, err := ckadmin.Rollback().ToSQL(query.WithTarget(tx.sess.CompileTarget()))
-	if err != nil {
-		return validationError("rollback", err.Error(), err)
-	}
-	if _, err := tx.sess.handle.ExecPlan(ctx, plan); err != nil {
-		return tx.sess.maybeRetireOnUncertainError(ctx, err)
-	}
-	return nil
-}
-
 func ctxError(ctx context.Context, state ExecutionState, cause error) *Error {
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(cause, context.DeadlineExceeded) {
 		return NewError(ErrorKindTimeout, state, "request timed out", cmp.Or(context.Cause(ctx), cause))
@@ -722,52 +449,47 @@ func ctxError(ctx context.Context, state ExecutionState, cause error) *Error {
 	return NewError(ErrorKindAborted, state, "request canceled", cmp.Or(context.Cause(ctx), cause))
 }
 
-// SessionQueue enforces FIFO per-session concurrency limits with O(1) doubly-linked-list
-// waiter cancellation. Shared cleanly by HTTP and Native session drivers.
 type SessionQueue struct {
 	mu      sync.Mutex
 	entries map[string]*sessionSlot
 }
-
 type sessionSlot struct {
-	active     int
-	head, tail *sessionWaiter
+	active  int
+	waiters []*sessionWaiter
 }
-
 type sessionWaiter struct {
-	prev, next *sessionWaiter
-	ready      chan struct{}
-	ctx        context.Context
+	ready   chan struct{}
+	ctx     context.Context
+	granted bool
 }
 
-func (s *sessionSlot) unlink(w *sessionWaiter) {
-	if w.prev == nil {
-		s.head = w.next
-	} else {
-		w.prev.next = w.next
+func (q *SessionQueue) release(id string, s *sessionSlot) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	s.active--
+	for len(s.waiters) > 0 {
+		w := s.waiters[0]
+		s.waiters[0], s.waiters = nil, s.waiters[1:]
+		if w.ctx.Err() == nil {
+			s.active++
+			w.granted = true
+			close(w.ready)
+			return
+		}
 	}
-	if w.next == nil {
-		s.tail = w.prev
-	} else {
-		w.next.prev = w.prev
+	if s.active == 0 {
+		delete(q.entries, id)
 	}
-	w.prev, w.next, w.ctx = nil, nil, nil
 }
-
-// Acquire acquires one concurrency slot for session id (up to capacity), blocking in strict
-// FIFO order and unlinking in O(1) if ctx cancels while queued.
 func (q *SessionQueue) Acquire(ctx context.Context, id string, capacity int) (func(), error) {
 	if ctx == nil {
 		return nil, validationError("session_queue", "missing context", nil)
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	if id == "" {
 		return func() {}, nil
-	}
-	if capacity <= 0 {
-		capacity = 1
 	}
 	q.mu.Lock()
 	if q.entries == nil {
@@ -778,58 +500,34 @@ func (q *SessionQueue) Acquire(ctx context.Context, id string, capacity int) (fu
 		s = &sessionSlot{}
 		q.entries[id] = s
 	}
-	release := func() {
-		q.mu.Lock()
-		defer q.mu.Unlock()
-		s.active--
-		for w := s.head; w != nil; w = s.head {
-			cancelled := w.ctx.Err() != nil
-			s.unlink(w)
-			if !cancelled {
-				s.active++
-				close(w.ready)
-				break
-			}
-		}
-		if s.active == 0 && s.head == nil {
-			delete(q.entries, id)
-		}
-	}
-	if s.active < capacity && s.head == nil {
+	rel := sync.OnceFunc(func() { q.release(id, s) })
+	if s.active < max(capacity, 1) && len(s.waiters) == 0 {
 		s.active++
 		q.mu.Unlock()
-		return sync.OnceFunc(release), nil
+		return rel, nil
 	}
-	w := &sessionWaiter{ready: make(chan struct{}), ctx: ctx, prev: s.tail}
-	if s.tail == nil {
-		s.head = w
-	} else {
-		s.tail.next = w
-	}
-	s.tail = w
+	w := &sessionWaiter{ready: make(chan struct{}), ctx: ctx}
+	s.waiters = append(s.waiters, w)
 	q.mu.Unlock()
-
 	select {
 	case <-w.ready:
-		if err := ctx.Err(); err != nil {
-			release()
-			return nil, err
+		if ctx.Err() == nil {
+			return rel, nil
 		}
-		return sync.OnceFunc(release), nil
 	case <-ctx.Done():
 		q.mu.Lock()
-		if w.ctx != nil {
-			s.unlink(w)
+		if idx := slices.Index(s.waiters, w); idx >= 0 {
+			s.waiters = slices.Delete(s.waiters, idx, idx+1)
 		}
-		if s.active == 0 && s.head == nil {
+		if s.active == 0 && len(s.waiters) == 0 {
 			delete(q.entries, id)
 		}
+		granted := w.granted
 		q.mu.Unlock()
-		select {
-		case <-w.ready:
-			release()
-		default:
+		if !granted {
+			return nil, ctx.Err()
 		}
-		return nil, ctx.Err()
 	}
+	rel()
+	return nil, ctx.Err()
 }

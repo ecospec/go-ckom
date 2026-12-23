@@ -47,7 +47,6 @@ linters:
           files:
             - "**/internal/sqllex/*.go"
             - "**/internal/ast/*.go"
-            - "**/internal/ir/*.go"
           deny:
             - pkg: "net"
               desc: "Pure SQL compiler internals must not import net"

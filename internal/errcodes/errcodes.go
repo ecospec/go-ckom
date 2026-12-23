@@ -1,72 +1,47 @@
-// Package errcodes provides the closed ClickHouse and HTTP telemetry code sets.
+// Package errcodes provides closed ClickHouse and HTTP telemetry code lookups.
 package errcodes
 
 import (
-	"bytes"
-	"encoding/json/v2"
-	"maps"
-	"slices"
+	"strconv"
+	"strings"
 	"sync"
 )
 
-// ErrorEntry pairs a ClickHouse error code with its canonical name.
-type ErrorEntry struct {
-	Code int
-	Name string
-}
-
-const (
-	ClickHouseErrorCount = 647
-	HTTPStatusCount      = 64
+var (
+	chOnce   sync.Once
+	chNames  map[int]string
+	httpOnce sync.Once
+	httpSet  map[int]bool
 )
 
-// ClickHouseErrorNames is a mutable snapshot. Use LookupClickHouseError for
-// canonical lookups regardless of caller changes to the snapshot.
-var ClickHouseErrorNames = maps.Clone(clickHouseErrorNames)
-
-// HTTPStatusCodes is a mutable snapshot. Use IsAssignedHTTPStatus for
-// canonical lookups regardless of caller changes to the snapshot.
-var HTTPStatusCodes = maps.Clone(httpStatusCodes)
-
-// LookupClickHouseError returns the canonical name for an assigned code.
-func LookupClickHouseError(code int) (name string, ok bool) {
-	name, ok = clickHouseErrorNames[code]
-	return
+// LookupClickHouseError returns the canonical name for an assigned ClickHouse error code.
+func LookupClickHouseError(code int) (string, bool) {
+	chOnce.Do(func() {
+		chNames = make(map[int]string, 647)
+		for pair := range strings.FieldsSeq(clickHouseData) {
+			c, name, _ := strings.Cut(pair, ":")
+			n, err := strconv.Atoi(c)
+			if err != nil {
+				panic(err)
+			}
+			chNames[n] = name
+		}
+	})
+	name, ok := chNames[code]
+	return name, ok
 }
 
 // IsAssignedHTTPStatus reports whether status is in the frozen IANA registry.
 func IsAssignedHTTPStatus(status int) bool {
-	return httpStatusCodes[status]
-}
-
-// ClickHouseEntries returns a fresh copy of the canonical ClickHouse pairs.
-func ClickHouseEntries() []ErrorEntry {
-	return slices.Clone(clickHouseEntries[:])
-}
-
-// AssignedHTTPStatuses returns a fresh copy of the canonical HTTP status list.
-func AssignedHTTPStatuses() []int {
-	return slices.Clone(assignedHTTPStatuses[:])
-}
-
-var canonicalJSON = sync.OnceValue(func() []byte {
-	var data struct {
-		ClickHouse [ClickHouseErrorCount][2]any `json:"clickhouse"`
-		HTTP       [HTTPStatusCount]int         `json:"http"`
-	}
-	for i, entry := range clickHouseEntries {
-		data.ClickHouse[i] = [2]any{entry.Code, entry.Name}
-	}
-	data.HTTP = assignedHTTPStatuses
-	encoded, err := json.Marshal(data)
-	if err != nil {
-		panic(err)
-	}
-	return encoded
-})
-
-// CanonicalDigestJSON returns the ordered tables as compact JSON, with each
-// ClickHouse entry encoded as a two-element array.
-func CanonicalDigestJSON() []byte {
-	return bytes.Clone(canonicalJSON())
+	httpOnce.Do(func() {
+		httpSet = make(map[int]bool, 64)
+		for s := range strings.FieldsSeq(httpData) {
+			n, err := strconv.Atoi(s)
+			if err != nil {
+				panic(err)
+			}
+			httpSet[n] = true
+		}
+	})
+	return httpSet[status]
 }

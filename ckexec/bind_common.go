@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/netip"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,429 +23,347 @@ import (
 )
 
 type boundField struct {
-	sourceName string
-	colName    string
-	colIndex   int // >= 0 for positional binding, -1 for name lookup
-	offset     uintptr
-	indexPath  []int
-	fieldType  reflect.Type
+	sourceName, colName string
+	colIndex            int // >= 0 positional, -1 name lookup
+	offset              uintptr
+	indexPath           []int
+	fieldType           reflect.Type
 }
-
 type fieldKey struct {
 	offset uintptr
 	typ    reflect.Type
 }
-
 type directFieldDesc struct {
-	offset    uintptr
-	indexPath []int
-	fieldType reflect.Type
-	name      string
-	tagName   string
-	depth     int
+	offset        uintptr
+	indexPath     []int
+	fieldType     reflect.Type
+	name, tagName string
+	depth         int
 }
-
 type structLayout struct {
-	fieldsByKey map[fieldKey]directFieldDesc
-	ordered     []directFieldDesc
-	embeddedPtr string
+	fieldsByKey     map[fieldKey]directFieldDesc
+	ordered         []directFieldDesc
+	embeddedPtr     string
+	hasUnboundField bool
 }
-
-type cachedLayoutEntry struct {
-	layout structLayout
-	err    error
-}
+type cellScanner interface{ Scan(src any) error }
 
 var (
-	structLayoutCache sync.Map // map[reflect.Type]cachedLayoutEntry
-	scanPlanCache     sync.Map // map[reflect.Type]any (*RowPlan[R])
+	structLayoutCache sync.Map
+	scanPlanCache     sync.Map
+	timeType          = reflect.TypeFor[time.Time]()
+	ticks64Type       = reflect.TypeFor[cktype.Ticks64]()
+	addrType          = reflect.TypeFor[netip.Addr]()
+	bytesType         = reflect.TypeFor[[]byte]()
+	cktypePkgPath     = reflect.TypeFor[cktype.Decimal]().PkgPath()
+	cellScannerType   = reflect.TypeFor[cellScanner]()
 )
 
+func (b *Binder[R]) failIf(cond bool, msg string) bool {
+	if b.err == nil && cond {
+		b.err = validationError("bind", msg, nil)
+	}
+	return b.err != nil
+}
+func (b *Binder[R]) Bind[T any](col expr.TypedExpr[T], dst *T) {
+	if src, name := exprBindInfo(col); !b.failIf(name == "", "ckexec.Binder.Bind: expression has no column or alias name (call .As(\"alias\") or use BindAt/BindName)") {
+		b.addField(dst, reflect.TypeFor[T](), src, name, -1)
+	}
+}
+func (b *Binder[R]) BindAt[T any](colIdx int, dst *T) {
+	if !b.failIf(colIdx < 0, fmt.Sprintf("ckexec.Binder.BindAt: negative column index %d", colIdx)) {
+		b.addField(dst, reflect.TypeFor[T](), "", "", colIdx)
+	}
+}
+func (b *Binder[R]) BindName[T any](colName string, dst *T) {
+	if !b.failIf(colName == "", "ckexec.Binder.BindName: empty column name") {
+		b.addField(dst, reflect.TypeFor[T](), "", colName, -1)
+	}
+}
 func cachedStructLayout(rt reflect.Type) (structLayout, error) {
-	if v, ok := structLayoutCache.Load(rt); ok {
-		e := v.(cachedLayoutEntry)
-		return e.layout, e.err
-	}
-	layout, err := inspectStructLayout(rt)
-	structLayoutCache.Store(rt, cachedLayoutEntry{layout: layout, err: err})
-	return layout, err
-}
-
-func parseStructTag(tag reflect.StructTag) (name string, skip bool) {
-	rawCh := tag.Get("ch")
-	rawDb := tag.Get("db")
-	chName, _, _ := strings.Cut(rawCh, ",")
-	dbName, _, _ := strings.Cut(rawDb, ",")
-	if chName == "-" || (chName == "" && dbName == "-") {
-		return "", true
-	}
-	return cmp.Or(chName, dbName), false
-}
-
-// inspectStructLayout validates reflect.TypeFor[R]() once at Bind / ScanPlan time,
-// collecting all direct and value-embedded fields and deterministically flagging any
-// embedded pointer struct field (which cannot be addressed by a static struct offset).
-func inspectStructLayout(rt reflect.Type) (structLayout, error) {
 	if rt == nil || rt.Kind() != reflect.Struct {
 		return structLayout{}, validationError("bind", fmt.Sprintf("ckexec: row type must be a struct, got %v", rt), nil)
 	}
-	layout := structLayout{
-		fieldsByKey: make(map[fieldKey]directFieldDesc),
+	if v, ok := structLayoutCache.Load(rt); ok {
+		return v.(structLayout), nil
 	}
-	byColName := make(map[string]int) // colName -> index in layout.ordered
-
-	var walk func(t reflect.Type, baseOff uintptr, basePath []int, depth int)
+	layout := structLayout{fieldsByKey: make(map[fieldKey]directFieldDesc)}
+	var walk func(reflect.Type, uintptr, []int, int)
 	walk = func(t reflect.Type, baseOff uintptr, basePath []int, depth int) {
 		for i := range t.NumField() {
 			f := t.Field(i)
-			off := baseOff + f.Offset
-			path := make([]int, len(basePath)+1)
-			copy(path, basePath)
-			path[len(basePath)] = i
-
-			if f.Anonymous {
-				if f.Type.Kind() == reflect.Pointer {
-					if layout.embeddedPtr == "" {
-						layout.embeddedPtr = f.Name
-					}
-					continue
-				}
-				if f.Type.Kind() == reflect.Struct {
-					tagName, skip := parseStructTag(f.Tag)
-					if !skip && tagName == "" {
-						walk(f.Type, off, path, depth+1)
-						// Also allow binding the embedded value struct itself.
-						key := fieldKey{offset: off, typ: f.Type}
-						if _, exists := layout.fieldsByKey[key]; !exists {
-							layout.fieldsByKey[key] = directFieldDesc{
-								offset:    off,
-								indexPath: path,
-								fieldType: f.Type,
-								name:      f.Name,
-								depth:     depth,
-							}
-						}
-						continue
-					}
-				}
-			}
-
-			tagName, skip := parseStructTag(f.Tag)
-			desc := directFieldDesc{
-				offset:    off,
-				indexPath: path,
-				fieldType: f.Type,
-				name:      f.Name,
-				tagName:   tagName,
-				depth:     depth,
-			}
-			key := fieldKey{offset: off, typ: f.Type}
-			if prev, exists := layout.fieldsByKey[key]; !exists || depth < prev.depth {
-				layout.fieldsByKey[key] = desc
-			}
-			if !f.IsExported() || skip {
+			if f.Anonymous && f.Type.Kind() == reflect.Pointer {
+				layout.embeddedPtr = cmp.Or(layout.embeddedPtr, f.Name)
 				continue
 			}
-			colName := tagName
-			if colName == "" {
-				colName = toSnake(f.Name)
-			}
-			if prevIdx, exists := byColName[colName]; exists {
-				if depth < layout.ordered[prevIdx].depth {
-					layout.ordered[prevIdx] = desc
+			chN, _, _ := strings.Cut(f.Tag.Get("ch"), ",")
+			dbN, _, _ := strings.Cut(f.Tag.Get("db"), ",")
+			tag, off, path := cmp.Or(chN, dbN), baseOff+f.Offset, append(slices.Clone(basePath), i)
+			desc, key := directFieldDesc{offset: off, indexPath: path, fieldType: f.Type, name: f.Name, tagName: tag, depth: depth}, fieldKey{offset: off, typ: f.Type}
+			if f.Anonymous && f.Type.Kind() == reflect.Struct && tag == "" {
+				walk(f.Type, off, path, depth+1)
+				if _, ok := layout.fieldsByKey[key]; !ok {
+					layout.fieldsByKey[key] = desc
 				}
-			} else {
-				byColName[colName] = len(layout.ordered)
+				continue
+			}
+			if prev, ok := layout.fieldsByKey[key]; !ok || depth < prev.depth {
+				layout.fieldsByKey[key] = desc
+			}
+			if !f.IsExported() || tag == "-" {
+				layout.hasUnboundField = true
+				continue
+			}
+			col := fieldColName(desc)
+			if idx := slices.IndexFunc(layout.ordered, func(d directFieldDesc) bool { return fieldColName(d) == col }); idx < 0 {
 				layout.ordered = append(layout.ordered, desc)
+			} else if depth < layout.ordered[idx].depth {
+				layout.ordered[idx] = desc
 			}
 		}
 	}
 	walk(rt, 0, nil, 0)
+	structLayoutCache.Store(rt, layout)
 	return layout, nil
 }
-
-// RowPlan holds pre-compiled, reflect.TypeFor[R]()-validated field bindings for struct R.
-// Compiled ONCE; reused across millions of rows with zero per-row reflection or callbacks.
-type RowPlan[R any] struct {
-	fields []boundField
-	err    error
+func fieldColName(d directFieldDesc) string { return cmp.Or(d.tagName, toSnake(d.name)) }
+func tupleLayout(ft reflect.Type) (structLayout, error) {
+	layout, err := cachedStructLayout(ft)
+	if err == nil && layout.embeddedPtr != "" {
+		err = fmt.Errorf("%w: %v.%s", ErrEmbeddedPointerField, ft, layout.embeddedPtr)
+	}
+	return layout, err
 }
 
-// Err returns any validation error encountered when compiling this RowPlan.
+type RowPlan[R any] struct {
+	fields    []boundField
+	fullCover bool
+	err       error
+}
+
 func (rp *RowPlan[R]) Err() error {
 	if rp == nil {
 		return validationError("bind", "ckexec: nil RowPlan", nil)
 	}
 	return rp.err
 }
-
-// ScanPlan constructs (and caches) a *RowPlan[R] from struct `ch:"col"` / `db:"col"` tags
-// or snake_case field names. Deterministically rejects non-structs and embedded pointer fields.
+func growRows[R any](dst []R, n int, fullCover bool) ([]R, int) {
+	start, need := len(dst), len(dst)+n
+	if cap(dst) < need {
+		grown := make([]R, need)
+		copy(grown, dst)
+		return grown, start
+	}
+	if dst = dst[:need]; !fullCover {
+		clear(dst[start:need])
+	}
+	return dst, start
+}
 func ScanPlan[R any]() (*RowPlan[R], error) {
 	rt := reflect.TypeFor[R]()
 	if v, ok := scanPlanCache.Load(rt); ok {
 		rp := v.(*RowPlan[R])
 		return rp, rp.err
 	}
-	layout, err := cachedStructLayout(rt)
-	if err != nil {
-		rp := &RowPlan[R]{err: err}
-		return rp, err
-	}
-	if layout.embeddedPtr != "" {
-		err = fmt.Errorf("%w: %v.%s", ErrEmbeddedPointerField, rt, layout.embeddedPtr)
-		rp := &RowPlan[R]{err: err}
-		scanPlanCache.Store(rt, rp)
-		return rp, err
-	}
-	fields := make([]boundField, 0, len(layout.ordered))
-	for _, d := range layout.ordered {
-		colName := d.tagName
-		if colName == "" {
-			colName = toSnake(d.name)
+	layout, err := tupleLayout(rt)
+	rp := &RowPlan[R]{err: err}
+	if err == nil {
+		rp.fields, rp.fullCover = make([]boundField, len(layout.ordered)), !layout.hasUnboundField
+		for i, d := range layout.ordered {
+			rp.fields[i] = boundField{colName: fieldColName(d), colIndex: -1, offset: d.offset, indexPath: d.indexPath, fieldType: d.fieldType}
 		}
-		fields = append(fields, boundField{
-			colName:   colName,
-			colIndex:  -1,
-			offset:    d.offset,
-			indexPath: d.indexPath,
-			fieldType: d.fieldType,
-		})
 	}
-	rp := &RowPlan[R]{fields: fields}
-	scanPlanCache.Store(rt, rp)
-	return rp, nil
+	if rt.Kind() == reflect.Struct {
+		scanPlanCache.Store(rt, rp)
+	}
+	return rp, err
 }
-
-func exprBindInfo(col expr.AnyExpr) (sourceName, colName string) {
+func exprBindInfo(col expr.AnyExpr) (string, string) {
 	if col == nil {
 		return "", ""
 	}
 	if a := col.AliasName(); a != "" {
 		return "", a
 	}
+	var src, name string
 	switch n := col.ExprAST().(type) {
 	case ast.ColRef:
-		if n.Name != "" {
-			return n.Source, n.Name
-		}
+		src, name = n.Source, n.Name
 	case ast.ScalarCTERef:
-		if n.Name != "" {
-			return "", n.Name
-		}
+		name = n.Name
 	case ast.AliasRef:
-		if n.Name != "" {
-			return "", n.Name
+		name = n.Name
+	}
+	if name == "" {
+		if rn, ok := col.(interface{ ResultName() string }); ok {
+			name = rn.ResultName()
+		}
+		if cn, ok := col.(interface{ ColumnName() string }); name == "" && ok {
+			name = cn.ColumnName()
 		}
 	}
-	if rn, ok := col.(interface{ ResultName() string }); ok {
-		if nm := rn.ResultName(); nm != "" {
-			return "", nm
-		}
-	}
-	if cn, ok := col.(interface{ ColumnName() string }); ok {
-		if nm := cn.ColumnName(); nm != "" {
-			return "", nm
-		}
-	}
-	return "", ""
+	return src, name
 }
-
+func buildColumnIndexMap(cols []ColumnInfo) map[string]int {
+	if len(cols) <= 16 {
+		return nil
+	}
+	m := make(map[string]int, len(cols))
+	for i, c := range cols {
+		m[c.Name] = i + 1
+	}
+	return m
+}
 func resolveColumnIndex(cols []ColumnInfo, byName map[string]int, sourceName, colName string) int {
-	findExact := func(name string) int {
+	find := func(name string) int {
 		if byName != nil {
-			if idx, ok := byName[name]; ok {
-				return idx
-			}
-			return -1
+			return byName[name] - 1
 		}
-		for i, c := range cols {
-			if c.Name == name {
-				return i
-			}
-		}
-		return -1
+		return slices.IndexFunc(cols, func(c ColumnInfo) bool { return c.Name == name })
 	}
 	if sourceName != "" {
-		if idx := findExact(sourceName + "." + colName); idx >= 0 {
-			return idx
-		}
-	}
-	if idx := findExact(colName); idx >= 0 {
-		return idx
-	}
-	if sourceName == "" {
-		suffix := "." + colName
-		found := -1
-		for i, c := range cols {
-			if strings.HasSuffix(c.Name, suffix) {
-				if found >= 0 {
-					return -1
+		if byName != nil {
+			if idx := byName[sourceName+"."+colName] - 1; idx >= 0 {
+				return idx
+			}
+		} else {
+			sn, cn := len(sourceName), len(colName)
+			for i, c := range cols {
+				if len(c.Name) == sn+1+cn && c.Name[sn] == '.' && c.Name[:sn] == sourceName && c.Name[sn+1:] == colName {
+					return i
 				}
-				found = i
 			}
 		}
-		return found
 	}
-	return -1
+	if idx := find(colName); idx >= 0 || sourceName != "" {
+		return idx
+	}
+	found := -1
+	for i, c := range cols {
+		if strings.HasSuffix(c.Name, "."+colName) {
+			if found >= 0 {
+				return -1
+			}
+			found = i
+		}
+	}
+	return found
 }
-
+func resolveFieldCol(blk ColumnBlock, cols []ColumnInfo, byName map[string]int, f boundField) (ColumnData, string, error) {
+	idx := f.colIndex
+	if idx < 0 {
+		if idx = resolveColumnIndex(cols, byName, f.sourceName, f.colName); idx < 0 {
+			return nil, "", NewDecodeError("", f.colName, f.fieldType.String(), -1, nil, fmt.Errorf("ckexec: bound column %q not found in result block", f.colName))
+		}
+	}
+	cd, err := blk.Column(idx)
+	if err != nil {
+		return nil, "", NewDecodeError("", f.colName, f.fieldType.String(), -1, nil, err)
+	}
+	if f.colName == "" && idx < len(cols) {
+		return cd, cols[idx].Name, nil
+	}
+	return cd, f.colName, nil
+}
 func toSnake(s string) string {
 	var b strings.Builder
 	b.Grow(len(s) + 4)
 	for i := range len(s) {
 		c := s[i]
 		if c >= 'A' && c <= 'Z' {
-			if i > 0 {
-				prev := s[i-1]
-				nextLower := i+1 < len(s) && s[i+1] >= 'a' && s[i+1] <= 'z'
-				if (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9') || (prev >= 'A' && prev <= 'Z' && nextLower) {
-					b.WriteByte('_')
-				}
+			if i > 0 && (s[i-1] >= 'a' && s[i-1] <= 'z' || s[i-1] >= '0' && s[i-1] <= '9' || s[i-1] >= 'A' && s[i-1] <= 'Z' && i+1 < len(s) && s[i+1] >= 'a' && s[i+1] <= 'z') {
+				b.WriteByte('_')
 			}
-			b.WriteByte(c + ('a' - 'A'))
-		} else {
-			b.WriteByte(c)
+			c += 'a' - 'A'
 		}
+		b.WriteByte(c)
 	}
 	return b.String()
 }
-
-type cellScanner interface {
-	Scan(src any) error
-}
-
-var (
-	timeType              = reflect.TypeFor[time.Time]()
-	netipAddrType         = reflect.TypeFor[netip.Addr]()
-	byteSliceType         = reflect.TypeFor[[]byte]()
-	jsontextValueType     = reflect.TypeFor[jsontext.Value]()
-	stdjsonRawMessageType = reflect.TypeFor[stdjson.RawMessage]()
-	dt64Type              = reflect.TypeFor[cktype.DateTime64]()
-	ticks64Type           = reflect.TypeFor[cktype.Ticks64]()
-	uuidType              = reflect.TypeFor[cktype.UUID]()
-	bfloat16Type          = reflect.TypeFor[cktype.BFloat16]()
-	dynamicType           = reflect.TypeFor[cktype.Dynamic]()
-	variantType           = reflect.TypeFor[cktype.Variant]()
-	pointType             = reflect.TypeFor[cktype.Point]()
-	cktypePkgPath         = reflect.TypeFor[cktype.Decimal]().PkgPath()
-
-	cellScannerType        = reflect.TypeFor[cellScanner]()
-	stdJSONUnmarshalerType = reflect.TypeFor[stdjson.Unmarshaler]()
-	jsonV2UnmarshalerType  = reflect.TypeFor[jsonv2.UnmarshalerFrom]()
-)
-
 func dateTime64ToTicks64(v cktype.DateTime64) cktype.Ticks64 {
-	tz := ""
 	if loc := v.Location(); loc != nil && loc != time.UTC {
-		tz = loc.String()
+		return cktype.Ticks64{Ticks: v.Ticks(), Precision: v.Precision(), TZ: loc.String()}
 	}
-	return cktype.Ticks64{Ticks: v.Ticks(), Precision: v.Precision(), TZ: tz}
+	return cktype.Ticks64{Ticks: v.Ticks(), Precision: v.Precision()}
 }
-
-func isNumericOrBoolKind(k reflect.Kind) bool {
-	switch k {
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
-		reflect.Float32, reflect.Float64,
-		reflect.Bool:
-		return true
-	default:
-		return false
-	}
+func isJSONUnmarshaler(ft reflect.Type) bool {
+	p := reflect.PointerTo(ft)
+	return p.Implements(reflect.TypeFor[stdjson.Unmarshaler]()) || p.Implements(reflect.TypeFor[jsonv2.UnmarshalerFrom]())
 }
-
-func isNullableWrapper(ft reflect.Type) (elemType reflect.Type, isNullable, isOption bool) {
-	if ft.Kind() != reflect.Struct || ft.PkgPath() != cktypePkgPath {
-		return nil, false, false
-	}
-	name := ft.Name()
-	if strings.HasPrefix(name, "Nullable[") && ft.NumField() == 2 && ft.Field(0).Name == "Val" && ft.Field(1).Name == "Valid" {
-		return ft.Field(0).Type, true, false
-	}
-	if strings.HasPrefix(name, "Option[") && ft.NumField() == 2 && ft.Field(1).Name == "value" {
-		return ft.Field(1).Type, false, true
-	}
-	return nil, false, false
-}
-
-func mapEntryFields(t reflect.Type) (keyIdx, valIdx int, ok bool) {
-	if t == nil || t.Kind() != reflect.Struct || t.NumField() != 2 {
-		return 0, 0, false
-	}
-	kf, vf := -1, -1
-	for i := range 2 {
-		f := t.Field(i)
-		if !f.IsExported() {
-			return 0, 0, false
-		}
-		switch f.Name {
-		case "Key":
-			kf = i
-		case "Value":
-			vf = i
+func mapEntryFields(t reflect.Type) (int, int, bool) {
+	if t != nil && t.Kind() == reflect.Struct && t.NumField() == 2 && t.Field(0).IsExported() && t.Field(1).IsExported() {
+		if n0, n1 := t.Field(0).Name, t.Field(1).Name; n0 == "Key" && n1 == "Value" {
+			return 0, 1, true
+		} else if n0 == "Value" && n1 == "Key" {
+			return 1, 0, true
 		}
 	}
-	if kf < 0 || vf < 0 {
-		return 0, 0, false
-	}
-	return kf, vf, true
+	return 0, 0, false
 }
-
 func isPlainTupleStruct(ft reflect.Type) bool {
-	if ft.Kind() != reflect.Struct {
-		return false
-	}
-	if ft == timeType || ft == netipAddrType || ft.PkgPath() == cktypePkgPath {
-		return false
-	}
-	ptr := reflect.PointerTo(ft)
-	return !ptr.Implements(cellScannerType) &&
-		!ptr.Implements(stdJSONUnmarshalerType) &&
-		!ptr.Implements(jsonV2UnmarshalerType)
+	return ft.Kind() == reflect.Struct && ft != timeType && ft != addrType && ft.PkgPath() != cktypePkgPath && !reflect.PointerTo(ft).Implements(cellScannerType) && !isJSONUnmarshaler(ft)
 }
-
-func scanIntoValue(dv reflect.Value, val any, ft reflect.Type) (handled bool, err error) {
+func scanIntoValue(dv reflect.Value, val any, ft reflect.Type) (bool, error) {
 	if !reflect.PointerTo(ft).Implements(cellScannerType) {
 		return false, nil
 	}
-	target := dv
-	if !dv.CanAddr() {
-		target = reflect.New(ft).Elem()
+	if dv.CanAddr() {
+		return true, dv.Addr().Interface().(cellScanner).Scan(val)
 	}
-	sc := target.Addr().Interface().(cellScanner)
-	err = sc.Scan(val)
-	if err == nil && !dv.CanAddr() {
-		dv.Set(target)
+	target := reflect.New(ft)
+	err := target.Interface().(cellScanner).Scan(val)
+	if err == nil {
+		dv.Set(target.Elem())
 	}
 	return true, err
 }
-
-func isNonNumericNamedSource(val any) bool {
-	switch val.(type) {
-	case cktype.Date, cktype.Date32, cktype.Time:
-		return true
-	default:
-		return false
+func extractPair(rv reflect.Value) (any, any, bool) {
+	for rv.Kind() == reflect.Interface && !rv.IsNil() {
+		rv = rv.Elem()
 	}
+	if sk, sv, ok := mapEntryFields(rv.Type()); ok {
+		return rv.Field(sk).Interface(), rv.Field(sv).Interface(), true
+	}
+	if (rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array) && rv.Len() == 2 {
+		return rv.Index(0).Interface(), rv.Index(1).Interface(), true
+	}
+	return nil, nil, false
+}
+func assignPair(dv reflect.Value, dk, dvIdx int, k, v any) error {
+	if err := assignCellValue(dv.Field(dk), k, dv.Type().Field(dk).Type); err != nil {
+		return err
+	}
+	return assignCellValue(dv.Field(dvIdx), v, dv.Type().Field(dvIdx).Type)
+}
+func unmarshalJSON[T any](raw jsontext.Value, opts ...jsonv2.Options) (v T, err error) {
+	return v, jsonv2.Unmarshal(raw, &v, opts...)
+}
+func unmarshalNext[T any](raw jsontext.Value, opts ...jsonv2.Options) (any, bool, error) {
+	v, err := unmarshalJSON[T](raw, opts...)
+	return v, false, err
 }
 
 func assignCellValue(dv reflect.Value, val any, ft reflect.Type) error {
-	if raw, ok := val.(jsontext.Value); ok {
-		return assignJSONCellValue(dv, raw, ft)
+	raw, isJSON := val.(jsontext.Value)
+	if isJSON {
+		if raw = jsontext.Value(bytes.TrimSpace(raw)); len(raw) == 0 || raw.Kind() == 'n' {
+			val, isJSON = nil, false
+		}
 	}
 	if val == nil {
 		if handled, err := scanIntoValue(dv, nil, ft); handled {
 			return err
 		}
-		dv.Set(reflect.Zero(ft))
+		dv.SetZero()
 		return nil
 	}
-	if ft.Kind() == reflect.Pointer {
+	if !isJSON {
 		if rv := reflect.ValueOf(val); rv.Type().AssignableTo(ft) {
 			dv.Set(rv)
 			return nil
 		}
+	}
+	if ft.Kind() == reflect.Pointer {
 		elem := reflect.New(ft.Elem())
 		if err := assignCellValue(elem.Elem(), val, ft.Elem()); err != nil {
 			return err
@@ -452,332 +371,220 @@ func assignCellValue(dv reflect.Value, val any, ft reflect.Type) error {
 		dv.Set(elem)
 		return nil
 	}
-
-	if ft == ticks64Type {
-		if dt, ok := val.(cktype.DateTime64); ok {
-			dv.Set(reflect.ValueOf(dateTime64ToTicks64(dt)))
-			return nil
+	if ft.Kind() == reflect.Struct && ft.PkgPath() == cktypePkgPath && ft.NumField() == 2 {
+		var elemType reflect.Type
+		if n := ft.Name(); strings.HasPrefix(n, "Nullable[") && ft.Field(0).Name == "Val" && ft.Field(1).Name == "Valid" {
+			elemType = ft.Field(0).Type
+		} else if strings.HasPrefix(n, "Option[") && ft.Field(1).Name == "value" {
+			elemType = ft.Field(1).Type
 		}
-	}
-	if ft == timeType {
-		switch tv := val.(type) {
-		case time.Time:
-			dv.Set(reflect.ValueOf(tv))
-			return nil
-		case cktype.DateTime64:
-			dv.Set(reflect.ValueOf(tv.Time()))
-			return nil
-		case cktype.Ticks64:
-			tm, err := tv.Time()
-			if err != nil {
-				return err
-			}
-			dv.Set(reflect.ValueOf(tm))
-			return nil
-		case cktype.Date:
-			dv.Set(reflect.ValueOf(tv.Time()))
-			return nil
-		case cktype.Date32:
-			dv.Set(reflect.ValueOf(tv.Time()))
-			return nil
-		case string:
-			tm, err := parseClickHouseTimeString(tv)
-			if err != nil {
-				return err
-			}
-			dv.Set(reflect.ValueOf(tm))
-			return nil
-		case []byte:
-			tm, err := parseClickHouseTimeString(string(tv))
-			if err != nil {
-				return err
-			}
-			dv.Set(reflect.ValueOf(tm))
-			return nil
-		}
-	}
-	if ft == netipAddrType {
-		switch av := val.(type) {
-		case netip.Addr:
-			dv.Set(reflect.ValueOf(av))
-			return nil
-		case string:
-			addr, err := netip.ParseAddr(av)
-			if err != nil {
-				return err
-			}
-			dv.Set(reflect.ValueOf(addr))
-			return nil
-		case []byte:
-			addr, err := netip.ParseAddr(string(av))
-			if err != nil {
-				return err
-			}
-			dv.Set(reflect.ValueOf(addr))
-			return nil
-		case [4]byte:
-			dv.Set(reflect.ValueOf(netip.AddrFrom4(av)))
-			return nil
-		case [16]byte:
-			dv.Set(reflect.ValueOf(netip.AddrFrom16(av)))
-			return nil
-		}
-	}
-	if ft == uuidType {
-		if raw, ok := val.([16]byte); ok {
-			dv.Set(reflect.ValueOf(cktype.UUID(raw)))
-			return nil
-		}
-	}
-	if ft == dt64Type {
-		if tv, ok := val.(cktype.Ticks64); ok {
-			var opts []cktype.DateTime64Option
-			if tv.TZ != "" {
-				loc, err := time.LoadLocation(tv.TZ)
-				if err != nil {
-					return err
+		if elemType != nil {
+			if !isJSON {
+				if _, err := scanIntoValue(dv, val, ft); err == nil {
+					return nil
 				}
-				opts = append(opts, cktype.WithLocation(loc))
 			}
-			dt, err := cktype.DateTime64FromTicks(tv.Ticks, tv.Precision, opts...)
-			if err != nil {
+			elem := reflect.New(elemType).Elem()
+			if err := assignCellValue(elem, val, elemType); err != nil {
 				return err
 			}
-			dv.Set(reflect.ValueOf(dt))
-			return nil
+			_, err := scanIntoValue(dv, elem.Interface(), ft)
+			return err
 		}
 	}
-	if ft == pointType {
-		if arr, ok := val.([2]float64); ok {
-			p, err := cktype.NewPoint(arr[0], arr[1])
-			if err != nil {
-				return err
-			}
-			dv.Set(reflect.ValueOf(p))
-			return nil
+	if isJSON {
+		v, done, err := decodeJSONCell(dv, raw, ft)
+		if done || err != nil {
+			return err
 		}
+		val = v
 	}
-
 	if num, ok := val.(stdjson.Number); ok {
 		val = num.String()
-	}
-	if bf, ok := val.(cktype.BFloat16); ok && ft != bfloat16Type {
+	} else if bf, ok := val.(cktype.BFloat16); ok && ft != reflect.TypeFor[cktype.BFloat16]() {
 		val = bf.Float32()
 	}
-
 	rv := reflect.ValueOf(val)
 	if rv.Type().AssignableTo(ft) {
 		dv.Set(rv)
 		return nil
 	}
-
-	if elemType, isNullable, isOption := isNullableWrapper(ft); isNullable || isOption {
-		if _, err := scanIntoValue(dv, val, ft); err == nil {
-			return nil
-		}
-		elem := reflect.New(elemType).Elem()
-		if err := assignCellValue(elem, val, elemType); err != nil {
-			return err
-		}
-		if isNullable {
-			dv.Field(0).Set(elem)
-			dv.Field(1).SetBool(true)
-			return nil
-		}
-		_, err := scanIntoValue(dv, elem.Interface(), ft)
+	if handled, err := assignSpecialType(dv, val, ft); handled {
 		return err
 	}
-
 	if handled, err := scanIntoValue(dv, val, ft); handled {
 		return err
 	}
-
-	if isNumericOrBoolKind(ft.Kind()) {
-		if !isNonNumericNamedSource(val) && assignNumeric(dv, rv, ft) {
+	rk, fk := rv.Kind(), ft.Kind()
+	if dk, dvIdx, ok := mapEntryFields(ft); ok {
+		if k, v, ok := extractPair(rv); ok {
+			return assignPair(dv, dk, dvIdx, k, v)
+		}
+	}
+	switch {
+	case fk == reflect.Bool || (fk >= reflect.Int && fk <= reflect.Float64):
+		if assignNumeric(dv, rv, ft) {
 			return nil
 		}
 		return fmt.Errorf("ckexec: cannot convert value of type %T into %v without loss or overflow", val, ft)
-	}
-
-	if b, ok := val.([]byte); ok && ft.Kind() == reflect.String {
-		dv.SetString(string(b))
-		return nil
-	}
-	if s, ok := val.(string); ok && ft == byteSliceType {
-		dv.SetBytes([]byte(s))
-		return nil
-	}
-
-	if ft.Kind() == reflect.Map {
+	case fk == reflect.Map:
 		return assignMapValue(dv, rv, ft)
-	}
-
-	if dstKey, dstVal, ok := mapEntryFields(ft); ok {
-		if srcKey, srcVal, srcOK := mapEntryFields(rv.Type()); srcOK {
-			if err := assignCellValue(dv.Field(dstKey), rv.Field(srcKey).Interface(), ft.Field(dstKey).Type); err != nil {
-				return err
-			}
-			return assignCellValue(dv.Field(dstVal), rv.Field(srcVal).Interface(), ft.Field(dstVal).Type)
-		}
-		if (rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array) && rv.Len() == 2 {
-			if err := assignCellValue(dv.Field(dstKey), rv.Index(0).Interface(), ft.Field(dstKey).Type); err != nil {
-				return err
-			}
-			return assignCellValue(dv.Field(dstVal), rv.Index(1).Interface(), ft.Field(dstVal).Type)
-		}
-	}
-
-	if rv.Kind() == reflect.Slice && ft.Kind() == reflect.Slice {
-		if rv.IsNil() {
-			dv.Set(reflect.Zero(ft))
+	case (rk == reflect.Slice || rk == reflect.Array) && (fk == reflect.Slice || fk == reflect.Array):
+		if fk == reflect.Slice && rk == reflect.Slice && rv.IsNil() {
+			dv.SetZero()
 			return nil
 		}
-		n := rv.Len()
-		out := reflect.MakeSlice(ft, n, n)
-		elemType := ft.Elem()
-		for i := range n {
-			if err := assignCellValue(out.Index(i), rv.Index(i).Interface(), elemType); err != nil {
+		dst := dv
+		if fk == reflect.Slice {
+			dst = reflect.MakeSlice(ft, rv.Len(), rv.Len())
+			dv.Set(dst)
+		} else if rv.Len() != ft.Len() {
+			return fmt.Errorf("ckexec: cannot assign %d-element %v into [%d]%v", rv.Len(), rv.Type(), ft.Len(), ft.Elem())
+		}
+		for i := range rv.Len() {
+			if err := assignCellValue(dst.Index(i), rv.Index(i).Interface(), ft.Elem()); err != nil {
 				return err
 			}
 		}
-		dv.Set(out)
 		return nil
-	}
-	if rv.Kind() == reflect.Map && ft.Kind() == reflect.Slice {
-		if _, _, ok := mapEntryFields(ft.Elem()); ok {
-			return assignMapEntrySlice(dv, rv, ft)
+	case rk == reflect.Map && fk == reflect.Slice:
+		if kIdx, vIdx, ok := mapEntryFields(ft.Elem()); ok {
+			if rv.IsNil() {
+				dv.SetZero()
+				return nil
+			}
+			out, i := reflect.MakeSlice(ft, rv.Len(), rv.Len()), 0
+			dv.Set(out)
+			for it := rv.MapRange(); it.Next(); i++ {
+				if err := assignPair(out.Index(i), kIdx, vIdx, it.Key().Interface(), it.Value().Interface()); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
-	}
-	if (rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array) && ft.Kind() == reflect.Array {
-		return assignArrayValue(dv, rv, ft)
-	}
-	if (rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array) && isPlainTupleStruct(ft) {
-		return assignTupleStructFromSlice(dv, rv, ft)
-	}
-	if rv.Kind() == reflect.Map && isPlainTupleStruct(ft) {
-		return assignTupleStructFromMap(dv, rv, ft)
-	}
-
-	if rv.Kind() == ft.Kind() && rv.Type().ConvertibleTo(ft) {
+	case (rk == reflect.Slice || rk == reflect.Array || rk == reflect.Map) && isPlainTupleStruct(ft):
+		return assignTupleStruct(dv, rv, ft)
+	case (rk == fk || (fk == reflect.String && rv.Type() == bytesType) || (ft == bytesType && rv.Type() == reflect.TypeFor[string]())) && rv.Type().ConvertibleTo(ft):
 		dv.Set(rv.Convert(ft))
 		return nil
 	}
 	return fmt.Errorf("ckexec: cannot assign value of type %T into field of type %v", val, ft)
 }
-
-func assignMapValue(dv, rv reflect.Value, ft reflect.Type) error {
-	kt, vt := ft.Key(), ft.Elem()
-	switch rv.Kind() {
-	case reflect.Map:
-		if rv.IsNil() {
-			dv.Set(reflect.Zero(ft))
-			return nil
-		}
-		out := reflect.MakeMapWithSize(ft, rv.Len())
-		it := rv.MapRange()
-		for it.Next() {
-			kVal := reflect.New(kt).Elem()
-			if err := assignCellValue(kVal, it.Key().Interface(), kt); err != nil {
-				return err
-			}
-			if kVal.IsValid() && !kVal.Comparable() {
-				return fmt.Errorf("ckexec: map key of type %v is not comparable", kVal.Type())
-			}
-			vVal := reflect.New(vt).Elem()
-			if err := assignCellValue(vVal, it.Value().Interface(), vt); err != nil {
-				return err
-			}
-			out.SetMapIndex(kVal, vVal)
-		}
-		dv.Set(out)
-		return nil
-	case reflect.Slice, reflect.Array:
-		if rv.Kind() == reflect.Slice && rv.IsNil() {
-			dv.Set(reflect.Zero(ft))
-			return nil
-		}
-		n := rv.Len()
-		elem := rv.Type().Elem()
-		kIdx, vIdx, isEntry := mapEntryFields(elem)
-		out := reflect.MakeMapWithSize(ft, n)
-		for i := range n {
-			item := rv.Index(i)
-			for item.Kind() == reflect.Interface && !item.IsNil() {
-				item = item.Elem()
-			}
-			itemKey, itemVal, ok := mapEntryFields(item.Type())
-			if !ok {
-				if isEntry {
-					itemKey, itemVal, ok = kIdx, vIdx, true
+func assignSpecialType(dv reflect.Value, val any, ft reflect.Type) (bool, error) {
+	if b, ok := val.([]byte); ok && (ft == timeType || ft == addrType) {
+		val = string(b)
+	}
+	var out any
+	var err error
+	switch ft {
+	case timeType:
+		switch tv := val.(type) {
+		case interface{ Time() time.Time }:
+			out = tv.Time()
+		case cktype.Ticks64:
+			out, err = tv.Time()
+		case string:
+			for _, l := range [...]string{time.RFC3339Nano, "2006-01-02 15:04:05.999999999", "2006-01-02 15:04:05", "2006-01-02"} {
+				if out, err = time.Parse(l, tv); err == nil {
+					break
 				}
 			}
-			if !ok {
-				return fmt.Errorf("ckexec: cannot assign %s element at index %d into map %v", item.Type(), i, ft)
-			}
-			kVal := reflect.New(kt).Elem()
-			if err := assignCellValue(kVal, item.Field(itemKey).Interface(), kt); err != nil {
-				return err
-			}
-			if kVal.IsValid() && !kVal.Comparable() {
-				return fmt.Errorf("ckexec: map key of type %v is not comparable", kVal.Type())
-			}
-			vVal := reflect.New(vt).Elem()
-			if err := assignCellValue(vVal, item.Field(itemVal).Interface(), vt); err != nil {
-				return err
-			}
-			out.SetMapIndex(kVal, vVal)
 		}
-		dv.Set(out)
-		return nil
-	default:
+	case addrType:
+		switch av := val.(type) {
+		case [4]byte:
+			out = netip.AddrFrom4(av)
+		case [16]byte:
+			out = netip.AddrFrom16(av)
+		case string:
+			out, err = netip.ParseAddr(av)
+		}
+	case reflect.TypeFor[cktype.UUID]():
+		if raw, ok := val.([16]byte); ok {
+			out = cktype.UUID(raw)
+		}
+	case reflect.TypeFor[cktype.DateTime64]():
+		if tv, ok := val.(cktype.Ticks64); ok {
+			var loc *time.Location
+			if loc, err = time.LoadLocation(tv.TZ); err == nil {
+				out, err = cktype.DateTime64FromTicks(tv.Ticks, tv.Precision, cktype.WithLocation(loc))
+			}
+		}
+	case reflect.TypeFor[cktype.Point]():
+		if arr, ok := val.([2]float64); ok {
+			out, err = cktype.NewPoint(arr[0], arr[1])
+		}
+	}
+	if err == nil && out != nil {
+		dv.Set(reflect.ValueOf(out))
+	}
+	return err != nil || out != nil, err
+}
+func assignMapValue(dv, rv reflect.Value, ft reflect.Type) error {
+	rk := rv.Kind()
+	if rk != reflect.Map && rk != reflect.Slice && rk != reflect.Array {
 		return fmt.Errorf("ckexec: cannot assign %v into map %v", rv.Type(), ft)
 	}
-}
-
-func assignMapEntrySlice(dv, rv reflect.Value, ft reflect.Type) error {
-	if rv.IsNil() {
-		dv.Set(reflect.Zero(ft))
+	if (rk == reflect.Map || rk == reflect.Slice) && rv.IsNil() {
+		dv.SetZero()
 		return nil
 	}
-	elemType := ft.Elem()
-	kIdx, vIdx, _ := mapEntryFields(elemType)
-	kType, vType := elemType.Field(kIdx).Type, elemType.Field(vIdx).Type
-	out := reflect.MakeSlice(ft, 0, rv.Len())
-	it := rv.MapRange()
-	for it.Next() {
-		entry := reflect.New(elemType).Elem()
-		if err := assignCellValue(entry.Field(kIdx), it.Key().Interface(), kType); err != nil {
+	kt, vt, out := ft.Key(), ft.Elem(), reflect.MakeMapWithSize(ft, rv.Len())
+	put := func(kSrc, vSrc any) error {
+		kVal, vVal := reflect.New(kt).Elem(), reflect.New(vt).Elem()
+		if err := assignCellValue(kVal, kSrc, kt); err != nil {
 			return err
 		}
-		if err := assignCellValue(entry.Field(vIdx), it.Value().Interface(), vType); err != nil {
+		if !kVal.Comparable() {
+			return fmt.Errorf("ckexec: map key of type %v is not comparable", kVal.Type())
+		}
+		if err := assignCellValue(vVal, vSrc, vt); err != nil {
 			return err
 		}
-		out = reflect.Append(out, entry)
+		out.SetMapIndex(kVal, vVal)
+		return nil
+	}
+	if rk == reflect.Map {
+		for it := rv.MapRange(); it.Next(); {
+			if err := put(it.Key().Interface(), it.Value().Interface()); err != nil {
+				return err
+			}
+		}
+	} else {
+		for i := range rv.Len() {
+			if kSrc, vSrc, ok := extractPair(rv.Index(i)); !ok {
+				return fmt.Errorf("ckexec: cannot assign element at index %d into map %v", i, ft)
+			} else if err := put(kSrc, vSrc); err != nil {
+				return err
+			}
+		}
 	}
 	dv.Set(out)
 	return nil
 }
-
-func assignArrayValue(dv, rv reflect.Value, ft reflect.Type) error {
-	if rv.Len() != ft.Len() {
-		return fmt.Errorf("ckexec: cannot assign %d-element %v into [%d]%v", rv.Len(), rv.Type(), ft.Len(), ft.Elem())
-	}
-	elemType := ft.Elem()
-	for i := range ft.Len() {
-		if err := assignCellValue(dv.Index(i), rv.Index(i).Interface(), elemType); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func assignTupleStructFromSlice(dv, rv reflect.Value, ft reflect.Type) error {
-	layout, err := cachedStructLayout(ft)
+func assignTupleStruct(dv, rv reflect.Value, ft reflect.Type) error {
+	layout, err := tupleLayout(ft)
 	if err != nil {
 		return err
 	}
-	if layout.embeddedPtr != "" {
-		return fmt.Errorf("%w: %v.%s", ErrEmbeddedPointerField, ft, layout.embeddedPtr)
+	if rv.Kind() == reflect.Map {
+		if rv.Type().Key().Kind() != reflect.String {
+			return fmt.Errorf("ckexec: cannot assign map with key %v into struct %v", rv.Type().Key(), ft)
+		}
+		for it := rv.MapRange(); it.Next(); {
+			k := it.Key().String()
+			idx := slices.IndexFunc(layout.ordered, func(fd directFieldDesc) bool { return fieldColName(fd) == k })
+			if idx < 0 {
+				idx = slices.IndexFunc(layout.ordered, func(fd directFieldDesc) bool { return fd.name == k })
+			}
+			if idx >= 0 {
+				fd := layout.ordered[idx]
+				if err := assignCellValue(dv.FieldByIndex(fd.indexPath), it.Value().Interface(), fd.fieldType); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	}
 	if rv.Len() != len(layout.ordered) {
 		return fmt.Errorf("ckexec: tuple has %d fields, struct %v has %d mapped fields", rv.Len(), ft, len(layout.ordered))
@@ -789,251 +596,85 @@ func assignTupleStructFromSlice(dv, rv reflect.Value, ft reflect.Type) error {
 	}
 	return nil
 }
-
-func tupleStructFieldLookup(layout structLayout) map[string]directFieldDesc {
-	m := make(map[string]directFieldDesc, len(layout.ordered)*2)
-	for _, fd := range layout.ordered {
-		colName := fd.tagName
-		if colName == "" {
-			colName = toSnake(fd.name)
-		}
-		m[colName] = fd
-		if _, exists := m[fd.name]; !exists {
-			m[fd.name] = fd
-		}
-	}
-	return m
-}
-
-func assignTupleStructFromMap(dv, rv reflect.Value, ft reflect.Type) error {
-	if rv.Type().Key().Kind() != reflect.String {
-		return fmt.Errorf("ckexec: cannot assign map with key %v into struct %v", rv.Type().Key(), ft)
-	}
-	layout, err := cachedStructLayout(ft)
-	if err != nil {
-		return err
-	}
-	if layout.embeddedPtr != "" {
-		return fmt.Errorf("%w: %v.%s", ErrEmbeddedPointerField, ft, layout.embeddedPtr)
-	}
-	lookup := tupleStructFieldLookup(layout)
-	it := rv.MapRange()
-	for it.Next() {
-		key := it.Key().String()
-		fd, ok := lookup[key]
-		if !ok {
-			continue
-		}
-		if err := assignCellValue(dv.FieldByIndex(fd.indexPath), it.Value().Interface(), fd.fieldType); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func assignJSONCellValue(dv reflect.Value, raw jsontext.Value, ft reflect.Type) error {
-	trimmed := jsontext.Value(bytes.TrimSpace(raw))
-	if len(trimmed) == 0 || trimmed.Kind() == 'n' {
-		return assignCellValue(dv, nil, ft)
-	}
-	raw = trimmed
-
-	if ft.Kind() == reflect.Pointer {
-		elem := reflect.New(ft.Elem())
-		if err := assignJSONCellValue(elem.Elem(), raw, ft.Elem()); err != nil {
-			return err
-		}
-		dv.Set(elem)
-		return nil
-	}
-
-	if elemType, isNullable, isOption := isNullableWrapper(ft); isNullable || isOption {
-		elem := reflect.New(elemType).Elem()
-		if err := assignJSONCellValue(elem, raw, elemType); err != nil {
-			return err
-		}
-		if isNullable {
-			dv.Field(0).Set(elem)
-			dv.Field(1).SetBool(true)
-			return nil
-		}
-		_, err := scanIntoValue(dv, elem.Interface(), ft)
-		return err
-	}
-
-	if ft == jsontextValueType {
-		dv.Set(reflect.ValueOf(jsontext.Value(bytes.Clone(raw))))
-		return nil
-	}
-	if ft == stdjsonRawMessageType {
-		dv.Set(reflect.ValueOf(stdjson.RawMessage(bytes.Clone(raw))))
-		return nil
-	}
-	if ft == timeType {
-		if raw.Kind() == '"' {
-			var s string
-			if err := jsonv2.Unmarshal(raw, &s); err != nil {
-				return err
-			}
-			tm, err := parseClickHouseTimeString(s)
-			if err != nil {
-				return err
-			}
-			dv.Set(reflect.ValueOf(tm))
-			return nil
-		}
-		var tm time.Time
-		if err := jsonv2.Unmarshal(raw, &tm); err == nil {
-			dv.Set(reflect.ValueOf(tm))
-			return nil
-		}
-		return fmt.Errorf("ckexec: cannot decode JSON %s into time.Time", raw)
-	}
-	if ft == netipAddrType {
-		if raw.Kind() == '"' {
-			var s string
-			if err := jsonv2.Unmarshal(raw, &s); err != nil {
-				return err
-			}
-			addr, err := netip.ParseAddr(s)
-			if err != nil {
-				return err
-			}
-			dv.Set(reflect.ValueOf(addr))
-			return nil
-		}
-	}
-	if ft == dynamicType {
-		if raw.Kind() == '{' {
-			var d cktype.Dynamic
-			if err := d.UnmarshalJSON(raw); err == nil {
-				dv.Set(reflect.ValueOf(d))
-				return nil
-			}
-		}
+func decodeJSONCell(dv reflect.Value, raw jsontext.Value, ft reflect.Type) (any, bool, error) {
+	switch ft {
+	case reflect.TypeFor[jsontext.Value](), reflect.TypeFor[stdjson.RawMessage]():
+		dv.Set(reflect.ValueOf(bytes.Clone(raw)).Convert(ft))
+		return nil, true, nil
+	case reflect.TypeFor[cktype.Dynamic]():
 		d, err := decodeJSONDynamic(raw)
-		if err != nil {
-			return err
+		if err == nil {
+			dv.Set(reflect.ValueOf(d))
 		}
-		dv.Set(reflect.ValueOf(d))
-		return nil
-	}
-	if ft == variantType {
-		if raw.Kind() == '{' {
-			var v cktype.Variant
-			if err := v.UnmarshalJSON(raw); err == nil {
-				dv.Set(reflect.ValueOf(v))
-				return nil
+		return nil, true, err
+	case reflect.TypeFor[cktype.Variant]():
+		var v cktype.Variant
+		if raw.Kind() != '{' || v.UnmarshalJSON(raw) != nil {
+			v = cktype.Variant{}
+			d, err := decodeJSONDynamic(raw)
+			if err == nil && !d.IsNull() {
+				v, err = cktype.NewVariant(d.Type(), d.Value())
 			}
-		}
-		v, err := decodeJSONVariant(raw)
-		if err != nil {
-			return err
+			if err != nil {
+				return nil, true, err
+			}
 		}
 		dv.Set(reflect.ValueOf(v))
-		return nil
-	}
-
-	if isNumericOrBoolKind(ft.Kind()) {
-		switch raw.Kind() {
-		case '0':
-			return assignCellValue(dv, string(raw), ft)
-		case '"':
-			var s string
-			if err := jsonv2.Unmarshal(raw, &s); err != nil {
-				return err
-			}
-			return assignCellValue(dv, s, ft)
-		case 't', 'f':
-			return assignCellValue(dv, raw.Kind() == 't', ft)
-		default:
-			return fmt.Errorf("ckexec: cannot decode JSON %s into %v", raw.Kind(), ft)
+		return nil, true, nil
+	case bytesType:
+		if b, err := unmarshalJSON[[]byte](raw); raw.Kind() == '"' && err == nil {
+			dv.SetBytes(b)
+			return nil, true, nil
 		}
 	}
-
-	if ft.Kind() == reflect.String {
-		switch raw.Kind() {
-		case '"':
-			var s string
-			if err := jsonv2.Unmarshal(raw, &s); err != nil {
-				return err
-			}
-			dv.SetString(s)
-			return nil
-		case '0':
-			dv.SetString(string(raw))
-			return nil
+	var scalar any
+	var err error
+	switch raw.Kind() {
+	case '"':
+		if scalar, err = unmarshalJSON[string](raw); err != nil {
+			return nil, true, err
+		}
+	case '0':
+		scalar = string(raw)
+	case 't', 'f':
+		scalar = raw.Kind() == 't'
+	case '{':
+		if ft.Kind() == reflect.Map || isPlainTupleStruct(ft) || (ft.Kind() == reflect.Slice && func() bool { _, _, ok := mapEntryFields(ft.Elem()); return ok }()) {
+			return unmarshalNext[map[string]jsontext.Value](raw, jsontext.AllowDuplicateNames(true))
+		}
+	case '[':
+		if ft.Kind() == reflect.Map {
+			return unmarshalNext[[][2]jsontext.Value](raw)
+		}
+		if ft.Kind() == reflect.Slice || (ft.Kind() == reflect.Array && !isJSONUnmarshaler(ft)) || isPlainTupleStruct(ft) {
+			return unmarshalNext[[]jsontext.Value](raw)
 		}
 	}
-
-	if reflect.PointerTo(ft).Implements(cellScannerType) {
-		var scalar any
-		switch raw.Kind() {
-		case '"':
-			var s string
-			if err := jsonv2.Unmarshal(raw, &s); err == nil {
-				scalar = s
-			}
-		case '0':
-			scalar = string(raw)
-		case 't', 'f':
-			scalar = raw.Kind() == 't'
+	if scalar != nil {
+		if k := ft.Kind(); k == reflect.Bool || (k >= reflect.Int && k <= reflect.Float64) || k == reflect.String || ft == timeType || ft == addrType || ft == bytesType {
+			return scalar, false, nil
 		}
-		if scalar != nil {
-			if _, err := scanIntoValue(dv, scalar, ft); err == nil {
-				return nil
-			} else if !reflect.PointerTo(ft).Implements(stdJSONUnmarshalerType) && !reflect.PointerTo(ft).Implements(jsonV2UnmarshalerType) {
-				return err
-			}
+		if handled, err := scanIntoValue(dv, scalar, ft); handled && (err == nil || !isJSONUnmarshaler(ft)) {
+			return nil, true, err
 		}
 	}
-
-	switch ft.Kind() {
-	case reflect.Map:
-		return assignJSONMapValue(dv, raw, ft)
-	case reflect.Slice:
-		if ft == byteSliceType && raw.Kind() == '"' {
-			var b []byte
-			if err := jsonv2.Unmarshal(raw, &b); err == nil {
-				dv.SetBytes(b)
-				return nil
-			}
-			var s string
-			if err := jsonv2.Unmarshal(raw, &s); err != nil {
-				return err
-			}
-			dv.SetBytes([]byte(s))
-			return nil
-		}
-		return assignJSONSliceValue(dv, raw, ft)
-	case reflect.Array:
-		if !reflect.PointerTo(ft).Implements(stdJSONUnmarshalerType) && !reflect.PointerTo(ft).Implements(jsonV2UnmarshalerType) {
-			return assignJSONArrayValue(dv, raw, ft)
-		}
-	case reflect.Struct:
-		if isPlainTupleStruct(ft) {
-			return assignJSONTupleStruct(dv, raw, ft)
-		}
+	if ft.Kind() == reflect.Map || isPlainTupleStruct(ft) {
+		return nil, true, fmt.Errorf("ckexec: cannot decode JSON %s into %v", raw.Kind(), ft)
 	}
-
-	if dv.CanAddr() {
-		dst := dv.Addr().Interface()
-		if err := jsonv2.Unmarshal(raw, dst); err == nil {
-			return nil
-		}
-		if err := jsonv2.Unmarshal(raw, dst, jsonv2.StringifyNumbers(true)); err == nil {
-			return nil
-		}
+	if dv.CanAddr() && (jsonv2.Unmarshal(raw, dv.Addr().Interface()) == nil || jsonv2.Unmarshal(raw, dv.Addr().Interface(), jsonv2.StringifyNumbers(true)) == nil) {
+		return nil, true, nil
 	}
-	var generic any
-	if raw.Kind() == '0' {
-		generic = stdjson.Number(raw)
-	} else if err := jsonv2.Unmarshal(raw, &generic); err != nil {
-		return err
+	if scalar != nil {
+		return scalar, false, nil
 	}
-	return assignCellValue(dv, generic, ft)
+	return unmarshalNext[any](raw)
 }
-
+func dynOrErr[T any](typ string, v T, err error) (cktype.Dynamic, error) {
+	if err != nil {
+		return cktype.Dynamic{}, err
+	}
+	return cktype.NewDynamic(typ, v)
+}
 func decodeJSONDynamic(raw jsontext.Value) (cktype.Dynamic, error) {
 	switch raw.Kind() {
 	case 'n':
@@ -1041,383 +682,85 @@ func decodeJSONDynamic(raw jsontext.Value) (cktype.Dynamic, error) {
 	case 't', 'f':
 		return cktype.NewDynamic("Bool", raw.Kind() == 't')
 	case '"':
-		var s string
-		if err := jsonv2.Unmarshal(raw, &s); err != nil {
-			return cktype.Dynamic{}, err
-		}
-		return cktype.NewDynamic("String", s)
+		s, err := unmarshalJSON[string](raw)
+		return dynOrErr("String", s, err)
 	case '0':
-		s := string(raw)
-		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if n, err := strconv.ParseInt(string(raw), 10, 64); err == nil {
 			return cktype.NewDynamic("Int64", n)
-		}
-		if u, err := strconv.ParseUint(s, 10, 64); err == nil {
+		} else if u, err := strconv.ParseUint(string(raw), 10, 64); err == nil {
 			return cktype.NewDynamic("UInt64", u)
 		}
-		f, err := strconv.ParseFloat(s, 64)
-		if err != nil {
-			return cktype.Dynamic{}, err
-		}
-		return cktype.NewDynamic("Float64", f)
+		f, err := strconv.ParseFloat(string(raw), 64)
+		return dynOrErr("Float64", f, err)
 	case '[':
-		var items []jsontext.Value
-		if err := jsonv2.Unmarshal(raw, &items); err != nil {
-			return cktype.Dynamic{}, err
-		}
+		items, err := unmarshalJSON[[]jsontext.Value](raw)
 		arr := make([]cktype.Dynamic, len(items))
-		for i, item := range items {
-			d, err := decodeJSONDynamic(item)
-			if err != nil {
-				return cktype.Dynamic{}, err
-			}
-			arr[i] = d
+		for i := 0; err == nil && i < len(items); i++ {
+			arr[i], err = decodeJSONDynamic(items[i])
 		}
-		return cktype.NewDynamic("Array(Dynamic)", arr)
+		return dynOrErr("Array(Dynamic)", arr, err)
 	case '{':
+		var d cktype.Dynamic
+		if d.UnmarshalJSON(raw) == nil {
+			return d, nil
+		}
 		doc, err := cktype.ParseJSONDoc(raw)
-		if err != nil {
-			return cktype.Dynamic{}, err
-		}
-		return cktype.NewDynamic("JSON", doc)
-	default:
-		return cktype.Dynamic{}, fmt.Errorf("ckexec: unsupported JSON token %s for Dynamic", raw.Kind())
+		return dynOrErr("JSON", doc, err)
 	}
+	return cktype.Dynamic{}, fmt.Errorf("ckexec: unsupported JSON token %s for Dynamic", raw.Kind())
 }
-
-func decodeJSONVariant(raw jsontext.Value) (cktype.Variant, error) {
-	d, err := decodeJSONDynamic(raw)
-	if err != nil {
-		return cktype.Variant{}, err
-	}
-	if d.IsNull() {
-		return cktype.NullVariant(), nil
-	}
-	return cktype.NewVariant(d.Type(), d.Value())
-}
-
-func assignJSONMapValue(dv reflect.Value, raw jsontext.Value, ft reflect.Type) error {
-	kt, vt := ft.Key(), ft.Elem()
-	switch raw.Kind() {
-	case '{':
-		dec := jsontext.NewDecoder(bytes.NewReader(raw))
-		if _, err := dec.ReadToken(); err != nil {
-			return err
-		}
-		out := reflect.MakeMap(ft)
-		for dec.PeekKind() != '}' {
-			kTok, err := dec.ReadToken()
-			if err != nil {
-				return err
-			}
-			keyStr := kTok.String()
-			vRaw, err := dec.ReadValue()
-			if err != nil {
-				return err
-			}
-			kVal := reflect.New(kt).Elem()
-			if err := assignCellValue(kVal, keyStr, kt); err != nil {
-				return err
-			}
-			if kVal.IsValid() && !kVal.Comparable() {
-				return fmt.Errorf("ckexec: map key of type %v is not comparable", kVal.Type())
-			}
-			vVal := reflect.New(vt).Elem()
-			if err := assignJSONCellValue(vVal, vRaw, vt); err != nil {
-				return err
-			}
-			out.SetMapIndex(kVal, vVal)
-		}
-		if _, err := dec.ReadToken(); err != nil {
-			return err
-		}
-		dv.Set(out)
-		return nil
-	case '[':
-		var pairs [][2]jsontext.Value
-		if err := jsonv2.Unmarshal(raw, &pairs); err != nil {
-			return err
-		}
-		out := reflect.MakeMapWithSize(ft, len(pairs))
-		for _, pair := range pairs {
-			kVal := reflect.New(kt).Elem()
-			if err := assignJSONCellValue(kVal, pair[0], kt); err != nil {
-				return err
-			}
-			if kVal.IsValid() && !kVal.Comparable() {
-				return fmt.Errorf("ckexec: map key of type %v is not comparable", kVal.Type())
-			}
-			vVal := reflect.New(vt).Elem()
-			if err := assignJSONCellValue(vVal, pair[1], vt); err != nil {
-				return err
-			}
-			out.SetMapIndex(kVal, vVal)
-		}
-		dv.Set(out)
-		return nil
-	default:
-		return fmt.Errorf("ckexec: cannot decode JSON %s into map %v", raw.Kind(), ft)
-	}
-}
-
-func assignJSONSliceValue(dv reflect.Value, raw jsontext.Value, ft reflect.Type) error {
-	elemType := ft.Elem()
-	if kIdx, vIdx, ok := mapEntryFields(elemType); ok && raw.Kind() == '{' {
-		dec := jsontext.NewDecoder(bytes.NewReader(raw))
-		if _, err := dec.ReadToken(); err != nil {
-			return err
-		}
-		kType, vType := elemType.Field(kIdx).Type, elemType.Field(vIdx).Type
-		out := reflect.MakeSlice(ft, 0, 8)
-		for dec.PeekKind() != '}' {
-			kTok, err := dec.ReadToken()
-			if err != nil {
-				return err
-			}
-			keyStr := kTok.String()
-			vRaw, err := dec.ReadValue()
-			if err != nil {
-				return err
-			}
-			entry := reflect.New(elemType).Elem()
-			if err := assignCellValue(entry.Field(kIdx), keyStr, kType); err != nil {
-				return err
-			}
-			if err := assignJSONCellValue(entry.Field(vIdx), vRaw, vType); err != nil {
-				return err
-			}
-			out = reflect.Append(out, entry)
-		}
-		if _, err := dec.ReadToken(); err != nil {
-			return err
-		}
-		dv.Set(out)
-		return nil
-	}
-	var items []jsontext.Value
-	if err := jsonv2.Unmarshal(raw, &items); err != nil {
-		return err
-	}
-	out := reflect.MakeSlice(ft, len(items), len(items))
-	for i, item := range items {
-		if err := assignJSONCellValue(out.Index(i), item, elemType); err != nil {
-			return err
-		}
-	}
-	dv.Set(out)
-	return nil
-}
-
-func assignJSONArrayValue(dv reflect.Value, raw jsontext.Value, ft reflect.Type) error {
-	var items []jsontext.Value
-	if err := jsonv2.Unmarshal(raw, &items); err != nil {
-		return err
-	}
-	if len(items) != ft.Len() {
-		return fmt.Errorf("ckexec: JSON array has %d items, want %d for %v", len(items), ft.Len(), ft)
-	}
-	elemType := ft.Elem()
-	for i, item := range items {
-		if err := assignJSONCellValue(dv.Index(i), item, elemType); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func assignJSONTupleStruct(dv reflect.Value, raw jsontext.Value, ft reflect.Type) error {
-	layout, err := cachedStructLayout(ft)
-	if err != nil {
-		return err
-	}
-	if layout.embeddedPtr != "" {
-		return fmt.Errorf("%w: %v.%s", ErrEmbeddedPointerField, ft, layout.embeddedPtr)
-	}
-	switch raw.Kind() {
-	case '[':
-		var items []jsontext.Value
-		if err := jsonv2.Unmarshal(raw, &items); err != nil {
-			return err
-		}
-		if len(items) != len(layout.ordered) {
-			return fmt.Errorf("ckexec: JSON tuple has %d items, struct %v has %d mapped fields", len(items), ft, len(layout.ordered))
-		}
-		for i, fd := range layout.ordered {
-			if err := assignJSONCellValue(dv.FieldByIndex(fd.indexPath), items[i], fd.fieldType); err != nil {
-				return err
-			}
-		}
-		return nil
-	case '{':
-		lookup := tupleStructFieldLookup(layout)
-		dec := jsontext.NewDecoder(bytes.NewReader(raw))
-		if _, err := dec.ReadToken(); err != nil {
-			return err
-		}
-		for dec.PeekKind() != '}' {
-			kTok, err := dec.ReadToken()
-			if err != nil {
-				return err
-			}
-			keyStr := kTok.String()
-			vRaw, err := dec.ReadValue()
-			if err != nil {
-				return err
-			}
-			fd, ok := lookup[keyStr]
-			if !ok {
-				continue
-			}
-			if err := assignJSONCellValue(dv.FieldByIndex(fd.indexPath), vRaw, fd.fieldType); err != nil {
-				return err
-			}
-		}
-		if _, err := dec.ReadToken(); err != nil {
-			return err
-		}
-		return nil
-	default:
-		return fmt.Errorf("ckexec: cannot decode JSON %s into struct %v", raw.Kind(), ft)
-	}
-}
-
-func assignNumeric(dv, rv reflect.Value, ft reflect.Type) bool {
-	switch ft.Kind() {
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		var v int64
-		switch rv.Kind() {
-		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-			v = rv.Int()
-		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-			u := rv.Uint()
-			if u > math.MaxInt64 {
-				return false
-			}
-			v = int64(u)
-		case reflect.Float32, reflect.Float64:
-			f := rv.Float()
-			const (
-				minInt64Float = -0x1p63
-				maxInt64Float = 0x1p63
-			)
-			if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < minInt64Float || f >= maxInt64Float {
-				return false
-			}
-			v = int64(f)
-		case reflect.String:
-			parsed, err := strconv.ParseInt(strings.TrimSpace(rv.String()), 10, ft.Bits())
-			if err != nil {
-				return false
-			}
-			v = parsed
-		default:
-			return false
-		}
-		if dv.OverflowInt(v) {
-			return false
-		}
-		dv.SetInt(v)
-		return true
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		var u uint64
-		switch rv.Kind() {
-		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-			u = rv.Uint()
-		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-			n := rv.Int()
-			if n < 0 {
-				return false
-			}
-			u = uint64(n)
-		case reflect.Float32, reflect.Float64:
-			f := rv.Float()
-			const maxUint64Float = 0x1p64
-			if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < 0 || f >= maxUint64Float {
-				return false
-			}
-			u = uint64(f)
-		case reflect.String:
-			parsed, err := strconv.ParseUint(strings.TrimSpace(rv.String()), 10, ft.Bits())
-			if err != nil {
-				return false
-			}
-			u = parsed
-		default:
-			return false
-		}
-		if dv.OverflowUint(u) {
-			return false
-		}
+func setNum(dv reflect.Value, ft reflect.Type, i int64, u uint64, f float64, okI, okU, okB, b bool) bool {
+	switch {
+	case dv.CanInt() && okI && !dv.OverflowInt(i):
+		dv.SetInt(i)
+	case dv.CanUint() && okU && !dv.OverflowUint(u):
 		dv.SetUint(u)
-		return true
-	case reflect.Float32, reflect.Float64:
-		var f float64
-		switch rv.Kind() {
-		case reflect.Float32, reflect.Float64:
-			f = rv.Float()
-		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-			f = float64(rv.Int())
-		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-			f = float64(rv.Uint())
-		case reflect.String:
-			s := strings.TrimSpace(rv.String())
-			if sp, ok := chtype.ParseSpecialFloat(s); ok {
-				f = sp
-			} else {
-				parsed, err := strconv.ParseFloat(s, ft.Bits())
-				if err != nil {
-					return false
-				}
-				f = parsed
-			}
-		default:
-			return false
-		}
-		if !math.IsNaN(f) && !math.IsInf(f, 0) && dv.OverflowFloat(f) {
-			return false
-		}
+	case dv.CanFloat() && (math.IsNaN(f) || math.IsInf(f, 0) || !dv.OverflowFloat(f)):
 		dv.SetFloat(f)
-		return true
-	case reflect.Bool:
-		switch rv.Kind() {
-		case reflect.Bool:
-			dv.SetBool(rv.Bool())
-			return true
-		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-			if u := rv.Uint(); u <= 1 {
-				dv.SetBool(u == 1)
-				return true
+	case ft.Kind() == reflect.Bool && okB:
+		dv.SetBool(b)
+	default:
+		return false
+	}
+	return true
+}
+func assignNumeric(dv, rv reflect.Value, ft reflect.Type) bool {
+	switch rv.Type() {
+	case reflect.TypeFor[cktype.Date](), reflect.TypeFor[cktype.Date32](), reflect.TypeFor[cktype.Time]():
+		return false
+	}
+	switch rk := rv.Kind(); {
+	case rk == reflect.String:
+		s, bits := strings.TrimSpace(rv.String()), ft.Bits()
+		switch {
+		case dv.CanInt():
+			v, err := strconv.ParseInt(s, 10, bits)
+			return err == nil && setNum(dv, ft, v, 0, 0, true, false, false, false)
+		case dv.CanUint():
+			u, err := strconv.ParseUint(s, 10, bits)
+			return err == nil && setNum(dv, ft, 0, u, 0, false, true, false, false)
+		case ft.Kind() == reflect.Bool:
+			b, err := strconv.ParseBool(s)
+			return err == nil && setNum(dv, ft, 0, 0, 0, false, false, true, b)
+		case dv.CanFloat():
+			if f, ok := chtype.ParseSpecialFloat(s); ok {
+				return setNum(dv, ft, 0, 0, f, false, false, false, false)
 			}
-		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-			if n := rv.Int(); n == 0 || n == 1 {
-				dv.SetBool(n == 1)
-				return true
-			}
-		case reflect.Float32, reflect.Float64:
-			f := rv.Float()
-			if !math.IsNaN(f) && (f == 0 || f == 1) {
-				dv.SetBool(f == 1)
-				return true
-			}
-		case reflect.String:
-			b, err := strconv.ParseBool(strings.TrimSpace(rv.String()))
-			if err == nil {
-				dv.SetBool(b)
-				return true
-			}
+			f, err := strconv.ParseFloat(s, bits)
+			return err == nil && setNum(dv, ft, 0, 0, f, false, false, false, false)
 		}
+	case rv.CanInt():
+		v := rv.Int()
+		return setNum(dv, ft, v, uint64(v), float64(v), true, v >= 0, v == 0 || v == 1, v == 1)
+	case rv.CanUint():
+		u := rv.Uint()
+		return setNum(dv, ft, int64(u), u, float64(u), u <= math.MaxInt64, true, u <= 1, u == 1)
+	case rv.CanFloat():
+		f := rv.Float()
+		ex := math.Trunc(f) == f
+		return setNum(dv, ft, int64(f), uint64(f), f, ex && f >= -0x1p63 && f < 0x1p63, ex && f >= 0 && f < 0x1p64, f == 0 || f == 1, f == 1)
+	case rk == reflect.Bool:
+		return setNum(dv, ft, 0, 0, 0, false, false, true, rv.Bool())
 	}
 	return false
-}
-
-func parseClickHouseTimeString(s string) (time.Time, error) {
-	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
-		return t, nil
-	}
-	if t, err := time.Parse("2006-01-02 15:04:05.999999999", s); err == nil {
-		return t, nil
-	}
-	if t, err := time.Parse("2006-01-02 15:04:05", s); err == nil {
-		return t, nil
-	}
-	return time.Parse("2006-01-02", s)
 }

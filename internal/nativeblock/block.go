@@ -13,9 +13,9 @@ import (
 	"io"
 	"slices"
 
+	"github.com/ecospec/go-ckom/internal/bufpool"
 	"github.com/ecospec/go-ckom/internal/chframe"
 	"github.com/ecospec/go-ckom/internal/chtype"
-	"github.com/ecospec/go-ckom/internal/bufpool"
 	"github.com/ecospec/go-ckom/internal/wire"
 )
 
@@ -47,20 +47,16 @@ func (i *BlockInfo) decode(r *wire.Reader) error {
 	var seen uint8
 	for {
 		tag, err := r.ReadUVarInt()
-		if err != nil {
+		if err != nil || tag == 0 {
 			return err
-		}
-		if tag == 0 {
-			return nil
 		}
 		if tag > 2 || seen&(1<<tag) != 0 {
 			return fmt.Errorf("nativeblock: invalid BlockInfo tag %d", tag)
 		}
 		seen |= 1 << tag
-		switch tag {
-		case 1:
+		if tag == 1 {
 			i.Overflows, err = r.ReadBool()
-		case 2:
+		} else {
 			i.BucketNum, err = r.ReadInt32()
 			i.HasBucket = i.BucketNum != -1
 		}
@@ -74,7 +70,6 @@ type NamedColumn struct {
 	Name   string
 	Column Column
 }
-
 type Block struct {
 	Info    BlockInfo
 	Rows    int
@@ -103,17 +98,17 @@ func columnChildren(c Column, visit func(Column) error) error {
 	var children []Column
 	switch x := c.(type) {
 	case *ColNullable:
-		children = []Column{x.Inner}
+		return visit(x.Inner)
 	case *ColArray:
-		children = []Column{x.Values}
+		return visit(x.Values)
 	case *ColLowCardinality:
-		children = []Column{x.Dictionary}
+		return visit(x.Dictionary)
+	case *ColSimpleAggregate:
+		return visit(x.Column)
 	case *ColMap:
 		children = []Column{x.Keys, x.Values}
-	case *ColSimpleAggregate:
-		children = []Column{x.Column}
 	case *ColTuple:
-		return visitNamedColumns(visit, x.Fields)
+		return visitNamed(visit, x.Fields)
 	case *ColVariant:
 		children = x.columns
 	case *ColGeometry:
@@ -122,7 +117,7 @@ func columnChildren(c Column, visit func(Column) error) error {
 	case *ColDynamic:
 		children = x.columns
 	case *ColJSON:
-		return visitNamedColumns(visit, x.typed, x.dynamic)
+		return visitNamed(visit, x.typed, x.dynamic)
 	}
 	for _, child := range children {
 		if err := visit(child); err != nil {
@@ -139,12 +134,16 @@ func validateColumnTree(c Column, depth int) error {
 	return columnChildren(c, func(child Column) error { return validateColumnTree(child, depth+1) })
 }
 
-// Validate checks the block shape and type declarations.
-func (b *Block) Validate() error {
+func (b *Block) checkCounts() error {
 	if err := checkCount(len(b.Columns), maxColumns); err != nil {
 		return err
 	}
-	if err := checkCount(b.Rows, maxRows); err != nil {
+	return checkCount(b.Rows, maxRows)
+}
+
+// Validate checks the block shape and type declarations.
+func (b *Block) Validate() error {
+	if err := b.checkCounts(); err != nil {
 		return err
 	}
 	for _, col := range b.Columns {
@@ -167,9 +166,7 @@ func (b *Block) Validate() error {
 
 func (b *Block) encode(w output, revision int) error {
 	if revision == RevisionTCP {
-		if err := b.Info.encode(w.Writer); err != nil {
-			return err
-		}
+		_ = b.Info.encode(w.Writer)
 	}
 	_ = w.WriteLen(len(b.Columns))
 	if err := w.WriteLen(b.Rows); err != nil {
@@ -199,33 +196,71 @@ func (b *Block) encode(w output, revision int) error {
 	return w.Err()
 }
 
-func (b *Block) preflight(revision int) error {
+type encodeValidator interface{ validateEncode() error }
+
+func validateColumnForEncode(c Column, rows, depth int, checkRows bool) error {
+	if isNilColumn(c) || depth > chtype.MaxNestingDepth {
+		return fmt.Errorf("nativeblock: missing column or excessive nesting")
+	}
+	if checkRows && c.Rows() != rows {
+		return fmt.Errorf("nativeblock: missing child or child has wrong row count (want %d)", rows)
+	}
+	if v, ok := c.(encodeValidator); ok {
+		if err := v.validateEncode(); err != nil {
+			return err
+		}
+	}
+	if _, builtin := c.(interface{ encode(output) error }); !builtin {
+		if _, err := chtype.Parse(c.Type()); err != nil {
+			return err
+		}
+	}
+	childRows, childCheck := 0, false
+	var offs []uint64
+	switch x := c.(type) {
+	case *ColNullable, *ColSimpleAggregate, *ColTuple:
+		childRows, childCheck = c.Rows(), true
+	case *ColArray:
+		offs, childCheck = x.Offsets, true
+	case *ColMap:
+		offs, childCheck = x.Offsets, true
+	case *ColJSON:
+		if x.Mode == JSONString {
+			return nil
+		}
+		childRows, childCheck = x.rows, true
+	}
+	if offs != nil {
+		var end uint64
+		if err := checkOffsets(offs, &end); err != nil {
+			return err
+		}
+		childRows = int(end)
+	}
+	return columnChildren(c, func(child Column) error { return validateColumnForEncode(child, childRows, depth+1, childCheck) })
+}
+
+func (b *Block) validateEncode(revision int) error {
 	if err := checkRevision(revision); err != nil {
 		return err
 	}
-	if err := b.Validate(); err != nil {
+	if err := b.checkCounts(); err != nil {
 		return err
 	}
-	scratch := bufpool.WireWriter(io.Discard)
-	defer bufpool.PutWireWriter(scratch)
-	w := output{Writer: scratch, stream: true, validating: true}
-	if b.Rows == 0 {
-		for _, c := range b.Columns {
-			if builtin, ok := c.Column.(interface{ encode(output) error }); ok {
-				if err := builtin.encode(w); err != nil {
-					return fmt.Errorf("nativeblock: column %q body: %w", c.Name, err)
-				}
-			}
+	for _, col := range b.Columns {
+		if err := validateColumnForEncode(col.Column, b.Rows, 0, true); err != nil {
+			return fmt.Errorf("nativeblock: column %q: %w", col.Name, err)
+		}
+		if len(col.Name) > maxPathLen || len(col.Column.Type()) > maxTypeLen {
+			return wire.ErrSizeLimitExceeded
 		}
 	}
-	// Exercise the same recursive shapes and value checks before writing to a
-	// socket. The discard pass retains only the streaming scratch buffer.
-	return b.encode(w, revision)
+	return nil
 }
 
 // Encode buffers one block in w. The caller owns flushing w.
 func (b *Block) Encode(w *wire.Writer, revision int) error {
-	if err := b.preflight(revision); err != nil {
+	if err := b.validateEncode(revision); err != nil {
 		return err
 	}
 	return b.encode(output{Writer: w}, revision)
@@ -233,7 +268,7 @@ func (b *Block) Encode(w *wire.Writer, revision int) error {
 
 // EncodeTo streams a plain block to dst.
 func (b *Block) EncodeTo(dst io.Writer, revision int) error {
-	if err := b.preflight(revision); err != nil {
+	if err := b.validateEncode(revision); err != nil {
 		return err
 	}
 	w := bufpool.WireWriter(dst)
@@ -244,33 +279,12 @@ func (b *Block) EncodeTo(dst io.Writer, revision int) error {
 	return w.Flush()
 }
 
-// EncodeUnsent stages a block in memory. Discard the staged bytes if it fails.
-func (b *Block) EncodeUnsent(w *wire.Writer, revision int) error {
-	if err := checkRevision(revision); err != nil {
-		return err
-	}
-	if err := b.Validate(); err != nil {
-		return err
-	}
-	if b.Rows == 0 {
-		return b.Encode(w, revision)
-	}
-	return b.encode(output{Writer: w}, revision)
-}
-
 // EncodeFramed writes one block followed by a frame boundary.
 func (b *Block) EncodeFramed(dst *chframe.FrameWriter, revision int) error {
 	if err := b.EncodeTo(dst, revision); err != nil {
 		return err
 	}
 	return dst.Flush()
-}
-
-// EncodeCompressed writes checksummed frames of at most 1 MiB each.
-// MethodNone emits framed uncompressed payloads. EncodeTo emits plain Native.
-func (b *Block) EncodeCompressed(dst io.Writer, revision int, method chframe.Method, opts ...chframe.WriterOption) error {
-	opts = append(slices.Clone(opts), chframe.WithWriter(dst), chframe.WithMaxChunkSize(chframe.DefaultMaxChunkSize))
-	return b.EncodeFramed(chframe.NewFrameWriter(method, opts...), revision)
 }
 
 // Decode reads exactly one logical block and replaces b on success.
@@ -288,8 +302,7 @@ func (b *Block) Decode(r *wire.Reader, revision int) error {
 	if err != nil {
 		return err
 	}
-	result.Rows, err = readCount(r, maxRows, false)
-	if err != nil {
+	if result.Rows, err = readCount(r, maxRows, false); err != nil {
 		return err
 	}
 	result.Columns = make([]NamedColumn, 0, min(n, 64))
@@ -303,11 +316,9 @@ func (b *Block) Decode(r *wire.Reader, revision int) error {
 			return err
 		}
 		if revision == RevisionTCP {
-			flag, err := r.ReadByte()
-			if err != nil {
+			if flag, err := r.ReadByte(); err != nil {
 				return err
-			}
-			if flag != 0 {
+			} else if flag != 0 {
 				return fmt.Errorf("nativeblock: unsupported custom serialization byte %d for %q", flag, name)
 			}
 		}
@@ -333,24 +344,4 @@ func (b *Block) DecodeFrom(src io.Reader, revision int) error {
 	r := bufpool.WireReader(src)
 	defer bufpool.PutWireReader(r)
 	return b.Decode(r, revision)
-}
-
-// DecodeFramed keeps any bytes after the block available in src for reuse.
-func (b *Block) DecodeFramed(src *chframe.FrameReader, revision int) error {
-	return b.DecodeFrom(src, revision)
-}
-
-// DecodeCompressed decodes a block ending at a frame boundary. Use DecodeFramed
-// with a persistent FrameReader when multiple blocks may share one frame.
-func (b *Block) DecodeCompressed(src io.Reader, revision int, opts ...chframe.ReaderOption) error {
-	r := chframe.NewFrameReader(src, opts...)
-	var block Block
-	if err := block.DecodeFramed(r, revision); err != nil {
-		return err
-	}
-	if r.Buffered() != 0 {
-		return fmt.Errorf("nativeblock: %d trailing bytes in frame", r.Buffered())
-	}
-	*b = block
-	return nil
 }

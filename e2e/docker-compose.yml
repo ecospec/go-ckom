@@ -23,14 +23,11 @@ services:
           printf '%s\n' '<clickhouse><users><e2e remove="remove"/></users></clickhouse>' \
             > /etc/clickhouse-server/users.d/zz-e2e-remove-unused-user.xml
         fi
-        mkdir -p /tmp/ckom-geo /tmp/ckom-tld /tmp/ckom-certs
-        printf '1\t0\t3\t0\n225\t1\t1\t10000000\n213\t225\t5\t1000000\n' > /tmp/ckom-geo/regions_hierarchy.txt
-        printf '1\tWorld\n213\tMoscow\n225\tRussia\n' > /tmp/ckom-geo/regions_names_en.txt
-        printf 'com\norg\n' > /tmp/ckom-tld/custom_tld.dat
+        mkdir -p /tmp/ckom-certs
         if [ ! -f /tmp/ckom-certs/server.crt ]; then
           openssl req -x509 -newkey rsa:2048 -keyout /tmp/ckom-certs/server.key -out /tmp/ckom-certs/server.crt -days 30 -nodes -subj '/CN=localhost' 2>/dev/null || true
         fi
-        chmod -R a+rX /tmp/ckom-geo /tmp/ckom-tld /tmp/ckom-certs
+        chmod -R a+rX /tmp/ckom-certs
         exec /entrypoint.sh "$$@"
       - --
     healthcheck:

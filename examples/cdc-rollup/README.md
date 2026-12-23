@@ -10,7 +10,6 @@ Use Go 1.27 or later. The offline commands require no ClickHouse server. The JSO
 
 ```sh
 go test -count=1 -race ./examples/cdc-rollup
-go run ./examples/cdc-rollup -capture-json
 ```
 
 To run the report, use `go run ./examples/cdc-rollup`. Set `CKOM_URL`, `CKOM_USER`, `CKOM_PASSWORD`, and `CKOM_DATABASE` as needed. The defaults are `http://127.0.0.1:8123`, `default`, an empty password, and `default`.

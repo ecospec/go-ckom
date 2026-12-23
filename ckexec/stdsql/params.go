@@ -1,7 +1,7 @@
 package stdsql
 
 import (
-	"database/sql"
+	"cmp"
 	"database/sql/driver"
 	"fmt"
 	"net/netip"
@@ -13,7 +13,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/ecospec/go-ckom/ckexec/internal/sqlscan"
 	"github.com/ecospec/go-ckom/cktype"
 	"github.com/ecospec/go-ckom/internal/chtype"
 	"github.com/ecospec/go-ckom/internal/sqllex"
@@ -21,24 +20,63 @@ import (
 )
 
 var (
-	byteSliceType = reflect.TypeFor[[]byte]()
-	cktypePkgPath = reflect.TypeFor[cktype.Decimal]().PkgPath()
+	cktypePkgPath              = reflect.TypeFor[cktype.Decimal]().PkgPath()
+	tdNullableString, tdString = chtype.MustParse("Nullable(String)"), chtype.MustParse("String")
+	tdIPv4, tdIPv6             = chtype.MustParse("IPv4"), chtype.MustParse("IPv6")
+	tdInt64, tdUInt64          = chtype.MustParse("Int64"), chtype.MustParse("UInt64")
+	staticParamDescs           = map[reflect.Type]chtype.TypeDesc{
+		reflect.TypeFor[bool](): chtype.MustParse("Bool"), reflect.TypeFor[int8](): chtype.MustParse("Int8"), reflect.TypeFor[int16](): chtype.MustParse("Int16"),
+		reflect.TypeFor[int32](): chtype.MustParse("Int32"), reflect.TypeFor[int](): tdInt64, reflect.TypeFor[int64](): tdInt64,
+		reflect.TypeFor[uint8](): chtype.MustParse("UInt8"), reflect.TypeFor[uint16](): chtype.MustParse("UInt16"), reflect.TypeFor[uint32](): chtype.MustParse("UInt32"),
+		reflect.TypeFor[uint](): tdUInt64, reflect.TypeFor[uint64](): tdUInt64, reflect.TypeFor[float32](): chtype.MustParse("Float32"),
+		reflect.TypeFor[float64](): chtype.MustParse("Float64"), reflect.TypeFor[string](): tdString, reflect.TypeFor[[]byte](): tdString,
+		reflect.TypeFor[time.Time](): chtype.MustParse("DateTime64(9, 'UTC')"), reflect.TypeFor[cktype.Date](): chtype.MustParse("Date"), reflect.TypeFor[cktype.Date32](): chtype.MustParse("Date32"),
+		reflect.TypeFor[cktype.Time](): chtype.MustParse("Time"), reflect.TypeFor[cktype.UUID](): chtype.MustParse("UUID"), reflect.TypeFor[cktype.Int128](): chtype.MustParse("Int128"),
+		reflect.TypeFor[cktype.UInt128](): chtype.MustParse("UInt128"), reflect.TypeFor[cktype.Int256](): chtype.MustParse("Int256"), reflect.TypeFor[cktype.UInt256](): chtype.MustParse("UInt256"),
+		reflect.TypeFor[cktype.BFloat16](): chtype.MustParse("BFloat16"), reflect.TypeFor[cktype.JSONDoc](): chtype.MustParse("JSON"), reflect.TypeFor[cktype.Dynamic](): chtype.MustParse("Dynamic"),
+	}
 )
 
 func checkNamedValue(nv *driver.NamedValue) error {
 	if nv.Name != "" {
-		if err := validateParamName(nv.Name); err != nil {
-			return err
+		if err := sqllex.ValidateQueryParamKey(nv.Name); err != nil {
+			return fmt.Errorf("stdsql: %w", err)
 		}
 	}
 	v, err := normalizeParameterValue(nv.Value)
-	if err != nil {
-		return err
+	if err == nil {
+		nv.Value = v
 	}
-	nv.Value = v
-	return nil
+	return err
 }
-
+func unwrapWrapper(val any, rejectUnset bool) (any, bool, error) {
+	if o, ok := val.(interface{ State() cktype.OptionState }); ok && rejectUnset && o.State() == cktype.Unset {
+		return nil, true, fmt.Errorf("%w: unset cktype.Option", ErrUnsupportedValue)
+	}
+	if av, ok := val.(interface{ AnyValue() (any, bool) }); ok {
+		inner, _ := av.AnyValue()
+		return inner, true, nil
+	}
+	return val, false, nil
+}
+func evalValuer(val any, cached driver.Valuer) (any, bool, bool, error) {
+	if cached == nil {
+		cached, _ = val.(driver.Valuer)
+	}
+	if cached != nil {
+		out, err := cached.Value()
+		return out, false, true, err
+	}
+	if sv, ok := val.(interface{ SQLValue() (any, error) }); ok {
+		out, err := sv.SQLValue()
+		return out, true, true, err
+	}
+	return nil, false, false, nil
+}
+func wrapType(prefix string, td chtype.TypeDesc) (chtype.TypeDesc, bool) {
+	out, err := chtype.Parse(prefix + "(" + td.Format() + ")")
+	return out, err == nil
+}
 func normalizeParameterValue(value any) (any, error) {
 	var valuer driver.Valuer
 	for range 100 {
@@ -56,96 +94,45 @@ func normalizeParameterValue(value any) (any, error) {
 			value = v.Elem().Interface()
 			continue
 		}
-		switch value := value.(type) {
-		case typedParamVal:
+		if _, ok := staticParamDescs[v.Type()]; ok {
 			return value, nil
-		case bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64,
-			float32, float64, string, []byte, time.Time, netip.Addr, cktype.Decimal,
-			cktype.UUID, cktype.Date, cktype.Date32, cktype.DateTime64, cktype.Ticks64,
-			cktype.Time, cktype.Time64, cktype.Int128, cktype.UInt128, cktype.Int256, cktype.UInt256,
-			cktype.BFloat16, cktype.JSONDoc, cktype.Dynamic, cktype.Variant:
+		}
+		switch value.(type) {
+		case typedParamVal, netip.Addr, cktype.Decimal, cktype.DateTime64, cktype.Ticks64, cktype.Time64, cktype.Variant:
 			return value, nil
-		case sql.Out:
-			return nil, fmt.Errorf("%w: sql.Out", ErrUnsupportedValue)
 		}
-
-		if o, ok := value.(interface {
-			State() cktype.OptionState
-			AnyValue() (any, bool)
-		}); ok {
-			switch o.State() {
-			case cktype.NullState:
-				return nil, nil
-			case cktype.Present:
-				inner, _ := o.AnyValue()
-				value = inner
-				valuer = nil
-				continue
-			default:
-				return nil, fmt.Errorf("%w: unset cktype.Option", ErrUnsupportedValue)
+		if inner, unwrapped, err := unwrapWrapper(value, true); unwrapped {
+			if err != nil || inner == nil {
+				return nil, err
 			}
-		}
-		if n, ok := value.(interface {
-			IsNull() bool
-			AnyValue() (any, bool)
-		}); ok {
-			if n.IsNull() {
-				return nil, nil
-			}
-			inner, _ := n.AnyValue()
-			value = inner
-			valuer = nil
+			value, valuer = inner, nil
 			continue
 		}
-
-		if valuer == nil {
-			valuer, _ = value.(driver.Valuer)
-		}
-		if valuer == nil {
-			if sv, ok := value.(interface{ SQLValue() (any, error) }); ok {
-				out, err := sv.SQLValue()
-				if err != nil {
-					return nil, fmt.Errorf("%w: SQLValue %T: %w", ErrUnsupportedValue, value, suppressBadConn(err))
-				}
-				return out, nil
-			}
-		}
-		if valuer != nil {
-			out, err := valuer.Value()
+		if out, _, ok, err := evalValuer(value, valuer); ok {
 			if err != nil {
-				return nil, fmt.Errorf("%w: Valuer %T: %w", ErrUnsupportedValue, value, suppressBadConn(err))
+				return nil, fmt.Errorf("%w: %T: %w", ErrUnsupportedValue, value, suppressBadConn(err))
 			}
 			return out, nil
 		}
-		switch v.Kind() {
-		case reflect.Bool, reflect.String, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Float32, reflect.Float64:
+		if k := v.Kind(); k == reflect.Bool || k == reflect.String || (k >= reflect.Int && k <= reflect.Float64 && k != reflect.Uintptr) {
 			return value, nil
-		case reflect.Slice:
-			if v.Type() == byteSliceType {
-				return v.Bytes(), nil
-			}
-			if v.Type().Elem().Kind() == reflect.Uint8 {
-				return v.Bytes(), nil
-			}
-			if _, ok := inferSliceTypeDesc(v); ok {
+		} else if k == reflect.Slice && v.Type().Elem().Kind() == reflect.Uint8 {
+			return v.Bytes(), nil
+		} else if k == reflect.Slice {
+			if _, ok := inferType(v.Type(), v); ok {
 				return value, nil
 			}
-			return nil, fmt.Errorf("%w: %T", ErrUnsupportedValue, value)
-		default:
-			return nil, fmt.Errorf("%w: %T", ErrUnsupportedValue, value)
 		}
+		return nil, fmt.Errorf("%w: %T", ErrUnsupportedValue, value)
 	}
 	return nil, fmt.Errorf("%w: excessive value indirection", ErrUnsupportedValue)
 }
 
 type placeholder struct {
-	start, end int
-	name       string
-	position   int
-	native     bool
+	start, end, position int
+	name                 string
+	native               bool
 }
-
 type parsedStatement struct {
 	sql           string
 	placeholders  []placeholder
@@ -161,20 +148,11 @@ func parseStatement(sqlText string) (parsedStatement, error) {
 	if err != nil {
 		return parsedStatement{}, fmt.Errorf("stdsql: %w", err)
 	}
-	p := parsedStatement{
-		sql:           clean,
-		hasWithTotals: sqlscan.HasTopLevelWithTotals(clean),
-	}
-	var named, positional bool
-	var questions int
-
+	p := parsedStatement{sql: clean, hasWithTotals: sqllex.HasTopLevelWithTotals(clean)}
+	named, positional, questions := false, false, 0
 	for i := 0; i < len(clean); {
 		s := clean[i:]
-		if n := sqlscan.SkipTrivia(s); n != 0 {
-			i += n
-			continue
-		}
-		if n := sqlscan.OpaqueToken(s); n != 0 {
+		if n := cmp.Or(sqllex.SkipTrivia(s), sqllex.OpaqueToken(s)); n != 0 {
 			i += n
 			continue
 		}
@@ -182,21 +160,17 @@ func parseStatement(sqlText string) (parsedStatement, error) {
 		switch s[0] {
 		case '?':
 			questions++
-			tok.position = questions
-			i++
-		case '$':
-			end := sqlscan.WordEnd(s, 1)
-			pos, err := strconv.Atoi(s[1:end])
-			if err != nil || pos < 1 || s[1] == '0' {
-				return parsedStatement{}, fmt.Errorf("stdsql: invalid numbered placeholder")
-			}
-			tok.position = pos
-			i += end
-		case '@':
-			end := sqlscan.WordEnd(s, 1)
-			tok.name = s[1:end]
-			if err := validateParamName(tok.name); err != nil {
-				return parsedStatement{}, err
+			tok.position, i = questions, i+1
+		case '$', '@':
+			end := sqllex.WordEnd(s, 1)
+			if s[0] == '$' {
+				pos, err := strconv.Atoi(s[1:end])
+				if err != nil || pos < 1 || s[1] == '0' {
+					return parsedStatement{}, fmt.Errorf("stdsql: invalid numbered placeholder")
+				}
+				tok.position = pos
+			} else if tok.name = s[1:end]; sqllex.ValidateQueryParamKey(tok.name) != nil {
+				return parsedStatement{}, fmt.Errorf("stdsql: invalid parameter name %q", tok.name)
 			}
 			i += end
 		case '{':
@@ -204,27 +178,17 @@ func parseStatement(sqlText string) (parsedStatement, error) {
 			if err != nil {
 				return parsedStatement{}, err
 			}
-			if prev, ok := p.explicit[name]; ok && !prev.Equal(td) {
+			if p.explicit == nil {
+				p.explicit = map[string]chtype.TypeDesc{}
+			} else if prev, ok := p.explicit[name]; ok && !prev.Equal(td) {
 				return parsedStatement{}, fmt.Errorf("stdsql: conflicting types for parameter %q", name)
 			}
-			if p.explicit == nil {
-				p.explicit = make(map[string]chtype.TypeDesc)
-			}
-			p.explicit[name] = td
-			tok.name = name
-			tok.native = true
-			i += end
+			p.explicit[name], tok.name, tok.native, i = td, name, true, i+end
 		default:
-			if sqlscan.WordByte(s[0]) {
-				i += sqlscan.WordEnd(s, 1)
-			} else {
-				i++
-			}
+			i += max(sqllex.WordEnd(s, 0), 1)
 			continue
 		}
-		named = named || tok.name != ""
-		positional = positional || tok.position != 0
-		if named && positional {
+		if named, positional = named || tok.name != "", positional || tok.position != 0; named && positional {
 			return parsedStatement{}, fmt.Errorf("stdsql: cannot mix positional and named placeholders")
 		}
 		tok.end = i
@@ -232,169 +196,103 @@ func parseStatement(sqlText string) (parsedStatement, error) {
 	}
 	return p, nil
 }
-
-func (p parsedStatement) buildPlan(args []driver.NamedValue) (query.CompiledPlan, error) {
-	named := make(map[string]int)
-	args = slices.Clone(args)
+func (p parsedStatement) resolvePlaceholders(rawArgs []driver.NamedValue) ([]driver.NamedValue, []int, error) {
+	named, args := make(map[string]int), slices.Clone(rawArgs)
 	for i := range args {
 		if err := checkNamedValue(&args[i]); err != nil {
-			return query.CompiledPlan{}, err
+			return nil, nil, err
 		}
-		if args[i].Name == "" {
-			continue
+		if nm := args[i].Name; nm != "" {
+			if _, dup := named[nm]; dup {
+				return nil, nil, fmt.Errorf("stdsql: duplicate argument %q", nm)
+			}
+			named[nm] = i
 		}
-		if _, dup := named[args[i].Name]; dup {
-			return query.CompiledPlan{}, fmt.Errorf("stdsql: duplicate argument %q", args[i].Name)
-		}
-		named[args[i].Name] = i
 	}
-	if len(args) == 0 && len(p.placeholders) == 0 {
-		var caps query.DriverCapabilities
-		if p.hasWithTotals {
-			caps |= query.CapTotals
+	used, indices := make([]bool, len(args)), make([]int, len(p.placeholders))
+	for i, tok := range p.placeholders {
+		idx, ok := tok.position-1, tok.position >= 1 && tok.position <= len(args) && args[tok.position-1].Name == ""
+		if tok.name != "" {
+			idx, ok = named[tok.name]
 		}
-		return query.CompiledPlan{
-			Statement:    p.sql,
-			RequiredCaps: caps,
-			WithTotals:   p.hasWithTotals,
-		}, nil
+		if !ok {
+			return nil, nil, fmt.Errorf("stdsql: missing argument %q/%d", tok.name, tok.position)
+		}
+		used[idx], indices[i] = true, idx
 	}
-
-	bound := make(map[string]chtype.TypeDesc)
-	used := make([]bool, len(args))
-	var ordered []query.BoundParam
+	if i := slices.Index(used, false); i >= 0 {
+		return nil, nil, fmt.Errorf("stdsql: unused argument %q/%d", args[i].Name, i+1)
+	}
+	return args, indices, nil
+}
+func (p parsedStatement) buildPlan(rawArgs []driver.NamedValue) (query.CompiledPlan, error) {
+	args, indices, err := p.resolvePlaceholders(rawArgs)
+	if err != nil {
+		return query.CompiledPlan{}, err
+	}
+	var caps query.DriverCapabilities
+	if p.hasWithTotals {
+		caps |= query.CapTotals
+	}
+	if len(p.placeholders) == 0 {
+		return query.CompiledPlan{Statement: p.sql, RequiredCaps: caps, WithTotals: p.hasWithTotals}, nil
+	}
+	bound, end, ordered := make(map[string]chtype.TypeDesc), 0, []query.BoundParam(nil)
 	var sqlBuf strings.Builder
-	end := 0
-
-	for _, tok := range p.placeholders {
-		idx, err := resolveArgIndex(tok, args, named)
-		if err != nil {
-			return query.CompiledPlan{}, err
-		}
-		name := tok.name
-		if name == "" {
-			name = "ckp_" + strconv.Itoa(tok.position)
-		}
+	for i, tok := range p.placeholders {
+		idx, name := indices[i], cmp.Or(tok.name, "ckp_"+strconv.Itoa(tok.position))
 		td, exists := bound[name]
 		if !exists {
-			td = p.explicit[name]
-			if !td.Valid() {
+			if td = p.explicit[name]; !td.Valid() {
 				var ok bool
-				td, ok = inferParamTypeDesc(args[idx].Value)
-				if !ok {
-					return query.CompiledPlan{}, fmt.Errorf("%w: cannot infer ClickHouse type for parameter %q (%T)", ErrUnsupportedValue, name, args[idx].Value)
+				if td, ok = inferParamTypeDesc(args[idx].Value); !ok {
+					return query.CompiledPlan{}, fmt.Errorf("%w: parameter %q (%T)", ErrUnsupportedValue, name, args[idx].Value)
 				}
 			}
 			val := args[idx].Value
 			if tp, ok := val.(typedParamVal); ok {
 				val = tp.val
 			}
-			rebound, err := chtype.RebindParameterType(td, val)
-			if err == nil {
+			if rebound, err := chtype.RebindParameterType(td, val); err == nil {
 				td = rebound
 			}
 			httpText, err := chtype.FormatHTTPParam(td, val)
+			var nativeText string
+			if err == nil {
+				nativeText, err = chtype.FormatNativeParam(td, val)
+			}
 			if err != nil {
 				return query.CompiledPlan{}, fmt.Errorf("stdsql: parameter %q: %w", name, err)
 			}
-			nativeText, err := chtype.FormatNativeParam(td, val)
-			if err != nil {
-				return query.CompiledPlan{}, fmt.Errorf("stdsql: parameter %q: %w", name, err)
-			}
-			ordered = append(ordered, query.BoundParam{
-				Name:       name,
-				Ordinal:    len(ordered) + 1,
-				Type:       td,
-				TypeSQL:    td.Format(),
-				Value:      val,
-				HTTPText:   httpText,
-				NativeText: nativeText,
-			})
+			ordered = append(ordered, query.BoundParam{Name: name, Ordinal: len(ordered) + 1, Type: td, TypeSQL: td.Format(), Value: val, HTTPText: httpText, NativeText: nativeText})
 			bound[name] = td
 		}
-		used[idx] = true
 		sqlBuf.WriteString(p.sql[end:tok.start])
 		if tok.native {
 			sqlBuf.WriteString(p.sql[tok.start:tok.end])
 		} else {
-			sqlBuf.WriteByte('{')
-			sqlBuf.WriteString(name)
-			sqlBuf.WriteByte(':')
-			sqlBuf.WriteString(td.Format())
-			sqlBuf.WriteByte('}')
+			sqlBuf.WriteString("{" + name + ":" + td.Format() + "}")
 		}
 		end = tok.end
 	}
-	for i, ok := range used {
-		if !ok {
-			if args[i].Name != "" {
-				return query.CompiledPlan{}, fmt.Errorf("stdsql: unused argument %q", args[i].Name)
-			}
-			return query.CompiledPlan{}, fmt.Errorf("stdsql: unused positional argument %d", i+1)
-		}
-	}
 	sqlBuf.WriteString(p.sql[end:])
-	var caps query.DriverCapabilities
-	if len(ordered) > 0 {
-		caps |= query.CapNativeParams
-	}
-	if p.hasWithTotals {
-		caps |= query.CapTotals
-	}
-	return query.CompiledPlan{
-		Statement:     sqlBuf.String(),
-		OrderedParams: ordered,
-		RequiredCaps:  caps,
-		WithTotals:    p.hasWithTotals,
-	}, nil
+	return query.CompiledPlan{Statement: sqlBuf.String(), OrderedParams: ordered, RequiredCaps: caps | query.CapNativeParams, WithTotals: p.hasWithTotals}, nil
 }
 
-func (p parsedStatement) extractRowValues(args []driver.NamedValue) ([]any, error) {
-	named := make(map[string]int)
-	args = slices.Clone(args)
-	for i := range args {
-		if err := checkNamedValue(&args[i]); err != nil {
-			return nil, err
-		}
-		if args[i].Name != "" {
-			if _, dup := named[args[i].Name]; dup {
-				return nil, fmt.Errorf("stdsql: duplicate argument %q", args[i].Name)
+func maxMetric[T any, N ~int32 | ~uint8](v reflect.Value, def N, fn func(T) N) N {
+	if !v.IsValid() {
+		return def
+	}
+	if s, ok := v.Interface().([]T); ok {
+		for i, elem := range s {
+			if cur := fn(elem); i == 0 || cur > def {
+				def = cur
 			}
-			named[args[i].Name] = i
 		}
+		return def
 	}
-	used := make([]bool, len(args))
-	row := make([]any, len(p.placeholders))
-	for i, tok := range p.placeholders {
-		idx, err := resolveArgIndex(tok, args, named)
-		if err != nil {
-			return nil, err
-		}
-		used[idx] = true
-		row[i] = args[idx].Value
-	}
-	for i, ok := range used {
-		if !ok {
-			return nil, fmt.Errorf("stdsql: unused argument at index %d", i+1)
-		}
-	}
-	return row, nil
+	return fn(v.Interface().(T))
 }
-
-func resolveArgIndex(tok placeholder, args []driver.NamedValue, named map[string]int) (int, error) {
-	if tok.name != "" {
-		if idx, ok := named[tok.name]; ok {
-			return idx, nil
-		}
-		return 0, fmt.Errorf("stdsql: missing argument %q", tok.name)
-	}
-	idx := tok.position - 1
-	if idx < 0 || idx >= len(args) || args[idx].Name != "" {
-		return 0, fmt.Errorf("stdsql: missing positional argument %d", tok.position)
-	}
-	return idx, nil
-}
-
 func inferParamTypeDesc(val any) (chtype.TypeDesc, bool) {
 	if tp, ok := val.(typedParamVal); ok {
 		if tp.desc.Valid() {
@@ -403,245 +301,85 @@ func inferParamTypeDesc(val any) (chtype.TypeDesc, bool) {
 		val = tp.val
 	}
 	if val == nil {
-		return chtype.MustParse("Nullable(String)"), true
+		return tdNullableString, true
 	}
-	switch v := val.(type) {
-	case bool:
-		return chtype.MustParse("Bool"), true
-	case int8:
-		return chtype.MustParse("Int8"), true
-	case int16:
-		return chtype.MustParse("Int16"), true
-	case int32:
-		return chtype.MustParse("Int32"), true
-	case int, int64:
-		return chtype.MustParse("Int64"), true
-	case uint8:
-		return chtype.MustParse("UInt8"), true
-	case uint16:
-		return chtype.MustParse("UInt16"), true
-	case uint32:
-		return chtype.MustParse("UInt32"), true
-	case uint, uint64:
-		return chtype.MustParse("UInt64"), true
-	case float32:
-		return chtype.MustParse("Float32"), true
-	case float64:
-		return chtype.MustParse("Float64"), true
-	case string, []byte:
-		return chtype.MustParse("String"), true
-	case time.Time:
-		return chtype.MustParse("DateTime64(9, 'UTC')"), true
-	case cktype.Date:
-		return chtype.MustParse("Date"), true
-	case cktype.Date32:
-		return chtype.MustParse("Date32"), true
-	case cktype.DateTime64:
-		return chtype.MustParse(fmt.Sprintf("DateTime64(%d, 'UTC')", v.Precision())), true
-	case cktype.Ticks64:
-		return chtype.MustParse(fmt.Sprintf("DateTime64(%d, 'UTC')", v.Precision)), true
-	case cktype.Time:
-		return chtype.MustParse("Time"), true
-	case cktype.Time64:
-		return chtype.MustParse(fmt.Sprintf("Time64(%d)", v.Precision())), true
-	case cktype.UUID:
-		return chtype.MustParse("UUID"), true
-	case cktype.Decimal:
-		return chtype.MustParse(fmt.Sprintf("Decimal(38, %d)", v.Scale())), true
-	case cktype.Int128:
-		return chtype.MustParse("Int128"), true
-	case cktype.UInt128:
-		return chtype.MustParse("UInt128"), true
-	case cktype.Int256:
-		return chtype.MustParse("Int256"), true
-	case cktype.UInt256:
-		return chtype.MustParse("UInt256"), true
-	case cktype.BFloat16:
-		return chtype.MustParse("BFloat16"), true
-	case cktype.JSONDoc:
-		return chtype.MustParse("JSON"), true
-	case cktype.Dynamic:
-		return chtype.MustParse("Dynamic"), true
-	case netip.Addr:
-		if v.Is4() {
-			return chtype.MustParse("IPv4"), true
-		}
-		return chtype.MustParse("IPv6"), true
-	default:
-		rv := reflect.ValueOf(val)
-		if rv.IsValid() && rv.Kind() == reflect.Slice && rv.Type() != byteSliceType {
-			return inferSliceTypeDesc(rv)
-		}
-		return chtype.TypeDesc{}, false
-	}
+	rv := reflect.ValueOf(val)
+	return inferType(rv.Type(), rv)
 }
-
-func inferSliceTypeDesc(v reflect.Value) (chtype.TypeDesc, bool) {
-	if !v.IsValid() || v.Kind() != reflect.Slice {
-		return chtype.TypeDesc{}, false
+func inferType(t reflect.Type, sample reflect.Value) (chtype.TypeDesc, bool) {
+	if td, ok := staticParamDescs[t]; ok {
+		return td, true
 	}
-	elemT := v.Type().Elem()
-	var elemDesc chtype.TypeDesc
-	var ok bool
-
-	switch elemT {
+	switch t {
 	case reflect.TypeFor[cktype.Decimal]():
-		var maxScale int32
-		for i := range v.Len() {
-			if sc := v.Index(i).Interface().(cktype.Decimal).Scale(); sc > maxScale {
-				maxScale = sc
-			}
-		}
-		elemDesc = chtype.MustParse(fmt.Sprintf("Decimal(38, %d)", maxScale))
-		ok = true
+		return chtype.MustParse(fmt.Sprintf("Decimal(38, %d)", maxMetric(sample, int32(0), cktype.Decimal.Scale))), true
 	case reflect.TypeFor[cktype.DateTime64]():
-		prec := uint8(3)
-		for i := range v.Len() {
-			if p := v.Index(i).Interface().(cktype.DateTime64).Precision(); i == 0 || p > prec {
-				prec = p
-			}
-		}
-		elemDesc = chtype.MustParse(fmt.Sprintf("DateTime64(%d, 'UTC')", prec))
-		ok = true
+		return chtype.MustParse(fmt.Sprintf("DateTime64(%d, 'UTC')", maxMetric(sample, uint8(3), cktype.DateTime64.Precision))), true
 	case reflect.TypeFor[cktype.Ticks64]():
-		prec := uint8(3)
-		for i := range v.Len() {
-			if p := v.Index(i).Interface().(cktype.Ticks64).Precision; i == 0 || p > prec {
-				prec = p
-			}
-		}
-		elemDesc = chtype.MustParse(fmt.Sprintf("DateTime64(%d, 'UTC')", prec))
-		ok = true
+		return chtype.MustParse(fmt.Sprintf("DateTime64(%d, 'UTC')", maxMetric(sample, uint8(3), func(v cktype.Ticks64) uint8 { return v.Precision }))), true
 	case reflect.TypeFor[cktype.Time64]():
-		prec := uint8(3)
-		for i := range v.Len() {
-			if p := v.Index(i).Interface().(cktype.Time64).Precision(); i == 0 || p > prec {
-				prec = p
-			}
-		}
-		elemDesc = chtype.MustParse(fmt.Sprintf("Time64(%d)", prec))
-		ok = true
+		return chtype.MustParse(fmt.Sprintf("Time64(%d)", maxMetric(sample, uint8(3), cktype.Time64.Precision))), true
 	case reflect.TypeFor[netip.Addr]():
-		if v.Len() > 0 {
-			allV4 := true
-			for i := range v.Len() {
-				addr := v.Index(i).Interface().(netip.Addr)
-				if !addr.Is4() {
-					allV4 = false
-					break
-				}
-			}
-			if allV4 {
-				elemDesc = chtype.MustParse("IPv4")
-			} else {
-				elemDesc = chtype.MustParse("IPv6")
-			}
-		} else {
-			elemDesc = chtype.MustParse("IPv6")
+		if sample.IsValid() && ((sample.Kind() != reflect.Slice && sample.Interface().(netip.Addr).Is4()) ||
+			(sample.Kind() == reflect.Slice && sample.Len() > 0 && !slices.ContainsFunc(sample.Interface().([]netip.Addr), func(a netip.Addr) bool { return !a.Is4() }))) {
+			return tdIPv4, true
 		}
-		ok = true
-	default:
-		elemDesc, ok = inferReflectTypeDesc(elemT, v)
-	}
-	if !ok {
-		return chtype.TypeDesc{}, false
-	}
-	td, err := chtype.Parse("Array(" + elemDesc.Format() + ")")
-	if err != nil {
-		return chtype.TypeDesc{}, false
-	}
-	return td, true
-}
-
-func inferReflectTypeDesc(t reflect.Type, sliceSample reflect.Value) (chtype.TypeDesc, bool) {
-	if t == nil {
-		return chtype.TypeDesc{}, false
-	}
-	if t == byteSliceType {
-		return chtype.MustParse("String"), true
-	}
-	if t.Kind() == reflect.Pointer {
-		inner, ok := inferReflectTypeDesc(t.Elem(), reflect.Value{})
-		if !ok {
-			return chtype.TypeDesc{}, false
-		}
-		if chtype.IsNullable(inner) {
-			return inner, true
-		}
-		td, err := chtype.Parse("Nullable(" + inner.Format() + ")")
-		return td, err == nil
-	}
-	if t.Kind() == reflect.Struct && t.PkgPath() == cktypePkgPath {
-		switch {
-		case strings.HasPrefix(t.Name(), "Nullable[") && t.NumField() == 2 && t.Field(0).Name == "Val":
-			inner, ok := inferReflectTypeDesc(t.Field(0).Type, reflect.Value{})
-			if !ok {
-				return chtype.TypeDesc{}, false
-			}
-			if chtype.IsNullable(inner) {
-				return inner, true
-			}
-			td, err := chtype.Parse("Nullable(" + inner.Format() + ")")
-			return td, err == nil
-		case strings.HasPrefix(t.Name(), "Option[") && t.NumField() == 2 && t.Field(1).Name == "value":
-			inner, ok := inferReflectTypeDesc(t.Field(1).Type, reflect.Value{})
-			if !ok {
-				return chtype.TypeDesc{}, false
-			}
-			if chtype.IsNullable(inner) {
-				return inner, true
-			}
-			td, err := chtype.Parse("Nullable(" + inner.Format() + ")")
-			return td, err == nil
-		}
+		return tdIPv6, true
 	}
 	if t.Kind() == reflect.Slice {
-		if sliceSample.IsValid() && sliceSample.Len() > 0 {
-			for i := range sliceSample.Len() {
-				elem := sliceSample.Index(i)
-				if elem.Kind() == reflect.Slice && elem.Len() > 0 {
-					return inferSliceTypeDesc(elem)
+		elemT, sub := t.Elem(), sample
+		if elemT.Kind() == reflect.Slice {
+			sub = reflect.Value{}
+			for i := 0; sample.IsValid() && i < sample.Len() && !sub.IsValid(); i++ {
+				if e := sample.Index(i); e.Len() > 0 {
+					sub = e
 				}
 			}
 		}
-		return inferSliceTypeDesc(reflect.MakeSlice(t, 0, 0))
+		if elemDesc, ok := inferType(elemT, sub); ok {
+			return wrapType("Array", elemDesc)
+		}
+		return chtype.TypeDesc{}, false
 	}
-	if zeroDesc, ok := inferParamTypeDesc(reflect.Zero(t).Interface()); ok {
-		return zeroDesc, true
+	var nullElem reflect.Type
+	if t.Kind() == reflect.Pointer {
+		nullElem = t.Elem()
+	} else if t.Kind() == reflect.Struct && t.PkgPath() == cktypePkgPath && t.NumField() == 2 {
+		if n := t.Name(); strings.HasPrefix(n, "Nullable[") && t.Field(0).Name == "Val" {
+			nullElem = t.Field(0).Type
+		} else if strings.HasPrefix(n, "Option[") && t.Field(1).Name == "value" {
+			nullElem = t.Field(1).Type
+		}
+	}
+	if nullElem != nil {
+		if inner, ok := inferType(nullElem, reflect.Value{}); !ok || chtype.IsNullable(inner) {
+			return inner, ok
+		} else {
+			return wrapType("Nullable", inner)
+		}
 	}
 	return chtype.TypeDesc{}, false
 }
-
 func parseNativePlaceholder(s string) (string, chtype.TypeDesc, int, error) {
 	namePart := strings.TrimLeftFunc(s[1:], unicode.IsSpace)
-	name := namePart[:sqlscan.WordEnd(namePart, 0)]
-	if err := validateParamName(name); err != nil {
-		return "", chtype.TypeDesc{}, 0, err
+	name := namePart[:sqllex.WordEnd(namePart, 0)]
+	if err := sqllex.ValidateQueryParamKey(name); err != nil {
+		return "", chtype.TypeDesc{}, 0, fmt.Errorf("stdsql: %w", err)
 	}
-	colon := strings.TrimLeftFunc(namePart[len(name):], unicode.IsSpace)
-	if strings.HasPrefix(colon, ":") {
-		typePart := colon[1:]
-		for i := 0; i < len(typePart); {
-			switch typePart[i] {
-			case '\'', '"', '`':
-				i += sqlscan.QuotedEnd(typePart[i:])
-			case '}':
-				td, err := chtype.Parse(strings.TrimSpace(typePart[:i]))
-				if err != nil {
-					return "", chtype.TypeDesc{}, 0, fmt.Errorf("stdsql: parameter %q: %w", name, err)
-				}
-				return name, td, len(s) - len(typePart) + i + 1, nil
-			default:
-				i++
+	colon, ok := strings.CutPrefix(strings.TrimLeftFunc(namePart[len(name):], unicode.IsSpace), ":")
+	for i := 0; ok && i < len(colon); {
+		switch colon[i] {
+		case '\'', '"', '`':
+			i += sqllex.QuotedEnd(colon[i:])
+		case '}':
+			td, err := chtype.Parse(strings.TrimSpace(colon[:i]))
+			if err != nil {
+				return "", chtype.TypeDesc{}, 0, fmt.Errorf("stdsql: parameter %q: %w", name, err)
 			}
+			return name, td, len(s) - len(colon) + i + 1, nil
+		default:
+			i++
 		}
 	}
 	return "", chtype.TypeDesc{}, 0, fmt.Errorf("stdsql: malformed typed placeholder %q", name)
-}
-
-func validateParamName(name string) error {
-	if name == "" || len(name) > 100 || (name[0] >= '0' && name[0] <= '9') || sqlscan.WordEnd(name, 0) != len(name) {
-		return fmt.Errorf("stdsql: invalid parameter name %q", name)
-	}
-	return nil
 }

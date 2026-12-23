@@ -5,9 +5,9 @@ package native
 import (
 	"cmp"
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"math/rand/v2"
@@ -98,12 +98,14 @@ func WithPlugins(plugins ...ckexec.QueryPlugin) Option {
 	cloned := slices.Clone(plugins)
 	return func(c *Config) { c.Plugins = append(c.Plugins, cloned...) }
 }
-func WithLogger(l *slog.Logger) Option            { return func(c *Config) { c.Logger = l } }
-func WithRequestTimeout(d time.Duration) Option   { return func(c *Config) { c.RequestTimeout = d } }
-func WithRoles(roles ...string) Option            { return func(c *Config) { c.Roles = slices.Clone(roles) } }
-func WithQuotaKey(key string) Option              { return func(c *Config) { c.QuotaKey = key } }
-func WithClientName(name string) Option           { return func(c *Config) { c.ClientName = name } }
-func WithSettings(kvs ...query.SettingKV) Option  { return func(c *Config) { c.Settings = append(c.Settings, kvs...) } }
+func WithLogger(l *slog.Logger) Option          { return func(c *Config) { c.Logger = l } }
+func WithRequestTimeout(d time.Duration) Option { return func(c *Config) { c.RequestTimeout = d } }
+func WithRoles(roles ...string) Option          { return func(c *Config) { c.Roles = slices.Clone(roles) } }
+func WithQuotaKey(key string) Option            { return func(c *Config) { c.QuotaKey = key } }
+func WithClientName(name string) Option         { return func(c *Config) { c.ClientName = name } }
+func WithSettings(kvs ...query.SettingKV) Option {
+	return func(c *Config) { c.Settings = append(c.Settings, kvs...) }
+}
 func WithPoolLimits(maxOpen, maxIdle int) Option {
 	return func(c *Config) { c.MaxOpenConns, c.MaxIdleConns = maxOpen, maxIdle }
 }
@@ -111,19 +113,10 @@ func WithZSTDCodecs(compress func(dst, src []byte) ([]byte, error), decompress f
 	return func(c *Config) { c.ZSTDCompress, c.ZSTDDecompress = compress, decompress }
 }
 
-const nativeCapabilities = ckexec.CapNativeParams |
-	ckexec.CapTotals |
-	ckexec.CapExtremes |
-	ckexec.CapProgress |
-	ckexec.CapExternalTables |
-	ckexec.CapSessions |
-	ckexec.CapTransactions |
-	ckexec.CapColumnarBatch |
-	ckexec.CapJSON |
-	ckexec.CapVariant |
-	ckexec.CapDynamic |
-	ckexec.CapQBit |
-	ckexec.CapStreaming
+const nativeCapabilities = ckexec.CapNativeParams | ckexec.CapTotals | ckexec.CapExtremes |
+	ckexec.CapProgress | ckexec.CapExternalTables | ckexec.CapSessions | ckexec.CapTransactions |
+	ckexec.CapColumnarBatch | ckexec.CapJSON | ckexec.CapVariant | ckexec.CapDynamic |
+	ckexec.CapQBit | ckexec.CapStreaming
 
 // Client is a pooled zero-dependency ClickHouse Native TCP driver implementing
 // ckexec.Executor, ckexec.BatchExecutor, and ckexec.SessionExecutor.
@@ -145,10 +138,14 @@ var (
 	_ ckexec.SessionExecutor    = (*Client)(nil)
 )
 
+func valErr(msg string, cause error) error {
+	return ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, msg, cause)
+}
+
 // Open validates cfg and constructs a pooled ClickHouse Native TCP Client.
 func Open(ctx context.Context, cfg Config) (*Client, error) {
 	if ctx == nil {
-		return nil, ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, "missing context", nil)
+		return nil, valErr("missing context", nil)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, mapError(ctx, "", "", "", cfg.RequestTimeout, ckexec.ExecutionStateNotSent, err)
@@ -159,25 +156,15 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 	}
 	tr, err := tcp.New(tcpCfg)
 	if err != nil {
-		return nil, ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, err.Error(), err)
+		return nil, valErr(err.Error(), err)
 	}
 	plugins := slices.Clone(norm.Plugins)
 	if norm.Logger != nil {
 		plugins = slices.Insert(plugins, 0, ckexec.NewSlogPlugin(norm.Logger))
 	}
 	rootCtx, cancel := context.WithCancel(context.Background())
-	c := &Client{
-		cfg:     norm,
-		tcpCfg:  tcpCfg,
-		tr:      tr,
-		plugins: plugins,
-		ctx:     rootCtx,
-		cancel:  cancel,
-	}
-	c.closeFn = sync.OnceValue(func() error {
-		cancel()
-		return tr.Close()
-	})
+	c := &Client{cfg: norm, tcpCfg: tcpCfg, tr: tr, plugins: plugins, ctx: rootCtx, cancel: cancel}
+	c.closeFn = sync.OnceValue(func() error { cancel(); return tr.Close() })
 	return c, nil
 }
 
@@ -196,33 +183,29 @@ func OpenDSN(ctx context.Context, dsn string, opts ...Option) (*Client, error) {
 }
 
 func normalizeConfig(c Config) (Config, tcp.Config, error) {
-	if c.Failover > FailoverRandom {
-		return c, tcp.Config{}, ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, "invalid failover strategy", nil)
-	}
-	if c.Compression > CompressionZSTD {
-		return c, tcp.Config{}, ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, "invalid compression", nil)
+	if c.Failover > FailoverRandom || c.Compression > CompressionZSTD {
+		return c, tcp.Config{}, valErr("invalid failover strategy or compression", nil)
 	}
 	if c.Compression == CompressionZSTD && (c.ZSTDCompress == nil || c.ZSTDDecompress == nil) {
-		return c, tcp.Config{}, ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, "ZSTD compression requires ZSTDCompress and ZSTDDecompress hooks", nil)
+		return c, tcp.Config{}, valErr("ZSTD compression requires ZSTDCompress and ZSTDDecompress hooks", nil)
 	}
-	if c.MaxOpenConns < 0 || c.MaxIdleConns < 0 || c.ConnMaxLifetime < 0 || c.ConnMaxIdleTime < 0 ||
-		c.DialTimeout < 0 || c.ReadTimeout < 0 || c.RequestTimeout < 0 {
-		return c, tcp.Config{}, ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, "negative pool or timeout duration", nil)
+	if min(c.MaxOpenConns, c.MaxIdleConns) < 0 || min(c.ConnMaxLifetime, c.ConnMaxIdleTime, c.DialTimeout, c.ReadTimeout, c.RequestTimeout) < 0 {
+		return c, tcp.Config{}, valErr("negative pool or timeout duration", nil)
 	}
 	c.Database = cmp.Or(c.Database, "default")
 	if err := sqllex.ValidateIdentifier(c.Database); err != nil {
-		return c, tcp.Config{}, ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, "invalid database name", err)
+		return c, tcp.Config{}, valErr("invalid database name", err)
 	}
 	if !sqllex.ValidPlainText(c.ClientName) || !sqllex.ValidPlainText(c.QuotaKey) {
-		return c, tcp.Config{}, ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, "invalid client name or quota key", nil)
+		return c, tcp.Config{}, valErr("invalid client name or quota key", nil)
 	}
 	for _, role := range c.Roles {
 		if err := sqllex.ValidateIdentifier(role); err != nil {
-			return c, tcp.Config{}, ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, "invalid role name", err)
+			return c, tcp.Config{}, valErr("invalid role name", err)
 		}
 	}
 	if err := query.ValidateSettings(c.Settings); err != nil {
-		return c, tcp.Config{}, ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, err.Error(), err)
+		return c, tcp.Config{}, valErr(err.Error(), err)
 	}
 	c.Addrs = slices.Clone(c.Addrs)
 	if len(c.Addrs) == 0 {
@@ -232,53 +215,28 @@ func normalizeConfig(c Config) (Config, tcp.Config, error) {
 		host, port, err := net.SplitHostPort(addr)
 		n, portErr := strconv.ParseUint(port, 10, 16)
 		if err != nil || portErr != nil || n == 0 || host == "" {
-			return c, tcp.Config{}, ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, fmt.Sprintf("invalid native address %q", addr), err)
+			return c, tcp.Config{}, valErr(fmt.Sprintf("invalid native address %q", addr), err)
 		}
 	}
-	var tlsCfg *tls.Config
 	tlsCfg, err := tlsutil.Build(c.TLS)
 	if err != nil {
 		return c, tcp.Config{}, err
 	}
 	tcpCfg := tcp.Config{
-		Addrs:           c.Addrs,
-		DialStrategy:    pool.DialStrategy(c.Failover),
-		MaxOpenConns:    c.MaxOpenConns,
-		MaxIdleConns:    c.MaxIdleConns,
-		ConnMaxLifetime: c.ConnMaxLifetime,
-		ConnMaxIdleTime: c.ConnMaxIdleTime,
-		DialTimeout:     c.DialTimeout,
-		ReadTimeout:     c.ReadTimeout,
-		DialContext:     c.DialContext,
-		TLSConfig:       tlsCfg,
-		Database:        c.Database,
-		Username:        c.Username,
-		Password:        c.Password,
-		JWT:             c.JWT,
-		GetJWT:          c.GetJWT,
-		QuotaKey:        c.QuotaKey,
-		ClientName:      c.ClientName,
-		Compression:     nativeCompression(c.Compression),
+		Addrs: c.Addrs, DialStrategy: pool.DialStrategy(c.Failover),
+		MaxOpenConns: c.MaxOpenConns, MaxIdleConns: c.MaxIdleConns,
+		ConnMaxLifetime: c.ConnMaxLifetime, ConnMaxIdleTime: c.ConnMaxIdleTime,
+		DialTimeout: c.DialTimeout, ReadTimeout: c.ReadTimeout, DialContext: c.DialContext,
+		TLSConfig: tlsCfg, Database: c.Database, Username: c.Username, Password: c.Password,
+		JWT: c.JWT, GetJWT: c.GetJWT, QuotaKey: c.QuotaKey, ClientName: c.ClientName,
+		Compression: [3]chframe.Method{chframe.MethodNone, chframe.MethodLZ4, chframe.MethodZSTD}[c.Compression],
 	}
 	if c.ZSTDCompress != nil && c.ZSTDDecompress != nil {
 		codec := chframe.WithZSTD(c.ZSTDCompress, c.ZSTDDecompress)
-		tcpCfg.ReaderOptions = []chframe.ReaderOption{codec}
-		tcpCfg.WriterOptions = []chframe.WriterOption{codec}
+		tcpCfg.ReaderOptions, tcpCfg.WriterOptions = []chframe.ReaderOption{codec}, []chframe.WriterOption{codec}
 	}
-	c.Roles = slices.Clone(c.Roles)
-	c.Settings = slices.Clone(c.Settings)
+	c.Roles, c.Settings = slices.Clone(c.Roles), slices.Clone(c.Settings)
 	return c, tcpCfg, nil
-}
-
-func nativeCompression(c Compression) chframe.Method {
-	switch c {
-	case CompressionLZ4:
-		return chframe.MethodLZ4
-	case CompressionZSTD:
-		return chframe.MethodZSTD
-	default:
-		return chframe.MethodNone
-	}
 }
 
 // Capabilities reports the ClickHouse features supported by this Native TCP driver.
@@ -297,24 +255,14 @@ func (c *Client) Close() error {
 
 // Ping verifies Native TCP connectivity with a ClickHouse Ping/Pong roundtrip.
 func (c *Client) Ping(ctx context.Context) error {
-	if ctx == nil {
-		return ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, "missing context", nil)
+	if err := c.checkReady(ctx, "PING", "", "", c.cfg.RequestTimeout); err != nil {
+		return err
 	}
-	if c == nil || c.ctx.Err() != nil {
-		return ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, "native client is closed", nil)
-	}
-	if err := ctx.Err(); err != nil {
-		return mapError(ctx, "PING", "", "", c.cfg.RequestTimeout, ckexec.ExecutionStateNotSent, err)
-	}
-	addr, port := singleAddress(c.cfg.Addrs)
+	addr, port := splitHostPortInt(singleAddrStr(c.cfg.Addrs))
 	ctx, obs := ckexec.Observe(ctx, c.plugins, "", func() ckexec.QueryStartEvent {
 		return ckexec.QueryStartEvent{
-			Operation:     "PING",
-			Transport:     "native",
-			Mode:          "ping",
-			Database:      c.cfg.Database,
-			ServerAddress: addr,
-			ServerPort:    port,
+			Operation: "PING", Transport: "native", Mode: "ping",
+			Database: c.cfg.Database, ServerAddress: addr, ServerPort: port,
 		}
 	})
 	err := c.tr.Ping(ctx)
@@ -340,73 +288,86 @@ func (c *Client) OpenInsert(ctx context.Context, spec query.InsertSpec, opts ...
 	return c.openInsertOn(ctx, c.tr, "", singleAddrStr(c.cfg.Addrs), nil, spec, opts...)
 }
 
+func (c *Client) checkReady(ctx context.Context, op, queryID, sessionID string, timeout time.Duration) error {
+	if ctx == nil {
+		return valErr("missing context", nil)
+	}
+	if c == nil || c.ctx.Err() != nil {
+		return valErr("native client is closed", nil)
+	}
+	if err := ctx.Err(); err != nil {
+		return mapError(ctx, op, queryID, sessionID, timeout, ckexec.ExecutionStateNotSent, err)
+	}
+	return nil
+}
+
 func (c *Client) pickEndpointIndex() int {
 	n := len(c.cfg.Addrs)
-	if n <= 1 {
+	if n <= 1 || c.cfg.Failover == FailoverInOrder {
 		return 0
 	}
-	switch c.cfg.Failover {
-	case FailoverRoundRobin:
-		return int((c.nextAddr.Add(1) - 1) % uint64(n))
-	case FailoverRandom:
+	if c.cfg.Failover == FailoverRandom {
 		return rand.IntN(n)
-	default:
-		return 0
 	}
+	return int((c.nextAddr.Add(1) - 1) % uint64(n))
+}
+
+func traceFromCtx(ctx context.Context) tcp.TraceContext {
+	if t, ok := ckexec.TraceFromContext(ctx); ok {
+		return tcp.TraceContext{TraceID: t.TraceID, SpanID: t.SpanID, TraceFlags: t.TraceFlags, TraceState: t.TraceState}
+	}
+	return tcp.TraceContext{}
 }
 
 func (c *Client) buildQueryRequest(
-	ctx context.Context,
-	plan query.CompiledPlan,
-	extraSettings []query.SettingKV,
-	execCfg ckexec.ExecConfig,
+	ctx context.Context, plan query.CompiledPlan, extraSettings []query.SettingKV, execCfg ckexec.ExecConfig,
 ) (tcp.QueryRequest, string, error) {
 	stmt, err := sqllex.ValidateSingleStatement(plan.Statement)
 	if err != nil {
-		return tcp.QueryRequest{}, "", ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, err.Error(), err)
+		return tcp.QueryRequest{}, "", valErr(err.Error(), err)
 	}
 	queryID := execCfg.QueryID
 	if queryID == "" {
 		queryID = uuid.NewV4().String()
 	} else if err := sqllex.ValidateQueryID(queryID); err != nil {
-		return tcp.QueryRequest{}, "", ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, "invalid query ID", err)
+		return tcp.QueryRequest{}, "", valErr("invalid query ID", err)
 	}
-	merged := make(map[string]any, len(c.cfg.Settings)+len(extraSettings)+len(plan.UserSettings)+len(execCfg.Settings)+len(plan.ForcedSettings))
-	for _, kv := range c.cfg.Settings {
-		merged[kv.Key] = kv.Value
-	}
-	for _, kv := range extraSettings {
-		merged[kv.Key] = kv.Value
-	}
-	for _, kv := range plan.UserSettings {
-		merged[kv.Key] = kv.Value
-	}
-	maps.Copy(merged, execCfg.Settings)
-	maps.Copy(merged, plan.ForcedSettings)
-
-	settings := make([]tcp.Setting, 0, len(merged))
-	for _, k := range slices.Sorted(maps.Keys(merged)) {
-		if err := sqllex.ValidateIdentifier(k); err != nil || sqllex.ReservedSettingKey(strings.ToLower(k)) {
-			return tcp.QueryRequest{}, "", ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, fmt.Sprintf("invalid or reserved setting %q", k), err)
-		}
-		txt, ok := sqllex.SettingText(merged[k], true)
-		if !ok || !sqllex.ValidPlainText(txt) {
-			return tcp.QueryRequest{}, "", ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, fmt.Sprintf("invalid setting value for %q", k), nil)
-		}
-		settings = append(settings, tcp.Setting{Name: k, Value: txt})
-	}
-
-	params := make(map[string]tcp.Param, len(plan.OrderedParams))
-	for _, p := range plan.OrderedParams {
-		td := p.Type
-		if !td.Valid() && p.TypeSQL != "" {
-			var err error
-			td, err = chtype.Parse(p.TypeSQL)
-			if err != nil {
-				return tcp.QueryRequest{}, "", ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, fmt.Sprintf("invalid parameter %q type", p.Name), err)
+	var settings []tcp.Setting
+	if n := len(c.cfg.Settings) + len(extraSettings) + len(plan.UserSettings) + len(execCfg.Settings) + len(plan.ForcedSettings); n > 0 {
+		merged := make(map[string]any, n)
+		for _, list := range [][]query.SettingKV{c.cfg.Settings, extraSettings, plan.UserSettings} {
+			for _, kv := range list {
+				merged[kv.Key] = kv.Value
 			}
 		}
-		params[p.Name] = tcp.Param{Type: td, Value: p.Value}
+		maps.Copy(merged, execCfg.Settings)
+		maps.Copy(merged, plan.ForcedSettings)
+
+		settings = make([]tcp.Setting, 0, len(merged))
+		for _, k := range slices.Sorted(maps.Keys(merged)) {
+			if err := sqllex.ValidateIdentifier(k); err != nil || sqllex.ReservedSettingKey(strings.ToLower(k)) {
+				return tcp.QueryRequest{}, "", valErr(fmt.Sprintf("invalid or reserved setting %q", k), err)
+			}
+			txt, ok := sqllex.SettingText(merged[k], true)
+			if !ok || !sqllex.ValidPlainText(txt) {
+				return tcp.QueryRequest{}, "", valErr(fmt.Sprintf("invalid setting value for %q", k), nil)
+			}
+			settings = append(settings, tcp.Setting{Name: k, Value: txt})
+		}
+	}
+
+	var params map[string]tcp.Param
+	if len(plan.OrderedParams) > 0 {
+		params = make(map[string]tcp.Param, len(plan.OrderedParams))
+		for _, p := range plan.OrderedParams {
+			td := p.Type
+			if !td.Valid() && p.TypeSQL != "" {
+				if td, err = chtype.Parse(p.TypeSQL); err != nil {
+					return tcp.QueryRequest{}, "", valErr(fmt.Sprintf("invalid parameter %q type", p.Name), err)
+				}
+			}
+			params[p.Name] = tcp.Param{Type: td, Value: p.Value}
+		}
 	}
 
 	var extTables []tcp.ExternalTable
@@ -415,7 +376,7 @@ func (c *Client) buildQueryRequest(
 		for i, ext := range plan.ExternalTables {
 			blk, err := nbconv.ExternalTableBlock(ext)
 			if err != nil {
-				return tcp.QueryRequest{}, "", ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, err.Error(), err)
+				return tcp.QueryRequest{}, "", valErr(err.Error(), err)
 			}
 			extTables[i] = tcp.ExternalTable{Name: ext.Name, Block: blk}
 		}
@@ -425,31 +386,11 @@ func (c *Client) buildQueryRequest(
 	if execCfg.HasRoles {
 		roles, hasRoles = slices.Clone(execCfg.Roles), true
 	}
-
-	var tc tcp.TraceContext
-	if trace, ok := ckexec.TraceFromContext(ctx); ok {
-		tc = tcp.TraceContext{
-			TraceID:    trace.TraceID,
-			SpanID:     trace.SpanID,
-			TraceFlags: trace.TraceFlags,
-			TraceState: trace.TraceState,
-		}
-	}
-
-	req := tcp.QueryRequest{
-		SQL:            stmt,
-		QueryID:        queryID,
-		Settings:       settings,
-		Params:         params,
-		ExternalTables: extTables,
-		Roles:          roles,
-		HasRoles:       hasRoles,
-		Info: tcp.ClientInfo{
-			QuotaKey: cmp.Or(execCfg.QuotaKey, c.cfg.QuotaKey),
-			Trace:    tc,
-		},
-	}
-	return req, queryID, nil
+	return tcp.QueryRequest{
+		SQL: stmt, QueryID: queryID, Settings: settings, Params: params,
+		ExternalTables: extTables, Roles: roles, HasRoles: hasRoles,
+		Info: tcp.ClientInfo{QuotaKey: cmp.Or(execCfg.QuotaKey, c.cfg.QuotaKey), Trace: traceFromCtx(ctx)},
+	}, queryID, nil
 }
 
 func (c *Client) withOpTimeout(ctx context.Context, execTimeout time.Duration) (context.Context, func(), time.Duration) {
@@ -491,72 +432,42 @@ func mapError(ctx context.Context, op, queryID, sessionID string, timeout time.D
 	}
 	if existing, ok := ckexec.AsClickHouseError(err); ok {
 		cp := *existing
-		cp.Operation = cmp.Or(cp.Operation, op)
-		cp.QueryID = cmp.Or(cp.QueryID, queryID)
-		cp.SessionID = cmp.Or(cp.SessionID, sessionID)
-		cp.RequestTimeout = cmp.Or(cp.RequestTimeout, timeout)
+		cp.Operation, cp.QueryID, cp.SessionID, cp.RequestTimeout = cmp.Or(cp.Operation, op), cmp.Or(cp.QueryID, queryID), cmp.Or(cp.SessionID, sessionID), cmp.Or(cp.RequestTimeout, timeout)
 		return &cp
 	}
 	if exc, ok := errors.AsType[*tcp.Exception](err); ok {
 		se := serverException(exc)
-		kind := ckexec.ErrorKindRequestFailed
-		state := ckexec.ExecutionStateRejected
+		kind, state := ckexec.ErrorKindRequestFailed, ckexec.ExecutionStateRejected
 		if se.Code == 159 || strings.EqualFold(se.Name, "TIMEOUT_EXCEEDED") {
-			kind = ckexec.ErrorKindTimeout
-			state = ckexec.ExecutionStateUnknown
+			kind, state = ckexec.ErrorKindTimeout, ckexec.ExecutionStateUnknown
 		}
 		return &ckexec.Error{
-			Kind:           kind,
-			ExecutionState: state,
-			Operation:      op,
-			QueryID:        queryID,
-			SessionID:      sessionID,
-			RequestTimeout: timeout,
-			ClickHouseCode: se.Code,
-			ClickHouseName: se.Name,
-			Exception:      se,
-			Cause:          err,
+			Kind: kind, ExecutionState: state, Operation: op, QueryID: queryID, SessionID: sessionID,
+			RequestTimeout: timeout, ClickHouseCode: se.Code, ClickHouseName: se.Name, Exception: se, Cause: err,
 		}
 	}
 	if isWireDecodeError(err) {
-		out := &ckexec.Error{
-			Kind:           ckexec.ErrorKindDecode,
-			ExecutionState: fallbackState,
-			Message:        err.Error(),
-			Operation:      op,
-			QueryID:        queryID,
-			SessionID:      sessionID,
-			RequestTimeout: timeout,
-			Cause:          err,
-		}
-		return ckexec.NewDecodeError("", "", "", -1, nil, out)
+		return ckexec.NewDecodeError("", "", "", -1, nil, &ckexec.Error{
+			Kind: ckexec.ErrorKindDecode, ExecutionState: fallbackState, Message: err.Error(),
+			Operation: op, QueryID: queryID, SessionID: sessionID, RequestTimeout: timeout, Cause: err,
+		})
 	}
-	kind := ckexec.ErrorKindRequestFailed
-	msg := "ClickHouse Native TCP request failed"
+	kind, msg := ckexec.ErrorKindRequestFailed, "ClickHouse Native TCP request failed"
 	var canceled, cause error
 	if ctx != nil {
 		canceled, cause = ctx.Err(), context.Cause(ctx)
-		if canceled == nil && errors.Is(err, os.ErrDeadlineExceeded) {
-			if at, ok := ctx.Deadline(); ok && !time.Now().Before(at) {
-				canceled = context.DeadlineExceeded
-			}
+		if at, ok := ctx.Deadline(); canceled == nil && ok && errors.Is(err, os.ErrDeadlineExceeded) && !time.Now().Before(at) {
+			canceled = context.DeadlineExceeded
 		}
 	}
-	switch {
-	case errors.Is(canceled, context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded):
+	if errors.Is(canceled, context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
 		kind, msg = ckexec.ErrorKindTimeout, "request timed out"
-	case errors.Is(canceled, context.Canceled) || errors.Is(err, context.Canceled):
+	} else if errors.Is(canceled, context.Canceled) || errors.Is(err, context.Canceled) {
 		kind, msg = ckexec.ErrorKindAborted, "request canceled"
 	}
 	return &ckexec.Error{
-		Kind:           kind,
-		ExecutionState: fallbackState,
-		Message:        msg,
-		Operation:      op,
-		QueryID:        queryID,
-		SessionID:      sessionID,
-		RequestTimeout: timeout,
-		Cause:          cmp.Or(cause, err),
+		Kind: kind, ExecutionState: fallbackState, Message: msg, Operation: op,
+		QueryID: queryID, SessionID: sessionID, RequestTimeout: timeout, Cause: cmp.Or(cause, err),
 	}
 }
 
@@ -571,14 +482,11 @@ func isWireDecodeError(err error) bool {
 		return true
 	}
 	msg := err.Error()
-	if strings.Contains(msg, "tcp: decode server block") && !errors.Is(err, errors.New("EOF")) {
-		// Distinguish corrupt block framing from sudden socket truncation.
+	if strings.Contains(msg, "tcp: decode server block") && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 		return !strings.Contains(msg, "unexpected EOF") && !strings.HasSuffix(msg, ": EOF")
 	}
-	return strings.Contains(msg, "nativeblock:") ||
-		strings.Contains(msg, "chframe:") ||
-		strings.Contains(msg, "chtype:") ||
-		strings.Contains(msg, "cktype:")
+	return strings.Contains(msg, "nativeblock:") || strings.Contains(msg, "chframe:") ||
+		strings.Contains(msg, "chtype:") || strings.Contains(msg, "cktype:")
 }
 
 func singleAddrStr(addrs []string) string {
@@ -588,21 +496,10 @@ func singleAddrStr(addrs []string) string {
 	return ""
 }
 
-func singleAddress(addrs []string) (string, int) {
-	if len(addrs) != 1 {
-		return "", 0
-	}
-	return splitHostPortInt(addrs[0])
-}
-
 func splitHostPortInt(addr string) (string, int) {
-	if addr == "" {
-		return "", 0
+	if host, portStr, err := net.SplitHostPort(addr); err == nil {
+		port, _ := strconv.Atoi(portStr)
+		return host, port
 	}
-	host, portStr, err := net.SplitHostPort(addr)
-	if err != nil {
-		return addr, 0
-	}
-	port, _ := strconv.Atoi(portStr)
-	return host, port
+	return addr, 0
 }

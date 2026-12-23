@@ -8,7 +8,7 @@ go-ckom v2 is a **generics-first ClickHouse SQL builder** and modular execution 
 - **Zero external dependencies in root `go.mod`**: Declares `go 1.27` with zero `require` directives and builds cleanly with `CGO_ENABLED=0`. Third-party adapters (`contrib/otel`, `contrib/clickhousev2`, `contrib/chgo`) live in independent submodules.
 - **Go 1.27 concrete generic methods**: `Query[C].Pipe[A any]`, `Expr[T].Cast[U any]`, `Expr[T].TryCast[U any]`, `(*Def[C]).Col[T any]`, `(*InsertBlock).Col[T any]`, and `(*Binder[R]).Bind[T any]` provide 100% compile-time type safety with zero `any` boxing.
 - **Strict 4-layer unidirectional DAG**: Verified continuously by `make check-dag`, `architecture_test.go`, and `golangci-lint` `depguard` rules.
-- **Decoupled Layer 4 execution (`ckexec`)**: Open `Executor`/`BatchExecutor` interfaces, 5-tier typed read stack (`Scalar`, `ScanStructs`, `QueryMapped`/`ReadInto`/`StreamMapped`, zero-copy `ReadBlocks`, `QueryDynamic`), reusable columnar `InsertBlock`, first-class `ctx` cancellation (`ClientCancel` / `KILL QUERY`), pinned sessions with LIFO temporary-table cleanup and explicit `RunInTx` transaction sessions, plus `log/slog` and layered OpenTelemetry (`ckexec/ckotel` + `contrib/otel`).
+- **Decoupled Layer 4 execution (`ckexec`)**: Open `Executor`/`BatchExecutor` interfaces, 5-tier typed read stack (`Scalar`, `ScanStructs`, `QueryMapped`/`ReadInto`/`StreamMapped`, zero-copy `ReadBlocks`, `QueryDynamic`), reusable columnar `InsertBlock`, first-class `ctx` cancellation (`ClientCancel` / `KILL QUERY`), pinned sessions with LIFO temporary-table cleanup and explicit `RunInTx` transaction sessions, plus `log/slog`, W3C `TraceContext`, and OpenTelemetry SDK integration (`contrib/otel`).
 
 ## Architecture and package map
 
@@ -22,9 +22,8 @@ go-ckom v2 is a **generics-first ClickHouse SQL builder** and modular execution 
 | Layer 3b | `cksql` | Compile-time constant `SQL` and compiler-sealed `Embed(embed.FS, ...)` templates producing `query.CompiledPlan` |
 | Layer 3c | `ckadmin` | Pure-compile `LightweightDelete`, `AlterDelete`, `AlterUpdate`, `Optimize`, `DropPartition`, `ReplacePartition`, `KillQuery`, explicit transaction statements |
 | Layer 4 | `ckexec` | Open `Executor`/`BatchExecutor`/`SessionExecutor`, 5-tier read stack, `InsertBlock`, `InsertStructs`, `RunInSession` + `RunInTx`, `QueryPlugin`, `NewSlogPlugin` |
-| Layer 4 | `ckexec/native`, `ckexec/ckhttp`, `ckexec/stdsql`, `ckexec/ckotel` | Built-in zero-dependency Native TCP and HTTP(S) drivers, sole `database/sql` bridge (`Compile`, `Wrap`, `OpenDB`), zero-dependency W3C/OTel contracts |
+| Layer 4 | `ckexec/native`, `ckexec/ckhttp`, `ckexec/stdsql` | Built-in zero-dependency Native TCP and HTTP(S) drivers, sole `database/sql` bridge (`Compile`, `Wrap`, `OpenDB`) |
 | Submodules | `contrib/otel`, `contrib/clickhousev2`, `contrib/chgo` | Independent `go.mod` adapters for OpenTelemetry Go SDK, `clickhouse-go/v2`, and `ch-go` |
-| Tooling | `cmd/ckgen` | Optional schema row and typed `InsertBlock` code generator |
 
 ## Installation
 
@@ -32,7 +31,7 @@ go-ckom v2 is a **generics-first ClickHouse SQL builder** and modular execution 
 go get github.com/ecospec/go-ckom
 ```
 
-Requires Go 1.27 or later. The ClickHouse compatibility contract covers ClickHouse 24.x–26.x with Native TCP revision `54460`. Run `make check-zerodep` and `make check-dag` in a checkout to verify zero external dependencies and layer isolation. [Architecture](docs/architecture.md) · [Public API Reference](docs/api.md)
+Requires Go 1.27 or later. The ClickHouse compatibility contract covers ClickHouse 24.x–26.x with Native TCP revision `54460`. Run `make check-zerodep` and `make check-dag` in a checkout to verify zero external dependencies and layer isolation. [Architecture](docs/architecture.md) · [Installation Guide](docs/guide/01-installation.md)
 
 ## Quickstart
 
@@ -149,7 +148,7 @@ The package below compiles against the root module and illustrates:
 - Pure-compile `ckadmin.LightweightDelete` (with mandatory non-tainted `WHERE`) and `ckadmin.KillQuery` paired with `ckexec.WithQueryID`.
 - Pre-compiled `ckexec.Bind` + `ReadInto` / `StreamMapped`, zero-copy `ReadBlocks` (`ColSlice`), and reusable columnar `InsertBlock` with Go 1.27 generic `ib.Col(col)`.
 - Pinned session workflows with `RunInSession` + LIFO temp tables and explicit `s.RunInTx` transaction sessions.
-- Structured `log/slog` (`ckexec.NewSlogPlugin`) and zero-dependency OpenTelemetry contracts (`ckotel.NewTracingPlugin` / `ckotel.NewMetricsPlugin`; bridge to the OpenTelemetry Go SDK with `github.com/ecospec/go-ckom/contrib/otel`).
+- Structured `log/slog` (`ckexec.NewSlogPlugin`), W3C trace context (`ckexec.TraceContext`), and custom `ckexec.QueryPlugin` hooks (bridge to the OpenTelemetry Go SDK with `github.com/ecospec/go-ckom/contrib/otel`).
 
 ```go id="readme-workflows" kind="package"
 package workflows
@@ -163,7 +162,6 @@ import (
 
 	"github.com/ecospec/go-ckom/ckadmin"
 	"github.com/ecospec/go-ckom/ckexec"
-	"github.com/ecospec/go-ckom/ckexec/ckotel"
 	"github.com/ecospec/go-ckom/ckexec/native"
 	"github.com/ecospec/go-ckom/cksql"
 	"github.com/ecospec/go-ckom/cktype"
@@ -278,14 +276,11 @@ func ColumnarIO(ctx context.Context, drv ckexec.Executor, bx ckexec.BatchExecuto
 	return err
 }
 
-// Open a Native TCP client with slog + ckotel plugins and run an explicit transaction session.
-func OpenAndRunTx(ctx context.Context, dsn string, logger *slog.Logger, tracer ckotel.Tracer, metrics ckotel.MetricsRecorder, stmt query.CompiledPlan) (err error) {
+// Open a Native TCP client with slog and extra QueryPlugins and run an explicit transaction session.
+func OpenAndRunTx(ctx context.Context, dsn string, logger *slog.Logger, extra []ckexec.QueryPlugin, stmt query.CompiledPlan) (err error) {
+	plugins := append([]ckexec.QueryPlugin{ckexec.NewSlogPlugin(logger)}, extra...)
 	client, err := native.OpenDSN(ctx, dsn,
-		native.WithPlugins(
-			ckexec.NewSlogPlugin(logger),
-			ckotel.NewTracingPlugin(tracer),
-			ckotel.NewMetricsPlugin(metrics),
-		),
+		native.WithPlugins(plugins...),
 	)
 	if err != nil {
 		return err
@@ -322,18 +317,14 @@ make test:e2e        # Live ClickHouse E2E suite over Native TCP and HTTP(S)
 make lint            # golangci-lint v2 with depguard layer isolation rules
 make check-dag       # Verify Layers 1-3 import zero transport, database/sql, or log/slog packages
 make check-zerodep   # Verify root go.mod has zero require directives and builds with CGO_ENABLED=0
-make docs-check      # Verify docgen output, EN/zh-hans parity, relative links, and Go fence compilation
+make docs-check      # Verify relative Markdown links and Go code fence compilation
 ```
 
 ## Documentation
 
-- [Full English Reference](docs/reference.md) · [Simplified Chinese Reference](docs/zh-hans/reference.md)
-- [Public API Reference (all layers & Go 1.27 generic methods)](docs/api.md)
-- [Installation](docs/reference/01-installation.md) · [Compatibility and benchmarks](docs/reference/20-compatibility-and-benchmarks.md)
-- [Architecture & Engineering Decision Record](docs/architecture.md) · [Documentation style guide](docs/src/STYLE.md)
-- [Examples Catalog (18 runnable examples)](docs/examples/index.md) · [`examples/`](examples/decimal-sum/README.md)
-- [LLM Index (`llms.txt`)](docs/llms.txt) · [Full Bundle (`llms-full.txt`)](docs/llms-full.txt)
-- [E2E Guide](e2e/README.md) · [Benchmark Guide](e2e/bench/README.md)
+- [Guide](docs/guide/01-installation.md) · [Quickstart](docs/guide/02-quickstart.md) · [Compatibility and benchmarks](docs/guide/20-compatibility-and-benchmarks.md)
+- [Architecture & Engineering Decision Record](docs/architecture.md)
+- [Examples](examples/decimal-sum/README.md) · [E2E Guide](e2e/README.md) · [Benchmark Guide](e2e/bench/README.md)
 
 ## License
 

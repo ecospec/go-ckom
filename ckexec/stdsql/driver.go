@@ -1,6 +1,7 @@
 package stdsql
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -15,61 +16,42 @@ import (
 
 	"github.com/ecospec/go-ckom/ckadmin"
 	"github.com/ecospec/go-ckom/ckexec"
-	"github.com/ecospec/go-ckom/ckexec/internal/sqlscan"
 	"github.com/ecospec/go-ckom/cktype"
 	"github.com/ecospec/go-ckom/internal/chtype"
 	"github.com/ecospec/go-ckom/internal/sqllex"
 	"github.com/ecospec/go-ckom/query"
 )
 
-// DriverOption configures OpenDB and NewConnector.
 type DriverOption func(*driverOptions)
-
 type driverOptions struct {
-	execOpts     []ckexec.ExecOption
-	closeExec    bool
-	strictUInt64 bool
-	sessionTx    bool
+	execOpts                        []ckexec.ExecOption
+	closeExec, strictUInt64, sessTx bool
 }
 
-// WithExecOptions supplies default ckexec.ExecOptions applied to queries and commands.
 func WithExecOptions(opts ...ckexec.ExecOption) DriverOption {
 	cloned := slices.Clone(opts)
 	return func(o *driverOptions) { o.execOpts = append(o.execOpts, cloned...) }
 }
-
-// WithCloseExecutor controls whether Connector.Close closes the underlying Executor (if io.Closer).
-func WithCloseExecutor(closeExec bool) DriverOption {
-	return func(o *driverOptions) { o.closeExec = closeExec }
+func WithCloseExecutor(v bool) DriverOption { return func(o *driverOptions) { o.closeExec = v } }
+func WithUInt64OverflowError(v bool) DriverOption {
+	return func(o *driverOptions) { o.strictUInt64 = v }
 }
-
-// WithUInt64OverflowError makes UInt64 values > math.MaxInt64 fail instead of returning base-10 text.
-func WithUInt64OverflowError(reject bool) DriverOption {
-	return func(o *driverOptions) { o.strictUInt64 = reject }
+func WithSessionTransactions() DriverOption { return func(o *driverOptions) { o.sessTx = true } }
+func applyOpts[C any, O ~func(*C)](c *C, opts []O) {
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
 }
-
-// WithSessionTransactions opts in to ClickHouse explicit session transactions
-// (BEGIN TRANSACTION / COMMIT / ROLLBACK over a pinned SessionHandle) for db.BeginTx,
-// instead of the default ClickHouse Native insert-batch BeginTx contract.
-func WithSessionTransactions() DriverOption {
-	return func(o *driverOptions) { o.sessionTx = true }
-}
-
-// NewConnector adapts any ckexec.Executor to a database/sql/driver.Connector.
 func NewConnector(drv ckexec.Executor, opts ...DriverOption) (driver.Connector, error) {
 	if drv == nil {
 		return nil, ErrNilExecutor
 	}
 	var o driverOptions
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&o)
-		}
-	}
+	applyOpts(&o, opts)
 	return &connector{drv: drv, opts: o}, nil
 }
-
-// OpenDB wraps any ckexec.Executor in a standard *sql.DB connection pool.
 func OpenDB(drv ckexec.Executor, opts ...DriverOption) (*sql.DB, error) {
 	c, err := NewConnector(drv, opts...)
 	if err != nil {
@@ -78,26 +60,21 @@ func OpenDB(drv ckexec.Executor, opts ...DriverOption) (*sql.DB, error) {
 	return sql.OpenDB(c), nil
 }
 
-type noopDriver struct{}
-
-func (noopDriver) Open(string) (driver.Conn, error) {
-	return nil, errors.New("stdsql: use stdsql.OpenDB or stdsql.NewConnector with a ckexec.Executor")
-}
-
 type connector struct {
-	drv  ckexec.Executor
-	opts driverOptions
-
+	drv    ckexec.Executor
+	opts   driverOptions
 	mu     sync.Mutex
 	active int
 	closed bool
 }
 
+func (c *connector) Driver() driver.Driver { return c }
+func (c *connector) Open(string) (driver.Conn, error) {
+	return nil, errors.New("stdsql: use OpenDB/NewConnector")
+}
+func (c *connector) Close() error { return c.closeIfIdle(true) }
 func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
-	if ctx == nil {
-		return nil, errors.New("stdsql: nil context")
-	}
-	if err := ctx.Err(); err != nil {
+	if err := checkCtx(ctx); err != nil {
 		return nil, err
 	}
 	c.mu.Lock()
@@ -106,71 +83,71 @@ func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 		return nil, ErrClosed
 	}
 	c.active++
-	return &sqlConn{connector: c, closeResource: c.release}, nil
+	return &sqlConn{connector: c}, nil
 }
-
-func (c *connector) Driver() driver.Driver { return noopDriver{} }
-
-func (c *connector) Close() error {
+func (c *connector) closeIfIdle(markClosed bool) error {
 	c.mu.Lock()
-	c.closed = true
-	shouldClose := c.opts.closeExec && c.active == 0
+	if markClosed {
+		c.closed = true
+	} else {
+		c.active--
+	}
+	closeDrv := c.opts.closeExec && c.closed && c.active == 0
 	c.mu.Unlock()
-	if shouldClose {
-		if cl, ok := c.drv.(io.Closer); ok {
-			return cl.Close()
-		}
+	if cl, ok := c.drv.(io.Closer); closeDrv && ok {
+		return cl.Close()
 	}
 	return nil
 }
-
-func (c *connector) release() error {
-	c.mu.Lock()
-	c.active--
-	shouldClose := c.opts.closeExec && c.closed && c.active == 0
-	c.mu.Unlock()
-	if shouldClose {
-		if cl, ok := c.drv.(io.Closer); ok {
-			return cl.Close()
-		}
+func checkCtx(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("stdsql: nil context")
 	}
-	return nil
+	return ctx.Err()
 }
+
+type finishableTx interface{ finishLocked(commit bool) error }
+type txFunc func(commit bool) error
+
+func (f txFunc) Commit() error   { return f(true) }
+func (f txFunc) Rollback() error { return f(false) }
 
 type sqlConn struct {
-	connector     *connector
-	closeResource func() error
-	closed        atomic.Bool
-	broken        atomic.Bool
-
-	txMu      sync.Mutex
-	batchTx   *driverBatchTx
-	sessionTx *driverSessionTx
+	connector      *connector
+	closed, broken atomic.Bool
+	txMu           sync.Mutex
+	tx             finishableTx
 }
 
+func (c *sqlConn) IsValid() bool                               { return !c.closed.Load() && !c.broken.Load() }
+func (c *sqlConn) CheckNamedValue(nv *driver.NamedValue) error { return checkNamedValue(nv) }
+func (c *sqlConn) Begin() (driver.Tx, error) {
+	return c.BeginTx(context.Background(), driver.TxOptions{})
+}
+func (c *sqlConn) Prepare(s string) (driver.Stmt, error) {
+	return c.PrepareContext(context.Background(), s)
+}
 func (c *sqlConn) Close() error {
 	if c.closed.Swap(true) {
 		return nil
 	}
 	c.txMu.Lock()
 	var err error
-	if c.batchTx != nil {
-		err = c.batchTx.finishLocked(false)
-	}
-	if c.sessionTx != nil {
-		err = errors.Join(err, c.sessionTx.finishLocked(false))
+	if c.tx != nil {
+		err = c.finishTxLocked(c.tx, false)
 	}
 	c.txMu.Unlock()
-	return errors.Join(err, c.closeResource())
+	return errors.Join(err, c.connector.closeIfIdle(false))
 }
-
-func (c *sqlConn) IsValid() bool { return !c.closed.Load() && !c.broken.Load() }
-
-func (c *sqlConn) ResetSession(ctx context.Context) error {
-	if ctx == nil {
-		return errors.New("stdsql: nil context")
+func (c *sqlConn) finishTxLocked(tx finishableTx, commit bool) error {
+	if c.tx != tx {
+		return ErrClosed
 	}
-	if err := ctx.Err(); err != nil {
+	c.tx = nil
+	return tx.finishLocked(commit)
+}
+func (c *sqlConn) ResetSession(ctx context.Context) error {
+	if err := checkCtx(ctx); err != nil {
 		return err
 	}
 	if !c.IsValid() {
@@ -178,9 +155,6 @@ func (c *sqlConn) ResetSession(ctx context.Context) error {
 	}
 	return nil
 }
-
-func (c *sqlConn) CheckNamedValue(nv *driver.NamedValue) error { return checkNamedValue(nv) }
-
 func (c *sqlConn) Ping(ctx context.Context) error {
 	if err := c.ResetSession(ctx); err != nil {
 		return err
@@ -191,13 +165,15 @@ func (c *sqlConn) Ping(ctx context.Context) error {
 	_, err := c.connector.drv.ExecPlan(ctx, query.CompiledPlan{Statement: "SELECT 1"}, c.connector.opts.execOpts...)
 	return c.operationError(ctx, err)
 }
-
-func (c *sqlConn) Begin() (driver.Tx, error) {
-	return c.BeginTx(context.Background(), driver.TxOptions{})
+func (c *sqlConn) execTxStmt(ctx context.Context, h ckexec.SessionHandle, stmt ckadmin.Statement) error {
+	plan, err := stmt.ToSQL(query.WithTarget(h.CompileTarget()))
+	if err == nil {
+		_, err = h.ExecPlan(ctx, plan, c.connector.opts.execOpts...)
+	}
+	return err
 }
-
 func (c *sqlConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
-	if err := c.ResetSession(ctx); err != nil {
+	if err := checkCtx(ctx); err != nil {
 		return nil, err
 	}
 	c.txMu.Lock()
@@ -205,46 +181,80 @@ func (c *sqlConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx
 	if !c.IsValid() {
 		return nil, driver.ErrBadConn
 	}
-	if opts.ReadOnly || opts.Isolation != 0 || c.batchTx != nil || c.sessionTx != nil {
+	if opts.ReadOnly || opts.Isolation != 0 || c.tx != nil {
 		return nil, ckexec.ErrTransactionsUnsupported
 	}
-	if c.connector.opts.sessionTx {
-		se, ok := c.connector.drv.(ckexec.SessionExecutor)
-		if !ok || !c.connector.drv.Capabilities().Has(ckexec.CapSessions|ckexec.CapTransactions) {
+	drv := c.connector.drv
+	if c.connector.opts.sessTx {
+		se, ok := drv.(ckexec.SessionExecutor)
+		if !ok || !drv.Capabilities().Has(ckexec.CapSessions|ckexec.CapTransactions) {
 			return nil, ckexec.ErrTransactionsUnsupported
 		}
-		handle, err := se.OpenSession(ctx, ckexec.SessionConfig{ID: ckexec.CreateSessionID()})
+		h, err := se.OpenSession(ctx, ckexec.SessionConfig{ID: ckexec.CreateSessionID()})
+		if err == nil {
+			if err = c.execTxStmt(ctx, h, ckadmin.BeginTransaction()); err != nil {
+				_ = errors.Join(h.Retire(), h.Close())
+			}
+		}
 		if err != nil {
 			return nil, c.operationError(ctx, err)
 		}
-		beginPlan, err := ckadmin.BeginTransaction().ToSQL(query.WithTarget(handle.CompileTarget()))
-		if err != nil {
-			_ = handle.Close()
-			return nil, err
-		}
-		if _, err := handle.ExecPlan(ctx, beginPlan, c.connector.opts.execOpts...); err != nil {
-			_ = handle.Retire()
-			_ = handle.Close()
-			return nil, c.operationError(ctx, err)
-		}
-		stx := &driverSessionTx{conn: c, ctx: ctx, handle: handle}
-		c.sessionTx = stx
-		return stx, nil
-	}
-
-	bx, ok := c.connector.drv.(ckexec.BatchExecutor)
-	if !ok || !c.connector.drv.Capabilities().Has(ckexec.CapColumnarBatch) {
+		c.tx = &driverSessionTx{conn: c, ctx: ctx, handle: h}
+	} else if bx, ok := drv.(ckexec.BatchExecutor); !ok || !drv.Capabilities().Has(ckexec.CapColumnarBatch) {
 		return nil, ckexec.ErrTransactionsUnsupported
+	} else {
+		c.tx = &driverBatchTx{conn: c, ctx: ctx, bx: bx}
 	}
-	btx := &driverBatchTx{conn: c, ctx: ctx, bx: bx}
-	c.batchTx = btx
-	return btx, nil
+	tx := c.tx
+	return txFunc(func(commit bool) error {
+		c.txMu.Lock()
+		defer c.txMu.Unlock()
+		return c.finishTxLocked(tx, commit)
+	}), nil
 }
-
-func (c *sqlConn) Prepare(sqlText string) (driver.Stmt, error) {
-	return c.PrepareContext(context.Background(), sqlText)
+func (c *sqlConn) prepareExec(ctx context.Context, p *parsedStatement, sqlText string, args []driver.NamedValue) (ckexec.Executor, query.CompiledPlan, error) {
+	if err := c.ResetSession(ctx); err != nil {
+		return nil, query.CompiledPlan{}, err
+	}
+	if p == nil {
+		parsed, err := parseStatement(sqlText)
+		if err != nil {
+			return nil, query.CompiledPlan{}, err
+		}
+		p = &parsed
+	}
+	c.txMu.Lock()
+	tx := c.tx
+	c.txMu.Unlock()
+	drv := c.connector.drv
+	switch t := tx.(type) {
+	case *driverBatchTx:
+		return nil, query.CompiledPlan{}, ckexec.ErrTransactionsUnsupported
+	case *driverSessionTx:
+		drv = t.handle
+	}
+	plan, err := p.buildPlan(args)
+	return drv, plan, err
 }
-
+func (c *sqlConn) exec(ctx context.Context, p *parsedStatement, sqlText string, args []driver.NamedValue) (driver.Result, error) {
+	drv, plan, err := c.prepareExec(ctx, p, sqlText, args)
+	if err != nil {
+		return nil, err
+	}
+	sum, err := drv.ExecPlan(ctx, plan, c.connector.opts.execOpts...)
+	return driverExecResult{summary: sum}, c.operationError(ctx, err)
+}
+func (c *sqlConn) query(ctx context.Context, p *parsedStatement, sqlText string, args []driver.NamedValue) (driver.Rows, error) {
+	drv, plan, err := c.prepareExec(ctx, p, sqlText, args)
+	if err != nil {
+		return nil, err
+	}
+	stream, err := drv.QueryBlocks(ctx, plan, c.connector.opts.execOpts...)
+	if err != nil {
+		return nil, c.operationError(ctx, err)
+	}
+	return newDriverRows(ctx, c, stream)
+}
 func (c *sqlConn) PrepareContext(ctx context.Context, sqlText string) (driver.Stmt, error) {
 	if err := c.ResetSession(ctx); err != nil {
 		return nil, err
@@ -255,121 +265,57 @@ func (c *sqlConn) PrepareContext(ctx context.Context, sqlText string) (driver.St
 	}
 	return &sqlStmt{conn: c, parsed: p, insert: parseBatchInsert(p)}, nil
 }
-
-func (c *sqlConn) activeExecutor() (ckexec.Executor, error) {
-	c.txMu.Lock()
-	defer c.txMu.Unlock()
-	if c.batchTx != nil {
-		return nil, ckexec.ErrTransactionsUnsupported
-	}
-	if c.sessionTx != nil {
-		return c.sessionTx.handle, nil
-	}
-	return c.connector.drv, nil
-}
-
 func (c *sqlConn) ExecContext(ctx context.Context, sqlText string, args []driver.NamedValue) (driver.Result, error) {
-	p, err := parseStatement(sqlText)
-	if err != nil {
-		return nil, err
-	}
-	return c.execParsed(ctx, p, args)
+	return c.exec(ctx, nil, sqlText, args)
 }
-
 func (c *sqlConn) QueryContext(ctx context.Context, sqlText string, args []driver.NamedValue) (driver.Rows, error) {
-	p, err := parseStatement(sqlText)
-	if err != nil {
-		return nil, err
-	}
-	return c.queryParsed(ctx, p, args)
+	return c.query(ctx, nil, sqlText, args)
 }
-
-func (c *sqlConn) execParsed(ctx context.Context, p parsedStatement, args []driver.NamedValue) (driver.Result, error) {
-	if err := c.ResetSession(ctx); err != nil {
-		return nil, err
-	}
-	drv, err := c.activeExecutor()
-	if err != nil {
-		return nil, err
-	}
-	plan, err := p.buildPlan(args)
-	if err != nil {
-		return nil, err
-	}
-	sum, err := drv.ExecPlan(ctx, plan, c.connector.opts.execOpts...)
-	if err != nil {
-		return nil, c.operationError(ctx, err)
-	}
-	return driverExecResult{summary: sum}, nil
-}
-
-func (c *sqlConn) queryParsed(ctx context.Context, p parsedStatement, args []driver.NamedValue) (driver.Rows, error) {
-	if err := c.ResetSession(ctx); err != nil {
-		return nil, err
-	}
-	drv, err := c.activeExecutor()
-	if err != nil {
-		return nil, err
-	}
-	plan, err := p.buildPlan(args)
-	if err != nil {
-		return nil, err
-	}
-	stream, err := drv.QueryBlocks(ctx, plan, c.connector.opts.execOpts...)
-	if err != nil {
-		return nil, c.operationError(ctx, err)
-	}
-	return newDriverRows(ctx, c, stream)
-}
-
-func (c *sqlConn) operationError(ctx context.Context, err error) error {
-	if err == nil {
-		return nil
-	}
-	if e, ok := ckexec.AsClickHouseError(err); ok {
-		if ctx != nil && ctx.Err() == nil && e.ExecutionState == ckexec.ExecutionStateNotSent && e.Kind != ckexec.ErrorKindClientValidation {
-			c.broken.Store(true)
-			return fmt.Errorf("%w: %w", driver.ErrBadConn, err)
-		}
-		if e.ExecutionState == ckexec.ExecutionStateUnknown || e.Kind == ckexec.ErrorKindTimeout ||
-			e.Kind == ckexec.ErrorKindAborted || e.Kind == ckexec.ErrorKindDecode {
-			c.broken.Store(true)
-			c.retireSessionTxIfActive()
-		}
-	}
-	return suppressBadConn(err)
-}
-
-func (c *sqlConn) streamError(err error) error {
-	if err != nil {
-		c.broken.Store(true)
-		c.retireSessionTxIfActive()
-	}
-	return suppressBadConn(err)
-}
-
-func (c *sqlConn) retireSessionTxIfActive() {
+func (c *sqlConn) markBroken() {
+	c.broken.Store(true)
 	c.txMu.Lock()
-	stx := c.sessionTx
+	stx, _ := c.tx.(*driverSessionTx)
 	c.txMu.Unlock()
 	if stx != nil {
 		_ = stx.handle.Retire()
 	}
 }
+func (c *sqlConn) operationError(ctx context.Context, err error) error {
+	if e, ok := ckexec.AsClickHouseError(err); ok {
+		if ctx != nil && ctx.Err() == nil && e.ExecutionState == ckexec.ExecutionStateNotSent && e.Kind != ckexec.ErrorKindClientValidation {
+			c.broken.Store(true)
+			return fmt.Errorf("%w: %w", driver.ErrBadConn, err)
+		}
+		if e.ExecutionState == ckexec.ExecutionStateUnknown || e.Kind == ckexec.ErrorKindTimeout || e.Kind == ckexec.ErrorKindAborted || e.Kind == ckexec.ErrorKindDecode {
+			c.markBroken()
+		}
+	}
+	return suppressBadConn(err)
+}
+func (c *sqlConn) streamError(err error) error {
+	if err != nil {
+		c.markBroken()
+	}
+	return suppressBadConn(err)
+}
 
 type noRetryError struct{ err error }
 
-func (e noRetryError) Error() string { return e.err.Error() }
-func (e noRetryError) Is(target error) bool {
-	return target != driver.ErrBadConn && errors.Is(e.err, target)
-}
-func (e noRetryError) As(target any) bool { return errors.As(e.err, target) }
-
+func (e noRetryError) Error() string   { return e.err.Error() }
+func (e noRetryError) Is(t error) bool { return t != driver.ErrBadConn && errors.Is(e.err, t) }
+func (e noRetryError) As(t any) bool   { return errors.As(e.err, t) }
 func suppressBadConn(err error) error {
 	if errors.Is(err, driver.ErrBadConn) {
 		return noRetryError{err}
 	}
 	return err
+}
+func toNamedVals(args []driver.Value) []driver.NamedValue {
+	nvs := make([]driver.NamedValue, len(args))
+	for i, v := range args {
+		nvs[i] = driver.NamedValue{Ordinal: i + 1, Value: v}
+	}
+	return nvs
 }
 
 type sqlStmt struct {
@@ -382,26 +328,12 @@ type sqlStmt struct {
 func (s *sqlStmt) Close() error                                { s.closed.Store(true); return nil }
 func (s *sqlStmt) NumInput() int                               { return -1 }
 func (s *sqlStmt) CheckNamedValue(nv *driver.NamedValue) error { return checkNamedValue(nv) }
-
-func (s *sqlStmt) Exec(args []driver.Value) (driver.Result, error) {
-	nvs := make([]driver.NamedValue, len(args))
-	for i, v := range args {
-		nvs[i] = driver.NamedValue{Ordinal: i + 1, Value: v}
-		if err := checkNamedValue(&nvs[i]); err != nil {
-			return nil, err
-		}
-	}
-	return s.ExecContext(context.Background(), nvs)
+func (s *sqlStmt) Exec(a []driver.Value) (driver.Result, error) {
+	return s.ExecContext(context.Background(), toNamedVals(a))
 }
-
-func (s *sqlStmt) Query(args []driver.Value) (driver.Rows, error) {
-	nvs := make([]driver.NamedValue, len(args))
-	for i, v := range args {
-		nvs[i] = driver.NamedValue{Ordinal: i + 1, Value: v}
-	}
-	return s.QueryContext(context.Background(), nvs)
+func (s *sqlStmt) Query(a []driver.Value) (driver.Rows, error) {
+	return s.QueryContext(context.Background(), toNamedVals(a))
 }
-
 func (s *sqlStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
 	if s.closed.Load() {
 		return nil, ErrClosed
@@ -410,465 +342,278 @@ func (s *sqlStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (dr
 		return nil, err
 	}
 	s.conn.txMu.Lock()
-	if btx := s.conn.batchTx; btx != nil {
+	if btx, ok := s.conn.tx.(*driverBatchTx); ok {
 		defer s.conn.txMu.Unlock()
 		return btx.appendRow(ctx, s, args)
 	}
 	s.conn.txMu.Unlock()
-	return s.conn.execParsed(ctx, s.parsed, args)
+	return s.conn.exec(ctx, &s.parsed, "", args)
 }
-
 func (s *sqlStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
 	if s.closed.Load() {
 		return nil, ErrClosed
 	}
-	return s.conn.queryParsed(ctx, s.parsed, args)
+	return s.conn.query(ctx, &s.parsed, "", args)
 }
 
-type driverExecResult struct {
-	summary ckexec.ExecSummary
-}
+type driverExecResult struct{ summary ckexec.ExecSummary }
 
 func (driverExecResult) LastInsertId() (int64, error) {
 	return 0, fmt.Errorf("stdsql: LastInsertId: %w", errors.ErrUnsupported)
 }
-
 func (r driverExecResult) RowsAffected() (int64, error) {
-	if r.summary.WrittenRows > 0 {
-		if r.summary.WrittenRows > math.MaxInt64 {
-			return 0, errors.New("stdsql: RowsAffected int64 overflow")
-		}
-		return int64(r.summary.WrittenRows), nil
+	rows := cmp.Or(r.summary.WrittenRows, r.summary.Stats.Rows)
+	if rows == 0 {
+		return 0, fmt.Errorf("stdsql: RowsAffected: %w", errors.ErrUnsupported)
 	}
-	if r.summary.Stats.Rows > 0 {
-		if r.summary.Stats.Rows > math.MaxInt64 {
-			return 0, errors.New("stdsql: RowsAffected int64 overflow")
-		}
-		return int64(r.summary.Stats.Rows), nil
+	if rows > math.MaxInt64 {
+		return 0, errors.New("stdsql: RowsAffected int64 overflow")
 	}
-	return 0, fmt.Errorf("stdsql: RowsAffected: %w", errors.ErrUnsupported)
+	return int64(rows), nil
 }
 
 type driverSessionTx struct {
 	conn   *sqlConn
 	ctx    context.Context
 	handle ckexec.SessionHandle
-	done   bool
-}
-
-func (tx *driverSessionTx) Commit() error   { return tx.finish(true) }
-func (tx *driverSessionTx) Rollback() error { return tx.finish(false) }
-
-func (tx *driverSessionTx) finish(commit bool) error {
-	tx.conn.txMu.Lock()
-	defer tx.conn.txMu.Unlock()
-	return tx.finishLocked(commit)
 }
 
 func (tx *driverSessionTx) finishLocked(commit bool) error {
-	if tx.done {
-		return ErrClosed
-	}
-	tx.done = true
-	tx.conn.sessionTx = nil
-
-	var stmtErr error
+	stmt, cCtx := ckadmin.Rollback(), context.WithoutCancel(tx.ctx)
 	if commit {
-		plan, err := ckadmin.Commit().ToSQL(query.WithTarget(tx.handle.CompileTarget()))
-		if err != nil {
-			stmtErr = err
-		} else {
-			_, stmtErr = tx.handle.ExecPlan(tx.ctx, plan, tx.conn.connector.opts.execOpts...)
-		}
-	} else {
-		plan, err := ckadmin.Rollback().ToSQL(query.WithTarget(tx.handle.CompileTarget()))
-		if err != nil {
-			stmtErr = err
-		} else {
-			_, stmtErr = tx.handle.ExecPlan(context.WithoutCancel(tx.ctx), plan, tx.conn.connector.opts.execOpts...)
-		}
+		stmt, cCtx = ckadmin.Commit(), tx.ctx
 	}
-	if stmtErr != nil {
+	err := tx.conn.execTxStmt(cCtx, tx.handle, stmt)
+	if err != nil {
 		_ = tx.handle.Retire()
-		stmtErr = suppressBadConn(tx.conn.operationError(tx.ctx, stmtErr))
+		err = suppressBadConn(tx.conn.operationError(tx.ctx, err))
 	}
-	closeErr := tx.handle.Close()
-	return errors.Join(stmtErr, closeErr)
+	return errors.Join(err, tx.handle.Close())
 }
 
-// driverBatchTx implements the ClickHouse Native insert-batch database/sql Tx convention:
-// db.BeginTx -> tx.Prepare("INSERT INTO tbl (c1, c2) VALUES (?, ?)") -> stmt.Exec -> tx.Commit.
 type driverBatchTx struct {
 	conn     *sqlConn
 	ctx      context.Context
 	bx       ckexec.BatchExecutor
-	sink     ckexec.ColumnSliceSink
 	insert   *parsedInsert
 	sqlText  string
 	colBuf   [][]any
 	colDescs []chtype.TypeDesc
-	done     bool
-}
-
-func (tx *driverBatchTx) Commit() error   { return tx.finish(true) }
-func (tx *driverBatchTx) Rollback() error { return tx.finish(false) }
-
-func (tx *driverBatchTx) finish(commit bool) error {
-	tx.conn.txMu.Lock()
-	defer tx.conn.txMu.Unlock()
-	return tx.finishLocked(commit)
 }
 
 func (tx *driverBatchTx) finishLocked(commit bool) error {
-	if tx.done {
-		return ErrClosed
-	}
-	tx.done = true
-	tx.conn.batchTx = nil
-	if !commit {
-		if tx.sink != nil {
-			err := tx.sink.Abort(context.WithoutCancel(tx.ctx))
-			_ = tx.sink.Close()
-			return err
-		}
-		clear(tx.colBuf)
+	if !commit || tx.insert == nil || tx.ctx.Err() != nil {
 		tx.colBuf = nil
+		if commit {
+			return tx.ctx.Err()
+		}
 		return nil
 	}
-	if tx.insert == nil || len(tx.colBuf) == 0 || len(tx.colBuf[0]) == 0 {
-		return tx.ctx.Err()
-	}
-	if err := tx.ctx.Err(); err != nil {
-		return err
-	}
-	spec, normalizedCols, err := tx.insert.toTypedInsertSpec(tx.colBuf, tx.colDescs)
+	hdr, err := insertHeader(tx.insert.database, tx.insert.table, tx.insert.columns)
 	if err != nil {
 		return err
 	}
+	cols := make([]query.InsertColSpec, len(tx.colBuf))
+	for i := range cols {
+		td, err := inferAndNormalizeBatchCol(tx.colBuf[i], tx.colDescs[i])
+		if err != nil {
+			return err
+		}
+		cols[i] = query.InsertColSpec{Index: i, Type: td, TypeSQL: td.Format()}
+		if i < len(tx.insert.columns) {
+			cols[i].Name = tx.insert.columns[i]
+		}
+	}
+	spec := query.InsertSpec{Database: tx.insert.database, Table: tx.insert.table, Statement: hdr + " FORMAT Native", Columns: cols, RequiredCaps: query.CapBatch}
 	sink, err := tx.bx.OpenInsert(tx.ctx, spec, tx.conn.connector.opts.execOpts...)
 	if err != nil {
 		return suppressBadConn(tx.conn.operationError(tx.ctx, err))
 	}
-	tx.sink = sink
-	defer func() { _ = tx.sink.Close() }()
-	for i, col := range normalizedCols {
-		if len(col) == 0 {
-			continue
-		}
-		if err := tx.sink.AppendColumnSlice(i, col); err != nil {
-			_ = tx.sink.Abort(context.WithoutCancel(tx.ctx))
+	defer func() { _ = sink.Close() }()
+	for i, col := range tx.colBuf {
+		if err = sink.AppendColumnSlice(i, col); err != nil {
+			_ = sink.Abort(context.WithoutCancel(tx.ctx))
 			return err
 		}
 	}
-	err = tx.sink.Commit(tx.ctx)
-	return suppressBadConn(tx.conn.operationError(tx.ctx, err))
+	return suppressBadConn(tx.conn.operationError(tx.ctx, sink.Commit(tx.ctx)))
 }
-
-func (tx *driverBatchTx) appendRow(ctx context.Context, s *sqlStmt, args []driver.NamedValue) (driver.Result, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := tx.ctx.Err(); err != nil {
+func (tx *driverBatchTx) appendRow(ctx context.Context, s *sqlStmt, rawArgs []driver.NamedValue) (driver.Result, error) {
+	if err := cmp.Or(ctx.Err(), tx.ctx.Err()); err != nil {
 		return nil, err
 	}
 	if s.insert == nil || (tx.insert != nil && tx.sqlText != s.parsed.sql) {
 		return nil, ckexec.ErrTransactionsUnsupported
 	}
-	row, err := s.parsed.extractRowValues(args)
+	args, indices, err := s.parsed.resolvePlaceholders(rawArgs)
 	if err != nil {
 		return nil, err
 	}
 	if tx.insert == nil {
-		tx.insert = s.insert
-		tx.sqlText = s.parsed.sql
-		tx.colBuf = make([][]any, len(row))
-		tx.colDescs = make([]chtype.TypeDesc, len(row))
+		tx.insert, tx.sqlText, tx.colBuf, tx.colDescs = s.insert, s.parsed.sql, make([][]any, len(indices)), make([]chtype.TypeDesc, len(indices))
 		for i, tok := range s.parsed.placeholders {
-			if tok.name != "" {
-				if td, ok := s.parsed.explicit[tok.name]; ok && td.Valid() {
-					tx.colDescs[i] = td
-				}
-			}
+			tx.colDescs[i] = s.parsed.explicit[tok.name]
 		}
 	}
-	for i, val := range row {
+	for i, idx := range indices {
+		val := args[idx].Value
 		if tp, ok := val.(typedParamVal); ok {
-			if !tx.colDescs[i].Valid() && tp.desc.Valid() {
+			if !tx.colDescs[i].Valid() {
 				tx.colDescs[i] = tp.desc
 			}
 			val = tp.val
 		}
 		tx.colBuf[i] = append(tx.colBuf[i], val)
 	}
-	return batchRowResult{}, nil
+	return driverExecResult{summary: ckexec.ExecSummary{WrittenRows: 1}}, nil
 }
-
-type batchRowResult struct{}
-
-func (batchRowResult) LastInsertId() (int64, error) {
-	return 0, fmt.Errorf("stdsql: LastInsertId: %w", errors.ErrUnsupported)
-}
-func (batchRowResult) RowsAffected() (int64, error) { return 1, nil }
 
 type parsedInsert struct {
-	database string
-	table    string
-	columns  []string
+	database, table string
+	columns         []string
 }
 
-func (pi *parsedInsert) toTypedInsertSpec(colBuf [][]any, explicitDescs []chtype.TypeDesc) (query.InsertSpec, [][]any, error) {
-	var b strings.Builder
-	b.WriteString("INSERT INTO ")
-	if pi.database != "" {
-		qdb, err := sqllex.QuoteBacktick(pi.database)
-		if err != nil {
-			return query.InsertSpec{}, nil, err
-		}
-		b.WriteString(qdb)
-		b.WriteByte('.')
-	}
-	qtbl, err := sqllex.QuoteBacktick(pi.table)
-	if err != nil {
-		return query.InsertSpec{}, nil, err
-	}
-	b.WriteString(qtbl)
-	nCols := len(colBuf)
-	cols := make([]query.InsertColSpec, 0, max(len(pi.columns), nCols))
-	if len(pi.columns) > 0 {
-		b.WriteString(" (")
-		for i, nm := range pi.columns {
-			if i > 0 {
-				b.WriteString(", ")
-			}
-			qn, err := sqllex.QuoteBacktick(nm)
-			if err != nil {
-				return query.InsertSpec{}, nil, err
-			}
-			b.WriteString(qn)
-			cols = append(cols, query.InsertColSpec{Index: i, Name: nm})
-		}
-		b.WriteByte(')')
-	} else {
-		for i := range nCols {
-			cols = append(cols, query.InsertColSpec{Index: i})
+func quoteJoin(ss []string, sep string) (string, error) {
+	qs := make([]string, len(ss))
+	for i, s := range ss {
+		var err error
+		if qs[i], err = sqllex.QuoteBacktick(s); err != nil {
+			return "", err
 		}
 	}
-	normalized := make([][]any, nCols)
-	for i := range nCols {
-		var explicit chtype.TypeDesc
-		if i < len(explicitDescs) {
-			explicit = explicitDescs[i]
-		}
-		td, normCol, err := inferAndNormalizeBatchCol(colBuf[i], explicit)
-		if err != nil {
-			return query.InsertSpec{}, nil, err
-		}
-		normalized[i] = normCol
-		if i < len(cols) && td.Valid() {
-			cols[i].Type = td
-			cols[i].TypeSQL = td.Format()
-		}
+	return strings.Join(qs, sep), nil
+}
+func insertHeader(db, tbl string, cols []string) (string, error) {
+	t, err := quoteJoin(slices.DeleteFunc([]string{db, tbl}, func(s string) bool { return s == "" }), ".")
+	if err != nil || len(cols) == 0 {
+		return "INSERT INTO " + t, err
 	}
-	b.WriteString(" FORMAT Native")
-	return query.InsertSpec{
-		Database:     pi.database,
-		Table:        pi.table,
-		Statement:    b.String(),
-		Columns:      cols,
-		RequiredCaps: query.CapBatch,
-	}, normalized, nil
+	c, err := quoteJoin(cols, ", ")
+	return "INSERT INTO " + t + " (" + c + ")", err
 }
 
-func inferAndNormalizeBatchCol(vals []any, explicit chtype.TypeDesc) (chtype.TypeDesc, []any, error) {
-	td := explicit
-	sawNil := false
-	var firstNonNil any
-	var maxDecScale int32 = -1
+var batchStrParsers = map[chtype.Kind]func(string) (any, error){
+	chtype.UUID: func(s string) (any, error) { return cktype.ParseUUID(s) }, chtype.Date: func(s string) (any, error) { return cktype.ParseDate(s) },
+	chtype.Date32: func(s string) (any, error) { return cktype.ParseDate32(s) }, chtype.Time: func(s string) (any, error) { return cktype.ParseTime(s) },
+	chtype.Decimal: func(s string) (any, error) { return cktype.ParseDecimal(s) },
+}
+
+func inferAndNormalizeBatchCol(vals []any, td chtype.TypeDesc) (chtype.TypeDesc, error) {
+	sawNil, maxScale := false, int32(-1)
+	var first any
 	for _, v := range vals {
 		if v == nil {
 			sawNil = true
-			continue
+		} else if first == nil {
+			first = v
 		}
-		if firstNonNil == nil {
-			firstNonNil = v
-		}
-		if d, ok := v.(cktype.Decimal); ok && d.Scale() > maxDecScale {
-			maxDecScale = d.Scale()
+		if d, ok := v.(cktype.Decimal); ok {
+			maxScale = max(maxScale, d.Scale())
 		}
 	}
 	if !td.Valid() {
-		if firstNonNil == nil {
-			td = chtype.MustParse("Nullable(String)")
-		} else {
-			var ok bool
-			td, ok = inferParamTypeDesc(firstNonNil)
-			if !ok {
-				return chtype.TypeDesc{}, nil, fmt.Errorf("%w: batch insert value %T", ErrUnsupportedValue, firstNonNil)
-			}
-			if maxDecScale >= 0 && td.Kind() == chtype.Decimal {
-				td = chtype.MustParse(fmt.Sprintf("Decimal(38, %d)", maxDecScale))
-			}
+		if first == nil {
+			td = tdNullableString
+		} else if inferred, ok := inferParamTypeDesc(first); !ok {
+			return chtype.TypeDesc{}, fmt.Errorf("%w: batch insert value %T", ErrUnsupportedValue, first)
+		} else if td = inferred; maxScale >= 0 && td.Kind() == chtype.Decimal {
+			td = chtype.MustParse(fmt.Sprintf("Decimal(38, %d)", maxScale))
 		}
 	}
-	if sawNil && td.Valid() && !chtype.IsNullable(td) {
-		switch td.Kind() {
-		case chtype.Array, chtype.Map, chtype.Tuple, chtype.Nested, chtype.Variant, chtype.Dynamic:
-		default:
-			if wrapped, err := chtype.Parse("Nullable(" + td.Format() + ")"); err == nil {
-				td = wrapped
-			}
+	if sawNil && !chtype.IsNullable(td) {
+		if wrapped, ok := wrapType("Nullable", td); ok {
+			td = wrapped
 		}
 	}
-	norm := make([]any, len(vals))
 	baseKind := chtype.UnwrapValueType(td).Kind()
 	for i, v := range vals {
-		norm[i] = coerceBatchCell(v, td, baseKind)
-	}
-	return td, norm, nil
-}
-
-func coerceBatchCell(v any, td chtype.TypeDesc, baseKind chtype.Kind) any {
-	if v == nil {
-		return nil
-	}
-	switch x := v.(type) {
-	case int:
-		return int64(x)
-	case uint:
-		return uint64(x)
-	case string:
-		switch baseKind {
-		case chtype.UUID:
-			if u, err := cktype.ParseUUID(x); err == nil {
-				return u
+		switch x := v.(type) {
+		case int:
+			vals[i] = int64(x)
+		case uint:
+			vals[i] = uint64(x)
+		case string:
+			var parsed any
+			var err error
+			if fn := batchStrParsers[baseKind]; fn != nil {
+				parsed, err = fn(x)
+			} else if baseKind == chtype.Time64 {
+				parsed, err = cktype.ParseTime64(x, td.Precision())
+			} else if spec, sErr := td.DateTime64Spec(); baseKind == chtype.DateTime64 && sErr == nil {
+				parsed, err = cktype.ParseDateTime64(x, spec.Precision, cktype.WithLocation(spec.Location), cktype.WithExactSubseconds(), cktype.WithWideRange())
 			}
-		case chtype.Date:
-			if d, err := cktype.ParseDate(x); err == nil {
-				return d
-			}
-		case chtype.Date32:
-			if d, err := cktype.ParseDate32(x); err == nil {
-				return d
-			}
-		case chtype.DateTime64:
-			if spec, err := td.DateTime64Spec(); err == nil {
-				if dt, err := cktype.ParseDateTime64(x, spec.Precision, cktype.WithLocation(spec.Location), cktype.WithExactSubseconds(), cktype.WithWideRange()); err == nil {
-					return dt
-				}
-			}
-		case chtype.Time:
-			if t, err := cktype.ParseTime(x); err == nil {
-				return t
-			}
-		case chtype.Time64:
-			if t, err := cktype.ParseTime64(x, td.Precision()); err == nil {
-				return t
-			}
-		case chtype.Decimal:
-			if d, err := cktype.ParseDecimal(x); err == nil {
-				return d
+			if err == nil && parsed != nil {
+				vals[i] = parsed
 			}
 		}
 	}
-	return v
+	return td, nil
 }
-
 func parseBatchInsert(p parsedStatement) *parsedInsert {
-	i := sqlscan.SkipTrivia(p.sql)
-	word := func() string {
-		i += sqlscan.SkipTrivia(p.sql[i:])
-		start := i
-		i = sqlscan.WordEnd(p.sql, i)
-		return p.sql[start:i]
+	s, i := p.sql, 0
+	if len(p.placeholders) == 0 || !sqllex.HasLeadingWords(s, "INSERT", "INTO") {
+		return nil
+	}
+	word := func() (w string, q bool) {
+		if i += sqllex.SkipTrivia(s[i:]); i < len(s) && (s[i] == '`' || s[i] == '"') {
+			if n := sqllex.QuotedEnd(s[i:]); n > 1 && s[i+n-1] == s[i] {
+				w, i = s[i+1:i+n-1], i+n
+			}
+			return w, true
+		}
+		e := sqllex.WordEnd(s, i)
+		w, i = s[i:e], e
+		return
 	}
 	take := func(c byte) bool {
-		i += sqlscan.SkipTrivia(p.sql[i:])
-		if i == len(p.sql) || p.sql[i] != c {
-			return false
+		if i += sqllex.SkipTrivia(s[i:]); i < len(s) && s[i] == c {
+			i++
+			return true
 		}
-		i++
-		return true
+		return false
 	}
-	ident := func() string {
-		i += sqlscan.SkipTrivia(p.sql[i:])
-		if i < len(p.sql) && (p.sql[i] == '`' || p.sql[i] == '"') {
-			start := i
-			i += sqlscan.QuotedEnd(p.sql[i:])
-			if i <= start+1 || p.sql[i-1] != p.sql[start] {
-				return ""
+	qual := func(maxParts int) (parts []string) {
+		for {
+			if w, _ := word(); sqllex.ValidateIdentifier(w) != nil || (maxParts > 0 && len(parts) >= maxParts) {
+				return nil
+			} else if parts = append(parts, w); !take('.') {
+				return parts
 			}
-			return p.sql[start+1 : i-1]
 		}
-		return word()
 	}
-	if !strings.EqualFold(word(), "INSERT") || !strings.EqualFold(word(), "INTO") {
+	word()
+	word()
+	tbl := qual(2)
+	if len(tbl) == 0 {
 		return nil
 	}
-	first := ident()
-	if sqllex.ValidateIdentifier(first) != nil {
-		return nil
-	}
-	target := &parsedInsert{table: first}
-	if take('.') {
-		target.database, target.table = first, ident()
-		if sqllex.ValidateIdentifier(target.table) != nil {
-			return nil
-		}
+	t := &parsedInsert{table: tbl[len(tbl)-1]}
+	if len(tbl) == 2 {
+		t.database = tbl[0]
 	}
 	if take('(') {
 		for {
-			name := ident()
-			for take('.') {
-				name += "." + ident()
-			}
-			for part := range strings.SplitSeq(name, ".") {
-				if sqllex.ValidateIdentifier(part) != nil {
-					return nil
-				}
-			}
-			target.columns = append(target.columns, name)
-			if !take(',') {
+			if parts := qual(0); len(parts) == 0 {
+				return nil
+			} else if t.columns = append(t.columns, strings.Join(parts, ".")); !take(',') {
 				break
 			}
 		}
-		if !take(')') {
+		if !take(')') || len(t.columns) != len(p.placeholders) {
 			return nil
 		}
 	}
-	if !strings.EqualFold(word(), "VALUES") || !take('(') || len(p.placeholders) == 0 ||
-		(len(target.columns) != 0 && len(target.columns) != len(p.placeholders)) {
+	if w, q := word(); q || !strings.EqualFold(w, "VALUES") || !take('(') {
 		return nil
 	}
 	for pos, tok := range p.placeholders {
-		if pos != 0 && !take(',') {
-			return nil
-		}
-		i += sqlscan.SkipTrivia(p.sql[i:])
-		if i != tok.start {
+		if (pos != 0 && !take(',')) || i+sqllex.SkipTrivia(s[i:]) != tok.start {
 			return nil
 		}
 		i = tok.end
 	}
-	if !take(')') || i+sqlscan.SkipTrivia(p.sql[i:]) != len(p.sql) {
+	if !take(')') || i+sqllex.SkipTrivia(s[i:]) != len(s) {
 		return nil
 	}
-	return target
+	return t
 }
-
-var (
-	_ driver.Connector          = (*connector)(nil)
-	_ io.Closer                 = (*connector)(nil)
-	_ driver.Conn               = (*sqlConn)(nil)
-	_ driver.ConnBeginTx        = (*sqlConn)(nil)
-	_ driver.ExecerContext      = (*sqlConn)(nil)
-	_ driver.QueryerContext     = (*sqlConn)(nil)
-	_ driver.ConnPrepareContext = (*sqlConn)(nil)
-	_ driver.Pinger             = (*sqlConn)(nil)
-	_ driver.Validator          = (*sqlConn)(nil)
-	_ driver.SessionResetter    = (*sqlConn)(nil)
-	_ driver.NamedValueChecker  = (*sqlConn)(nil)
-	_ driver.Stmt               = (*sqlStmt)(nil)
-	_ driver.StmtExecContext    = (*sqlStmt)(nil)
-	_ driver.StmtQueryContext   = (*sqlStmt)(nil)
-	_ driver.NamedValueChecker  = (*sqlStmt)(nil)
-)

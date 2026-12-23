@@ -11,212 +11,249 @@ import (
 	"time"
 )
 
+// Nullable represents a 2-state SQL Nullable(T) value (Valid == false => SQL NULL).
+type Nullable[T any] struct {
+	Val   T
+	Valid bool
+}
+
+func SomeNullable[T any](v T) Nullable[T] { return Nullable[T]{Val: v, Valid: true} }
+func NullValue[T any]() Nullable[T]       { return Nullable[T]{} }
+func NullableFromPtr[T any](p *T) Nullable[T] {
+	if p == nil {
+		return Nullable[T]{}
+	}
+	return Nullable[T]{Val: *p, Valid: true}
+}
+func (n Nullable[T]) state() OptionState {
+	if n.Valid {
+		return Present
+	}
+	return NullState
+}
+func (n Nullable[T]) Get() (T, bool) { return n.Val, n.Valid }
+func (n Nullable[T]) IsNull() bool   { return !n.Valid }
+func (n Nullable[T]) AnyValue() (any, bool) {
+	if !n.Valid {
+		return nil, false
+	}
+	return n.Val, true
+}
+func (n Nullable[T]) Or(fallback T) T {
+	if n.Valid {
+		return n.Val
+	}
+	return fallback
+}
+func (n Nullable[T]) Ptr() *T {
+	if !n.Valid {
+		return nil
+	}
+	v := n.Val
+	return &v
+}
+func (n Nullable[T]) Optional() Optional[T] {
+	if !n.Valid {
+		return Null[T]()
+	}
+	return Some(n.Val)
+}
+func (n *Nullable[T]) set(v T, null bool, err error) error {
+	if err == nil {
+		*n = Nullable[T]{Val: v, Valid: !null}
+	}
+	return err
+}
+func (n Nullable[T]) MarshalJSON() ([]byte, error) {
+	return marshalOptJSON(n.state(), n.Val, "valid Nullable")
+}
+func (n Nullable[T]) MarshalJSONTo(enc *jsontext.Encoder) error {
+	return marshalOptJSONTo(enc, n.state(), n.Val, "valid Nullable")
+}
+func (n Nullable[T]) SQLValue() (any, error)           { return optSQLValue(n.state(), n.Val, "valid Nullable") }
+func (n *Nullable[T]) UnmarshalJSON(data []byte) error { return n.set(unmarshalOpt[T](data)) }
+func (n *Nullable[T]) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	return n.set(unmarshalOptFrom[T](dec))
+}
+func (n *Nullable[T]) Scan(src any) error { return n.set(scanOptVal[T](src)) }
+
+// Optional is the 3-state insert/patch type (Unset, NullState, Present).
+type Optional[T any] = Option[T]
+
 // OptionState describes whether an Option is omitted, null, or present.
 type OptionState uint8
 
 const (
-	Unset     OptionState = iota // Omitted.
-	NullState                    // Explicit null.
-	Present                      // Contains a Go value.
+	Unset OptionState = iota
+	NullState
+	Present
 )
 
 // Option distinguishes an omitted field from explicit null and a present value.
-// Use the JSON tag ",omitzero" to omit unset fields.
 type Option[T any] struct {
 	state OptionState
 	value T
 }
 
-// None returns an unset Option.
-func None[T any]() Option[T] { return Option[T]{} }
-
-// Null returns an explicitly null Option.
-func Null[T any]() Option[T] { return Option[T]{state: NullState} }
-
-// Some wraps a present value, including a zero value of T.
+func None[T any]() Option[T]    { return Option[T]{} }
+func Null[T any]() Option[T]    { return Option[T]{state: NullState} }
 func Some[T any](v T) Option[T] { return Option[T]{state: Present, value: v} }
-
-// OptFromPtr maps nil to explicit null and copies the value of a non-nil pointer.
 func OptFromPtr[T any](p *T) Option[T] {
 	if p == nil {
 		return Null[T]()
 	}
 	return Some(*p)
 }
-
-// IsZero reports whether o is unset, for JSON omitzero.
-func (o Option[T]) IsZero() bool { return o.IsUnset() }
-
-// State returns the current state.
+func (o Option[T]) IsZero() bool       { return o.state == Unset }
 func (o Option[T]) State() OptionState { return o.state }
-
-// Get returns the contained value and whether it is present.
-func (o Option[T]) Get() (T, bool) { return o.value, o.IsPresent() }
-
-// AnyValue returns the contained value boxed as any without reflection.
+func (o Option[T]) Get() (T, bool)     { return o.value, o.state == Present }
+func (o Option[T]) IsUnset() bool      { return o.state == Unset }
+func (o Option[T]) IsNull() bool       { return o.state == NullState }
+func (o Option[T]) IsPresent() bool    { return o.state == Present }
 func (o Option[T]) AnyValue() (any, bool) {
-	if !o.IsPresent() {
+	if o.state != Present {
 		return nil, false
 	}
 	return o.value, true
 }
-
-// IsUnset reports whether the option is omitted.
-func (o Option[T]) IsUnset() bool { return o.state == Unset }
-
-// IsNull reports whether the option explicitly represents null.
-func (o Option[T]) IsNull() bool { return o.state == NullState }
-
-// IsPresent reports whether the option contains a value.
-func (o Option[T]) IsPresent() bool { return o.state == Present }
-
-func (o Option[T]) checkValue() error {
-	if o.IsUnset() {
-		return fmt.Errorf("cktype: cannot encode an unset Option")
+func (o *Option[T]) set(v T, null bool, err error) error {
+	if err == nil {
+		if null {
+			*o = Null[T]()
+		} else {
+			*o = Some(v)
+		}
 	}
-	if o.IsPresent() && isNilPointer(o.value) {
-		return fmt.Errorf("cktype: a present Option requires a non-nil value")
-	}
-	return nil
+	return err
 }
-
-// MarshalJSON encodes explicit null or a present value, and rejects an unset Option.
 func (o Option[T]) MarshalJSON() ([]byte, error) {
-	if err := o.checkValue(); err != nil {
+	return marshalOptJSON(o.state, o.value, "present Option")
+}
+func (o Option[T]) MarshalJSONTo(enc *jsontext.Encoder) error {
+	return marshalOptJSONTo(enc, o.state, o.value, "present Option")
+}
+func (o Option[T]) SQLValue() (any, error)           { return optSQLValue(o.state, o.value, "present Option") }
+func (o *Option[T]) UnmarshalJSON(data []byte) error { return o.set(unmarshalOpt[T](data)) }
+func (o *Option[T]) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	return o.set(unmarshalOptFrom[T](dec))
+}
+func (o *Option[T]) Scan(src any) error { return o.set(scanOptVal[T](src)) }
+
+func checkOptState[T any](st OptionState, val T, label string) (bool, error) {
+	if st == Unset {
+		return false, fmt.Errorf("cktype: cannot encode an unset Option")
+	}
+	if st == NullState {
+		return true, nil
+	}
+	if isNilPointer(val) {
+		return false, fmt.Errorf("cktype: a %s requires a non-nil value", label)
+	}
+	return false, nil
+}
+func optSQLValue[T any](st OptionState, val T, label string) (any, error) {
+	if isNull, err := checkOptState(st, val, label); isNull || err != nil {
 		return nil, err
 	}
-	if o.IsNull() {
+	return convertSQLValue(val)
+}
+func marshalOptJSON[T any](st OptionState, val T, label string) ([]byte, error) {
+	if isNull, err := checkOptState(st, val, label); err != nil {
+		return nil, err
+	} else if isNull {
 		return []byte("null"), nil
 	}
-	return jsonv2.Marshal(o.value)
+	return jsonv2.Marshal(val)
 }
-
-// MarshalJSONTo streams an Option through the JSON v2 encoder.
-func (o Option[T]) MarshalJSONTo(enc *jsontext.Encoder) error {
-	if err := o.checkValue(); err != nil {
+func marshalOptJSONTo[T any](enc *jsontext.Encoder, st OptionState, val T, label string) error {
+	if isNull, err := checkOptState(st, val, label); err != nil {
 		return err
-	}
-	if o.IsNull() {
+	} else if isNull {
 		return enc.WriteToken(jsontext.Null)
 	}
-	return jsonv2.MarshalEncode(enc, o.value)
+	return jsonv2.MarshalEncode(enc, val)
 }
-
-// UnmarshalJSON decodes null or a value into o.
-func (o *Option[T]) UnmarshalJSON(data []byte) error {
-	if isJSONNull(data) {
-		*o = Null[T]()
-		return nil
-	}
-	return o.decodePresent(func(v *T) error { return jsonv2.Unmarshal(data, v) })
-}
-
-// UnmarshalJSONFrom decodes one value from the JSON v2 decoder.
-func (o *Option[T]) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	if dec.PeekKind() == 'n' {
-		if _, err := dec.ReadToken(); err != nil {
-			return err
-		}
-		*o = Null[T]()
-		return nil
-	}
-	return o.decodePresent(func(v *T) error { return jsonv2.UnmarshalDecode(dec, v) })
-}
-
-func (o *Option[T]) decodePresent(decode func(*T) error) error {
+func unmarshalOpt[T any](data []byte) (T, bool, error) {
 	var v T
-	if err := decode(&v); err != nil {
-		return err
+	if isJSONNull(data) {
+		return v, true, nil
 	}
-	*o = Some(v)
-	return nil
+	err := jsonv2.Unmarshal(data, &v)
+	return v, false, err
 }
-
-// SQLValue delegates a present value for SQL adapters and maps explicit null to SQL NULL.
-func (o Option[T]) SQLValue() (any, error) {
-	if err := o.checkValue(); err != nil {
-		return nil, err
+func unmarshalOptFrom[T any](dec *jsontext.Decoder) (T, bool, error) {
+	var v T
+	if dec.PeekKind() == 'n' {
+		_, err := dec.ReadToken()
+		return v, true, err
 	}
-	if o.IsNull() {
-		return nil, nil
-	}
-	return convertSQLValue(o.value)
+	err := jsonv2.UnmarshalDecode(dec, &v)
+	return v, false, err
 }
-
-// Scan maps SQL NULL to an explicit null. For other values, it uses T's
-// scanner when available and otherwise converts SQL primitives exactly.
-func (o *Option[T]) Scan(src any) error {
+func scanOptVal[T any](src any) (T, bool, error) {
+	var v T
 	if src == nil {
-		*o = Null[T]()
-		return nil
+		return v, true, nil
 	}
-	return o.decodePresent(func(v *T) error {
-		if scanner, ok := any(v).(interface{ Scan(any) error }); ok {
-			return scanner.Scan(src)
-		}
-		return scanPrimitive(reflect.ValueOf(v).Elem(), reflect.ValueOf(src))
-	})
+	if scanner, ok := any(&v).(interface{ Scan(any) error }); ok {
+		err := scanner.Scan(src)
+		return v, false, err
+	}
+	err := scanPrimitive(reflect.ValueOf(&v).Elem(), reflect.ValueOf(src))
+	return v, false, err
+}
+
+const (
+	primSigned uint8 = iota + 1
+	primUnsigned
+	primFloat
+	primString
+	primBytes
+)
+
+var kindClass = [...]uint8{
+	reflect.Int: primSigned, reflect.Int8: primSigned, reflect.Int16: primSigned, reflect.Int32: primSigned, reflect.Int64: primSigned,
+	reflect.Uint: primUnsigned, reflect.Uint8: primUnsigned, reflect.Uint16: primUnsigned, reflect.Uint32: primUnsigned, reflect.Uint64: primUnsigned, reflect.Uintptr: primUnsigned,
+	reflect.Float32: primFloat, reflect.Float64: primFloat, reflect.String: primString,
+}
+
+func primClass(v reflect.Value) uint8 {
+	if k := int(v.Kind()); k < len(kindClass) && kindClass[k] != 0 {
+		return kindClass[k]
+	}
+	if v.Kind() == reflect.Slice && v.Type().Elem().Kind() == reflect.Uint8 {
+		return primBytes
+	}
+	return 0
 }
 
 func scanPrimitive(dst, src reflect.Value) error {
-	const (
-		signed = iota
-		unsigned
-		floating
-		text
-		bytes
-		other
-	)
-	classify := func(v reflect.Value) int {
-		switch v.Kind() {
-		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-			return signed
-		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-			return unsigned
-		case reflect.Float32, reflect.Float64:
-			return floating
-		case reflect.String:
-			return text
-		case reflect.Slice:
-			if v.Type().Elem().Kind() == reflect.Uint8 {
-				return bytes
-			}
-		}
-		return other
-	}
-	srcKind, dstKind := classify(src), classify(dst)
-	if srcKind == bytes {
-		if dstKind == bytes {
-			dst.SetBytes(slices.Clone(src.Bytes()))
+	sk, dk := primClass(src), primClass(dst)
+	if sk == primBytes && (dk == primBytes || dst.Kind() == reflect.Interface && src.Type().AssignableTo(dst.Type())) {
+		cloned := slices.Clone(src.Bytes())
+		if dk == primBytes {
+			dst.SetBytes(cloned)
 			return nil
 		}
-		if dst.Kind() == reflect.Interface && src.Type().AssignableTo(dst.Type()) {
-			out := reflect.New(src.Type()).Elem()
-			out.SetBytes(slices.Clone(src.Bytes()))
-			dst.Set(out)
-			return nil
-		}
+		out := reflect.New(src.Type()).Elem()
+		out.SetBytes(cloned)
+		dst.Set(out)
+		return nil
 	}
-	if src.Type().AssignableTo(dst.Type()) &&
-		(srcKind != other || src.Kind() == reflect.Bool || src.Type() == reflect.TypeFor[time.Time]()) {
+	if src.Type().AssignableTo(dst.Type()) && (sk != 0 || src.Kind() == reflect.Bool || src.Type() == reflect.TypeFor[time.Time]()) {
 		dst.Set(src)
 		return nil
 	}
-	fail := func() error {
-		return fmt.Errorf("cktype: cannot scan %s into %s without loss", src.Type(), dst.Type())
-	}
-
-	// Format numeric sources at their original precision, then parse at the
-	// destination width. Cross-family numeric conversions must also round trip.
+	fail := func() error { return fmt.Errorf("cktype: cannot scan %s into %s without loss", src.Type(), dst.Type()) }
 	var s string
-	switch srcKind {
-	case signed:
+	switch sk {
+	case primSigned:
 		s = strconv.FormatInt(src.Int(), 10)
-	case unsigned:
+	case primUnsigned:
 		s = strconv.FormatUint(src.Uint(), 10)
-	case floating:
+	case primFloat:
 		f := src.Float()
-		if dstKind == signed || dstKind == unsigned {
+		if dk == primSigned || dk == primUnsigned {
 			if f != math.Trunc(f) || math.Signbit(f) && f == 0 {
 				return fail()
 			}
@@ -224,9 +261,9 @@ func scanPrimitive(dst, src reflect.Value) error {
 		} else {
 			s = strconv.FormatFloat(f, 'g', -1, src.Type().Bits())
 		}
-	case text:
+	case primString:
 		s = src.String()
-	case bytes:
+	case primBytes:
 		s = string(src.Bytes())
 	default:
 		if src.Kind() == reflect.Bool && dst.Kind() == reflect.Bool {
@@ -239,51 +276,45 @@ func scanPrimitive(dst, src reflect.Value) error {
 		}
 		return fail()
 	}
-
-	switch dstKind {
-	case signed:
-		v, err := strconv.ParseInt(s, 10, dst.Type().Bits())
-		if err != nil {
-			return fail()
+	switch dk {
+	case primSigned:
+		if v, err := strconv.ParseInt(s, 10, dst.Type().Bits()); err == nil {
+			dst.SetInt(v)
+			return nil
 		}
-		dst.SetInt(v)
-	case unsigned:
-		v, err := strconv.ParseUint(s, 10, dst.Type().Bits())
-		if err != nil {
-			return fail()
+	case primUnsigned:
+		if v, err := strconv.ParseUint(s, 10, dst.Type().Bits()); err == nil {
+			dst.SetUint(v)
+			return nil
 		}
-		dst.SetUint(v)
-	case floating:
+	case primFloat:
 		f, err := strconv.ParseFloat(s, dst.Type().Bits())
 		if err != nil {
 			return fail()
 		}
-		switch srcKind {
-		case signed, unsigned:
-			if strconv.FormatFloat(f, 'f', 0, 64) != s {
-				return fail()
-			}
-		case floating:
-			// The short spelling of a Float32 can round to a different Float64.
-			f = src.Float()
-			if dst.Type().Bits() == 32 && float64(float32(f)) != f && !math.IsNaN(f) {
+		if (sk == primSigned || sk == primUnsigned) && strconv.FormatFloat(f, 'f', 0, 64) != s {
+			return fail()
+		}
+		if sk == primFloat {
+			if f = src.Float(); dst.Type().Bits() == 32 && float64(float32(f)) != f && !math.IsNaN(f) {
 				return fail()
 			}
 		}
 		dst.SetFloat(f)
-	case text:
+		return nil
+	case primString:
 		dst.SetString(s)
-	case bytes:
+		return nil
+	case primBytes:
 		dst.SetBytes([]byte(s))
+		return nil
 	default:
-		if dst.Kind() != reflect.Bool {
-			return fail()
+		if dst.Kind() == reflect.Bool {
+			if b, err := strconv.ParseBool(s); err == nil {
+				dst.SetBool(b)
+				return nil
+			}
 		}
-		b, err := strconv.ParseBool(s)
-		if err != nil {
-			return fail()
-		}
-		dst.SetBool(b)
 	}
-	return nil
+	return fail()
 }

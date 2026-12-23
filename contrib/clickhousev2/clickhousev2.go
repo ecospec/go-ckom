@@ -1,7 +1,5 @@
 // Package clickhousev2 adapts github.com/ClickHouse/clickhouse-go/v2 (driver.Conn)
-// to go-ckom's Layer 4 ckexec.Executor and ckexec.BatchExecutor contracts while
-// injecting pre-formatted Layer 3 CompiledPlan parameters directly via
-// clickhouse.WithParameters to avoid placeholder-lexer and Named/big.Int issues.
+// to go-ckom's Layer 4 ckexec.Executor and ckexec.BatchExecutor contracts.
 package clickhousev2
 
 import (
@@ -33,30 +31,30 @@ import (
 )
 
 const (
-	driverCapabilities = ckexec.CapNativeParams |
-		ckexec.CapTotals |
-		ckexec.CapStreaming |
-		ckexec.CapColumnarBatch |
-		ckexec.CapJSON |
-		ckexec.CapVariant |
-		ckexec.CapDynamic |
-		ckexec.CapQBit
+	driverCapabilities = ckexec.CapNativeParams | ckexec.CapTotals | ckexec.CapStreaming |
+		ckexec.CapColumnarBatch | ckexec.CapJSON | ckexec.CapVariant | ckexec.CapDynamic | ckexec.CapQBit
 	defaultBlockSize = 1024
 )
 
-// WireCall holds the driver-agnostic SQL statement paired with validated
-// clickhouse-go/v2 wire parameters and settings ready for ctx binding.
+var (
+	fieldDumpEscapes = map[byte]byte{'\\': '\\', '\'': '\'', 'n': '\n', 'r': '\r', 't': '\t', '0': 0}
+	cktypePkgPath    = reflect.TypeFor[cktype.Decimal]().PkgPath()
+	netipAddrType    = reflect.TypeFor[netip.Addr]()
+	anyValuerType    = reflect.TypeFor[interface{ AnyValue() (any, bool) }]()
+)
+
+// WireCall holds a SQL statement paired with validated clickhouse-go/v2 parameters and settings.
 type WireCall struct {
 	Statement string
 	Params    clickhouse.Parameters
 	Settings  clickhouse.Settings
 }
 
-// Context applies WireCall's pre-formatted parameters and settings onto ctx
-// using clickhouse.Context so clickhouse-go/v2 sends parameters out-of-band on the wire.
+// Context applies WireCall's cloned parameters and settings onto ctx via clickhouse.Context.
 func (w WireCall) Context(ctx context.Context) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
+	ctx = cmp.Or(ctx, context.Background())
+	if len(w.Params) == 0 && len(w.Settings) == 0 {
+		return ctx
 	}
 	var opts []clickhouse.QueryOption
 	if len(w.Params) > 0 {
@@ -65,260 +63,165 @@ func (w WireCall) Context(ctx context.Context) context.Context {
 	if len(w.Settings) > 0 {
 		opts = append(opts, clickhouse.WithSettings(maps.Clone(w.Settings)))
 	}
-	if len(opts) == 0 {
-		return ctx
-	}
 	return clickhouse.Context(ctx, opts...)
 }
 
-// BuildWireCall converts plan's pre-formatted BoundParams and EffectiveSettings into
-// clickhouse.Parameters and clickhouse.Settings, validating parameter framing to prevent
-// injection and bypassing clickhouse-go/v2 placeholder lexing / Named / big.Int conversions.
+// BuildWireCall converts plan into validated clickhouse.Parameters and clickhouse.Settings.
 func BuildWireCall(plan query.CompiledPlan) (WireCall, error) {
 	if strings.TrimSpace(plan.Statement) == "" {
 		return WireCall{}, validationErr("build_wire_call", "clickhousev2.BuildWireCall: empty statement", nil)
 	}
-	params, err := buildParameters(plan.OrderedParams)
-	if err != nil {
-		return WireCall{}, err
-	}
-	settings, err := buildSettings(plan.EffectiveSettings())
-	if err != nil {
-		return WireCall{}, err
-	}
-	return WireCall{
-		Statement: plan.Statement,
-		Params:    params,
-		Settings:  settings,
-	}, nil
-}
-
-func buildParameters(ordered []query.BoundParam) (clickhouse.Parameters, error) {
-	if len(ordered) == 0 {
-		return nil, nil
-	}
-	params := make(clickhouse.Parameters, len(ordered))
-	for _, p := range ordered {
+	var params clickhouse.Parameters
+	for _, p := range plan.OrderedParams {
 		if !validKeyName(p.Name) {
-			return nil, validationErr("build_wire_call", fmt.Sprintf("clickhousev2: invalid parameter name %q", p.Name), nil)
+			return WireCall{}, validationErr("build_wire_call", fmt.Sprintf("clickhousev2: invalid parameter name %q", p.Name), nil)
 		}
-		val, err := encodeParamValue(p)
+		val, err := decodeParamValue(p)
 		if err != nil {
-			return nil, validationErr("build_wire_call", fmt.Sprintf("clickhousev2: parameter %q: %v", p.Name, err), err)
+			return WireCall{}, validationErr("build_wire_call", fmt.Sprintf("clickhousev2: parameter %q: %v", p.Name, err), err)
 		}
-		if prev, dup := params[p.Name]; dup && prev != val {
-			return nil, validationErr("build_wire_call", fmt.Sprintf("clickhousev2: conflicting duplicate parameter %q", p.Name), nil)
+		if params == nil {
+			params = make(clickhouse.Parameters, len(plan.OrderedParams))
+		} else if prev, dup := params[p.Name]; dup && prev != val {
+			return WireCall{}, validationErr("build_wire_call", fmt.Sprintf("clickhousev2: conflicting duplicate parameter %q", p.Name), nil)
 		}
 		params[p.Name] = val
 	}
-	return params, nil
+	settings, err := mergeSettings("build_wire_call", nil, nil, plan.EffectiveSettings())
+	if err != nil {
+		return WireCall{}, err
+	}
+	return WireCall{Statement: plan.Statement, Params: params, Settings: settings}, nil
 }
 
-func encodeParamValue(p query.BoundParam) (string, error) {
-	if strings.EqualFold(p.TypeSQL, "Identifier") {
+func decodeParamValue(p query.BoundParam) (string, error) {
+	switch {
+	case strings.EqualFold(p.TypeSQL, "Identifier"):
 		ident := cmp.Or(p.NativeText, p.HTTPText)
-		if !validIdentifierParam(ident) {
-			return "", fmt.Errorf("invalid Identifier parameter %q", ident)
+		if ident == "" || strings.ContainsAny(ident, "\x00\n\r\t'`\";\\") {
+			return "", fmt.Errorf("invalid Identifier %q", ident)
 		}
 		return ident, nil
-	}
-	if p.NativeText != "" {
-		return unframeFieldDump(p.NativeText)
-	}
-	if p.HTTPText != "" {
-		if hasControlBytes(p.HTTPText) {
-			return "", errors.New("raw control characters in HTTPText parameter")
+	case p.NativeText != "":
+		s := p.NativeText
+		if len(s) < 2 || s[0] != '\'' || s[len(s)-1] != '\'' {
+			return "", fmt.Errorf("malformed native parameter framing %q", s)
+		}
+		var b strings.Builder
+		b.Grow(len(s) - 2)
+		for i := 1; i < len(s)-1; i++ {
+			switch c := s[i]; c {
+			case '\'':
+				return "", errors.New("unescaped single quote inside native parameter")
+			case '\\':
+				if i++; i >= len(s)-1 || (fieldDumpEscapes[s[i]] == 0 && s[i] != '0') {
+					return "", errors.New("invalid escape sequence in native parameter")
+				}
+				b.WriteByte(fieldDumpEscapes[s[i]])
+			case 0, '\n', '\r', '\t':
+				return "", fmt.Errorf("unescaped control byte 0x%02x in native parameter", c)
+			default:
+				b.WriteByte(c)
+			}
+		}
+		return b.String(), nil
+	case p.HTTPText != "":
+		if strings.ContainsAny(p.HTTPText, "\x00\n\r\t") {
+			return "", errors.New("raw control characters in HTTPText")
 		}
 		return p.HTTPText, nil
-	}
-	if s, ok := p.Value.(string); ok && s == "" {
+	case p.Value == "":
 		return "", nil
+	default:
+		return "", errors.New("missing encoded NativeText/HTTPText")
 	}
-	return "", errors.New("missing encoded NativeText/HTTPText parameter text")
 }
 
-// unframeFieldDump decodes a single-quoted ClickHouse FieldDump literal produced by
-// FormatNativeParam back into unquoted Escaped/HTTP parameter text. clickhouse-go/v2's
-// Parameter.encode re-applies encodeFieldDump on Native TCP and forwards the string on HTTP.
-func unframeFieldDump(s string) (string, error) {
-	if len(s) < 2 || s[0] != '\'' || s[len(s)-1] != '\'' {
-		return "", fmt.Errorf("malformed native parameter framing %q", s)
+func mergeSettings(op string, base, spec []query.SettingKV, mapsIn ...map[string]any) (clickhouse.Settings, error) {
+	merged := map[string]any{}
+	for _, kvs := range [2][]query.SettingKV{base, spec} {
+		for _, kv := range kvs {
+			merged[kv.Key] = kv.Value
+		}
 	}
-	inner := s[1 : len(s)-1]
-	var b strings.Builder
-	b.Grow(len(inner))
-	for i := 0; i < len(inner); i++ {
-		c := inner[i]
-		if c == '\'' {
-			return "", errors.New("unescaped single quote inside native parameter")
-		}
-		if c == '\\' {
-			if i+1 >= len(inner) {
-				return "", errors.New("trailing backslash inside native parameter")
-			}
-			i++
-			switch inner[i] {
-			case '\\':
-				b.WriteByte('\\')
-			case '\'':
-				b.WriteByte('\'')
-			case 'n':
-				b.WriteByte('\n')
-			case 'r':
-				b.WriteByte('\r')
-			case 't':
-				b.WriteByte('\t')
-			case '0':
-				b.WriteByte(0)
-			default:
-				return "", fmt.Errorf("unsupported escape sequence \\%c in native parameter", inner[i])
-			}
-			continue
-		}
-		if hasControlByte(c) {
-			return "", fmt.Errorf("unescaped control byte 0x%02x in native parameter", c)
-		}
-		b.WriteByte(c)
+	for _, m := range mapsIn {
+		maps.Copy(merged, m)
 	}
-	return b.String(), nil
-}
-
-func buildSettings(raw map[string]any) (clickhouse.Settings, error) {
-	if len(raw) == 0 {
+	if len(merged) == 0 {
 		return nil, nil
 	}
-	out := make(clickhouse.Settings, len(raw))
-	for k, v := range raw {
+	for k := range merged {
 		if !validKeyName(k) {
-			return nil, validationErr("build_wire_call", fmt.Sprintf("clickhousev2: invalid setting key %q", k), nil)
+			return nil, validationErr(op, fmt.Sprintf("clickhousev2: invalid setting key %q", k), nil)
 		}
-		out[k] = v
 	}
-	return out, nil
+	return clickhouse.Settings(merged), nil
 }
 
 func validKeyName(k string) bool {
-	if k == "" {
-		return false
-	}
-	for i := range len(k) {
-		c := k[i]
-		isValid := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.'
-		if !isValid {
-			return false
-		}
-	}
-	return true
-}
-
-func validIdentifierParam(s string) bool {
-	if s == "" || hasControlBytes(s) {
-		return false
-	}
-	return !strings.ContainsAny(s, "'`\";\\")
-}
-
-func hasControlBytes(s string) bool {
-	for i := range len(s) {
-		if hasControlByte(s[i]) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasControlByte(c byte) bool {
-	return c == 0 || c == '\n' || c == '\r' || c == '\t'
+	return k != "" && !strings.ContainsFunc(k, func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '_' && r != '.'
+	})
 }
 
 // Option configures a wrapped clickhousev2.Driver.
 type Option func(*config)
 
 type config struct {
-	database         string
-	serverAddr       string
-	serverPort       int
-	settings         map[string]any
-	blockSize        int
-	timeout          time.Duration
-	plugins          []ckexec.QueryPlugin
-	prepareBatchOpts []driver.PrepareBatchOption
+	database, serverAddr  string
+	serverPort, blockSize int
+	settings              []query.SettingKV
+	timeout               time.Duration
+	plugins               []ckexec.QueryPlugin
+	prepareBatchOpts      []driver.PrepareBatchOption
 }
 
 // WithDatabase sets the default database reported in QueryPlugin telemetry.
-func WithDatabase(db string) Option {
-	return func(c *config) { c.database = db }
-}
+func WithDatabase(db string) Option { return func(c *config) { c.database = db } }
 
-// WithServerAddress sets the network peer address and port reported in QueryPlugin telemetry.
+// WithServerAddress sets the peer address and port reported in QueryPlugin telemetry.
 func WithServerAddress(host string, port int) Option {
-	return func(c *config) {
-		c.serverAddr = host
-		c.serverPort = port
-	}
+	return func(c *config) { c.serverAddr, c.serverPort = host, port }
 }
 
-// WithSettings attaches default ClickHouse settings merged onto every query, command, and insert.
+// WithSettings attaches default ClickHouse settings merged onto every operation.
 func WithSettings(kvs ...query.SettingKV) Option {
-	cloned := slices.Clone(kvs)
-	return func(c *config) {
-		if len(cloned) == 0 {
-			return
-		}
-		if c.settings == nil {
-			c.settings = make(map[string]any, len(cloned))
-		}
-		for _, kv := range cloned {
-			c.settings[kv.Key] = kv.Value
-		}
-	}
+	return func(c *config) { c.settings = append(c.settings, kvs...) }
 }
 
-// WithBlockSize configures the maximum number of rows grouped into each MemBlock emitted by QueryBlocks.
+// WithBlockSize configures the maximum number of rows per MemBlock emitted by QueryBlocks.
 func WithBlockSize(rows int) Option {
-	return func(c *config) {
-		if rows > 0 {
-			c.blockSize = rows
-		}
+	if rows <= 0 {
+		return nil
 	}
+	return func(c *config) { c.blockSize = rows }
 }
 
 // WithTimeout sets the default per-operation timeout unless overridden by ckexec.WithTimeout.
 func WithTimeout(d time.Duration) Option {
-	return func(c *config) {
-		if d > 0 {
-			c.timeout = d
-		}
+	if d <= 0 {
+		return nil
 	}
+	return func(c *config) { c.timeout = d }
 }
 
-// WithPlugins registers Layer 4 QueryPlugins (e.g., contrib/otel or ckexec.NewSlogPlugin).
+// WithPlugins registers Layer 4 QueryPlugins.
 func WithPlugins(plugins ...ckexec.QueryPlugin) Option {
-	cloned := slices.Clone(plugins)
-	return func(c *config) {
-		for _, p := range cloned {
-			if p != nil {
-				c.plugins = append(c.plugins, p)
-			}
-		}
-	}
+	filtered := slices.DeleteFunc(slices.Clone(plugins), func(p ckexec.QueryPlugin) bool { return p == nil })
+	return func(c *config) { c.plugins = append(c.plugins, filtered...) }
 }
 
-// WithLogger enables safe structured slog telemetry as the first registered plugin.
+// WithLogger enables structured slog telemetry.
 func WithLogger(logger *slog.Logger) Option {
-	return func(c *config) {
-		if logger != nil {
-			c.plugins = append(c.plugins, ckexec.NewSlogPlugin(logger))
-		}
+	if logger == nil {
+		return nil
 	}
+	return WithPlugins(ckexec.NewSlogPlugin(logger))
 }
 
 // WithPrepareBatchOptions configures driver.PrepareBatchOption flags passed to conn.PrepareBatch.
 func WithPrepareBatchOptions(opts ...driver.PrepareBatchOption) Option {
-	cloned := slices.Clone(opts)
-	return func(c *config) {
-		c.prepareBatchOpts = append(c.prepareBatchOpts, cloned...)
-	}
+	return func(c *config) { c.prepareBatchOpts = append(c.prepareBatchOpts, opts...) }
 }
 
 // Driver wraps a clickhouse-go/v2 driver.Conn and implements ckexec.Executor and ckexec.BatchExecutor.
@@ -327,10 +230,8 @@ type Driver struct {
 	cfg  config
 }
 
-var (
-	_ ckexec.Executor      = (*Driver)(nil)
-	_ ckexec.BatchExecutor = (*Driver)(nil)
-)
+var _ ckexec.Executor = (*Driver)(nil)
+var _ ckexec.BatchExecutor = (*Driver)(nil)
 
 // Wrap adapts conn into a Layer 4 ckexec.Executor and ckexec.BatchExecutor.
 func Wrap(conn driver.Conn, opts ...Option) *Driver {
@@ -357,274 +258,132 @@ func (*Driver) Capabilities() ckexec.DriverCap { return driverCapabilities }
 // CompileTarget returns the ClickHouse Native TCP compile target with out-of-band settings.
 func (*Driver) CompileTarget() query.CompileTarget { return query.DefaultTarget() }
 
+type opState struct {
+	wireCtx context.Context
+	execCfg ckexec.ExecConfig
+	obs     *ckexec.Observation
+	tracker *statsTracker
+	cancel  context.CancelFunc
+}
+
+func (st *opState) fail(mode string, err error) error {
+	mapped := mapDriverError(mode, st.execCfg.QueryID, ckexec.ExecutionStateUnknown, err)
+	st.obs.Finish(0, 0, false, st.tracker.snapshot(), mapped)
+	st.cancel()
+	return mapped
+}
+
+func (d *Driver) startOp(ctx context.Context, mode, db, table, format, stmt string, reqCaps query.DriverCapabilities, plan *query.CompiledPlan, specSettings []query.SettingKV, opts []ckexec.ExecOption) (*opState, error) {
+	if ctx == nil || d == nil || d.conn == nil {
+		return nil, validationErr(mode, "clickhousev2: nil context or wrapped driver.Conn", nil)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, mapDriverError(mode, "", ckexec.ExecutionStateNotSent, err)
+	}
+	if err := ckexec.CheckCapabilities(reqCaps, d.Capabilities()); err != nil {
+		return nil, err
+	}
+	op := "INSERT"
+	var params clickhouse.Parameters
+	var planSettings map[string]any
+	if plan != nil {
+		wc, err := BuildWireCall(*plan)
+		if err != nil {
+			return nil, err
+		}
+		stmt, params, planSettings = wc.Statement, wc.Params, wc.Settings
+		verb, _, _ := strings.Cut(strings.TrimSpace(stmt), " ")
+		op = strings.ToUpper(cmp.Or(verb, mode))
+	}
+	execCfg := ckexec.ResolveExecOptions(opts...)
+	merged, err := mergeSettings("settings", d.cfg.settings, specSettings, planSettings, execCfg.Settings)
+	if err != nil {
+		return nil, err
+	}
+	timeout := cmp.Or(execCfg.Timeout, d.cfg.timeout)
+	var opCtx context.Context
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		opCtx, cancel = context.WithTimeout(ctx, timeout)
+	} else {
+		opCtx, cancel = context.WithCancel(ctx)
+	}
+	tracker := &statsTracker{userProgress: execCfg.OnProgress, userProfile: execCfg.OnProfileInfo}
+	obsCtx, obs := ckexec.Observe(opCtx, d.cfg.plugins, stmt, func() ckexec.QueryStartEvent {
+		return ckexec.QueryStartEvent{Operation: op, Transport: "clickhousev2", Mode: mode, QueryID: execCfg.QueryID, Database: db, Table: table, ServerAddress: d.cfg.serverAddr, ServerPort: d.cfg.serverPort, Format: format, RequestTimeout: timeout}
+	})
+	qOpts := []clickhouse.QueryOption{clickhouse.WithProgress(tracker.onProgress), clickhouse.WithProfileInfo(tracker.onProfileInfo)}
+	if len(params) > 0 {
+		qOpts = append(qOpts, clickhouse.WithParameters(maps.Clone(params)))
+	}
+	if len(merged) > 0 {
+		qOpts = append(qOpts, clickhouse.WithSettings(merged))
+	}
+	if execCfg.QueryID != "" {
+		qOpts = append(qOpts, clickhouse.WithQueryID(execCfg.QueryID))
+	}
+	if execCfg.QuotaKey != "" {
+		qOpts = append(qOpts, clickhouse.WithQuotaKey(execCfg.QuotaKey))
+	}
+	if tc, ok := ckexec.TraceFromContext(obsCtx); ok {
+		ts, _ := trace.ParseTraceState(tc.TraceState)
+		if sc := trace.NewSpanContext(trace.SpanContextConfig{TraceID: trace.TraceID(tc.TraceID), SpanID: trace.SpanID(tc.SpanID), TraceFlags: trace.TraceFlags(tc.TraceFlags), TraceState: ts}); sc.IsValid() {
+			qOpts = append(qOpts, clickhouse.WithSpan(sc))
+		}
+	}
+	return &opState{wireCtx: clickhouse.Context(obsCtx, qOpts...), execCfg: execCfg, obs: obs, tracker: tracker, cancel: cancel}, nil
+}
+
 // QueryBlocks executes plan via conn.Query and streams columnar MemBlocks.
 func (d *Driver) QueryBlocks(ctx context.Context, plan query.CompiledPlan, opts ...ckexec.ExecOption) (ckexec.BlockStream, error) {
-	if err := d.ready(ctx, "query"); err != nil {
-		return nil, err
-	}
-	if err := ckexec.CheckCapabilities(plan.RequiredCaps, d.Capabilities()); err != nil {
-		return nil, err
-	}
-	wc, err := BuildWireCall(plan)
+	st, err := d.startOp(ctx, "query", d.cfg.database, "", "Native", "", plan.RequiredCaps, &plan, nil, opts)
 	if err != nil {
 		return nil, err
 	}
-
-	execCfg := ckexec.ResolveExecOptions(opts...)
-	opCtx, cancel := d.withTimeout(ctx, execCfg.Timeout)
-	tracker := newStatsTracker(execCfg.OnProgress, execCfg.OnProfileInfo)
-
-	obsCtx, obs := ckexec.Observe(opCtx, d.cfg.plugins, wc.Statement, func() ckexec.QueryStartEvent {
-		return ckexec.QueryStartEvent{
-			Operation:      statementOp(wc.Statement, "SELECT"),
-			Transport:      "clickhousev2",
-			Mode:           "query",
-			QueryID:        execCfg.QueryID,
-			Database:       d.cfg.database,
-			ServerAddress:  d.cfg.serverAddr,
-			ServerPort:     d.cfg.serverPort,
-			Format:         "Native",
-			RequestTimeout: cmp.Or(execCfg.Timeout, d.cfg.timeout),
-		}
-	})
-
-	wireCtx, err := d.applyWireOptions(obsCtx, wc.Params, wc.Settings, execCfg, tracker)
+	rows, err := d.conn.Query(st.wireCtx, plan.Statement)
 	if err != nil {
-		obs.Finish(0, 0, false, ckexec.QueryStats{}, err)
-		cancel()
-		return nil, err
+		return nil, st.fail("query", err)
 	}
-
-	rows, err := d.conn.Query(wireCtx, wc.Statement)
-	if err != nil {
-		mapped := mapDriverError("query", execCfg.QueryID, ckexec.ExecutionStateUnknown, err)
-		obs.Finish(0, 0, false, tracker.snapshot(), mapped)
-		cancel()
-		return nil, mapped
-	}
-
-	return &rowsBlockStream{
-		rows:        rows,
-		projections: plan.Projections,
-		withTotals:  plan.WithTotals,
-		blockSize:   d.cfg.blockSize,
-		queryID:     execCfg.QueryID,
-		obs:         obs,
-		tracker:     tracker,
-		cancel:      cancel,
-	}, nil
+	return &rowsBlockStream{rows: rows, projections: plan.Projections, withTotals: plan.WithTotals, blockSize: d.cfg.blockSize, queryID: st.execCfg.QueryID, obs: st.obs, tracker: st.tracker, cancel: st.cancel}, nil
 }
 
 // ExecPlan executes a non-row-returning plan via conn.Exec.
 func (d *Driver) ExecPlan(ctx context.Context, plan query.CompiledPlan, opts ...ckexec.ExecOption) (ckexec.ExecSummary, error) {
-	if err := d.ready(ctx, "exec"); err != nil {
-		return ckexec.ExecSummary{}, err
-	}
-	if err := ckexec.CheckCapabilities(plan.RequiredCaps, d.Capabilities()); err != nil {
-		return ckexec.ExecSummary{}, err
-	}
-	wc, err := BuildWireCall(plan)
+	st, err := d.startOp(ctx, "exec", d.cfg.database, "", "", "", plan.RequiredCaps, &plan, nil, opts)
 	if err != nil {
 		return ckexec.ExecSummary{}, err
 	}
-
-	execCfg := ckexec.ResolveExecOptions(opts...)
-	opCtx, cancel := d.withTimeout(ctx, execCfg.Timeout)
-	defer cancel()
-	tracker := newStatsTracker(execCfg.OnProgress, execCfg.OnProfileInfo)
-
-	obsCtx, obs := ckexec.Observe(opCtx, d.cfg.plugins, wc.Statement, func() ckexec.QueryStartEvent {
-		return ckexec.QueryStartEvent{
-			Operation:      statementOp(wc.Statement, "EXEC"),
-			Transport:      "clickhousev2",
-			Mode:           "exec",
-			QueryID:        execCfg.QueryID,
-			Database:       d.cfg.database,
-			ServerAddress:  d.cfg.serverAddr,
-			ServerPort:     d.cfg.serverPort,
-			RequestTimeout: cmp.Or(execCfg.Timeout, d.cfg.timeout),
-		}
-	})
-
-	wireCtx, err := d.applyWireOptions(obsCtx, wc.Params, wc.Settings, execCfg, tracker)
+	defer st.cancel()
+	err = mapDriverError("exec", st.execCfg.QueryID, ckexec.ExecutionStateUnknown, d.conn.Exec(st.wireCtx, plan.Statement))
+	stats := st.tracker.snapshot()
+	st.obs.Finish(0, 0, false, stats, err)
 	if err != nil {
-		obs.Finish(0, 0, false, ckexec.QueryStats{}, err)
 		return ckexec.ExecSummary{}, err
 	}
-
-	if err := d.conn.Exec(wireCtx, wc.Statement); err != nil {
-		mapped := mapDriverError("exec", execCfg.QueryID, ckexec.ExecutionStateUnknown, err)
-		obs.Finish(0, 0, false, tracker.snapshot(), mapped)
-		return ckexec.ExecSummary{}, mapped
-	}
-	stats := tracker.snapshot()
-	obs.Finish(0, 0, false, stats, nil)
-	return ckexec.ExecSummary{
-		QueryID: execCfg.QueryID,
-		Stats:   stats,
-	}, nil
+	return ckexec.ExecSummary{QueryID: st.execCfg.QueryID, Stats: stats}, nil
 }
 
 // OpenInsert prepares a streaming columnar batch insert via conn.PrepareBatch.
 func (d *Driver) OpenInsert(ctx context.Context, spec query.InsertSpec, opts ...ckexec.ExecOption) (ckexec.ColumnSliceSink, error) {
-	if err := d.ready(ctx, "insert"); err != nil {
-		return nil, err
-	}
 	if strings.TrimSpace(spec.Statement) == "" {
 		return nil, validationErr("insert", "clickhousev2.OpenInsert: empty InsertSpec statement", nil)
 	}
-	if err := ckexec.CheckCapabilities(spec.RequiredCaps, d.Capabilities()); err != nil {
-		return nil, err
-	}
-
-	specSettings := make(map[string]any, len(spec.Settings))
-	for _, kv := range spec.Settings {
-		specSettings[kv.Key] = kv.Value
-	}
-	baseSettings, err := buildSettings(specSettings)
+	st, err := d.startOp(ctx, "insert", cmp.Or(spec.Database, d.cfg.database), spec.Table, "Native", spec.Statement, spec.RequiredCaps, nil, spec.Settings, opts)
 	if err != nil {
 		return nil, err
 	}
-
-	execCfg := ckexec.ResolveExecOptions(opts...)
-	opCtx, cancel := d.withTimeout(ctx, execCfg.Timeout)
-	tracker := newStatsTracker(execCfg.OnProgress, execCfg.OnProfileInfo)
-	db := cmp.Or(spec.Database, d.cfg.database)
-
-	obsCtx, obs := ckexec.Observe(opCtx, d.cfg.plugins, spec.Statement, func() ckexec.QueryStartEvent {
-		return ckexec.QueryStartEvent{
-			Operation:      "INSERT",
-			Transport:      "clickhousev2",
-			Mode:           "insert",
-			QueryID:        execCfg.QueryID,
-			Database:       db,
-			Table:          spec.Table,
-			ServerAddress:  d.cfg.serverAddr,
-			ServerPort:     d.cfg.serverPort,
-			Format:         "Native",
-			RequestTimeout: cmp.Or(execCfg.Timeout, d.cfg.timeout),
-		}
-	})
-
-	wireCtx, err := d.applyWireOptions(obsCtx, nil, baseSettings, execCfg, tracker)
+	batch, err := d.conn.PrepareBatch(st.wireCtx, spec.Statement, d.cfg.prepareBatchOpts...)
 	if err != nil {
-		obs.Finish(0, 0, false, ckexec.QueryStats{}, err)
-		cancel()
-		return nil, err
+		return nil, st.fail("insert", err)
 	}
-
-	batch, err := d.conn.PrepareBatch(wireCtx, spec.Statement, d.cfg.prepareBatchOpts...)
-	if err != nil {
-		mapped := mapDriverError("insert", execCfg.QueryID, ckexec.ExecutionStateUnknown, err)
-		obs.Finish(0, 0, false, tracker.snapshot(), mapped)
-		cancel()
-		return nil, mapped
-	}
-
-	parsers := make([]tickParser, len(spec.Columns))
-	for i, c := range spec.Columns {
-		parsers[i] = parseTickMeta(c.TypeSQL)
-	}
-
-	return &batchSink{
-		batch:       batch,
-		cols:        slices.Clone(spec.Columns),
-		tickParsers: parsers,
-		queryID:     execCfg.QueryID,
-		obs:         obs,
-		tracker:     tracker,
-		cancel:      cancel,
-		staged:      make([]stagedCol, len(spec.Columns)),
-	}, nil
-}
-
-func (d *Driver) ready(ctx context.Context, op string) error {
-	if ctx == nil {
-		return validationErr(op, "clickhousev2: nil context", nil)
-	}
-	if d == nil || d.conn == nil {
-		return validationErr(op, "clickhousev2: nil wrapped driver.Conn", nil)
-	}
-	if err := ctx.Err(); err != nil {
-		return mapDriverError(op, "", ckexec.ExecutionStateNotSent, err)
-	}
-	return nil
-}
-
-func (d *Driver) withTimeout(ctx context.Context, callTimeout time.Duration) (context.Context, context.CancelFunc) {
-	timeout := cmp.Or(callTimeout, d.cfg.timeout)
-	if timeout > 0 {
-		return context.WithTimeout(ctx, timeout)
-	}
-	return context.WithCancel(ctx)
-}
-
-func (d *Driver) applyWireOptions(
-	ctx context.Context,
-	params clickhouse.Parameters,
-	planSettings clickhouse.Settings,
-	execCfg ckexec.ExecConfig,
-	tracker *statsTracker,
-) (context.Context, error) {
-	var opts []clickhouse.QueryOption
-	if len(params) > 0 {
-		opts = append(opts, clickhouse.WithParameters(maps.Clone(params)))
-	}
-	merged := make(clickhouse.Settings, len(d.cfg.settings)+len(planSettings)+len(execCfg.Settings))
-	maps.Copy(merged, d.cfg.settings)
-	maps.Copy(merged, planSettings)
-	for k, v := range execCfg.Settings {
-		if !validKeyName(k) {
-			return nil, validationErr("settings", fmt.Sprintf("clickhousev2: invalid setting key %q", k), nil)
-		}
-		merged[k] = v
-	}
-	if len(merged) > 0 {
-		opts = append(opts, clickhouse.WithSettings(merged))
-	}
-	if execCfg.QueryID != "" {
-		opts = append(opts, clickhouse.WithQueryID(execCfg.QueryID))
-	}
-	if execCfg.QuotaKey != "" {
-		opts = append(opts, clickhouse.WithQuotaKey(execCfg.QuotaKey))
-	}
-	opts = append(opts,
-		clickhouse.WithProgress(tracker.onProgress),
-		clickhouse.WithProfileInfo(tracker.onProfileInfo),
-	)
-	if tc, ok := ckexec.TraceFromContext(ctx); ok {
-		if sc, ok := toSpanContext(tc); ok {
-			opts = append(opts, clickhouse.WithSpan(sc))
-		}
-	}
-	return clickhouse.Context(ctx, opts...), nil
-}
-
-func toSpanContext(tc ckexec.TraceContext) (trace.SpanContext, bool) {
-	var cfg trace.SpanContextConfig
-	cfg.TraceID = trace.TraceID(tc.TraceID)
-	cfg.SpanID = trace.SpanID(tc.SpanID)
-	cfg.TraceFlags = trace.TraceFlags(tc.TraceFlags)
-	if tc.TraceState != "" {
-		ts, err := trace.ParseTraceState(tc.TraceState)
-		if err != nil {
-			return trace.SpanContext{}, false
-		}
-		cfg.TraceState = ts
-	}
-	sc := trace.NewSpanContext(cfg)
-	return sc, sc.IsValid()
+	return &batchSink{batch: batch, cols: slices.Clone(spec.Columns), queryID: st.execCfg.QueryID, obs: st.obs, tracker: st.tracker, cancel: st.cancel, staged: make([]any, len(spec.Columns))}, nil
 }
 
 type statsTracker struct {
-	mu            sync.Mutex
-	stats         ckexec.QueryStats
-	userProgress  func(ckexec.Progress)
-	userProfile   func(ckexec.ProfileInfo)
-}
-
-func newStatsTracker(onProg func(ckexec.Progress), onProf func(ckexec.ProfileInfo)) *statsTracker {
-	return &statsTracker{userProgress: onProg, userProfile: onProf}
+	mu           sync.Mutex
+	stats        ckexec.QueryStats
+	userProgress func(ckexec.Progress)
+	userProfile  func(ckexec.ProfileInfo)
 }
 
 func (s *statsTracker) onProgress(p *clickhouse.Progress) {
@@ -632,56 +391,26 @@ func (s *statsTracker) onProgress(p *clickhouse.Progress) {
 		return
 	}
 	s.mu.Lock()
-	s.stats.ReadRows += p.Rows
-	s.stats.ReadBytes += p.Bytes
-	if p.Elapsed > s.stats.Elapsed {
-		s.stats.Elapsed = p.Elapsed
-	}
+	s.stats.ReadRows, s.stats.ReadBytes, s.stats.Elapsed = s.stats.ReadRows+p.Rows, s.stats.ReadBytes+p.Bytes, max(s.stats.Elapsed, p.Elapsed)
 	s.mu.Unlock()
 	if s.userProgress != nil {
-		s.userProgress(ckexec.Progress{
-			Rows:       p.Rows,
-			Bytes:      p.Bytes,
-			TotalRows:  p.TotalRows,
-			WroteRows:  p.WroteRows,
-			WroteBytes: p.WroteBytes,
-			Elapsed:    p.Elapsed,
-		})
+		s.userProgress(ckexec.Progress{Rows: p.Rows, Bytes: p.Bytes, TotalRows: p.TotalRows, WroteRows: p.WroteRows, WroteBytes: p.WroteBytes, Elapsed: p.Elapsed})
 	}
 }
-
 func (s *statsTracker) onProfileInfo(p *clickhouse.ProfileInfo) {
 	if p == nil {
 		return
 	}
 	s.mu.Lock()
-	s.stats.BlocksRead += p.Blocks
-	if p.Rows > s.stats.Rows {
-		s.stats.Rows = p.Rows
-	}
+	s.stats.BlocksRead, s.stats.Rows = s.stats.BlocksRead+p.Blocks, max(s.stats.Rows, p.Rows)
 	if p.CalculatedRowsBeforeLimit {
-		s.stats.HasRowsBeforeLimit = true
-		s.stats.RowsBeforeLimitAtLeast = p.RowsBeforeLimit
+		s.stats.HasRowsBeforeLimit, s.stats.RowsBeforeLimitAtLeast = true, p.RowsBeforeLimit
 	}
 	s.mu.Unlock()
 	if s.userProfile != nil {
-		s.userProfile(ckexec.ProfileInfo{
-			Rows:                      p.Rows,
-			Blocks:                    p.Blocks,
-			Bytes:                     p.Bytes,
-			AppliedLimit:              p.AppliedLimit,
-			RowsBeforeLimit:           p.RowsBeforeLimit,
-			CalculatedRowsBeforeLimit: p.CalculatedRowsBeforeLimit,
-		})
+		s.userProfile(ckexec.ProfileInfo{Rows: p.Rows, Blocks: p.Blocks, Bytes: p.Bytes, AppliedLimit: p.AppliedLimit, RowsBeforeLimit: p.RowsBeforeLimit, CalculatedRowsBeforeLimit: p.CalculatedRowsBeforeLimit})
 	}
 }
-
-func (s *statsTracker) addRows(rows uint64) {
-	s.mu.Lock()
-	s.stats.Rows += rows
-	s.mu.Unlock()
-}
-
 func (s *statsTracker) snapshot() ckexec.QueryStats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -689,367 +418,238 @@ func (s *statsTracker) snapshot() ckexec.QueryStats {
 }
 
 type rowsBlockStream struct {
-	rows        driver.Rows
-	projections []query.ProjectionMeta
-	withTotals  bool
-	blockSize   int
-	queryID     string
-	obs         *ckexec.Observation
-	tracker     *statsTracker
-	cancel      context.CancelFunc
+	rows                  driver.Rows
+	projections           []query.ProjectionMeta
+	withTotals, eof       bool
+	blockSize             int
+	queryID               string
+	obs                   *ckexec.Observation
+	tracker               *statsTracker
+	cancel                context.CancelFunc
+	colInfo               []ckexec.ColumnInfo
+	scanTypes             []reflect.Type
+	totals                ckexec.ColumnBlock
+	totalRows, totalBytes uint64
+	termErr               error
+	closeOnce             sync.Once
+}
 
-	colNames   []string
-	colTypes   []driver.ColumnType
-	schemaInit bool
-	eof        bool
-	totals     ckexec.ColumnBlock
-	totalRows  uint64
-	totalBytes uint64
-	termErr    error
-	closeOnce  sync.Once
+func (s *rowsBlockStream) fail(op string, state ckexec.ExecutionState, err error) error {
+	s.termErr = mapDriverError(op, s.queryID, state, err)
+	return s.termErr
+}
+func (s *rowsBlockStream) Totals() (ckexec.ColumnBlock, bool) {
+	return s.totals, s.totals != nil && s.totals.Rows() > 0
+}
+func (*rowsBlockStream) Extremes() (ckexec.ColumnBlock, bool) { return nil, false }
+func (s *rowsBlockStream) Stats() ckexec.QueryStats           { return s.tracker.snapshot() }
+func (s *rowsBlockStream) initSchema() {
+	if len(s.colInfo) > 0 {
+		return
+	}
+	colTypes, colNames := s.rows.ColumnTypes(), s.rows.Columns()
+	n := max(len(colNames), len(colTypes))
+	s.colInfo, s.scanTypes = make([]ckexec.ColumnInfo, n), make([]reflect.Type, n)
+	for i := range n {
+		var name, dbType string
+		if i < len(colNames) {
+			name = colNames[i]
+		}
+		if i < len(colTypes) && colTypes[i] != nil {
+			name, dbType, s.scanTypes[i] = cmp.Or(name, colTypes[i].Name()), colTypes[i].DatabaseTypeName(), colTypes[i].ScanType()
+		} else if i < len(s.projections) {
+			dbType = s.projections[i].TypeSQL
+		}
+		s.colInfo[i] = ckexec.ColumnInfo{Name: name, Type: dbType}
+	}
+}
+
+func (s *rowsBlockStream) scanInto(scan func(...any) error, cols [][]any) (uint64, error) {
+	dests := make([]any, len(cols))
+	for i := range dests {
+		if s.scanTypes[i] != nil {
+			dests[i] = reflect.New(s.scanTypes[i]).Interface()
+		} else {
+			dests[i] = new(any)
+		}
+	}
+	if err := scan(dests...); err != nil {
+		return 0, err
+	}
+	var bytes uint64
+	for i, d := range dests {
+		raw := reflect.ValueOf(d).Elem().Interface()
+		nv, err := normalizeScannedCell(raw, s.colInfo[i].Type)
+		if err != nil {
+			return 0, ckexec.NewDecodeError("", s.colInfo[i].Name, s.colInfo[i].Type, len(cols[i]), raw, err)
+		}
+		cols[i] = append(cols[i], nv)
+		bytes += estimateBytes(nv)
+	}
+	return bytes, nil
 }
 
 func (s *rowsBlockStream) NextBlock(ctx context.Context) (ckexec.ColumnBlock, error) {
 	if s.eof {
 		return nil, io.EOF
 	}
-	if ctx != nil && ctx.Err() != nil {
-		s.termErr = mapDriverError("query", s.queryID, ckexec.ExecutionStateUnknown, ctx.Err())
-		return nil, s.termErr
-	}
-
-	s.initSchema()
-	numCols := len(s.colNames)
-	colBuffers := make([][]any, numCols)
-	rowCount := 0
-	var bytesAccum uint64
-
+	ctx = cmp.Or(ctx, context.Background())
+	var colBuffers [][]any
+	rowCount, bytesAccum := 0, uint64(0)
 	for rowCount < s.blockSize {
-		if ctx != nil && ctx.Err() != nil {
-			s.termErr = mapDriverError("query", s.queryID, ckexec.ExecutionStateUnknown, ctx.Err())
-			return nil, s.termErr
+		if err := ctx.Err(); err != nil {
+			return nil, s.fail("query", ckexec.ExecutionStateUnknown, err)
 		}
 		if !s.rows.Next() {
 			s.eof = true
 			if err := s.rows.Err(); err != nil {
-				s.termErr = mapDriverError("query", s.queryID, ckexec.ExecutionStateUnknown, err)
-				return nil, s.termErr
+				return nil, s.fail("query", ckexec.ExecutionStateUnknown, err)
 			}
 			if err := s.captureTotals(); err != nil {
-				s.termErr = err
 				return nil, err
 			}
 			break
 		}
 		s.initSchema()
-		if len(colBuffers) != len(s.colNames) {
-			numCols = len(s.colNames)
-			colBuffers = make([][]any, numCols)
+		if colBuffers == nil {
+			colBuffers = make([][]any, len(s.colInfo))
 		}
-		dests := allocScanDests(s.colTypes, numCols)
-		if err := s.rows.Scan(dests...); err != nil {
-			s.termErr = mapDriverError("decode", s.queryID, ckexec.ExecutionStateRejected, err)
-			return nil, s.termErr
+		b, err := s.scanInto(s.rows.Scan, colBuffers)
+		if err != nil {
+			return nil, s.fail("decode", ckexec.ExecutionStateRejected, err)
 		}
-		for i, dest := range dests {
-			val := derefScanDest(dest)
-			colBuffers[i] = append(colBuffers[i], val)
-			bytesAccum += estimateValueBytes(val)
-		}
-		rowCount++
+		bytesAccum, rowCount = bytesAccum+b, rowCount+1
 	}
-
 	if rowCount == 0 {
 		return nil, io.EOF
 	}
-
-	s.totalRows += uint64(rowCount)
-	s.totalBytes += bytesAccum
-	s.tracker.addRows(uint64(rowCount))
-	return buildMemBlock(s.colNames, s.colTypes, s.projections, colBuffers, rowCount)
+	s.totalRows, s.totalBytes = s.totalRows+uint64(rowCount), s.totalBytes+bytesAccum
+	s.tracker.mu.Lock()
+	s.tracker.stats.Rows += uint64(rowCount)
+	s.tracker.mu.Unlock()
+	return s.buildBlock(colBuffers, rowCount), nil
 }
-
-func (s *rowsBlockStream) initSchema() {
-	if s.schemaInit {
-		return
-	}
-	s.colTypes = s.rows.ColumnTypes()
-	s.colNames = s.rows.Columns()
-	if len(s.colNames) == 0 && len(s.colTypes) > 0 {
-		s.colNames = make([]string, len(s.colTypes))
-		for i, ct := range s.colTypes {
-			s.colNames[i] = ct.Name()
-		}
-	}
-	if len(s.colNames) > 0 {
-		s.schemaInit = true
-	}
-}
-
 func (s *rowsBlockStream) captureTotals() error {
-	if s.totals != nil || len(s.colNames) == 0 {
+	s.initSchema()
+	if s.totals != nil || len(s.colInfo) == 0 {
 		return nil
 	}
-	dests := allocScanDests(s.colTypes, len(s.colNames))
-	err := s.rows.Totals(dests...)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if s.withTotals {
-			return mapDriverError("totals", s.queryID, ckexec.ExecutionStateUnknown, err)
+	cols := make([][]any, len(s.colInfo))
+	if _, err := s.scanInto(s.rows.Totals, cols); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) && s.withTotals {
+			return s.fail("totals", ckexec.ExecutionStateUnknown, err)
 		}
 		return nil
 	}
-	cols := make([][]any, len(s.colNames))
-	for i, d := range dests {
-		cols[i] = []any{derefScanDest(d)}
-	}
-	blk, err := buildMemBlock(s.colNames, s.colTypes, s.projections, cols, 1)
-	if err != nil {
-		return err
-	}
-	s.totals = blk
+	s.totals = s.buildBlock(cols, 1)
 	return nil
 }
-
-func (s *rowsBlockStream) Totals() (ckexec.ColumnBlock, bool) {
-	return s.totals, s.totals != nil && s.totals.Rows() > 0
-}
-
-func (*rowsBlockStream) Extremes() (ckexec.ColumnBlock, bool) { return nil, false }
-
-func (s *rowsBlockStream) Stats() ckexec.QueryStats {
-	return s.tracker.snapshot()
-}
-
 func (s *rowsBlockStream) Close() error {
 	var closeErr error
 	s.closeOnce.Do(func() {
 		if s.rows != nil {
 			closeErr = s.rows.Close()
 		}
-		term := s.termErr
-		if term == nil && closeErr != nil {
-			term = mapDriverError("query", s.queryID, ckexec.ExecutionStateUnknown, closeErr)
-			closeErr = term
+		if s.termErr == nil && closeErr != nil {
+			closeErr = s.fail("query", ckexec.ExecutionStateUnknown, closeErr)
 		}
-		s.obs.Finish(s.totalRows, s.totalBytes, true, s.tracker.snapshot(), term)
-		if s.cancel != nil {
-			s.cancel()
-		}
+		s.obs.Finish(s.totalRows, s.totalBytes, true, s.tracker.snapshot(), s.termErr)
+		s.cancel()
 	})
 	return closeErr
 }
-
-func allocScanDests(colTypes []driver.ColumnType, n int) []any {
-	dests := make([]any, n)
-	for i := range n {
-		if i < len(colTypes) && colTypes[i] != nil {
-			if st := colTypes[i].ScanType(); st != nil {
-				dests[i] = reflect.New(st).Interface()
-				continue
-			}
-		}
-		var v any
-		dests[i] = &v
+func (s *rowsBlockStream) buildBlock(colBuffers [][]any, rowCount int) *ckexec.MemBlock {
+	cols := make([]*ckexec.MemColumn, len(s.colInfo))
+	for i, info := range s.colInfo {
+		sl, rawBytes, offs := packTypedSlice(colBuffers[i])
+		cols[i] = &ckexec.MemColumn{ColInfo: info, Slice: sl, Bytes: rawBytes, Offsets: offs}
 	}
-	return dests
+	return &ckexec.MemBlock{RowCount: rowCount, Cols: cols}
 }
-
-func derefScanDest(dest any) any {
-	if dest == nil {
-		return nil
+func packTypedSlice(vals []any) (any, []byte, []uint32) {
+	if len(vals) == 0 || vals[0] == nil {
+		return vals, nil, nil
 	}
-	rv := reflect.ValueOf(dest)
-	if rv.Kind() != reflect.Pointer || rv.IsNil() {
-		return dest
-	}
-	return rv.Elem().Interface()
-}
-
-func buildMemBlock(
-	colNames []string,
-	colTypes []driver.ColumnType,
-	projections []query.ProjectionMeta,
-	colBuffers [][]any,
-	rowCount int,
-) (*ckexec.MemBlock, error) {
-	cols := make([]*ckexec.MemColumn, len(colNames))
-	for i, name := range colNames {
-		var dbType string
-		if i < len(colTypes) && colTypes[i] != nil {
-			dbType = colTypes[i].DatabaseTypeName()
-		} else if i < len(projections) {
-			dbType = projections[i].TypeSQL
+	t := reflect.TypeOf(vals[0])
+	sv := reflect.MakeSlice(reflect.SliceOf(t), len(vals), len(vals))
+	for i, v := range vals {
+		if v == nil || reflect.TypeOf(v) != t {
+			return vals, nil, nil
 		}
-		mc, err := buildMemColumn(name, dbType, colBuffers[i])
-		if err != nil {
-			return nil, err
-		}
-		cols[i] = mc
+		sv.Index(i).Set(reflect.ValueOf(v))
 	}
-	return &ckexec.MemBlock{RowCount: rowCount, Cols: cols}, nil
+	if ss, ok := sv.Interface().([]string); ok {
+		data, offs := ckexec.PackStrings(ss)
+		return ss, data, offs
+	}
+	return sv.Interface(), nil, nil
 }
-
-func buildMemColumn(name, dbType string, raw []any) (*ckexec.MemColumn, error) {
-	norm := make([]any, len(raw))
-	for i, v := range raw {
-		nv, err := normalizeScannedCell(v, dbType)
-		if err != nil {
-			return nil, ckexec.NewDecodeError("", name, dbType, i, v, err)
-		}
-		norm[i] = nv
-	}
-	mc := &ckexec.MemColumn{
-		ColInfo: ckexec.ColumnInfo{Name: name, Type: dbType},
-		Slice:   norm,
-	}
-	if typed, bytes, offs, ok := packTypedSlice(norm); ok {
-		mc.Slice = typed
-		mc.Bytes = bytes
-		mc.Offsets = offs
-	}
-	return mc, nil
-}
-
 func normalizeScannedCell(v any, dbType string) (any, error) {
-	if v == nil {
-		return nil, nil
+	for rv := reflect.ValueOf(v); v != nil && rv.Kind() == reflect.Pointer; rv = reflect.ValueOf(v) {
+		if rv.IsNil() {
+			return nil, nil
+		}
+		v = rv.Elem().Interface()
 	}
 	switch x := v.(type) {
 	case decimal.Decimal:
 		return cktype.ParseDecimal(x.String())
-	case *decimal.Decimal:
-		if x == nil {
-			return nil, nil
-		}
-		return cktype.ParseDecimal(x.String())
 	case uuid.UUID:
 		return cktype.UUID(x), nil
-	case *uuid.UUID:
-		if x == nil {
-			return nil, nil
-		}
-		return cktype.UUID(*x), nil
-	case *big.Int:
-		if x == nil {
-			return nil, nil
-		}
-		return bigIntToCKType(x, dbType)
 	case big.Int:
-		return bigIntToCKType(&x, dbType)
-	default:
-		rv := reflect.ValueOf(v)
-		if rv.Kind() == reflect.Pointer {
-			if rv.IsNil() {
-				return nil, nil
-			}
-			return normalizeScannedCell(rv.Elem().Interface(), dbType)
+		switch unwrapNullable(dbType) {
+		case "Int128":
+			return cktype.Int128FromBigInt(&x)
+		case "UInt128":
+			return cktype.UInt128FromBigInt(&x)
+		case "Int256":
+			return cktype.Int256FromBigInt(&x)
+		case "UInt256":
+			return cktype.UInt256FromBigInt(&x)
 		}
-		return v, nil
+		return new(big.Int).Set(&x), nil
 	}
+	return v, nil
 }
-
-func bigIntToCKType(bi *big.Int, dbType string) (any, error) {
-	base := unwrapNullable(dbType)
-	switch {
-	case strings.HasPrefix(base, "Int128"):
-		return cktype.Int128FromBigInt(bi)
-	case strings.HasPrefix(base, "UInt128"):
-		return cktype.UInt128FromBigInt(bi)
-	case strings.HasPrefix(base, "Int256"):
-		return cktype.Int256FromBigInt(bi)
-	case strings.HasPrefix(base, "UInt256"):
-		return cktype.UInt256FromBigInt(bi)
-	default:
-		return new(big.Int).Set(bi), nil
-	}
-}
-
-func unwrapNullable(dbType string) string {
-	for {
-		switch {
-		case strings.HasPrefix(dbType, "Nullable(") && strings.HasSuffix(dbType, ")"):
-			dbType = dbType[len("Nullable(") : len(dbType)-1]
-		case strings.HasPrefix(dbType, "LowCardinality(") && strings.HasSuffix(dbType, ")"):
-			dbType = dbType[len("LowCardinality(") : len(dbType)-1]
-		default:
-			return dbType
+func unwrapNullable(s string) string {
+	for _, p := range [...]string{"LowCardinality(", "Nullable("} {
+		if inner, ok := strings.CutPrefix(s, p); ok && strings.HasSuffix(inner, ")") {
+			return unwrapNullable(inner[:len(inner)-1])
 		}
 	}
+	return s
 }
 
-// packTypedSlice converts a homogeneous non-nil []any slice into a typed []T slice
-// (plus packed Bytes/Offsets when T is string) so ckexec.ColSlice[T] and ColBytes work.
-func packTypedSlice(vals []any) (any, []byte, []uint32, bool) {
-	if len(vals) == 0 || vals[0] == nil {
-		return nil, nil, nil, false
-	}
-	firstType := reflect.TypeOf(vals[0])
-	if ss, ok := tryTypedStrings(vals); ok {
-		data, offs := ckexec.PackStrings(ss)
-		return ss, data, offs, true
-	}
-	for i := 1; i < len(vals); i++ {
-		if vals[i] == nil || reflect.TypeOf(vals[i]) != firstType {
-			return nil, nil, nil, false
-		}
-	}
-	sliceVal := reflect.MakeSlice(reflect.SliceOf(firstType), len(vals), len(vals))
-	for i, v := range vals {
-		sliceVal.Index(i).Set(reflect.ValueOf(v))
-	}
-	return sliceVal.Interface(), nil, nil, true
-}
-
-func tryTypedStrings(vals []any) ([]string, bool) {
-	if _, ok := vals[0].(string); !ok {
-		return nil, false
-	}
-	out := make([]string, len(vals))
-	for i, v := range vals {
-		s, ok := v.(string)
-		if !ok {
-			return nil, false
-		}
-		out[i] = s
-	}
-	return out, true
-}
-
-type stagedCol struct {
-	slice   any
-	ticks   []int64
-	bytes   []byte
-	offsets []uint32
-}
+const (
+	sinkOpen uint8 = iota
+	sinkCommitted
+	sinkAborted
+	sinkClosed
+)
 
 type batchSink struct {
-	batch       driver.Batch
-	cols        []query.InsertColSpec
-	tickParsers []tickParser
-	queryID     string
-	obs         *ckexec.Observation
-	tracker     *statsTracker
-	cancel      context.CancelFunc
-
-	staged    []stagedCol
-	sentRows  uint64
-	sentBytes uint64
-	committed bool
-	aborted   bool
-	closed    bool
-	finishOnce sync.Once
+	batch               driver.Batch
+	cols                []query.InsertColSpec
+	queryID             string
+	obs                 *ckexec.Observation
+	tracker             *statsTracker
+	cancel              context.CancelFunc
+	staged              []any
+	sentRows, sentBytes uint64
+	state               uint8
 }
 
-func (s *batchSink) AppendColumnSlice(colIdx int, slice any) error {
-	if s.closed || s.committed || s.aborted {
+func (s *batchSink) stage(colIdx int, val any) error {
+	if s.state != sinkOpen {
 		return validationErr("insert", "clickhousev2: sink already closed or finalized", nil)
 	}
 	if colIdx < 0 || colIdx >= len(s.staged) {
 		return validationErr("insert", fmt.Sprintf("clickhousev2: column index %d out of range [0,%d)", colIdx, len(s.staged)), nil)
 	}
+	s.staged[colIdx] = val
+	return nil
+}
+func (s *batchSink) AppendColumnSlice(colIdx int, slice any) error {
 	if slice == nil {
 		return validationErr("insert", "clickhousev2: nil column slice", nil)
 	}
@@ -1059,474 +659,232 @@ func (s *batchSink) AppendColumnSlice(colIdx int, slice any) error {
 	}
 	cloned := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
 	reflect.Copy(cloned, rv)
-	s.staged[colIdx] = stagedCol{slice: cloned.Interface()}
-	return nil
+	return s.stage(colIdx, cloned.Interface())
 }
-
 func (s *batchSink) AppendColumnTicks(colIdx int, ticks []int64) error {
-	if s.closed || s.committed || s.aborted {
-		return validationErr("insert", "clickhousev2: sink already closed or finalized", nil)
+	if s.state != sinkOpen || colIdx < 0 || colIdx >= len(s.cols) {
+		return s.stage(colIdx, nil)
 	}
-	if colIdx < 0 || colIdx >= len(s.staged) {
-		return validationErr("insert", fmt.Sprintf("clickhousev2: column index %d out of range [0,%d)", colIdx, len(s.staged)), nil)
+	prec, tz := uint8(3), ""
+	if inner, ok := strings.CutPrefix(unwrapNullable(s.cols[colIdx].TypeSQL), "DateTime64("); ok && strings.HasSuffix(inner, ")") {
+		pPart, tzPart, _ := strings.Cut(inner[:len(inner)-1], ",")
+		if p, err := strconv.ParseUint(strings.TrimSpace(pPart), 10, 8); err == nil {
+			prec, tz = uint8(p), strings.Trim(strings.TrimSpace(tzPart), "'")
+		}
 	}
-	s.staged[colIdx] = stagedCol{ticks: slices.Clone(ticks)}
-	return nil
+	times := make([]time.Time, len(ticks))
+	for i, tk := range ticks {
+		t, err := cktype.Ticks64{Ticks: tk, Precision: prec, TZ: tz}.Time()
+		if err != nil {
+			return mapDriverError("insert", s.queryID, ckexec.ExecutionStateNotSent, fmt.Errorf("column %q: %w", s.cols[colIdx].Name, err))
+		}
+		times[i] = t
+	}
+	return s.stage(colIdx, times)
 }
-
 func (s *batchSink) AppendColumnBytes(colIdx int, data []byte, offsets []uint32) error {
-	if s.closed || s.committed || s.aborted {
-		return validationErr("insert", "clickhousev2: sink already closed or finalized", nil)
+	strs := make([]string, len(offsets))
+	var prev uint32
+	for i, off := range offsets {
+		if off < prev || int(off) > len(data) {
+			return validationErr("insert", fmt.Sprintf("clickhousev2: invalid packed string offset %d", off), nil)
+		}
+		strs[i], prev = string(data[prev:off]), off
 	}
-	if colIdx < 0 || colIdx >= len(s.staged) {
-		return validationErr("insert", fmt.Sprintf("clickhousev2: column index %d out of range [0,%d)", colIdx, len(s.staged)), nil)
-	}
-	s.staged[colIdx] = stagedCol{bytes: slices.Clone(data), offsets: slices.Clone(offsets)}
-	return nil
+	return s.stage(colIdx, strs)
 }
-
-func (s *batchSink) Reset() {
-	clear(s.staged)
+func (s *batchSink) Reset()                           { clear(s.staged) }
+func (s *batchSink) Flush(ctx context.Context) error  { return s.flushOrCommit(ctx, false) }
+func (s *batchSink) Commit(ctx context.Context) error { return s.flushOrCommit(ctx, true) }
+func (s *batchSink) finishObs(err error) {
+	s.obs.Finish(s.sentRows, s.sentBytes, false, s.tracker.snapshot(), err)
 }
-
-func (s *batchSink) Flush(ctx context.Context) error {
-	if s.closed || s.committed || s.aborted {
-		return validationErr("insert", "clickhousev2: sink already closed or finalized", nil)
-	}
-	if ctx != nil && ctx.Err() != nil {
-		return mapDriverError("insert", s.queryID, ckexec.ExecutionStateUnknown, ctx.Err())
-	}
-	hasData, rows, bytesEstimate, err := s.pushStaged()
-	if err != nil {
-		return err
-	}
-	if !hasData {
+func (s *batchSink) flushOrCommit(ctx context.Context, commit bool) error {
+	if commit && s.state == sinkCommitted {
 		return nil
 	}
-	if err := s.batch.Flush(); err != nil {
+	if s.state != sinkOpen {
+		return validationErr("insert", "clickhousev2: sink already closed or finalized", nil)
+	}
+	if err := cmp.Or(ctx, context.Background()).Err(); err != nil {
+		return mapDriverError("insert", s.queryID, ckexec.ExecutionStateUnknown, err)
+	}
+	rows, bytesEst, err := s.pushStaged()
+	if err != nil {
+		if commit {
+			s.finishObs(err)
+		}
+		return err
+	}
+	if !commit && rows == 0 {
+		return nil
+	}
+	clear(s.staged)
+	op := s.batch.Flush
+	if commit {
+		op = s.batch.Send
+	}
+	if err := op(); err != nil {
 		mapped := mapDriverError("insert", s.queryID, ckexec.ExecutionStateUnknown, err)
 		s.finishObs(mapped)
 		return mapped
 	}
-	s.sentRows += rows
-	s.sentBytes += bytesEstimate
-	clear(s.staged)
+	s.sentRows, s.sentBytes = s.sentRows+rows, s.sentBytes+bytesEst
+	if commit {
+		s.state = sinkCommitted
+		s.finishObs(nil)
+	}
 	return nil
 }
-
-func (s *batchSink) Commit(ctx context.Context) error {
-	if s.closed || s.aborted {
-		return validationErr("insert", "clickhousev2: sink already closed or aborted", nil)
-	}
-	if s.committed {
-		return nil
-	}
-	if ctx != nil && ctx.Err() != nil {
-		return mapDriverError("insert", s.queryID, ckexec.ExecutionStateUnknown, ctx.Err())
-	}
-	_, rows, bytesEstimate, err := s.pushStaged()
-	if err != nil {
-		s.finishObs(err)
-		return err
-	}
-	clear(s.staged)
-	if err := s.batch.Send(); err != nil {
-		mapped := mapDriverError("insert", s.queryID, ckexec.ExecutionStateUnknown, err)
-		s.finishObs(mapped)
-		return mapped
-	}
-	s.sentRows += rows
-	s.sentBytes += bytesEstimate
-	s.committed = true
-	s.finishObs(nil)
-	return nil
-}
-
 func (s *batchSink) Abort(_ context.Context) error {
-	if s.aborted || s.committed {
+	if s.state != sinkOpen {
 		return nil
 	}
-	s.aborted = true
+	s.state = sinkAborted
 	clear(s.staged)
 	var err error
 	if s.batch != nil && !s.batch.IsSent() {
-		if aerr := s.batch.Abort(); aerr != nil {
-			err = mapDriverError("insert", s.queryID, ckexec.ExecutionStateUnknown, aerr)
-		}
+		err = mapDriverError("insert", s.queryID, ckexec.ExecutionStateUnknown, s.batch.Abort())
 	}
 	s.finishObs(err)
 	return err
 }
-
 func (s *batchSink) Close() error {
-	if s.closed {
+	if s.state == sinkClosed {
 		return nil
 	}
-	s.closed = true
-	var err error
-	if !s.committed && !s.aborted {
-		err = s.Abort(context.Background())
-	} else if s.batch != nil && !s.batch.IsSent() {
+	defer s.cancel()
+	if s.state == sinkOpen {
+		err := s.Abort(context.Background())
+		s.state = sinkClosed
+		return err
+	}
+	s.state = sinkClosed
+	if s.batch != nil && !s.batch.IsSent() {
 		_ = s.batch.Close()
 	}
 	s.finishObs(nil)
-	if s.cancel != nil {
-		s.cancel()
-	}
-	return err
+	return nil
 }
-
-func (s *batchSink) finishObs(err error) {
-	s.finishOnce.Do(func() {
-		s.obs.Finish(s.sentRows, s.sentBytes, false, s.tracker.snapshot(), err)
-	})
-}
-
-func (s *batchSink) pushStaged() (bool, uint64, uint64, error) {
+func (s *batchSink) pushStaged() (uint64, uint64, error) {
 	rowCount := -1
-	var bytesEstimate uint64
 	for i, st := range s.staged {
-		n := stagedRowCount(st)
-		if n == 0 {
+		if st == nil {
 			continue
 		}
-		if rowCount < 0 {
+		if n := reflect.ValueOf(st).Len(); n > 0 {
+			if rowCount >= 0 && n != rowCount {
+				return 0, 0, validationErr("insert", fmt.Sprintf("clickhousev2: column %q row count %d != %d", s.cols[i].Name, n, rowCount), nil)
+			}
 			rowCount = n
-		} else if n != rowCount {
-			return false, 0, 0, validationErr("insert", fmt.Sprintf("clickhousev2: column %q row count %d != %d", s.cols[i].Name, n, rowCount), nil)
 		}
 	}
 	if rowCount <= 0 {
-		return false, 0, 0, nil
+		return 0, 0, nil
 	}
+	var bytesEst uint64
 	for i, st := range s.staged {
 		col := s.batch.Column(i)
 		if col == nil {
-			return false, 0, 0, validationErr("insert", fmt.Sprintf("clickhousev2: batch missing column %d (%q)", i, s.cols[i].Name), nil)
+			return 0, 0, validationErr("insert", fmt.Sprintf("clickhousev2: batch missing column %d (%q)", i, s.cols[i].Name), nil)
 		}
-		b, err := appendStagedColumn(col, s.tickParsers[i], st)
+		b, err := appendStagedColumn(col, st)
 		if err != nil {
-			return false, 0, 0, mapDriverError("insert", s.queryID, ckexec.ExecutionStateNotSent, fmt.Errorf("column %q: %w", s.cols[i].Name, err))
+			return 0, 0, mapDriverError("insert", s.queryID, ckexec.ExecutionStateNotSent, fmt.Errorf("column %q: %w", s.cols[i].Name, err))
 		}
-		bytesEstimate += b
+		bytesEst += b
 	}
-	return true, uint64(rowCount), bytesEstimate, nil
+	return uint64(rowCount), bytesEst, nil
 }
 
-func stagedRowCount(st stagedCol) int {
-	if st.ticks != nil {
-		return len(st.ticks)
+func appendStagedColumn(col driver.BatchColumn, slice any) (uint64, error) {
+	if slice == nil {
+		return 0, nil
 	}
-	if st.offsets != nil {
-		return len(st.offsets)
+	rv := reflect.ValueOf(slice)
+	n, elem := rv.Len(), rv.Type().Elem()
+	rowByRow := elem.Implements(anyValuerType)
+	if !rowByRow && (n == 0 || (elem.PkgPath() != cktypePkgPath && elem != netipAddrType)) {
+		return estimateBytes(slice), col.Append(slice)
 	}
-	if st.slice != nil {
-		return reflect.ValueOf(st.slice).Len()
-	}
-	return 0
-}
-
-func appendStagedColumn(col driver.BatchColumn, tp tickParser, st stagedCol) (uint64, error) {
-	if st.ticks != nil {
-		times := make([]time.Time, len(st.ticks))
-		for i, tk := range st.ticks {
-			t, err := cktype.Ticks64{Ticks: tk, Precision: tp.precision, TZ: tp.tz}.Time()
-			if err != nil {
+	var out reflect.Value
+	var est uint64
+	for i := range n {
+		v := rv.Index(i).Interface()
+		if a, ok := v.(interface{ AnyValue() (any, bool) }); ok {
+			v, _ = a.AnyValue()
+		}
+		var err error
+		switch x := v.(type) {
+		case cktype.Decimal, netip.Addr:
+			v = x.(fmt.Stringer).String()
+		case cktype.UUID:
+			v = uuid.UUID(x)
+		case cktype.BFloat16:
+			v = x.Float32()
+		case cktype.Ticks64:
+			v, err = x.Time()
+		case interface{ Time() time.Time }:
+			v = x.Time()
+		case interface{ BigInt() *big.Int }:
+			v = x.BigInt()
+		}
+		if err != nil {
+			return 0, err
+		}
+		if rowByRow {
+			if err := col.AppendRow(v); err != nil {
 				return 0, err
 			}
-			times[i] = t
+			est += 8
+			continue
 		}
-		return uint64(len(times) * 8), col.Append(times)
-	}
-	if st.offsets != nil {
-		strs := make([]string, len(st.offsets))
-		var prev uint32
-		for i, off := range st.offsets {
-			if off < prev || int(off) > len(st.bytes) {
-				return 0, fmt.Errorf("invalid packed string offset %d (prev=%d, len=%d)", off, prev, len(st.bytes))
-			}
-			strs[i] = string(st.bytes[prev:off])
-			prev = off
+		if !out.IsValid() {
+			out = reflect.MakeSlice(reflect.SliceOf(reflect.TypeOf(v)), n, n)
 		}
-		return uint64(len(st.bytes)), col.Append(strs)
-	}
-
-	converted, estBytes, rowByRow, err := convertColumnSliceForAppend(st.slice)
-	if err != nil {
-		return 0, err
+		out.Index(i).Set(reflect.ValueOf(v))
+		est += estimateBytes(v)
 	}
 	if rowByRow {
-		rv := reflect.ValueOf(converted)
-		for i := range rv.Len() {
-			if err := col.AppendRow(rv.Index(i).Interface()); err != nil {
-				return 0, err
-			}
-		}
-		return estBytes, nil
+		return est, nil
 	}
-	return estBytes, col.Append(converted)
+	return est, col.Append(out.Interface())
 }
-
-func convertColumnSliceForAppend(slice any) (converted any, estBytes uint64, rowByRow bool, err error) {
-	switch s := slice.(type) {
-	case []cktype.Decimal:
-		out := make([]string, len(s))
-		var b uint64
-		for i, d := range s {
-			str := d.String()
-			out[i] = str
-			b += uint64(len(str))
-		}
-		return out, b, false, nil
-	case []cktype.UUID:
-		out := make([]uuid.UUID, len(s))
-		for i, u := range s {
-			out[i] = uuid.UUID(u)
-		}
-		return out, uint64(len(s) * 16), false, nil
-	case []cktype.Date:
-		out := make([]time.Time, len(s))
-		for i, d := range s {
-			out[i] = d.Time()
-		}
-		return out, uint64(len(s) * 2), false, nil
-	case []cktype.Date32:
-		out := make([]time.Time, len(s))
-		for i, d := range s {
-			out[i] = d.Time()
-		}
-		return out, uint64(len(s) * 4), false, nil
-	case []cktype.DateTime64:
-		out := make([]time.Time, len(s))
-		for i, d := range s {
-			out[i] = d.Time()
-		}
-		return out, uint64(len(s) * 8), false, nil
-	case []cktype.Ticks64:
-		out := make([]time.Time, len(s))
-		for i, tk := range s {
-			t, terr := tk.Time()
-			if terr != nil {
-				return nil, 0, false, terr
-			}
-			out[i] = t
-		}
-		return out, uint64(len(s) * 8), false, nil
-	case []cktype.Int128:
-		return bigIntsFrom(len(s), func(i int) *big.Int { return s[i].BigInt() }, 16)
-	case []cktype.UInt128:
-		return bigIntsFrom(len(s), func(i int) *big.Int { return s[i].BigInt() }, 16)
-	case []cktype.Int256:
-		return bigIntsFrom(len(s), func(i int) *big.Int { return s[i].BigInt() }, 32)
-	case []cktype.UInt256:
-		return bigIntsFrom(len(s), func(i int) *big.Int { return s[i].BigInt() }, 32)
-	case []cktype.BFloat16:
-		out := make([]float32, len(s))
-		for i, f := range s {
-			out[i] = f.Float32()
-		}
-		return out, uint64(len(s) * 2), false, nil
-	case []netip.Addr:
-		out := make([]string, len(s))
-		var b uint64
-		for i, a := range s {
-			str := a.String()
-			out[i] = str
-			b += uint64(len(str))
-		}
-		return out, b, false, nil
-	}
-
-	rv := reflect.ValueOf(slice)
-	if isNullableOrOptionalElem(rv.Type().Elem()) {
-		out := make([]any, rv.Len())
-		for i := range rv.Len() {
-			out[i] = unwrapBatchCell(rv.Index(i).Interface())
-		}
-		return out, uint64(rv.Len() * 8), true, nil
-	}
-	return slice, estimateSliceBytes(rv), false, nil
-}
-
-func bigIntsFrom(n int, at func(int) *big.Int, width uint64) ([]*big.Int, uint64, bool, error) {
-	out := make([]*big.Int, n)
-	for i := range n {
-		out[i] = at(i)
-	}
-	return out, uint64(n) * width, false, nil
-}
-
-func isNullableOrOptionalElem(t reflect.Type) bool {
-	if t.PkgPath() != reflect.TypeFor[cktype.Decimal]().PkgPath() {
-		return false
-	}
-	nm := t.Name()
-	return strings.HasPrefix(nm, "Nullable[") || strings.HasPrefix(nm, "Option[")
-}
-
-func unwrapBatchCell(v any) any {
+func estimateBytes(v any) uint64 {
 	switch x := v.(type) {
-	case interface {
-		IsPresent() bool
-		IsNull() bool
-		AnyValue() (any, bool)
-	}:
-		if !x.IsPresent() || x.IsNull() {
-			return nil
-		}
-		inner, _ := x.AnyValue()
-		return normalizeBatchScalar(inner)
-	case interface {
-		AnyValue() (any, bool)
-	}:
-		inner, ok := x.AnyValue()
-		if !ok {
-			return nil
-		}
-		return normalizeBatchScalar(inner)
-	default:
-		return normalizeBatchScalar(v)
-	}
-}
-
-func normalizeBatchScalar(v any) any {
-	switch x := v.(type) {
-	case cktype.Decimal:
-		return x.String()
-	case cktype.UUID:
-		return uuid.UUID(x)
-	case cktype.Date:
-		return x.Time()
-	case cktype.Date32:
-		return x.Time()
-	case cktype.DateTime64:
-		return x.Time()
-	case cktype.Ticks64:
-		if t, err := x.Time(); err == nil {
-			return t
-		}
-		return nil
-	case cktype.Int128:
-		return x.BigInt()
-	case cktype.UInt128:
-		return x.BigInt()
-	case cktype.Int256:
-		return x.BigInt()
-	case cktype.UInt256:
-		return x.BigInt()
-	case cktype.BFloat16:
-		return x.Float32()
-	case netip.Addr:
-		return x.String()
-	default:
-		return v
-	}
-}
-
-type tickParser struct {
-	precision uint8
-	tz        string
-}
-
-func parseTickMeta(typeSQL string) tickParser {
-	base := unwrapNullable(typeSQL)
-	if !strings.HasPrefix(base, "DateTime64(") || !strings.HasSuffix(base, ")") {
-		return tickParser{precision: 3}
-	}
-	inner := base[len("DateTime64(") : len(base)-1]
-	pPart, tzPart, hasTZ := strings.Cut(inner, ",")
-	p, err := strconv.ParseUint(strings.TrimSpace(pPart), 10, 8)
-	if err != nil {
-		return tickParser{precision: 3}
-	}
-	var tz string
-	if hasTZ {
-		tz = strings.Trim(strings.TrimSpace(tzPart), "'")
-	}
-	return tickParser{precision: uint8(p), tz: tz}
-}
-
-func estimateSliceBytes(rv reflect.Value) uint64 {
-	n := rv.Len()
-	if n == 0 {
+	case nil:
 		return 0
-	}
-	elem := rv.Type().Elem()
-	if elem.Kind() == reflect.String {
+	case string:
+		return uint64(len(x))
+	case []string:
 		var b uint64
-		for i := range n {
-			b += uint64(rv.Index(i).Len())
+		for _, s := range x {
+			b += uint64(len(s))
 		}
 		return b
 	}
-	return uint64(n) * uint64(max(elem.Size(), 1))
-}
-
-func estimateValueBytes(v any) uint64 {
-	if v == nil {
-		return 0
+	if rv := reflect.ValueOf(v); rv.Kind() == reflect.Slice {
+		return uint64(rv.Len()) * uint64(max(rv.Type().Elem().Size(), 1))
 	}
-	switch x := v.(type) {
-	case string:
-		return uint64(len(x))
-	case []byte:
-		return uint64(len(x))
-	default:
-		return uint64(max(reflect.TypeOf(v).Size(), 1))
-	}
+	return uint64(max(reflect.TypeOf(v).Size(), 1))
 }
-
-func statementOp(sqlText, fallback string) string {
-	op, _, _ := strings.Cut(strings.TrimSpace(sqlText), " ")
-	if op == "" {
-		return fallback
-	}
-	return strings.ToUpper(op)
-}
-
 func validationErr(op, msg string, cause error) *ckexec.Error {
-	e := ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, msg, cause)
-	e.Operation = op
-	return e
+	return &ckexec.Error{Kind: ckexec.ErrorKindClientValidation, ExecutionState: ckexec.ExecutionStateNotSent, Operation: op, Message: msg, Cause: cause}
 }
 
 func mapDriverError(op, queryID string, defaultState ckexec.ExecutionState, err error) error {
-	if err == nil {
-		return nil
-	}
-	if ckexec.IsClickHouseError(err) || ckexec.IsDecodeError(err) {
+	if err == nil || ckexec.IsClickHouseError(err) || ckexec.IsDecodeError(err) {
 		return err
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		e := ckexec.NewError(ckexec.ErrorKindTimeout, defaultState, err.Error(), err)
-		e.Operation, e.QueryID = op, queryID
-		return e
-	}
-	if errors.Is(err, context.Canceled) {
-		e := ckexec.NewError(ckexec.ErrorKindAborted, defaultState, err.Error(), err)
-		e.Operation, e.QueryID = op, queryID
-		return e
-	}
 	if ex, ok := errors.AsType[*clickhouse.Exception](err); ok && ex != nil {
-		e := &ckexec.Error{
-			Kind:           ckexec.ErrorKindRequestFailed,
-			ExecutionState: ckexec.ExecutionStateRejected,
-			Operation:      op,
-			QueryID:        queryID,
-			ClickHouseCode: int(ex.Code),
-			ClickHouseName: cmp.Or(ex.CodeName, ex.Name),
-			Message:        ex.Message,
-			Exception: &ckexec.ServerException{
-				Code:    int(ex.Code),
-				Name:    cmp.Or(ex.CodeName, ex.Name),
-				Message: ex.Message,
-				Stack:   ex.StackTrace,
-			},
-			Cause: err,
-		}
-		return e
+		name := cmp.Or(ex.CodeName, ex.Name)
+		return &ckexec.Error{Kind: ckexec.ErrorKindRequestFailed, ExecutionState: ckexec.ExecutionStateRejected, Operation: op, QueryID: queryID, ClickHouseCode: int(ex.Code), ClickHouseName: name, Message: ex.Message, Exception: &ckexec.ServerException{Code: int(ex.Code), Name: name, Message: ex.Message, Stack: ex.StackTrace}, Cause: err}
 	}
-	e := ckexec.NewError(ckexec.ErrorKindRequestFailed, defaultState, err.Error(), err)
-	e.Operation, e.QueryID = op, queryID
-	return e
+	kind := ckexec.ErrorKindRequestFailed
+	if errors.Is(err, context.DeadlineExceeded) {
+		kind = ckexec.ErrorKindTimeout
+	} else if errors.Is(err, context.Canceled) {
+		kind = ckexec.ErrorKindAborted
+	}
+	return &ckexec.Error{Kind: kind, ExecutionState: defaultState, Operation: op, QueryID: queryID, Message: err.Error(), Cause: err}
 }

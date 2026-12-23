@@ -8,7 +8,6 @@ Two session-scoped Memory tables declared with `schema.DefineTemporary` store St
 
 ```sh
 go test -v ./examples/left-join
-go run ./examples/left-join -capture-json
 ```
 
 ## Test against ClickHouse 26.3

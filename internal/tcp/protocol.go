@@ -22,23 +22,10 @@ import (
 )
 
 const (
-	MinRevision    = 54459
-	ClientRevision = 54460
-
-	FeatureTimezone                  = 54058
-	FeatureQuotaKeyInClientInfo      = 54060
-	FeatureDisplayName               = 54372
-	FeatureVersionPatch              = 54401
-	FeatureOpenTelemetry             = 54442
-	FeatureDistributedDepth          = 54448
-	FeatureQueryStartTime            = 54449
-	FeatureParallelReplicas          = 54453
-	FeatureAddendum                  = 54458
-	FeatureParameters                = 54459
+	MinRevision                      = 54459
+	ClientRevision                   = 54460
 	FeatureServerQueryTimeInProgress = 54460
-)
 
-const (
 	ClientCodeHello  = 0
 	ClientCodeQuery  = 1
 	ClientCodeData   = 2
@@ -59,9 +46,8 @@ const (
 	ServerCodeProfileEvents = 14
 
 	StageComplete = 2
+	jwtAuthMarker = " JWT AUTHENTICATION "
 )
-
-const jwtAuthMarker = " JWT AUTHENTICATION "
 
 type ServerHello struct {
 	Name, Timezone, DisplayName string
@@ -73,8 +59,8 @@ func clientHello(cfg Config) ([]byte, error) {
 	w := wire.NewWriter(nil)
 	_ = w.WriteUVarInt(ClientCodeHello)
 	_ = w.WriteString(cfg.ClientName)
-	_ = w.WriteUVarInt(cfg.Major)
-	_ = w.WriteUVarInt(cfg.Minor)
+	_ = w.WriteUVarInt(0)
+	_ = w.WriteUVarInt(0)
 	_ = w.WriteUVarInt(ClientRevision)
 	_ = w.WriteString(cfg.Database)
 	return w.Bytes(), w.Err()
@@ -85,17 +71,15 @@ func (c *Conn) handshake(ctx context.Context, cfg Config, hello func() ([]byte, 
 	if cfg.GetJWT != nil || cfg.JWT != "" {
 		username, password = jwtAuthMarker, cfg.JWT
 		if cfg.GetJWT != nil {
-			token, err := cfg.GetJWT(ctx)
-			if err != nil {
+			var err error
+			if password, err = cfg.GetJWT(ctx); err != nil {
 				return fmt.Errorf("tcp: get JWT: %w", err)
 			}
-			password = token
 		}
 		if password == "" {
 			return errors.New("tcp: empty JWT")
 		}
 	}
-
 	prefix, err := hello()
 	if err != nil {
 		return fmt.Errorf("tcp: send Hello: %w", err)
@@ -113,11 +97,9 @@ func (c *Conn) handshake(ctx context.Context, cfg Config, hello func() ([]byte, 
 		return fmt.Errorf("tcp: receive Hello: %w", err)
 	}
 	c.server = server
-	if server.EffectiveRevision >= FeatureAddendum {
-		_ = w.WriteString(cfg.QuotaKey)
-		if err := w.Flush(); err != nil {
-			return fmt.Errorf("tcp: send Addendum: %w", err)
-		}
+	_ = w.WriteString(cfg.QuotaKey)
+	if err := w.Flush(); err != nil {
+		return fmt.Errorf("tcp: send Addendum: %w", err)
 	}
 	return nil
 }
@@ -142,10 +124,8 @@ func readHello(r *wire.Reader) (ServerHello, error) {
 	}
 	var err error
 	s := ServerHello{
-		Name:     readField(&err, r.ReadString),
-		Major:    readField(&err, r.ReadUVarInt),
-		Minor:    readField(&err, r.ReadUVarInt),
-		Revision: readField(&err, r.ReadUVarInt),
+		Name: readField(&err, r.ReadString), Major: readField(&err, r.ReadUVarInt),
+		Minor: readField(&err, r.ReadUVarInt), Revision: readField(&err, r.ReadUVarInt),
 	}
 	if err != nil {
 		return s, err
@@ -154,14 +134,10 @@ func readHello(r *wire.Reader) (ServerHello, error) {
 		return s, fmt.Errorf("unsupported server revision %d (minimum %d)", s.Revision, MinRevision)
 	}
 	s.EffectiveRevision = min(ClientRevision, s.Revision)
-	// MinRevision includes all three server metadata fields.
-	s.Timezone = readField(&err, r.ReadString)
-	s.DisplayName = readField(&err, r.ReadString)
-	s.Patch = readField(&err, r.ReadUVarInt)
+	s.Timezone, s.DisplayName, s.Patch = readField(&err, r.ReadString), readField(&err, r.ReadString), readField(&err, r.ReadUVarInt)
 	return s, err
 }
 
-// readField stops a packet decoder at the first failed field.
 func readField[T any](err *error, read func() (T, error)) (v T) {
 	if *err == nil {
 		v, *err = read()

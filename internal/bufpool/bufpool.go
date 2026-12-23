@@ -44,7 +44,7 @@ func (p *Pool[T]) PutClean(v T, clean func(T)) {
 	p.Put(v)
 }
 
-const retainBytes = 64 << 10
+const retainBytes = 1 << 20
 
 var (
 	buffers     = New(8, func() *bytes.Buffer { return new(bytes.Buffer) })
@@ -56,13 +56,10 @@ var (
 // Buffer borrows a reusable bytes.Buffer.
 func Buffer() *bytes.Buffer { return buffers.Get() }
 
-// PutBuffer clears and returns b when within the retention cap.
+// PutBuffer returns b to the pool when within the retention cap.
 func PutBuffer(b *bytes.Buffer) {
 	if b.Cap() <= retainBytes {
-		buffers.PutClean(b, func(b *bytes.Buffer) {
-			b.Reset()
-			clear(b.AvailableBuffer()[:b.Cap()])
-		})
+		buffers.PutClean(b, (*bytes.Buffer).Reset)
 	}
 }
 
@@ -85,14 +82,10 @@ func WireWriter(dst io.Writer) *wire.Writer {
 	return w
 }
 
-// PutWireWriter clears and returns w when within the retention cap.
+// PutWireWriter returns w to the pool when within the retention cap.
 func PutWireWriter(w *wire.Writer) {
 	if cap(w.Bytes()) <= retainBytes {
-		writers.PutClean(w, func(w *wire.Writer) {
-			buf := w.Bytes()
-			clear(buf[:cap(buf)])
-			w.Reset(nil)
-		})
+		writers.PutClean(w, func(w *wire.Writer) { w.Reset(nil) })
 	}
 }
 

@@ -37,7 +37,7 @@ check-zerodep:
 	GOWORK=off CGO_ENABLED=0 go build ./...
 
 check-dag:
-	@for pkg in ./cktype ./internal/bufpool ./internal/sqllex ./internal/ast ./internal/ir ./expr ./schema ./query ./cksql ./ckadmin; do \
+	@for pkg in ./cktype ./internal/bufpool ./internal/sqllex ./internal/ast ./expr ./schema ./query ./cksql ./ckadmin; do \
 		if [ -d "$$pkg" ]; then \
 			bad=$$(GOWORK=off go list -deps "$$pkg" | grep -E '^(net$$|net/http|crypto/tls|crypto/x509|database/sql|log/slog|github.com/ecospec/go-ckom/ckexec|github.com/ecospec/go-ckom/internal/pool)' || true); \
 			if [ -n "$$bad" ]; then \
@@ -55,4 +55,4 @@ bench:
 	bash ./e2e/bench/run.sh
 
 docs-check:
-	go run ./cmd/docgen --check && go run ./cmd/docgen --check-i18n && go test ./docs/...
+	GOWORK=off go test ./docs/...

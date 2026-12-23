@@ -193,6 +193,19 @@ func (w *Writer) WriteInt64(v int64) error     { return writeInt(w, v) }
 func (w *Writer) WriteFloat32(v float32) error { return w.WriteUInt32(math.Float32bits(v)) }
 func (w *Writer) WriteFloat64(v float64) error { return w.WriteUInt64(math.Float64bits(v)) }
 
+// AppendDirect reserves n bytes and passes the internal buffer to fn for in-place encoding.
+func (w *Writer) AppendDirect(n int, fn func(dst []byte) ([]byte, error)) error {
+	if err := w.reserve(n, 0); err != nil {
+		return err
+	}
+	buf, err := fn(w.buf)
+	if err != nil {
+		return w.fail(err)
+	}
+	w.buf = buf
+	return nil
+}
+
 // WriteUint64s appends a vector of little-endian words without a length prefix.
 func (w *Writer) WriteUint64s(src []uint64) error {
 	if len(src) > (w.maxBufferLen-len(w.buf))/8 {

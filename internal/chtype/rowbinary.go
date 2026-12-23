@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/netip"
+	"reflect"
 	"slices"
 	"time"
 
@@ -29,20 +30,14 @@ func WriteRowBinaryHeader(w *wire.Writer, cols []ColumnSchema) error {
 			return fmt.Errorf("chtype: invalid type for column %q", col.Name)
 		}
 	}
-	if err := w.WriteLen(len(cols)); err != nil {
-		return err
+	_ = w.WriteLen(len(cols))
+	for _, col := range cols {
+		_ = w.WriteString(col.Name)
 	}
 	for _, col := range cols {
-		if err := w.WriteString(col.Name); err != nil {
-			return err
-		}
+		_ = w.WriteString(col.Type.Format())
 	}
-	for _, col := range cols {
-		if err := w.WriteString(col.Type.Format()); err != nil {
-			return err
-		}
-	}
-	return nil
+	return w.Err()
 }
 
 func ReadRowBinaryHeader(r *wire.Reader) ([]ColumnSchema, error) {
@@ -53,8 +48,7 @@ func ReadRowBinaryHeader(r *wire.Reader) ([]ColumnSchema, error) {
 	if n > maxHeaderColumns {
 		return nil, wire.ErrSizeLimitExceeded
 	}
-	cols := make([]ColumnSchema, 0, min(n, 64))
-	remaining := wire.DefaultMaxBufferLen
+	cols, remaining := make([]ColumnSchema, 0, min(n, 64)), wire.DefaultMaxBufferLen
 	for range n {
 		name, err := readBoundedString(r, &remaining)
 		if err != nil {
@@ -67,23 +61,11 @@ func ReadRowBinaryHeader(r *wire.Reader) ([]ColumnSchema, error) {
 		if err != nil {
 			return nil, err
 		}
-		cols[i].Type, err = Parse(typ)
-		if err != nil {
+		if cols[i].Type, err = Parse(typ); err != nil {
 			return nil, fmt.Errorf("chtype: type for column %q: %w", cols[i].Name, err)
 		}
 	}
 	return cols, nil
-}
-
-// AppendRowBinaryValue appends one field, returning dst unchanged in length on
-// validation failure.
-func AppendRowBinaryValue(dst []byte, desc TypeDesc, val any) ([]byte, error) {
-	b := rowBuffer{data: dst, limit: wire.DefaultMaxBufferLen, base: len(dst)}
-	budget := maxCollectionItems
-	if err := b.encode(desc, val, &budget); err != nil {
-		return dst, err
-	}
-	return b.data, nil
 }
 
 // WriteRowBinaryValue validates the entire field before writing to w.
@@ -91,21 +73,16 @@ func WriteRowBinaryValue(w *wire.Writer, desc TypeDesc, val any) error {
 	if err := w.Err(); err != nil {
 		return err
 	}
-	b := rowBuffer{limit: wire.DefaultMaxBufferLen, trackStrings: true}
-	budget := maxCollectionItems
+	b, budget := rowBuffer{limit: wire.DefaultMaxBufferLen, trackStrings: true}, maxCollectionItems
 	if err := b.encode(desc, val, &budget); err != nil {
 		return err
 	}
 	start := 0
 	for _, field := range b.strings {
 		if start < field.start {
-			if err := w.WriteRaw(b.data[start:field.start]); err != nil {
-				return err
-			}
+			_ = w.WriteRaw(b.data[start:field.start])
 		}
-		if err := w.WriteString(field.text); err != nil {
-			return err
-		}
+		_ = w.WriteString(field.text)
 		start = field.end
 	}
 	return w.WriteRaw(b.data[start:])
@@ -115,7 +92,6 @@ type stringField struct {
 	start, end int
 	text       string
 }
-
 type rowBuffer struct {
 	data         []byte
 	strings      []stringField
@@ -124,7 +100,6 @@ type rowBuffer struct {
 }
 
 func (b *rowBuffer) remaining() int { return b.limit - (len(b.data) - b.base) }
-
 func (b *rowBuffer) raw(p []byte) error {
 	if len(p) > b.remaining() {
 		return wire.ErrBufferLimitExceeded
@@ -132,12 +107,11 @@ func (b *rowBuffer) raw(p []byte) error {
 	b.data = append(b.data, p...)
 	return nil
 }
-
+func (b *rowBuffer) putByte(v byte) error { return b.raw([]byte{v}) }
 func (b *rowBuffer) length(n int) error {
 	var scratch [binary.MaxVarintLen64]byte
 	return b.raw(wire.AppendUVarInt(scratch[:0], uint64(n)))
 }
-
 func (b *rowBuffer) text(d TypeDesc, s string) error {
 	if d.Kind() == FixedString {
 		n := d.FixedLen()
@@ -147,8 +121,7 @@ func (b *rowBuffer) text(d TypeDesc, s string) error {
 		if n > b.remaining() {
 			return wire.ErrBufferLimitExceeded
 		}
-		b.data = slices.Grow(b.data, n)
-		b.data = append(b.data, s...)
+		b.data = append(slices.Grow(b.data, n), s...)
 		oldLen := len(b.data)
 		b.data = b.data[:oldLen+n-len(s)]
 		clear(b.data[oldLen:])
@@ -184,37 +157,25 @@ func (b *rowBuffer) encode(d TypeDesc, val any, budget *int) error {
 	if err != nil {
 		return err
 	}
-	for {
-		d = storageCore(d)
-		if d.Kind() != Nullable {
-			break
-		}
+	for d = storageCore(d); d.Kind() == Nullable; d = storageCore(d.Elem()) {
 		if v == nil {
-			return b.raw([]byte{1})
+			return b.putByte(1)
 		}
-		if err := b.raw([]byte{0}); err != nil {
+		if err := b.putByte(0); err != nil {
 			return err
 		}
-		d = d.Elem()
 	}
 	if d.Kind() == Nothing || d.Kind() == Null {
-		// A synthetic Nothing/Null value carries no payload. In particular,
-		// Nullable(Nothing) emits only the null marker.
 		if v != nil {
 			return valueError(d, v)
 		}
 		return nil
 	}
-	if v == nil {
+	if v == nil || isNullTagged(d.Kind(), v) {
 		if d.Kind() == Geometry || d.Kind() == Variant {
-			return b.raw([]byte{0xFF})
+			return b.putByte(0xFF)
 		}
 		return valueError(d, v)
-	}
-	if d.Kind() == Geometry {
-		if g, ok := v.(cktype.Geometry); ok && g.IsNull() {
-			return b.raw([]byte{0xFF})
-		}
 	}
 	switch d.Kind() {
 	case Array, Tuple, QBit, Nested:
@@ -231,49 +192,32 @@ func (b *rowBuffer) encode(d TypeDesc, val any, budget *int) error {
 			}
 		}
 		for i := range items.Len() {
-			elem := d.item(i)
-			if err := b.encode(elem, items.Index(i).Interface(), budget); err != nil {
+			if err := b.encode(d.item(i), items.Index(i).Interface(), budget); err != nil {
 				return fmt.Errorf("chtype: %s item %d: %w", d.Kind(), i, err)
 			}
 		}
 		return nil
 	case Variant:
-		return b.encodeVariant(d, v, budget)
+		xv, ok := v.(cktype.Variant)
+		if !ok {
+			return valueError(d, v)
+		}
+		if len(d.args) >= 0xFF {
+			return fmt.Errorf("chtype: Variant member count %d exceeds 254", len(d.args))
+		}
+		idx, member, payload, err := resolveTaggedMember(d, xv.Type(), xv.Value())
+		if err != nil {
+			return err
+		}
+		if err := b.putByte(byte(idx)); err != nil {
+			return err
+		}
+		return b.encode(member, payload, budget)
 	case Map:
 		return b.encodeMap(d, v, budget)
 	default:
 		return b.scalar(d, v)
 	}
-}
-
-func (b *rowBuffer) encodeVariant(d TypeDesc, v any, budget *int) error {
-	xv, ok := v.(cktype.Variant)
-	if !ok {
-		return valueError(d, v)
-	}
-	if xv.IsNull() {
-		return b.raw([]byte{0xFF})
-	}
-	if len(d.args) >= 0xFF {
-		return fmt.Errorf("chtype: Variant member count %d exceeds 254", len(d.args))
-	}
-	memberDesc, err := Parse(xv.Type())
-	if err != nil {
-		return fmt.Errorf("chtype: Variant member type %q: %w", xv.Type(), err)
-	}
-	for i, candidate := range d.args {
-		if candidate.Equal(memberDesc) {
-			if err := b.raw([]byte{byte(i)}); err != nil {
-				return err
-			}
-			payload, err := taggedPayload(candidate, xv.Value())
-			if err != nil {
-				return err
-			}
-			return b.encode(candidate, payload, budget)
-		}
-	}
-	return fmt.Errorf("chtype: %q is not a member of %s", xv.Type(), d.Format())
 }
 
 func (b *rowBuffer) encodeMap(d TypeDesc, v any, budget *int) error {
@@ -287,21 +231,27 @@ func (b *rowBuffer) encodeMap(d TypeDesc, v any, budget *int) error {
 	if err := b.length(len(entries)); err != nil {
 		return err
 	}
+	encodeEntry := func(dst *rowBuffer, e cktype.MapEntry[any, any]) error {
+		if err := dst.encode(d.Key(), e.Key, budget); err != nil {
+			return fmt.Errorf("chtype: Map key: %w", err)
+		}
+		if err := dst.encode(d.Value(), e.Value, budget); err != nil {
+			return fmt.Errorf("chtype: Map value: %w", err)
+		}
+		return nil
+	}
 	if !unordered {
 		for _, entry := range entries {
-			if err := b.encodeEntry(d, entry, budget); err != nil {
+			if err := encodeEntry(b, entry); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	// Sorting the complete wire pair also orders colliding converted keys
-	// and non-reflexive Go keys such as NaN without losing any entries.
-	pairs := make([]rowBuffer, 0, len(entries))
-	remaining := b.remaining()
+	pairs, remaining := make([]rowBuffer, 0, len(entries)), b.remaining()
 	for _, entry := range entries {
 		pair := rowBuffer{limit: remaining, trackStrings: b.trackStrings}
-		if err := pair.encodeEntry(d, entry, budget); err != nil {
+		if err := encodeEntry(&pair, entry); err != nil {
 			return err
 		}
 		remaining -= len(pair.data)
@@ -316,16 +266,6 @@ func (b *rowBuffer) encodeMap(d TypeDesc, v any, budget *int) error {
 			field.end += start
 			b.strings = append(b.strings, field)
 		}
-	}
-	return nil
-}
-
-func (b *rowBuffer) encodeEntry(d TypeDesc, e cktype.MapEntry[any, any], budget *int) error {
-	if err := b.encode(d.Key(), e.Key, budget); err != nil {
-		return fmt.Errorf("chtype: Map key: %w", err)
-	}
-	if err := b.encode(d.Value(), e.Value, budget); err != nil {
-		return fmt.Errorf("chtype: Map value: %w", err)
 	}
 	return nil
 }
@@ -378,13 +318,20 @@ func (b *rowBuffer) scalar(d TypeDesc, v any) error {
 	case cktype.Point, cktype.Ring, cktype.LineString, cktype.MultiPoint, cktype.MultiLineString, cktype.Polygon, cktype.MultiPolygon:
 		return b.encodeGeo(v)
 	case cktype.Geometry:
-		return b.encodeGeometry(v)
+		tag := slices.IndexFunc(geoTagKinds[:], func(k Kind) bool { return k.String() == v.Type() })
+		if tag < 0 {
+			return fmt.Errorf("chtype: unsupported Geometry member %q", v.Type())
+		}
+		if err := b.putByte(byte(tag)); err != nil {
+			return err
+		}
+		return b.encodeGeo(v.Value())
 	case EnumMember:
 		buf = appendUInt(buf, uint64(v.Value), typeSpecs[d.Kind()].bits)
 	case interface{ AppendBinary([]byte) ([]byte, error) }:
 		buf, err = v.AppendBinary(buf)
 	default:
-		return fmt.Errorf("chtype: unsupported RowBinary type %s", d.Kind())
+		err = fmt.Errorf("chtype: unsupported RowBinary type %s", d.Kind())
 	}
 	if err != nil {
 		return err
@@ -393,16 +340,9 @@ func (b *rowBuffer) scalar(d TypeDesc, v any) error {
 }
 
 func appendUInt(dst []byte, n uint64, bits int) []byte {
-	switch bits {
-	case 8:
-		return wire.AppendUInt8(dst, uint8(n))
-	case 16:
-		return wire.AppendUInt16(dst, uint16(n))
-	case 32:
-		return wire.AppendUInt32(dst, uint32(n))
-	default:
-		return wire.AppendUInt64(dst, n)
-	}
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], n)
+	return append(dst, b[:bits/8]...)
 }
 
 func appendDatetime(dst []byte, d TypeDesc, val any) ([]byte, error) {
@@ -444,131 +384,47 @@ func appendUnixSeconds(dst []byte, n int64) ([]byte, error) {
 	return wire.AppendUInt32(dst, uint32(n)), nil
 }
 
-func (b *rowBuffer) encodeGeoPoint(p cktype.Point) error {
-	var buf [16]byte
-	raw, err := p.AppendBinary(buf[:0])
-	if err != nil {
-		return err
-	}
-	return b.raw(raw)
-}
+var geoTagKinds = [...]Kind{LineString, MultiLineString, MultiPolygon, Point, Polygon, Ring, MultiPoint}
 
-func (b *rowBuffer) encodeGeoPoints(pts []cktype.Point) error {
-	if err := b.length(len(pts)); err != nil {
+func (b *rowBuffer) encodeGeo(v any) error {
+	if p, ok := v.(cktype.Point); ok {
+		var buf [16]byte
+		raw, err := p.AppendBinary(buf[:0])
+		if err != nil {
+			return err
+		}
+		return b.raw(raw)
+	}
+	rv := reflect.ValueOf(v)
+	if rv.Kind() != reflect.Slice {
+		return fmt.Errorf("chtype: unsupported RowBinary geometry %T", v)
+	}
+	if err := b.length(rv.Len()); err != nil {
 		return err
 	}
-	for _, p := range pts {
-		if err := b.encodeGeoPoint(p); err != nil {
+	for i := range rv.Len() {
+		if err := b.encodeGeo(rv.Index(i).Interface()); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (b *rowBuffer) encodeGeo(v any) error {
-	switch x := v.(type) {
-	case cktype.Point:
-		return b.encodeGeoPoint(x)
-	case cktype.Ring:
-		return b.encodeGeoPoints(x)
-	case cktype.LineString:
-		return b.encodeGeoPoints(x)
-	case cktype.MultiPoint:
-		return b.encodeGeoPoints(x)
-	case cktype.MultiLineString:
-		if err := b.length(len(x)); err != nil {
-			return err
-		}
-		for _, ls := range x {
-			if err := b.encodeGeoPoints(ls); err != nil {
-				return err
-			}
-		}
-		return nil
-	case cktype.Polygon:
-		if err := b.length(len(x)); err != nil {
-			return err
-		}
-		for _, r := range x {
-			if err := b.encodeGeoPoints(r); err != nil {
-				return err
-			}
-		}
-		return nil
-	case cktype.MultiPolygon:
-		if err := b.length(len(x)); err != nil {
-			return err
-		}
-		for _, poly := range x {
-			if err := b.encodeGeo(poly); err != nil {
-				return err
-			}
-		}
-		return nil
-	default:
-		return fmt.Errorf("chtype: unsupported RowBinary geometry %T", v)
-	}
-}
-
-func (b *rowBuffer) encodeGeometry(g cktype.Geometry) error {
-	if g.IsNull() {
-		return b.raw([]byte{0xFF})
-	}
-	var tag byte
-	switch g.Type() {
-	case "LineString":
-		tag = 0
-	case "MultiLineString":
-		tag = 1
-	case "MultiPolygon":
-		tag = 2
-	case "Point":
-		tag = 3
-	case "Polygon":
-		tag = 4
-	case "Ring":
-		tag = 5
-	case "MultiPoint":
-		tag = 6
-	default:
-		return fmt.Errorf("chtype: unsupported Geometry member %q", g.Type())
-	}
-	if err := b.raw([]byte{tag}); err != nil {
-		return err
-	}
-	return b.encodeGeo(g.Value())
-}
-
-// ReadRowBinaryValue decodes one field. Arrays, tuples, and Nested return []any,
-// QBit returns a typed cktype.QBit[T], Variant returns cktype.Variant, maps return
-// ordered []cktype.MapEntry[any, any], and enums return their labels.
+// ReadRowBinaryValue decodes one field.
 func ReadRowBinaryValue(r *wire.Reader, desc TypeDesc) (any, error) {
 	budget := rowReadBudget{items: maxCollectionItems, bytes: wire.DefaultMaxBufferLen}
-	v, err := readValue(r, desc, &budget)
-	if err != nil {
-		return nil, err
-	}
-	return v, nil
+	return readValue(r, desc, &budget)
 }
 
-type rowReadBudget struct {
-	items, bytes int
-}
+type rowReadBudget struct{ items, bytes int }
 
 func readValue(r *wire.Reader, d TypeDesc, budget *rowReadBudget) (any, error) {
-	for {
-		d = storageCore(d)
-		if d.Kind() != Nullable {
-			break
-		}
-		null, err := r.ReadBool()
-		if err != nil || null {
+	for d = storageCore(d); d.Kind() == Nullable; d = storageCore(d.Elem()) {
+		if null, err := r.ReadBool(); err != nil || null {
 			return nil, err
 		}
-		d = d.Elem()
-		switch storageCore(d).Kind() {
-		case Nothing, Null:
-			return nil, fmt.Errorf("chtype: present Nullable(%s) has no value", d.Kind())
+		if k := storageCore(d.Elem()).Kind(); k == Nothing || k == Null {
+			return nil, fmt.Errorf("chtype: present Nullable(%s) has no value", d.Elem().Kind())
 		}
 	}
 	switch d.Kind() {
@@ -578,8 +434,7 @@ func readValue(r *wire.Reader, d TypeDesc, budget *rowReadBudget) (any, error) {
 		n := len(d.fields)
 		if d.Kind() != Tuple {
 			var err error
-			n, err = r.ReadLen()
-			if err != nil {
+			if n, err = r.ReadLen(); err != nil {
 				return nil, err
 			}
 		}
@@ -588,8 +443,7 @@ func readValue(r *wire.Reader, d TypeDesc, budget *rowReadBudget) (any, error) {
 		}
 		out := make([]any, 0, min(n, 64))
 		for i := range n {
-			elem := d.item(i)
-			v, err := readValue(r, elem, budget)
+			v, err := readValue(r, d.item(i), budget)
 			if err != nil {
 				return nil, fmt.Errorf("chtype: %s item %d: %w", d.Kind(), i, err)
 			}
@@ -607,8 +461,7 @@ func readValue(r *wire.Reader, d TypeDesc, budget *rowReadBudget) (any, error) {
 		if err := spend(&budget.items, n); err != nil {
 			return nil, err
 		}
-		elem := d.Elem()
-		switch elem.Kind() {
+		switch elem := d.Elem(); elem.Kind() {
 		case BFloat16:
 			return readQBitSlice[cktype.BFloat16](r, elem, n, budget)
 		case Float32:
@@ -672,7 +525,6 @@ func readQBitSlice[T cktype.QBitElement](r *wire.Reader, elem TypeDesc, n int, b
 	}
 	return cktype.NewQBit(vals)
 }
-
 func readBoundedString(r *wire.Reader, remaining *int) (string, error) {
 	s, err := r.ReadString()
 	if err != nil {
@@ -683,41 +535,26 @@ func readBoundedString(r *wire.Reader, remaining *int) (string, error) {
 	}
 	return s, nil
 }
-
 func readPrimitive[T any](read func(*wire.Reader) (T, error)) func(*wire.Reader, int) (any, error) {
 	return func(r *wire.Reader, _ int) (any, error) { return read(r) }
 }
-
 func fixedRead[T any](decode func([]byte) (T, int, error)) func(*wire.Reader, int) (any, error) {
 	return func(r *wire.Reader, width int) (any, error) { return readBinary(r, width, decode) }
 }
 
-func readDate32(b []byte) (cktype.Date32, int, error) { return cktype.ReadDate32Binary(b) }
-
-func readInterval(unit cktype.IntervalUnit) func(*wire.Reader, int) (any, error) {
-	return func(r *wire.Reader, _ int) (any, error) {
-		n, err := r.ReadInt64()
-		if err != nil {
-			return nil, err
+func readGeoType(r *wire.Reader, t reflect.Type, rem *int) (any, error) {
+	if t == reflect.TypeFor[cktype.Point]() {
+		if err := spend(rem, 16); err != nil {
+			return cktype.Point{}, err
 		}
-		return cktype.NewInterval(n, unit)
+		b, err := r.ReadRaw(16)
+		if err != nil {
+			return cktype.Point{}, err
+		}
+		var p cktype.Point
+		_, err = p.ReadBinary(b)
+		return p, err
 	}
-}
-
-func readGeoPoint(r *wire.Reader, remaining *int) (cktype.Point, error) {
-	if err := spend(remaining, 16); err != nil {
-		return cktype.Point{}, err
-	}
-	b, err := r.ReadRaw(16)
-	if err != nil {
-		return cktype.Point{}, err
-	}
-	var p cktype.Point
-	_, err = p.ReadBinary(b)
-	return p, err
-}
-
-func readGeoPoints[S ~[]cktype.Point](r *wire.Reader, remaining *int) (S, error) {
 	n, err := r.ReadLen()
 	if err != nil {
 		return nil, err
@@ -725,69 +562,15 @@ func readGeoPoints[S ~[]cktype.Point](r *wire.Reader, remaining *int) (S, error)
 	if n > maxCollectionItems {
 		return nil, wire.ErrSizeLimitExceeded
 	}
-	out := make(S, 0, min(n, 64))
+	out := reflect.MakeSlice(t, 0, min(n, 64))
 	for range n {
-		p, err := readGeoPoint(r, remaining)
+		item, err := readGeoType(r, t.Elem(), rem)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, p)
+		out = reflect.Append(out, reflect.ValueOf(item))
 	}
-	return out, nil
-}
-
-func readGeoNested[S ~[]E, E any](r *wire.Reader, remaining *int, elem func(*wire.Reader, *int) (E, error)) (S, error) {
-	n, err := r.ReadLen()
-	if err != nil {
-		return nil, err
-	}
-	if n > maxCollectionItems {
-		return nil, wire.ErrSizeLimitExceeded
-	}
-	out := make(S, 0, min(n, 64))
-	for range n {
-		item, err := elem(r, remaining)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, item)
-	}
-	return out, nil
-}
-
-func readGeometry(r *wire.Reader, remaining *int) (cktype.Geometry, error) {
-	tag, err := r.ReadByte()
-	if err != nil {
-		return cktype.Geometry{}, err
-	}
-	if tag == 0xFF {
-		return cktype.NullGeometry(), nil
-	}
-	var val any
-	switch tag {
-	case 0:
-		val, err = readGeoPoints[cktype.LineString](r, remaining)
-	case 1:
-		val, err = readGeoNested[cktype.MultiLineString](r, remaining, readGeoPoints[cktype.LineString])
-	case 2:
-		val, err = readGeoNested[cktype.MultiPolygon](r, remaining, func(r *wire.Reader, rem *int) (cktype.Polygon, error) {
-			return readGeoNested[cktype.Polygon](r, rem, readGeoPoints[cktype.Ring])
-		})
-	case 3:
-		val, err = readGeoPoint(r, remaining)
-	case 4:
-		val, err = readGeoNested[cktype.Polygon](r, remaining, readGeoPoints[cktype.Ring])
-	case 5:
-		val, err = readGeoPoints[cktype.Ring](r, remaining)
-	case 6:
-		val, err = readGeoPoints[cktype.MultiPoint](r, remaining)
-	default:
-		return cktype.Geometry{}, fmt.Errorf("chtype: invalid Geometry RowBinary tag %d", tag)
-	}
-	if err != nil {
-		return cktype.Geometry{}, err
-	}
-	return cktype.NewGeometry(val)
+	return out.Interface(), nil
 }
 
 func readScalar(r *wire.Reader, d TypeDesc, remaining *int) (any, error) {
@@ -795,10 +578,37 @@ func readScalar(r *wire.Reader, d TypeDesc, remaining *int) (any, error) {
 	if spec := typeSpecs[k]; spec.read != nil {
 		return spec.read(r, spec.bits/8)
 	}
+	if unit, ok := k.IntervalUnit(); ok {
+		n, err := r.ReadInt64()
+		if err != nil {
+			return nil, err
+		}
+		return cktype.NewInterval(n, unit)
+	}
 	switch k {
 	case BFloat16:
 		b, err := r.ReadUInt16()
 		return cktype.BFloat16FromBits(b), err
+	case Date:
+		days, err := r.ReadUInt16()
+		return cktype.Date(days), err
+	case IPv4:
+		ip, err := r.ReadUInt32()
+		var b [4]byte
+		binary.BigEndian.PutUint32(b[:], ip)
+		return netip.AddrFrom4(b), err
+	case IPv6:
+		b, err := r.ReadRaw(16)
+		if err != nil {
+			return nil, err
+		}
+		return netip.AddrFrom16([16]byte(b)), nil
+	case Time:
+		secs, err := r.ReadInt32()
+		if err != nil {
+			return nil, err
+		}
+		return cktype.NewTime(secs)
 	case String:
 		return readBoundedString(r, remaining)
 	case FixedString:
@@ -813,10 +623,9 @@ func readScalar(r *wire.Reader, d TypeDesc, remaining *int) (any, error) {
 	case Enum8, Enum16:
 		var code int16
 		var err error
-		if d.Kind() == Enum8 {
-			var small int8
-			small, err = r.ReadInt8()
-			code = int16(small)
+		if k == Enum8 {
+			v, e := r.ReadInt8()
+			code, err = int16(v), e
 		} else {
 			code, err = r.ReadInt16()
 		}
@@ -832,20 +641,6 @@ func readScalar(r *wire.Reader, d TypeDesc, remaining *int) (any, error) {
 			return nil, err
 		}
 		return readBinary(r, n, spec.ReadBinary)
-	case IPv4:
-		ip, err := r.ReadUInt32()
-		var b [4]byte
-		binary.BigEndian.PutUint32(b[:], ip)
-		return netip.AddrFrom4(b), err
-	case IPv6:
-		b, err := r.ReadRaw(16)
-		if err != nil {
-			return nil, err
-		}
-		return netip.AddrFrom16([16]byte(b)), nil
-	case Date:
-		days, err := r.ReadUInt16()
-		return cktype.Date(days), err
 	case DateTime, DateTime32:
 		loc, err := d.Location()
 		if err != nil {
@@ -853,41 +648,34 @@ func readScalar(r *wire.Reader, d TypeDesc, remaining *int) (any, error) {
 		}
 		secs, err := r.ReadUInt32()
 		return time.Unix(int64(secs), 0).In(loc), err
-	case Point:
-		return readGeoPoint(r, remaining)
-	case Ring:
-		return readGeoPoints[cktype.Ring](r, remaining)
-	case LineString:
-		return readGeoPoints[cktype.LineString](r, remaining)
-	case MultiPoint:
-		return readGeoPoints[cktype.MultiPoint](r, remaining)
-	case MultiLineString:
-		return readGeoNested[cktype.MultiLineString](r, remaining, readGeoPoints[cktype.LineString])
-	case Polygon:
-		return readGeoNested[cktype.Polygon](r, remaining, readGeoPoints[cktype.Ring])
-	case MultiPolygon:
-		return readGeoNested[cktype.MultiPolygon](r, remaining, func(r *wire.Reader, rem *int) (cktype.Polygon, error) {
-			return readGeoNested[cktype.Polygon](r, rem, readGeoPoints[cktype.Ring])
-		})
+	case Point, Ring, LineString, MultiPoint, MultiLineString, Polygon, MultiPolygon:
+		return readGeoType(r, geoReflectTypes[k], remaining)
 	case Geometry:
-		return readGeometry(r, remaining)
+		tag, err := r.ReadByte()
+		if err != nil {
+			return cktype.Geometry{}, err
+		}
+		if tag == 0xFF {
+			return cktype.NullGeometry(), nil
+		}
+		if int(tag) >= len(geoTagKinds) {
+			return cktype.Geometry{}, fmt.Errorf("chtype: invalid Geometry RowBinary tag %d", tag)
+		}
+		val, err := readGeoType(r, geoReflectTypes[geoTagKinds[tag]], remaining)
+		if err != nil {
+			return cktype.Geometry{}, err
+		}
+		return cktype.NewGeometry(val)
 	case DateTime64:
 		spec, err := d.DateTime64Spec()
 		if err != nil {
 			return nil, err
 		}
 		return readBinary(r, 8, spec.ReadBinary)
-	case Time:
-		secs, err := r.ReadInt32()
-		if err != nil {
-			return nil, err
-		}
-		return cktype.NewTime(secs)
 	case Time64:
-		spec := cktype.Time64Spec{Precision: d.precision}
-		return readBinary(r, 8, spec.ReadBinary)
+		return readBinary(r, 8, (cktype.Time64Spec{Precision: d.precision}).ReadBinary)
 	}
-	return nil, fmt.Errorf("chtype: unsupported RowBinary type %s", d.Kind())
+	return nil, fmt.Errorf("chtype: unsupported RowBinary type %s", k)
 }
 
 func readBinary[T any](r *wire.Reader, n int, decode func([]byte) (T, int, error)) (any, error) {

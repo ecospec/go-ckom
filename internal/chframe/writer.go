@@ -72,9 +72,6 @@ func (w *FrameWriter) Reset(dst io.Writer) {
 	w.streamErr = nil
 }
 
-// ResetWriter is equivalent to Reset.
-func (w *FrameWriter) ResetWriter(dst io.Writer) { w.Reset(dst) }
-
 // AppendFrames appends one or more frames. Empty input emits one empty frame.
 // dst's writable capacity must not overlap src.
 func (w *FrameWriter) AppendFrames(dst, src []byte) ([]byte, error) {
@@ -201,10 +198,42 @@ func (w *FrameWriter) Write(p []byte) (int, error) {
 	}
 	var written int
 	for len(p) > 0 {
+		if len(w.staged) == 0 && len(p) >= w.maxChunkSize {
+			if _, err := w.WriteBlock(w.dst, p[:w.maxChunkSize]); err != nil {
+				w.streamErr = err
+				return written, err
+			}
+			written += w.maxChunkSize
+			p = p[w.maxChunkSize:]
+			continue
+		}
 		n := min(len(p), w.maxChunkSize-len(w.staged))
 		w.staged = append(w.staged, p[:n]...)
 		written += n
 		p = p[n:]
+		if len(w.staged) == w.maxChunkSize {
+			if err := w.Flush(); err != nil {
+				return written, err
+			}
+		}
+	}
+	return written, nil
+}
+
+// WriteString stages string bytes without allocating an intermediate byte copy.
+func (w *FrameWriter) WriteString(s string) (int, error) {
+	if err := w.writeError(); err != nil {
+		return 0, err
+	}
+	if w.dst == nil {
+		return 0, errMissingWriter
+	}
+	var written int
+	for len(s) > 0 {
+		n := min(len(s), w.maxChunkSize-len(w.staged))
+		w.staged = append(w.staged, s[:n]...)
+		written += n
+		s = s[n:]
 		if len(w.staged) == w.maxChunkSize {
 			if err := w.Flush(); err != nil {
 				return written, err

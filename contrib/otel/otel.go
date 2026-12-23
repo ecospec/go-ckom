@@ -1,20 +1,19 @@
-// Package otel connects ckexec and ckexec/ckotel to the OpenTelemetry Go SDK.
+// Package otel implements ckexec.QueryPlugin tracing and metrics directly on the OpenTelemetry Go SDK.
 package otel
 
 import (
 	"cmp"
 	"context"
 	"math"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/ecospec/go-ckom/ckexec"
-	"github.com/ecospec/go-ckom/ckexec/ckotel"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
-	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -24,149 +23,99 @@ const instrumentationName = "github.com/ecospec/go-ckom"
 type Option func(*config)
 
 type config struct {
-	tracingOpts []ckotel.TracingOption
-	metricsOpts []ckotel.MetricsOption
+	includeStatement bool
+	includeErrorDiag bool
+	propagateTrace   bool
+	maxDiagBytes     int
+	tracingAttrs     []attribute.KeyValue
+	metricsAttrs     []attribute.KeyValue
 }
 
 func resolveConfig(opts []Option) config {
-	var cfg config
+	cfg := config{propagateTrace: true, maxDiagBytes: 1024}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
 		}
+	}
+	if cfg.maxDiagBytes <= 0 {
+		cfg.maxDiagBytes = 1024
+	} else if cfg.maxDiagBytes > 4096 {
+		cfg.maxDiagBytes = 4096
 	}
 	return cfg
 }
 
 // WithIncludeStatement opts in to attaching bounded, redacted SQL to db.query.text.
 func WithIncludeStatement(enable bool) Option {
-	return func(c *config) {
-		c.tracingOpts = append(c.tracingOpts, ckotel.WithIncludeStatement(enable))
-	}
+	return func(c *config) { c.includeStatement = enable }
 }
 
 // WithIncludeErrorDiagnostics opts in to attaching bounded, redacted error text to span status and exception events.
 func WithIncludeErrorDiagnostics(enable bool) Option {
-	return func(c *config) {
-		c.tracingOpts = append(c.tracingOpts, ckotel.WithIncludeErrorDiagnostics(enable))
-	}
+	return func(c *config) { c.includeErrorDiag = enable }
 }
 
 // WithPropagateTraceContext controls whether span trace context is injected into ctx for downstream propagation.
 func WithPropagateTraceContext(enable bool) Option {
-	return func(c *config) {
-		c.tracingOpts = append(c.tracingOpts, ckotel.WithPropagateTraceContext(enable))
-	}
+	return func(c *config) { c.propagateTrace = enable }
 }
 
 // WithMaxDiagnosticBytes caps redacted SQL statement and error diagnostic strings (default 1024, max 4096).
 func WithMaxDiagnosticBytes(n int) Option {
-	return func(c *config) {
-		c.tracingOpts = append(c.tracingOpts, ckotel.WithMaxDiagnosticBytes(n))
-	}
+	return func(c *config) { c.maxDiagBytes = n }
 }
 
 // WithAttributes attaches scalar OpenTelemetry attributes to both spans and metrics
 // (skipping reserved db.* and error.type keys and non-finite/slice values).
 func WithAttributes(attrs ...attribute.KeyValue) Option {
-	converted := toCKOTelAttrs(attrs)
+	f := filterAttrs(attrs)
 	return func(c *config) {
-		if len(converted) == 0 {
-			return
-		}
-		c.tracingOpts = append(c.tracingOpts, ckotel.WithTracingAttributes(converted...))
-		c.metricsOpts = append(c.metricsOpts, ckotel.WithMetricsAttributes(converted...))
+		c.tracingAttrs = append(c.tracingAttrs, f...)
+		c.metricsAttrs = append(c.metricsAttrs, f...)
 	}
 }
 
 // WithTracingAttributes attaches extra scalar OpenTelemetry attributes to emitted spans.
 func WithTracingAttributes(attrs ...attribute.KeyValue) Option {
-	converted := toCKOTelAttrs(attrs)
-	return func(c *config) {
-		if len(converted) > 0 {
-			c.tracingOpts = append(c.tracingOpts, ckotel.WithTracingAttributes(converted...))
-		}
-	}
+	f := filterAttrs(attrs)
+	return func(c *config) { c.tracingAttrs = append(c.tracingAttrs, f...) }
 }
 
 // WithMetricsAttributes attaches extra low-cardinality scalar OpenTelemetry attributes to emitted metrics.
 func WithMetricsAttributes(attrs ...attribute.KeyValue) Option {
-	converted := toCKOTelAttrs(attrs)
-	return func(c *config) {
-		if len(converted) > 0 {
-			c.metricsOpts = append(c.metricsOpts, ckotel.WithMetricsAttributes(converted...))
-		}
-	}
+	f := filterAttrs(attrs)
+	return func(c *config) { c.metricsAttrs = append(c.metricsAttrs, f...) }
 }
 
-func toCKOTelAttrs(attrs []attribute.KeyValue) []ckotel.Attribute {
-	out := make([]ckotel.Attribute, 0, len(attrs))
+func filterAttrs(attrs []attribute.KeyValue) []attribute.KeyValue {
+	out := make([]attribute.KeyValue, 0, len(attrs))
 	for _, a := range attrs {
-		key := string(a.Key)
-		if key == "" {
+		k := string(a.Key)
+		if k == "" || k == "error.type" || strings.HasPrefix(k, "db.") {
 			continue
 		}
 		switch a.Value.Type() {
-		case attribute.STRING:
-			out = append(out, ckotel.StringAttr(key, a.Value.AsString()))
-		case attribute.INT64:
-			out = append(out, ckotel.Int64Attr(key, a.Value.AsInt64()))
+		case attribute.STRING, attribute.INT64, attribute.BOOL:
+			out = append(out, a)
 		case attribute.FLOAT64:
-			out = append(out, ckotel.Float64Attr(key, a.Value.AsFloat64()))
-		case attribute.BOOL:
-			out = append(out, ckotel.BoolAttr(key, a.Value.AsBool()))
+			if v := a.Value.AsFloat64(); !math.IsNaN(v) && !math.IsInf(v, 0) {
+				out = append(out, a)
+			}
 		}
 	}
 	return out
 }
 
-func otelAttributes(attrs []ckotel.Attribute) []attribute.KeyValue {
-	out := make([]attribute.KeyValue, 0, len(attrs))
-	for _, a := range attrs {
-		if !a.Valid() {
-			continue
-		}
-		switch a.Kind {
-		case ckotel.AttrString:
-			out = append(out, attribute.String(a.Key, a.Str))
-		case ckotel.AttrInt64:
-			out = append(out, attribute.Int64(a.Key, a.Int64))
-		case ckotel.AttrFloat64:
-			out = append(out, attribute.Float64(a.Key, a.Float64))
-		case ckotel.AttrBool:
-			out = append(out, attribute.Bool(a.Key, a.Bool))
-		}
-	}
-	return out
-}
+func clampUint64(v uint64) int64 { return int64(min(v, math.MaxInt64)) }
 
-func otelSpanKind(kind ckotel.SpanKind) trace.SpanKind {
-	switch kind {
-	case ckotel.SpanKindInternal:
-		return trace.SpanKindInternal
-	case ckotel.SpanKindServer:
-		return trace.SpanKindServer
-	case ckotel.SpanKindClient:
-		return trace.SpanKindClient
-	case ckotel.SpanKindProducer:
-		return trace.SpanKindProducer
-	case ckotel.SpanKindConsumer:
-		return trace.SpanKindConsumer
-	default:
-		return trace.SpanKindClient
-	}
-}
+func opName(op string) string { return cmp.Or(strings.ToUpper(strings.TrimSpace(op)), "QUERY") }
 
-func clampUint64(v uint64) int64 {
-	return int64(min(v, math.MaxInt64))
-}
-
-// NewTracer wraps an OpenTelemetry SDK trace.Tracer as a ckotel.Tracer.
-func NewTracer(tracer trace.Tracer) ckotel.Tracer {
-	if tracer == nil {
-		return nil
+func spanSummary(op, table string) string {
+	if table != "" {
+		return op + " " + table
 	}
-	return tracingAdapter{tracer: tracer}
+	return op
 }
 
 // NewTracingPlugin returns a ckexec.QueryPlugin emitting OpenTelemetry spans and
@@ -176,19 +125,43 @@ func NewTracingPlugin(tracer trace.Tracer, opts ...Option) ckexec.QueryPlugin {
 	if tracer == nil {
 		tracer = otel.GetTracerProvider().Tracer(instrumentationName)
 	}
-	cfg := resolveConfig(opts)
-	return ckotel.NewTracingPlugin(NewTracer(tracer), cfg.tracingOpts...)
+	return &tracingPlugin{tracer: tracer, cfg: resolveConfig(opts)}
 }
 
 // NewMetricsPlugin returns a ckexec.QueryPlugin recording ClickHouse operation
 // metrics on meter. If meter is nil, it returns a no-op plugin and nil error.
 func NewMetricsPlugin(meter metric.Meter, opts ...Option) (ckexec.QueryPlugin, error) {
-	rec, err := NewMetrics(meter)
+	if meter == nil {
+		return noopPlugin{}, nil
+	}
+	duration, err := meter.Float64Histogram("db.client.operation.duration", metric.WithUnit("s"), metric.WithDescription("Duration of ClickHouse client operations."))
 	if err != nil {
 		return nil, err
 	}
-	cfg := resolveConfig(opts)
-	return ckotel.NewMetricsPlugin(rec, cfg.metricsOpts...), nil
+	count, err := meter.Int64Counter("ckom.client.operation.count", metric.WithUnit("{operation}"), metric.WithDescription("Number of ClickHouse client operations."))
+	if err != nil {
+		return nil, err
+	}
+	rows, err := meter.Int64Counter("ckom.client.operation.rows", metric.WithUnit("{row}"), metric.WithDescription("Number of rows read or written by ClickHouse client operations."))
+	if err != nil {
+		return nil, err
+	}
+	bytesCounter, err := meter.Int64Counter("ckom.client.operation.bytes", metric.WithUnit("By"), metric.WithDescription("Number of bytes read or written by ClickHouse client operations."))
+	if err != nil {
+		return nil, err
+	}
+	errorsCounter, err := meter.Int64Counter("ckom.client.error.count", metric.WithUnit("{error}"), metric.WithDescription("Number of failed ClickHouse client operations."))
+	if err != nil {
+		return nil, err
+	}
+	return &metricsPlugin{
+		cfg:      resolveConfig(opts),
+		duration: duration,
+		count:    count,
+		rows:     rows,
+		bytes:    bytesCounter,
+		errors:   errorsCounter,
+	}, nil
 }
 
 // NewPlugins constructs both tracing and metrics plugins sharing opts.
@@ -205,97 +178,185 @@ func NewPlugins(tracer trace.Tracer, meter metric.Meter, opts ...Option) ([]ckex
 	return plugins, nil
 }
 
-type tracingAdapter struct {
+type noopPlugin struct{}
+
+func (noopPlugin) Start(ctx context.Context, _ ckexec.QueryStartEvent) ckexec.QueryScope {
+	return ckexec.QueryScope{Context: ctx}
+}
+
+type tracingPlugin struct {
 	tracer trace.Tracer
+	cfg    config
 }
 
-func (a tracingAdapter) Start(ctx context.Context, start ckotel.SpanStart) (context.Context, ckotel.Span) {
-	attrs := otelAttributes(start.Attributes)
-	if start.ExecutionID != "" {
-		attrs = append(attrs, attribute.String("ckom.execution_id", start.ExecutionID))
-	}
-	if start.Transport != "" {
-		attrs = append(attrs, attribute.String("ckom.transport", start.Transport))
-	}
-	if start.Mode != "" {
-		attrs = append(attrs, attribute.String("db.query.mode", start.Mode))
-	}
-	opts := []trace.SpanStartOption{
-		trace.WithSpanKind(otelSpanKind(start.Kind)),
-		trace.WithAttributes(attrs...),
-	}
-	if !start.StartTime.IsZero() {
-		opts = append(opts, trace.WithTimestamp(start.StartTime))
-	}
-	ctx, span := a.tracer.Start(ctx, start.Name, opts...)
-	return ctx, &tracingSpan{span: span}
-}
+var _ ckexec.UnsafeDiagnosticPlugin = (*tracingPlugin)(nil)
 
-type tracingSpan struct {
-	span trace.Span
-	once sync.Once
-}
+func (p *tracingPlugin) IncludeUnsafeStatement() bool   { return p.cfg.includeStatement }
+func (p *tracingPlugin) IncludeUnsafeDiagnostics() bool { return p.cfg.includeErrorDiag }
 
-func (s *tracingSpan) TraceContext() ckotel.TraceContext {
-	if s == nil || s.span == nil || !s.span.SpanContext().IsSampled() {
-		return ckotel.TraceContext{}
+func (p *tracingPlugin) Start(ctx context.Context, ev ckexec.QueryStartEvent) ckexec.QueryScope {
+	op := opName(ev.Operation)
+	summary := spanSummary(op, ev.Table)
+	attrs := make([]attribute.KeyValue, 0, len(p.cfg.tracingAttrs)+12)
+	attrs = append(attrs,
+		attribute.String("db.system.name", "clickhouse"),
+		attribute.String("db.operation.name", op),
+		attribute.String("db.query.summary", summary),
+	)
+	if ev.Database != "" {
+		attrs = append(attrs, attribute.String("db.namespace", ev.Database))
 	}
-	carrier := propagation.MapCarrier{}
-	propagation.TraceContext{}.Inject(trace.ContextWithSpan(context.Background(), s.span), carrier)
-	tc, err := ckotel.ParseTraceparent(carrier["traceparent"], carrier["tracestate"])
-	if err != nil {
-		return ckotel.TraceContext{}
+	if ev.Table != "" {
+		attrs = append(attrs, attribute.String("db.collection.name", ev.Table))
 	}
-	return tc
-}
+	if ev.ServerAddress != "" {
+		attrs = append(attrs, attribute.String("network.peer.address", ev.ServerAddress))
+	}
+	if ev.ServerPort > 0 {
+		attrs = append(attrs, attribute.Int64("network.peer.port", int64(ev.ServerPort)))
+	}
+	if ev.ExecutionID != "" {
+		attrs = append(attrs, attribute.String("ckom.execution_id", ev.ExecutionID))
+	}
+	if ev.Transport != "" {
+		attrs = append(attrs, attribute.String("ckom.transport", ev.Transport))
+	}
+	if ev.Mode != "" {
+		attrs = append(attrs, attribute.String("db.query.mode", ev.Mode))
+	}
+	if p.cfg.includeStatement && ev.UnsafeStatement != "" {
+		attrs = append(attrs, attribute.String("db.query.text", ckexec.RedactDiagnostic(ckexec.CompactStatement(ev.UnsafeStatement), p.cfg.maxDiagBytes)))
+	}
+	attrs = append(attrs, p.cfg.tracingAttrs...)
 
-func (s *tracingSpan) End(result ckotel.SpanResult) {
-	s.once.Do(func() {
-		defer s.span.End()
-		attrs := otelAttributes(result.Attributes)
-		if result.HasRows {
-			attrs = append(attrs, attribute.Int64("ckom.result.rows", clampUint64(result.Rows)))
-		}
-		if result.HasRows || result.Bytes > 0 {
-			attrs = append(attrs, attribute.Int64("ckom.result.bytes", clampUint64(result.Bytes)))
-		}
-		if result.Stats.ReadRows > 0 {
-			attrs = append(attrs, attribute.Int64("ckom.read.rows", clampUint64(result.Stats.ReadRows)))
-		}
-		if result.Stats.ReadBytes > 0 {
-			attrs = append(attrs, attribute.Int64("ckom.read.bytes", clampUint64(result.Stats.ReadBytes)))
-		}
-		if result.Stats.BlocksRead > 0 {
-			attrs = append(attrs, attribute.Int64("ckom.blocks_read", clampUint64(result.Stats.BlocksRead)))
-		}
-		if result.Stats.Elapsed > 0 {
-			attrs = append(attrs, attribute.Float64("ckom.server.elapsed_ms", float64(result.Stats.Elapsed)/float64(time.Millisecond)))
-		}
-		if result.Stats.HasRowsBeforeLimit {
-			attrs = append(attrs, attribute.Int64("ckom.rows_before_limit_at_least", clampUint64(result.Stats.RowsBeforeLimitAtLeast)))
-		}
-		if result.Status == ckotel.StatusError {
-			if result.ErrorKind != "" {
-				attrs = append(attrs, attribute.String("ckom.error.kind", result.ErrorKind))
+	startOpts := []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(attrs...)}
+	if !ev.StartTime.IsZero() {
+		startOpts = append(startOpts, trace.WithTimestamp(ev.StartTime))
+	}
+	ctx, span := p.tracer.Start(ctx, summary, startOpts...)
+	if p.cfg.propagateTrace {
+		if sc := span.SpanContext(); sc.IsSampled() {
+			tc := ckexec.TraceContext{
+				TraceID:    [16]byte(sc.TraceID()),
+				SpanID:     [8]byte(sc.SpanID()),
+				TraceFlags: byte(sc.TraceFlags()),
+				TraceState: sc.TraceState().String(),
 			}
-			if result.ExecutionState != "" {
-				attrs = append(attrs, attribute.String("ckom.execution_state", result.ExecutionState))
+			ctx = ckexec.ContextWithTrace(ctx, tc)
+		}
+	}
+
+	var once sync.Once
+	return ckexec.QueryScope{
+		Context: ctx,
+		Finish: func(fe ckexec.QueryFinishEvent) {
+			once.Do(func() {
+				defer span.End()
+				var endAttrs []attribute.KeyValue
+				if fe.HasRows {
+					endAttrs = append(endAttrs,
+						attribute.Int64("db.response.returned_rows", clampUint64(fe.Rows)),
+						attribute.Int64("ckom.result.rows", clampUint64(fe.Rows)),
+					)
+				}
+				if fe.HasRows || fe.Bytes > 0 {
+					endAttrs = append(endAttrs, attribute.Int64("ckom.result.bytes", clampUint64(fe.Bytes)))
+				}
+				if fe.Stats.ReadRows > 0 {
+					endAttrs = append(endAttrs, attribute.Int64("ckom.read.rows", clampUint64(fe.Stats.ReadRows)))
+				}
+				if fe.Stats.ReadBytes > 0 {
+					endAttrs = append(endAttrs, attribute.Int64("ckom.read.bytes", clampUint64(fe.Stats.ReadBytes)))
+				}
+				if fe.Stats.BlocksRead > 0 {
+					endAttrs = append(endAttrs, attribute.Int64("ckom.blocks_read", clampUint64(fe.Stats.BlocksRead)))
+				}
+				if fe.Stats.Elapsed > 0 {
+					endAttrs = append(endAttrs, attribute.Float64("ckom.server.elapsed_ms", float64(fe.Stats.Elapsed)/float64(time.Millisecond)))
+				}
+				if fe.Stats.HasRowsBeforeLimit {
+					endAttrs = append(endAttrs, attribute.Int64("ckom.rows_before_limit_at_least", clampUint64(fe.Stats.RowsBeforeLimitAtLeast)))
+				}
+				if fe.Error.ErrorType != "" {
+					endAttrs = append(endAttrs, attribute.String("error.type", fe.Error.ErrorType))
+					if fe.Error.StatusCode != "" {
+						endAttrs = append(endAttrs, attribute.String("db.response.status_code", fe.Error.StatusCode))
+					}
+					if fe.ErrorKind != "" {
+						endAttrs = append(endAttrs, attribute.String("ckom.error.kind", string(fe.ErrorKind)))
+					}
+					if fe.ExecutionState != "" {
+						endAttrs = append(endAttrs, attribute.String("ckom.execution_state", string(fe.ExecutionState)))
+					}
+					span.SetAttributes(endAttrs...)
+					var msg string
+					if p.cfg.includeErrorDiag && fe.UnsafeErr != nil {
+						msg = ckexec.RedactDiagnostic(fe.UnsafeErr.Error(), p.cfg.maxDiagBytes)
+					}
+					excAttrs := []attribute.KeyValue{attribute.String("exception.type", fe.Error.ErrorType)}
+					if msg != "" {
+						excAttrs = append(excAttrs, attribute.String("exception.message", msg))
+					}
+					span.AddEvent("exception", trace.WithAttributes(excAttrs...))
+					span.SetStatus(codes.Error, msg)
+					return
+				}
+				if len(endAttrs) > 0 {
+					span.SetAttributes(endAttrs...)
+				}
+				span.SetStatus(codes.Ok, "")
+			})
+		},
+	}
+}
+
+type metricsPlugin struct {
+	cfg      config
+	duration metric.Float64Histogram
+	count    metric.Int64Counter
+	rows     metric.Int64Counter
+	bytes    metric.Int64Counter
+	errors   metric.Int64Counter
+}
+
+func (p *metricsPlugin) Start(ctx context.Context, ev ckexec.QueryStartEvent) ckexec.QueryScope {
+	op := opName(ev.Operation)
+	return ckexec.QueryScope{
+		Context: ctx,
+		Finish: func(fe ckexec.QueryFinishEvent) {
+			attrs := make([]attribute.KeyValue, 0, len(p.cfg.metricsAttrs)+8)
+			attrs = append(attrs,
+				attribute.String("db.system.name", "clickhouse"),
+				attribute.String("db.operation.name", op),
+			)
+			if ev.Database != "" {
+				attrs = append(attrs, attribute.String("db.namespace", ev.Database))
 			}
-		}
-		if len(attrs) > 0 {
-			s.span.SetAttributes(attrs...)
-		}
-		switch result.Status {
-		case ckotel.StatusError:
-			excType := cmp.Or(result.ErrorType, result.ErrorKind, "Error")
-			excAttrs := []attribute.KeyValue{attribute.String("exception.type", excType)}
-			if result.StatusMessage != "" {
-				excAttrs = append(excAttrs, attribute.String("exception.message", result.StatusMessage))
+			if ev.Mode != "" {
+				attrs = append(attrs, attribute.String("db.query.mode", ev.Mode))
 			}
-			s.span.AddEvent("exception", trace.WithAttributes(excAttrs...))
-			s.span.SetStatus(codes.Error, result.StatusMessage)
-		case ckotel.StatusOK:
-			s.span.SetStatus(codes.Ok, "")
-		}
-	})
+			if ev.Transport != "" {
+				attrs = append(attrs, attribute.String("ckom.transport", ev.Transport))
+			}
+			if fe.Error.ErrorType != "" {
+				attrs = append(attrs, attribute.String("error.type", fe.Error.ErrorType))
+				if fe.Error.StatusCode != "" {
+					attrs = append(attrs, attribute.String("db.response.status_code", fe.Error.StatusCode))
+				}
+			}
+			attrs = append(attrs, p.cfg.metricsAttrs...)
+			labels := metric.WithAttributeSet(attribute.NewSet(attrs...))
+			p.duration.Record(ctx, max(fe.Duration.Seconds(), 0), labels)
+			p.count.Add(ctx, 1, labels)
+			if fe.HasRows {
+				p.rows.Add(ctx, clampUint64(fe.Rows), labels)
+			}
+			if fe.Bytes > 0 {
+				p.bytes.Add(ctx, clampUint64(fe.Bytes), labels)
+			}
+			if fe.Error.ErrorType != "" {
+				p.errors.Add(ctx, 1, labels)
+			}
+		},
+	}
 }

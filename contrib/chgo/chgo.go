@@ -1,7 +1,6 @@
 // Package chgo adapts github.com/ClickHouse/ch-go (*ch.Client, *chpool.Pool, or
 // any Doer) to go-ckom's Layer 4 ckexec.Executor and ckexec.BatchExecutor
-// contracts while emitting pre-formatted FieldDump proto.Parameters to prevent
-// unescaped parameter injection (ch-go#1198).
+// contracts while emitting pre-formatted FieldDump proto.Parameters (ch-go#1198).
 package chgo
 
 import (
@@ -14,7 +13,6 @@ import (
 	"log/slog"
 	"maps"
 	"math"
-	"math/big"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -32,161 +30,142 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-const driverCapabilities = ckexec.CapNativeParams |
-	ckexec.CapStreaming |
-	ckexec.CapColumnarBatch |
-	ckexec.CapJSON |
-	ckexec.CapVariant |
-	ckexec.CapDynamic |
-	ckexec.CapQBit
+const driverCapabilities = ckexec.CapNativeParams | ckexec.CapStreaming | ckexec.CapColumnarBatch |
+	ckexec.CapJSON | ckexec.CapVariant | ckexec.CapDynamic | ckexec.CapQBit
 
-var fieldDumpEscaper = strings.NewReplacer(
-	`\`, `\\`,
-	`'`, `\'`,
-	"\n", `\n`,
-	"\r", `\r`,
-	"\t", `\t`,
-	"\x00", `\0`,
+var (
+	fieldDumpEscaper = strings.NewReplacer(`\`, `\\`, `'`, `\'`, "\n", `\n`, "\r", `\r`, "\t", `\t`, "\x00", `\0`)
+	decimalPrecs     = map[string]uint8{"Decimal32": 9, "Decimal64": 18, "Decimal128": 38, "Decimal256": 76}
 )
 
-// Doer is the minimal ch-go execution contract satisfied directly by *ch.Client
-// and *chpool.Pool.
+// Doer is the minimal ch-go execution contract satisfied by *ch.Client and *chpool.Pool.
 type Doer interface {
 	Do(ctx context.Context, q ch.Query) error
 }
 
-// ProtoQuery holds a validated SQL body paired with FieldDump-safe []proto.Parameter
-// and []ch.Setting values ready for ch-go Query execution.
+// ProtoQuery holds a validated SQL body paired with FieldDump-safe parameters and settings.
 type ProtoQuery struct {
 	Body       string
 	Parameters []proto.Parameter
 	Settings   []ch.Setting
 }
 
-// Query materializes a ch.Query initialized with Body, cloned Parameters, and cloned Settings.
+// Query materializes a ch.Query with cloned Parameters and Settings.
 func (pq ProtoQuery) Query() ch.Query {
-	return ch.Query{
-		Body:       pq.Body,
-		Parameters: slices.Clone(pq.Parameters),
-		Settings:   slices.Clone(pq.Settings),
-	}
+	return ch.Query{Body: pq.Body, Parameters: slices.Clone(pq.Parameters), Settings: slices.Clone(pq.Settings)}
 }
 
-// BuildProtoQuery converts plan into a ProtoQuery whose []proto.Parameter values use
-// pre-formatted FieldDump NativeText directly, preventing ch-go#1198 unescaped
-// parameter injection and validating parameter framing strictly.
+// BuildProtoQuery converts plan into a ProtoQuery using pre-formatted FieldDump NativeText
+// directly, preventing ch-go#1198 unescaped parameter injection.
 func BuildProtoQuery(plan query.CompiledPlan) (ProtoQuery, error) {
 	if strings.TrimSpace(plan.Statement) == "" {
 		return ProtoQuery{}, validationErr("build_proto_query", "chgo.BuildProtoQuery: empty statement", nil)
 	}
-	params, err := buildProtoParameters(plan.OrderedParams)
-	if err != nil {
-		return ProtoQuery{}, err
-	}
-	settings, err := buildProtoSettings(plan.EffectiveSettings())
-	if err != nil {
-		return ProtoQuery{}, err
-	}
-	return ProtoQuery{
-		Body:       plan.Statement,
-		Parameters: params,
-		Settings:   settings,
-	}, nil
-}
-
-func buildProtoParameters(ordered []query.BoundParam) ([]proto.Parameter, error) {
-	if len(ordered) == 0 {
-		return nil, nil
-	}
-	params := make([]proto.Parameter, 0, len(ordered))
-	seen := make(map[string]string, len(ordered))
-	for _, p := range ordered {
-		if !validKeyName(p.Name) {
-			return nil, validationErr("build_proto_query", fmt.Sprintf("chgo: invalid parameter name %q", p.Name), nil)
-		}
-		val, err := encodeProtoParam(p)
-		if err != nil {
-			return nil, validationErr("build_proto_query", fmt.Sprintf("chgo: parameter %q: %v", p.Name, err), err)
-		}
-		if prev, dup := seen[p.Name]; dup {
-			if prev != val {
-				return nil, validationErr("build_proto_query", fmt.Sprintf("chgo: conflicting duplicate parameter %q", p.Name), nil)
+	var params []proto.Parameter
+	if len(plan.OrderedParams) > 0 {
+		seen := make(map[string]string, len(plan.OrderedParams))
+		params = make([]proto.Parameter, 0, len(plan.OrderedParams))
+		for _, p := range plan.OrderedParams {
+			if !validKeyName(p.Name) {
+				return ProtoQuery{}, validationErr("build_proto_query", fmt.Sprintf("chgo: invalid parameter name %q", p.Name), nil)
 			}
-			continue
+			val, err := encodeProtoParam(p)
+			if err != nil {
+				return ProtoQuery{}, validationErr("build_proto_query", fmt.Sprintf("chgo: parameter %q: %v", p.Name, err), err)
+			}
+			if prev, dup := seen[p.Name]; dup {
+				if prev != val {
+					return ProtoQuery{}, validationErr("build_proto_query", fmt.Sprintf("chgo: conflicting duplicate parameter %q", p.Name), nil)
+				}
+				continue
+			}
+			seen[p.Name] = val
+			params = append(params, proto.Parameter{Key: p.Name, Value: val})
 		}
-		seen[p.Name] = val
-		params = append(params, proto.Parameter{Key: p.Name, Value: val})
 	}
-	return params, nil
+	settings, err := buildProtoSettings(nil, plan.EffectiveSettings(), nil, nil)
+	if err != nil {
+		return ProtoQuery{}, err
+	}
+	return ProtoQuery{Body: plan.Statement, Parameters: params, Settings: settings}, nil
 }
 
 func encodeProtoParam(p query.BoundParam) (string, error) {
-	if strings.EqualFold(p.TypeSQL, "Identifier") {
+	switch {
+	case strings.EqualFold(p.TypeSQL, "Identifier"):
 		ident := cmp.Or(p.NativeText, p.HTTPText)
-		if !validIdentifierParam(ident) {
-			return "", fmt.Errorf("invalid Identifier parameter %q", ident)
+		if ident == "" || strings.ContainsAny(ident, "\x00\n\r\t'`\";\\") {
+			return "", fmt.Errorf("invalid Identifier %q", ident)
 		}
 		return ident, nil
-	}
-	if p.NativeText != "" {
-		if err := validateFieldDumpLiteral(p.NativeText); err != nil {
-			return "", err
+	case p.NativeText != "":
+		s := p.NativeText
+		if len(s) < 2 || s[0] != '\'' || s[len(s)-1] != '\'' {
+			return "", fmt.Errorf("malformed native parameter framing %q", s)
 		}
-		return p.NativeText, nil
-	}
-	if p.HTTPText != "" {
-		if hasControlBytes(p.HTTPText) {
-			return "", errors.New("raw control characters in HTTPText parameter")
+		for i := 1; i < len(s)-1; i++ {
+			switch c := s[i]; c {
+			case '\'':
+				return "", errors.New("unescaped single quote inside native parameter")
+			case '\\':
+				if i++; i >= len(s)-1 || !strings.ContainsRune(`\'nrt0`, rune(s[i])) {
+					return "", errors.New("invalid escape sequence in native parameter")
+				}
+			case 0, '\n', '\r', '\t':
+				return "", fmt.Errorf("unescaped control byte 0x%02x in native parameter", c)
+			}
+		}
+		return s, nil
+	case p.HTTPText != "":
+		if strings.ContainsAny(p.HTTPText, "\x00\n\r\t") {
+			return "", errors.New("raw control characters in HTTPText")
 		}
 		return "'" + fieldDumpEscaper.Replace(p.HTTPText) + "'", nil
-	}
-	if s, ok := p.Value.(string); ok && s == "" {
+	case p.Value == "":
 		return "''", nil
+	default:
+		return "", errors.New("missing encoded NativeText/HTTPText")
 	}
-	return "", errors.New("missing encoded NativeText/HTTPText parameter text")
 }
 
-func validateFieldDumpLiteral(s string) error {
-	if len(s) < 2 || s[0] != '\'' || s[len(s)-1] != '\'' {
-		return fmt.Errorf("malformed native parameter framing %q", s)
-	}
-	inner := s[1 : len(s)-1]
-	for i := 0; i < len(inner); i++ {
-		c := inner[i]
-		if c == '\'' {
-			return errors.New("unescaped single quote inside native parameter")
-		}
-		if c == '\\' {
-			if i+1 >= len(inner) {
-				return errors.New("trailing backslash inside native parameter")
-			}
-			i++
-			switch inner[i] {
-			case '\\', '\'', 'n', 'r', 't', '0':
-			default:
-				return fmt.Errorf("unsupported escape sequence \\%c in native parameter", inner[i])
-			}
-			continue
-		}
-		if hasControlByte(c) {
-			return fmt.Errorf("unescaped control byte 0x%02x in native parameter", c)
+func buildProtoSettings(base []query.SettingKV, plan map[string]any, spec []query.SettingKV, exec map[string]any) ([]ch.Setting, error) {
+	merged := map[string]any{}
+	for _, kvs := range [2][]query.SettingKV{base, spec} {
+		for _, kv := range kvs {
+			merged[kv.Key] = kv.Value
 		}
 	}
-	return nil
-}
-
-func buildProtoSettings(raw map[string]any) ([]ch.Setting, error) {
-	if len(raw) == 0 {
+	maps.Copy(merged, plan)
+	maps.Copy(merged, exec)
+	if len(merged) == 0 {
 		return nil, nil
 	}
-	keys := slices.Sorted(maps.Keys(raw))
-	out := make([]ch.Setting, 0, len(keys))
-	for _, k := range keys {
+	out := make([]ch.Setting, 0, len(merged))
+	for _, k := range slices.Sorted(maps.Keys(merged)) {
 		if !validKeyName(k) {
 			return nil, validationErr("build_proto_query", fmt.Sprintf("chgo: invalid setting key %q", k), nil)
 		}
-		txt, ok := formatSettingText(raw[k])
-		if !ok || hasControlBytes(txt) {
+		txt, ok := "", false
+		if v := merged[k]; v != nil {
+			switch rv := reflect.ValueOf(v); {
+			case rv.Kind() == reflect.String:
+				txt, ok = rv.String(), true
+			case rv.Kind() == reflect.Bool:
+				txt, ok = "0", true
+				if rv.Bool() {
+					txt = "1"
+				}
+			case rv.CanInt():
+				txt, ok = strconv.FormatInt(rv.Int(), 10), true
+			case rv.CanUint():
+				txt, ok = strconv.FormatUint(rv.Uint(), 10), true
+			case rv.CanFloat():
+				if f := rv.Float(); !math.IsNaN(f) && !math.IsInf(f, 0) {
+					txt, ok = strconv.FormatFloat(f, 'g', -1, rv.Type().Bits()), true
+				}
+			}
+		}
+		if !ok || strings.ContainsAny(txt, "\x00\n\r\t") {
 			return nil, validationErr("build_proto_query", fmt.Sprintf("chgo: invalid setting value for %q", k), nil)
 		}
 		out = append(out, ch.Setting{Key: k, Value: txt})
@@ -194,150 +173,66 @@ func buildProtoSettings(raw map[string]any) ([]ch.Setting, error) {
 	return out, nil
 }
 
-func formatSettingText(val any) (string, bool) {
-	if val == nil {
-		return "", false
-	}
-	rv := reflect.ValueOf(val)
-	switch rv.Kind() {
-	case reflect.String:
-		return rv.String(), true
-	case reflect.Bool:
-		if rv.Bool() {
-			return "1", true
-		}
-		return "0", true
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return strconv.FormatInt(rv.Int(), 10), true
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		return strconv.FormatUint(rv.Uint(), 10), true
-	case reflect.Float32, reflect.Float64:
-		f := rv.Float()
-		if math.IsNaN(f) || math.IsInf(f, 0) {
-			return "", false
-		}
-		return strconv.FormatFloat(f, 'g', -1, rv.Type().Bits()), true
-	default:
-		return "", false
-	}
-}
-
 func validKeyName(k string) bool {
-	if k == "" {
-		return false
-	}
-	for i := range len(k) {
-		c := k[i]
-		isValid := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.'
-		if !isValid {
-			return false
-		}
-	}
-	return true
-}
-
-func validIdentifierParam(s string) bool {
-	if s == "" || hasControlBytes(s) {
-		return false
-	}
-	return !strings.ContainsAny(s, "'`\";\\")
-}
-
-func hasControlBytes(s string) bool {
-	for i := range len(s) {
-		if hasControlByte(s[i]) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasControlByte(c byte) bool {
-	return c == 0 || c == '\n' || c == '\r' || c == '\t'
+	return k != "" && !strings.ContainsFunc(k, func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '_' && r != '.'
+	})
 }
 
 // Option configures a wrapped chgo.Driver.
 type Option func(*config)
 
 type config struct {
-	database   string
-	serverAddr string
-	serverPort int
-	settings   map[string]any
-	timeout    time.Duration
-	plugins    []ckexec.QueryPlugin
+	database, serverAddr string
+	serverPort           int
+	settings             []query.SettingKV
+	timeout              time.Duration
+	plugins              []ckexec.QueryPlugin
 }
 
 // WithDatabase sets the default database reported in QueryPlugin telemetry.
-func WithDatabase(db string) Option {
-	return func(c *config) { c.database = db }
-}
+func WithDatabase(db string) Option { return func(c *config) { c.database = db } }
 
-// WithServerAddress sets the network peer address and port reported in QueryPlugin telemetry.
+// WithServerAddress sets the peer address and port reported in QueryPlugin telemetry.
 func WithServerAddress(host string, port int) Option {
-	return func(c *config) {
-		c.serverAddr = host
-		c.serverPort = port
-	}
+	return func(c *config) { c.serverAddr, c.serverPort = host, port }
 }
 
-// WithSettings attaches default ClickHouse settings merged onto every query, command, and insert.
+// WithSettings attaches default ClickHouse settings merged onto every operation.
 func WithSettings(kvs ...query.SettingKV) Option {
-	cloned := slices.Clone(kvs)
-	return func(c *config) {
-		if len(cloned) == 0 {
-			return
-		}
-		if c.settings == nil {
-			c.settings = make(map[string]any, len(cloned))
-		}
-		for _, kv := range cloned {
-			c.settings[kv.Key] = kv.Value
-		}
-	}
+	return func(c *config) { c.settings = append(c.settings, kvs...) }
 }
 
 // WithTimeout sets the default per-operation timeout unless overridden by ckexec.WithTimeout.
 func WithTimeout(d time.Duration) Option {
-	return func(c *config) {
-		if d > 0 {
-			c.timeout = d
-		}
+	if d <= 0 {
+		return nil
 	}
+	return func(c *config) { c.timeout = d }
 }
 
-// WithPlugins registers Layer 4 QueryPlugins (e.g., contrib/otel or ckexec.NewSlogPlugin).
+// WithPlugins registers Layer 4 QueryPlugins.
 func WithPlugins(plugins ...ckexec.QueryPlugin) Option {
-	cloned := slices.Clone(plugins)
-	return func(c *config) {
-		for _, p := range cloned {
-			if p != nil {
-				c.plugins = append(c.plugins, p)
-			}
-		}
-	}
+	filtered := slices.DeleteFunc(slices.Clone(plugins), func(p ckexec.QueryPlugin) bool { return p == nil })
+	return func(c *config) { c.plugins = append(c.plugins, filtered...) }
 }
 
-// WithLogger enables safe structured slog telemetry.
+// WithLogger enables structured slog telemetry.
 func WithLogger(logger *slog.Logger) Option {
-	return func(c *config) {
-		if logger != nil {
-			c.plugins = append(c.plugins, ckexec.NewSlogPlugin(logger))
-		}
+	if logger == nil {
+		return nil
 	}
+	return WithPlugins(ckexec.NewSlogPlugin(logger))
 }
 
-// Driver wraps a ch-go Doer (*ch.Client or *chpool.Pool) and implements
-// ckexec.Executor and ckexec.BatchExecutor.
+// Driver wraps a ch-go Doer and implements ckexec.Executor and ckexec.BatchExecutor.
 type Driver struct {
 	runner Doer
 	cfg    config
 }
 
-var (
-	_ ckexec.Executor      = (*Driver)(nil)
-	_ ckexec.BatchExecutor = (*Driver)(nil)
-)
+var _ ckexec.Executor = (*Driver)(nil)
+var _ ckexec.BatchExecutor = (*Driver)(nil)
 
 // Wrap adapts runner into a Layer 4 ckexec.Executor and ckexec.BatchExecutor.
 func Wrap(runner Doer, opts ...Option) *Driver {
@@ -364,278 +259,143 @@ func (*Driver) Capabilities() ckexec.DriverCap { return driverCapabilities }
 // CompileTarget returns the ClickHouse Native TCP compile target with out-of-band settings.
 func (*Driver) CompileTarget() query.CompileTarget { return query.DefaultTarget() }
 
+type opSetup struct {
+	execCfg ckexec.ExecConfig
+	cancel  context.CancelFunc
+	obsCtx  context.Context
+	obs     *ckexec.Observation
+	tracker *statsTracker
+	query   ch.Query
+}
+
+func (d *Driver) startOp(ctx context.Context, mode, db, table, format string, reqCaps query.DriverCapabilities, plan *query.CompiledPlan, q ch.Query, specSettings []query.SettingKV, opts []ckexec.ExecOption) (*opSetup, error) {
+	if ctx == nil || d == nil || d.runner == nil {
+		return nil, validationErr(mode, "chgo: nil context or wrapped Doer", nil)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, mapDriverError(mode, "", ckexec.ExecutionStateNotSent, err)
+	}
+	if err := ckexec.CheckCapabilities(reqCaps, d.Capabilities()); err != nil {
+		return nil, err
+	}
+	op := "INSERT"
+	var planSettings map[string]any
+	if plan != nil {
+		pq, err := BuildProtoQuery(*plan)
+		if err != nil {
+			return nil, err
+		}
+		q, planSettings = pq.Query(), plan.EffectiveSettings()
+		verb, _, _ := strings.Cut(strings.TrimSpace(pq.Body), " ")
+		op = strings.ToUpper(cmp.Or(verb, mode))
+	}
+	execCfg := ckexec.ResolveExecOptions(opts...)
+	settings, err := buildProtoSettings(d.cfg.settings, planSettings, specSettings, execCfg.Settings)
+	if err != nil {
+		return nil, err
+	}
+	timeout := cmp.Or(execCfg.Timeout, d.cfg.timeout)
+	var opCtx context.Context
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		opCtx, cancel = context.WithTimeout(ctx, timeout)
+	} else {
+		opCtx, cancel = context.WithCancel(ctx)
+	}
+	obsCtx, obs := ckexec.Observe(opCtx, d.cfg.plugins, q.Body, func() ckexec.QueryStartEvent {
+		return ckexec.QueryStartEvent{Operation: op, Transport: "chgo", Mode: mode, QueryID: execCfg.QueryID, Database: db, Table: table, ServerAddress: d.cfg.serverAddr, ServerPort: d.cfg.serverPort, Format: format, RequestTimeout: timeout}
+	})
+	if tc, ok := ckexec.TraceFromContext(obsCtx); ok {
+		ts, _ := trace.ParseTraceState(tc.TraceState)
+		if sc := trace.NewSpanContext(trace.SpanContextConfig{TraceID: trace.TraceID(tc.TraceID), SpanID: trace.SpanID(tc.SpanID), TraceFlags: trace.TraceFlags(tc.TraceFlags), TraceState: ts}); sc.IsValid() {
+			obsCtx = trace.ContextWithSpanContext(obsCtx, sc)
+		}
+	}
+	tracker := &statsTracker{userProgress: execCfg.OnProgress, userProfile: execCfg.OnProfileInfo}
+	q.Settings, q.QueryID, q.QuotaKey, q.OnProgress, q.OnProfile = settings, execCfg.QueryID, execCfg.QuotaKey, tracker.onProgress, tracker.onProfile
+	return &opSetup{execCfg: execCfg, cancel: cancel, obsCtx: obsCtx, obs: obs, tracker: tracker, query: q}, nil
+}
+
 // QueryBlocks executes plan via ch-go Do() and streams snapshotted columnar MemBlocks.
 func (d *Driver) QueryBlocks(ctx context.Context, plan query.CompiledPlan, opts ...ckexec.ExecOption) (ckexec.BlockStream, error) {
-	if err := d.ready(ctx, "query"); err != nil {
-		return nil, err
-	}
-	if err := ckexec.CheckCapabilities(plan.RequiredCaps, d.Capabilities()); err != nil {
-		return nil, err
-	}
-	pq, err := BuildProtoQuery(plan)
+	st, err := d.startOp(ctx, "query", d.cfg.database, "", "Native", plan.RequiredCaps, &plan, ch.Query{}, nil, opts)
 	if err != nil {
 		return nil, err
 	}
-
-	execCfg := ckexec.ResolveExecOptions(opts...)
-	settings, err := d.mergeSettings(plan.EffectiveSettings(), execCfg.Settings)
-	if err != nil {
-		return nil, err
-	}
-
-	opCtx, cancel := d.withTimeout(ctx, execCfg.Timeout)
-	obsCtx, obs := ckexec.Observe(opCtx, d.cfg.plugins, pq.Body, func() ckexec.QueryStartEvent {
-		return ckexec.QueryStartEvent{
-			Operation:      statementOp(pq.Body, "SELECT"),
-			Transport:      "chgo",
-			Mode:           "query",
-			QueryID:        execCfg.QueryID,
-			Database:       d.cfg.database,
-			ServerAddress:  d.cfg.serverAddr,
-			ServerPort:     d.cfg.serverPort,
-			Format:         "Native",
-			RequestTimeout: cmp.Or(execCfg.Timeout, d.cfg.timeout),
-		}
-	})
-	streamCtx, streamCancel := context.WithCancel(attachOTelSpan(obsCtx))
-
-	tracker := newStatsTracker(execCfg.OnProgress, execCfg.OnProfileInfo)
-	capRes := &capturingResult{projections: plan.Projections}
-	blocksCh := make(chan ckexec.ColumnBlock, 1)
-	closedCh := make(chan struct{})
-	doneCh := make(chan error, 1)
-
-	q := pq.Query()
-	q.Settings = settings
-	q.QueryID = execCfg.QueryID
-	q.QuotaKey = execCfg.QuotaKey
-	q.Result = capRes
-	q.OnProgress = tracker.onProgress
-	q.OnProfile = tracker.onProfile
-	q.OnResult = func(rCtx context.Context, block proto.Block) error {
+	stream := &protoBlockStream{queryID: st.execCfg.QueryID, obs: st.obs, tracker: st.tracker, blocksCh: make(chan *ckexec.MemBlock, 1), doneCh: make(chan error, 1), cancel: st.cancel}
+	capRes := &capturingResult{}
+	st.query.Result = capRes
+	st.query.OnResult = func(rCtx context.Context, block proto.Block) error {
 		if block.Rows == 0 || len(capRes.cols) == 0 {
 			return nil
 		}
-		mb, snapErr := capRes.snapshotBlock(block.Rows)
-		if snapErr != nil {
-			return snapErr
+		cols := make([]*ckexec.MemColumn, len(capRes.cols))
+		for i, c := range capRes.cols {
+			typ := c.rawType
+			if typ == "" && i < len(plan.Projections) {
+				typ = plan.Projections[i].TypeSQL
+			}
+			if cols[i], err = extractProtoColumn(ckexec.ColumnInfo{Name: c.name, Type: cmp.Or(typ, string(c.data.Type()))}, c.data, block.Rows); err != nil {
+				return err
+			}
 		}
 		select {
-		case blocksCh <- mb:
+		case stream.blocksCh <- &ckexec.MemBlock{RowCount: block.Rows, Cols: cols}:
 			return nil
 		case <-rCtx.Done():
 			return rCtx.Err()
-		case <-closedCh:
-			return context.Canceled
+		case <-st.obsCtx.Done():
+			return st.obsCtx.Err()
 		}
 	}
-
 	go func() {
-		defer close(blocksCh)
-		doneCh <- d.runner.Do(streamCtx, q)
-		close(doneCh)
+		defer close(stream.blocksCh)
+		stream.doneCh <- d.runner.Do(st.obsCtx, st.query)
+		close(stream.doneCh)
 	}()
-
-	return &protoBlockStream{
-		queryID:      execCfg.QueryID,
-		obs:          obs,
-		tracker:      tracker,
-		blocksCh:     blocksCh,
-		doneCh:       doneCh,
-		closedCh:     closedCh,
-		streamCancel: streamCancel,
-		opCancel:     cancel,
-	}, nil
+	return stream, nil
 }
 
 // ExecPlan executes a non-row-returning plan via ch-go Do().
 func (d *Driver) ExecPlan(ctx context.Context, plan query.CompiledPlan, opts ...ckexec.ExecOption) (ckexec.ExecSummary, error) {
-	if err := d.ready(ctx, "exec"); err != nil {
-		return ckexec.ExecSummary{}, err
-	}
-	if err := ckexec.CheckCapabilities(plan.RequiredCaps, d.Capabilities()); err != nil {
-		return ckexec.ExecSummary{}, err
-	}
-	pq, err := BuildProtoQuery(plan)
+	st, err := d.startOp(ctx, "exec", d.cfg.database, "", "", plan.RequiredCaps, &plan, ch.Query{}, nil, opts)
 	if err != nil {
 		return ckexec.ExecSummary{}, err
 	}
-
-	execCfg := ckexec.ResolveExecOptions(opts...)
-	settings, err := d.mergeSettings(plan.EffectiveSettings(), execCfg.Settings)
+	defer st.cancel()
+	err = mapDriverError("exec", st.execCfg.QueryID, ckexec.ExecutionStateUnknown, d.runner.Do(st.obsCtx, st.query))
+	stats := st.tracker.snapshot()
+	st.obs.Finish(0, 0, false, stats, err)
 	if err != nil {
 		return ckexec.ExecSummary{}, err
 	}
-
-	opCtx, cancel := d.withTimeout(ctx, execCfg.Timeout)
-	defer cancel()
-
-	obsCtx, obs := ckexec.Observe(opCtx, d.cfg.plugins, pq.Body, func() ckexec.QueryStartEvent {
-		return ckexec.QueryStartEvent{
-			Operation:      statementOp(pq.Body, "EXEC"),
-			Transport:      "chgo",
-			Mode:           "exec",
-			QueryID:        execCfg.QueryID,
-			Database:       d.cfg.database,
-			ServerAddress:  d.cfg.serverAddr,
-			ServerPort:     d.cfg.serverPort,
-			RequestTimeout: cmp.Or(execCfg.Timeout, d.cfg.timeout),
-		}
-	})
-
-	tracker := newStatsTracker(execCfg.OnProgress, execCfg.OnProfileInfo)
-	q := pq.Query()
-	q.Settings = settings
-	q.QueryID = execCfg.QueryID
-	q.QuotaKey = execCfg.QuotaKey
-	q.OnProgress = tracker.onProgress
-	q.OnProfile = tracker.onProfile
-
-	err = d.runner.Do(attachOTelSpan(obsCtx), q)
-	if err != nil {
-		mapped := mapDriverError("exec", execCfg.QueryID, ckexec.ExecutionStateUnknown, err)
-		obs.Finish(0, 0, false, tracker.snapshot(), mapped)
-		return ckexec.ExecSummary{}, mapped
-	}
-	stats := tracker.snapshot()
-	obs.Finish(0, 0, false, stats, nil)
-	return ckexec.ExecSummary{
-		QueryID: execCfg.QueryID,
-		Stats:   stats,
-	}, nil
+	return ckexec.ExecSummary{QueryID: st.execCfg.QueryID, Stats: stats}, nil
 }
 
 // OpenInsert opens a streaming columnar batch insert backed by proto.Input and ch.Query.OnInput.
 func (d *Driver) OpenInsert(ctx context.Context, spec query.InsertSpec, opts ...ckexec.ExecOption) (ckexec.ColumnSliceSink, error) {
-	if err := d.ready(ctx, "insert"); err != nil {
-		return nil, err
-	}
 	if strings.TrimSpace(spec.Statement) == "" {
 		return nil, validationErr("insert", "chgo.OpenInsert: empty InsertSpec statement", nil)
 	}
-	if err := ckexec.CheckCapabilities(spec.RequiredCaps, d.Capabilities()); err != nil {
-		return nil, err
-	}
-
-	specSettings := make(map[string]any, len(spec.Settings))
-	for _, kv := range spec.Settings {
-		specSettings[kv.Key] = kv.Value
-	}
-	execCfg := ckexec.ResolveExecOptions(opts...)
-	settings, err := d.mergeSettings(specSettings, execCfg.Settings)
-	if err != nil {
-		return nil, err
-	}
-
-	cols, input, err := buildProtoInput(spec.Columns)
-	if err != nil {
-		return nil, validationErr("insert", err.Error(), err)
-	}
-
-	opCtx, cancel := d.withTimeout(ctx, execCfg.Timeout)
-	db := cmp.Or(spec.Database, d.cfg.database)
-	obsCtx, obs := ckexec.Observe(opCtx, d.cfg.plugins, spec.Statement, func() ckexec.QueryStartEvent {
-		return ckexec.QueryStartEvent{
-			Operation:      "INSERT",
-			Transport:      "chgo",
-			Mode:           "insert",
-			QueryID:        execCfg.QueryID,
-			Database:       db,
-			Table:          spec.Table,
-			ServerAddress:  d.cfg.serverAddr,
-			ServerPort:     d.cfg.serverPort,
-			Format:         "Native",
-			RequestTimeout: cmp.Or(execCfg.Timeout, d.cfg.timeout),
+	input := make(proto.Input, len(spec.Columns))
+	for i, c := range spec.Columns {
+		col, err := inferProtoColumn(proto.ColumnType(c.TypeSQL))
+		if err != nil {
+			return nil, validationErr("insert", fmt.Sprintf("chgo: column %q (%s): %v", c.Name, c.TypeSQL, err), err)
 		}
-	})
-	streamCtx, streamCancel := context.WithCancel(attachOTelSpan(obsCtx))
-	tracker := newStatsTracker(execCfg.OnProgress, execCfg.OnProfileInfo)
-
-	sink := &protoInsertSink{
-		specs:        slices.Clone(spec.Columns),
-		cols:         cols,
-		input:        input,
-		staged:       make([]stagedCol, len(spec.Columns)),
-		queryID:      execCfg.QueryID,
-		obs:          obs,
-		tracker:      tracker,
-		streamCancel: streamCancel,
-		opCancel:     cancel,
-		reqCh:        make(chan insertCmd),
-		doDone:       make(chan struct{}),
+		input[i] = proto.InputColumn{Name: c.Name, Data: col}
 	}
-
-	q := ch.Query{
-		Body:       spec.Statement,
-		QueryID:    execCfg.QueryID,
-		QuotaKey:   execCfg.QuotaKey,
-		Settings:   settings,
-		Input:      input,
-		OnInput:    sink.onInput,
-		OnProgress: tracker.onProgress,
-		OnProfile:  tracker.onProfile,
+	st, err := d.startOp(ctx, "insert", cmp.Or(spec.Database, d.cfg.database), spec.Table, "Native", spec.RequiredCaps, nil, ch.Query{Body: spec.Statement, Input: input}, spec.Settings, opts)
+	if err != nil {
+		return nil, err
 	}
-
+	sink := &protoInsertSink{specs: slices.Clone(spec.Columns), input: input, staged: make([]any, len(spec.Columns)), queryID: st.execCfg.QueryID, obs: st.obs, tracker: st.tracker, cancel: st.cancel, reqCh: make(chan insertCmd), doDone: make(chan struct{})}
+	st.query.OnInput = sink.onInput
 	go func() {
 		defer close(sink.doDone)
-		sink.doErr = d.runner.Do(streamCtx, q)
+		sink.doErr = d.runner.Do(st.obsCtx, st.query)
 	}()
-
 	return sink, nil
-}
-
-func (d *Driver) ready(ctx context.Context, op string) error {
-	if ctx == nil {
-		return validationErr(op, "chgo: nil context", nil)
-	}
-	if d == nil || d.runner == nil {
-		return validationErr(op, "chgo: nil wrapped Doer", nil)
-	}
-	if err := ctx.Err(); err != nil {
-		return mapDriverError(op, "", ckexec.ExecutionStateNotSent, err)
-	}
-	return nil
-}
-
-func (d *Driver) withTimeout(ctx context.Context, callTimeout time.Duration) (context.Context, context.CancelFunc) {
-	timeout := cmp.Or(callTimeout, d.cfg.timeout)
-	if timeout > 0 {
-		return context.WithTimeout(ctx, timeout)
-	}
-	return context.WithCancel(ctx)
-}
-
-func (d *Driver) mergeSettings(planSettings, execSettings map[string]any) ([]ch.Setting, error) {
-	if len(d.cfg.settings) == 0 && len(planSettings) == 0 && len(execSettings) == 0 {
-		return nil, nil
-	}
-	merged := make(map[string]any, len(d.cfg.settings)+len(planSettings)+len(execSettings))
-	maps.Copy(merged, d.cfg.settings)
-	maps.Copy(merged, planSettings)
-	maps.Copy(merged, execSettings)
-	return buildProtoSettings(merged)
-}
-
-func attachOTelSpan(ctx context.Context) context.Context {
-	tc, ok := ckexec.TraceFromContext(ctx)
-	if !ok {
-		return ctx
-	}
-	cfg := trace.SpanContextConfig{
-		TraceID:    trace.TraceID(tc.TraceID),
-		SpanID:     trace.SpanID(tc.SpanID),
-		TraceFlags: trace.TraceFlags(tc.TraceFlags),
-	}
-	if tc.TraceState != "" {
-		if ts, err := trace.ParseTraceState(tc.TraceState); err == nil {
-			cfg.TraceState = ts
-		}
-	}
-	sc := trace.NewSpanContext(cfg)
-	if !sc.IsValid() {
-		return ctx
-	}
-	return trace.ContextWithSpanContext(ctx, sc)
 }
 
 type statsTracker struct {
@@ -645,60 +405,27 @@ type statsTracker struct {
 	userProfile  func(ckexec.ProfileInfo)
 }
 
-func newStatsTracker(onProg func(ckexec.Progress), onProf func(ckexec.ProfileInfo)) *statsTracker {
-	return &statsTracker{userProgress: onProg, userProfile: onProf}
-}
-
 func (s *statsTracker) onProgress(_ context.Context, p proto.Progress) error {
 	s.mu.Lock()
-	s.stats.ReadRows += p.Rows
-	s.stats.ReadBytes += p.Bytes
-	s.stats.Elapsed += time.Duration(p.ElapsedNs)
+	s.stats.ReadRows, s.stats.ReadBytes, s.stats.Elapsed = s.stats.ReadRows+p.Rows, s.stats.ReadBytes+p.Bytes, s.stats.Elapsed+time.Duration(p.ElapsedNs)
 	s.mu.Unlock()
 	if s.userProgress != nil {
-		s.userProgress(ckexec.Progress{
-			Rows:       p.Rows,
-			Bytes:      p.Bytes,
-			TotalRows:  p.TotalRows,
-			WroteRows:  p.WroteRows,
-			WroteBytes: p.WroteBytes,
-			Elapsed:    time.Duration(p.ElapsedNs),
-		})
+		s.userProgress(ckexec.Progress{Rows: p.Rows, Bytes: p.Bytes, TotalRows: p.TotalRows, WroteRows: p.WroteRows, WroteBytes: p.WroteBytes, Elapsed: time.Duration(p.ElapsedNs)})
 	}
 	return nil
 }
-
 func (s *statsTracker) onProfile(_ context.Context, p proto.Profile) error {
 	s.mu.Lock()
-	s.stats.BlocksRead += p.Blocks
-	if p.Rows > s.stats.Rows {
-		s.stats.Rows = p.Rows
-	}
+	s.stats.BlocksRead, s.stats.Rows = s.stats.BlocksRead+p.Blocks, max(s.stats.Rows, p.Rows)
 	if p.CalculatedRowsBeforeLimit {
-		s.stats.HasRowsBeforeLimit = true
-		s.stats.RowsBeforeLimitAtLeast = p.RowsBeforeLimit
+		s.stats.HasRowsBeforeLimit, s.stats.RowsBeforeLimitAtLeast = true, p.RowsBeforeLimit
 	}
 	s.mu.Unlock()
 	if s.userProfile != nil {
-		s.userProfile(ckexec.ProfileInfo{
-			Rows:                      p.Rows,
-			Blocks:                    p.Blocks,
-			Bytes:                     p.Bytes,
-			AppliedLimit:              p.AppliedLimit,
-			RowsBeforeLimit:           p.RowsBeforeLimit,
-			CalculatedRowsBeforeLimit: p.CalculatedRowsBeforeLimit,
-		})
+		s.userProfile(ckexec.ProfileInfo{Rows: p.Rows, Blocks: p.Blocks, Bytes: p.Bytes, AppliedLimit: p.AppliedLimit, RowsBeforeLimit: p.RowsBeforeLimit, CalculatedRowsBeforeLimit: p.CalculatedRowsBeforeLimit})
 	}
 	return nil
 }
-
-func (s *statsTracker) addDelivered(rows uint64) {
-	s.mu.Lock()
-	s.stats.BlocksRead++
-	s.stats.Rows += rows
-	s.mu.Unlock()
-}
-
 func (s *statsTracker) snapshot() ckexec.QueryStats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -706,432 +433,203 @@ func (s *statsTracker) snapshot() ckexec.QueryStats {
 }
 
 type protoBlockStream struct {
-	queryID      string
-	obs          *ckexec.Observation
-	tracker      *statsTracker
-	blocksCh     chan ckexec.ColumnBlock
-	doneCh       chan error
-	closedCh     chan struct{}
-	streamCancel context.CancelFunc
-	opCancel     context.CancelFunc
-
-	totalRows  uint64
-	totalBytes uint64
-	termErr    error
-	eof        bool
-	closeOnce  sync.Once
+	queryID               string
+	obs                   *ckexec.Observation
+	tracker               *statsTracker
+	blocksCh              chan *ckexec.MemBlock
+	doneCh                chan error
+	cancel                context.CancelFunc
+	totalRows, totalBytes uint64
+	termErr               error
+	eof                   bool
+	closeOnce             sync.Once
 }
+
+func (s *protoBlockStream) fail(err error) error {
+	s.termErr = mapDriverError("query", s.queryID, ckexec.ExecutionStateUnknown, err)
+	return s.termErr
+}
+func (*protoBlockStream) Totals() (ckexec.ColumnBlock, bool)   { return nil, false }
+func (*protoBlockStream) Extremes() (ckexec.ColumnBlock, bool) { return nil, false }
+func (s *protoBlockStream) Stats() ckexec.QueryStats           { return s.tracker.snapshot() }
 
 func (s *protoBlockStream) NextBlock(ctx context.Context) (ckexec.ColumnBlock, error) {
 	if s.eof {
 		return nil, io.EOF
 	}
-	if ctx != nil && ctx.Err() != nil {
-		s.termErr = mapDriverError("query", s.queryID, ckexec.ExecutionStateUnknown, ctx.Err())
-		return nil, s.termErr
-	}
-	var ctxDone <-chan struct{}
-	if ctx != nil {
-		ctxDone = ctx.Done()
+	ctx = cmp.Or(ctx, context.Background())
+	if err := ctx.Err(); err != nil {
+		return nil, s.fail(err)
 	}
 	select {
-	case <-ctxDone:
-		s.termErr = mapDriverError("query", s.queryID, ckexec.ExecutionStateUnknown, ctx.Err())
-		return nil, s.termErr
+	case <-ctx.Done():
+		return nil, s.fail(ctx.Err())
 	case blk, ok := <-s.blocksCh:
-		if ok {
-			rows := uint64(blk.Rows())
-			s.totalRows += rows
-			s.totalBytes += estimateBlockBytes(blk)
-			s.tracker.addDelivered(rows)
-			return blk, nil
+		if !ok {
+			s.eof = true
+			if err := <-s.doneCh; err != nil {
+				return nil, s.fail(err)
+			}
+			return nil, io.EOF
 		}
-		s.eof = true
-		if err, hasErr := <-s.doneCh; hasErr && err != nil {
-			s.termErr = mapDriverError("query", s.queryID, ckexec.ExecutionStateUnknown, err)
-			return nil, s.termErr
+		rows := uint64(blk.RowCount)
+		s.totalRows += rows
+		for _, c := range blk.Cols {
+			s.totalBytes += estimateSliceBytes(c.Slice)
 		}
-		return nil, io.EOF
+		s.tracker.mu.Lock()
+		s.tracker.stats.BlocksRead, s.tracker.stats.Rows = s.tracker.stats.BlocksRead+1, s.tracker.stats.Rows+rows
+		s.tracker.mu.Unlock()
+		return blk, nil
 	}
 }
-
-func (*protoBlockStream) Totals() (ckexec.ColumnBlock, bool)   { return nil, false }
-func (*protoBlockStream) Extremes() (ckexec.ColumnBlock, bool) { return nil, false }
-func (s *protoBlockStream) Stats() ckexec.QueryStats             { return s.tracker.snapshot() }
-
 func (s *protoBlockStream) Close() error {
 	s.closeOnce.Do(func() {
-		close(s.closedCh)
-		s.streamCancel()
+		s.cancel()
 		for range s.blocksCh {
 		}
-		if err, hasErr := <-s.doneCh; hasErr && err != nil && s.termErr == nil && !s.eof {
-			if !errors.Is(err, context.Canceled) {
-				s.termErr = mapDriverError("query", s.queryID, ckexec.ExecutionStateUnknown, err)
-			}
+		if err := <-s.doneCh; err != nil && s.termErr == nil && !s.eof && !errors.Is(err, context.Canceled) {
+			_ = s.fail(err)
 		}
 		s.obs.Finish(s.totalRows, s.totalBytes, true, s.tracker.snapshot(), s.termErr)
-		s.opCancel()
 	})
 	return nil
 }
 
 type capturedCol struct {
-	name    string
-	rawType string
-	data    proto.Column
+	name, rawType string
+	data          proto.Column
 }
-
-type capturingResult struct {
-	projections []query.ProjectionMeta
-	cols        []capturedCol
-}
+type capturingResult struct{ cols []capturedCol }
 
 func (r *capturingResult) DecodeResult(reader *proto.Reader, version int, b proto.Block) error {
 	if len(r.cols) == 0 {
 		if b.Columns == 0 {
 			return nil
 		}
-		cols := make([]capturedCol, b.Columns)
-		for i := range b.Columns {
-			colName, err := reader.Str()
-			if err != nil {
-				return fmt.Errorf("chgo: column [%d] name: %w", i, err)
-			}
-			colTypeRaw, err := reader.Str()
-			if err != nil {
-				return fmt.Errorf("chgo: column [%d] type: %w", i, err)
-			}
-			if proto.FeatureCustomSerialization.In(version) {
-				custom, err := reader.Bool()
-				if err != nil {
-					return fmt.Errorf("chgo: column [%d] custom serialization: %w", i, err)
-				}
-				if custom {
-					return fmt.Errorf("chgo: column [%d] custom serialization unsupported", i)
-				}
-			}
-			col, err := inferProtoColumn(proto.ColumnType(colTypeRaw))
-			if err != nil {
-				return err
-			}
-			col.Reset()
-			if b.Rows > 0 {
-				if sd, ok := col.(proto.StateDecoder); ok {
-					if err := sd.DecodeState(reader); err != nil {
-						return fmt.Errorf("chgo: %s state: %w", colName, err)
-					}
-				}
-				if err := col.DecodeColumn(reader, b.Rows); err != nil {
-					return fmt.Errorf("chgo: %s: %w", colName, err)
-				}
-			}
-			cols[i] = capturedCol{name: colName, rawType: colTypeRaw, data: col}
-		}
-		r.cols = cols
-		return nil
-	}
-
-	if b.Columns != len(r.cols) {
+		r.cols = make([]capturedCol, b.Columns)
+	} else if b.Columns != len(r.cols) {
 		return fmt.Errorf("chgo: %d result columns != expected %d", b.Columns, len(r.cols))
 	}
 	for i := range b.Columns {
 		colName, err := reader.Str()
-		if err != nil {
-			return fmt.Errorf("chgo: column [%d] name: %w", i, err)
+		colTypeRaw := ""
+		if err == nil {
+			colTypeRaw, err = reader.Str()
 		}
-		colTypeRaw, err := reader.Str()
 		if err != nil {
-			return fmt.Errorf("chgo: column [%d] type: %w", i, err)
+			return fmt.Errorf("chgo: column [%d] header: %w", i, err)
 		}
 		if proto.FeatureCustomSerialization.In(version) {
-			custom, err := reader.Bool()
-			if err != nil {
-				return fmt.Errorf("chgo: column [%d] custom serialization: %w", i, err)
-			}
-			if custom {
-				return fmt.Errorf("chgo: column [%d] custom serialization unsupported", i)
+			if custom, err := reader.Bool(); err != nil || custom {
+				return fmt.Errorf("chgo: column [%d] custom serialization: %w", i, cmp.Or(err, errors.New("unsupported")))
 			}
 		}
-		c := &r.cols[i]
-		if c.name == "" {
-			c.name = colName
-		}
-		if c.name != colName {
+		c, ct := &r.cols[i], proto.ColumnType(colTypeRaw)
+		if c.name != "" && c.name != colName {
 			return fmt.Errorf("chgo: unexpected column %q (expected %q)", colName, c.name)
 		}
-		if colTypeRaw != "" {
-			c.rawType = colTypeRaw
-		}
-		if c.data == nil || c.data.Type().Conflicts(proto.ColumnType(colTypeRaw)) {
-			col, err := inferProtoColumn(proto.ColumnType(colTypeRaw))
-			if err != nil {
-				return err
-			}
-			c.data = col
+		c.name, c.rawType = cmp.Or(c.name, colName), cmp.Or(colTypeRaw, c.rawType)
+		if c.data == nil || c.data.Type().Conflicts(ct) {
+			c.data, err = inferProtoColumn(ct)
 		} else if inf, ok := c.data.(proto.Inferable); ok {
-			if err := inf.Infer(proto.ColumnType(colTypeRaw)); err != nil {
-				return err
-			}
+			err = inf.Infer(ct)
+		}
+		if err != nil {
+			return err
 		}
 		c.data.Reset()
 		if b.Rows == 0 {
 			continue
 		}
 		if sd, ok := c.data.(proto.StateDecoder); ok {
-			if err := sd.DecodeState(reader); err != nil {
-				return fmt.Errorf("chgo: %s state: %w", colName, err)
-			}
+			err = sd.DecodeState(reader)
 		}
-		if err := c.data.DecodeColumn(reader, b.Rows); err != nil {
+		if err == nil {
+			err = c.data.DecodeColumn(reader, b.Rows)
+		}
+		if err != nil {
 			return fmt.Errorf("chgo: %s: %w", colName, err)
 		}
 	}
 	return nil
 }
 
-func (r *capturingResult) snapshotBlock(rows int) (*ckexec.MemBlock, error) {
-	cols := make([]*ckexec.MemColumn, len(r.cols))
-	for i, c := range r.cols {
-		typeSQL := c.rawType
-		if typeSQL == "" && i < len(r.projections) {
-			typeSQL = r.projections[i].TypeSQL
-		}
-		if typeSQL == "" {
-			typeSQL = string(c.data.Type())
-		}
-		mc, err := extractProtoColumn(c.name, typeSQL, c.data, rows)
-		if err != nil {
-			return nil, err
-		}
-		cols[i] = mc
+func mapRows[T any](n int, at func(int) T) []T {
+	out := make([]T, n)
+	for i := range n {
+		out[i] = at(i)
 	}
-	return &ckexec.MemBlock{RowCount: rows, Cols: cols}, nil
+	return out
 }
-
-func extractProtoColumn(name, typeSQL string, col proto.Column, rows int) (*ckexec.MemColumn, error) {
-	info := ckexec.ColumnInfo{Name: name, Type: typeSQL}
+func extractProtoColumn(info ckexec.ColumnInfo, col proto.Column, rows int) (*ckexec.MemColumn, error) {
+	var sl any
 	switch c := col.(type) {
-	case *proto.ColInt8:
-		return &ckexec.MemColumn{ColInfo: info, Slice: slices.Clone(*c)}, nil
-	case *proto.ColInt16:
-		return &ckexec.MemColumn{ColInfo: info, Slice: slices.Clone(*c)}, nil
-	case *proto.ColInt32:
-		return &ckexec.MemColumn{ColInfo: info, Slice: slices.Clone(*c)}, nil
-	case *proto.ColInt64:
-		return &ckexec.MemColumn{ColInfo: info, Slice: slices.Clone(*c)}, nil
-	case *proto.ColUInt8:
-		return &ckexec.MemColumn{ColInfo: info, Slice: slices.Clone(*c)}, nil
-	case *proto.ColUInt16:
-		return &ckexec.MemColumn{ColInfo: info, Slice: slices.Clone(*c)}, nil
-	case *proto.ColUInt32:
-		return &ckexec.MemColumn{ColInfo: info, Slice: slices.Clone(*c)}, nil
-	case *proto.ColUInt64:
-		return &ckexec.MemColumn{ColInfo: info, Slice: slices.Clone(*c)}, nil
-	case *proto.ColFloat32:
-		return &ckexec.MemColumn{ColInfo: info, Slice: slices.Clone(*c)}, nil
-	case *proto.ColFloat64:
-		return &ckexec.MemColumn{ColInfo: info, Slice: slices.Clone(*c)}, nil
-	case *proto.ColBool:
-		out := make([]bool, rows)
-		for i := range rows {
-			out[i] = c.Row(i)
-		}
-		return &ckexec.MemColumn{ColInfo: info, Slice: out}, nil
+	case *proto.ColInt8, *proto.ColInt16, *proto.ColInt32, *proto.ColInt64, *proto.ColUInt8, *proto.ColUInt16, *proto.ColUInt32, *proto.ColUInt64, *proto.ColFloat32, *proto.ColFloat64:
+		src := reflect.ValueOf(col).Elem()
+		dst := reflect.MakeSlice(reflect.SliceOf(src.Type().Elem()), rows, rows)
+		reflect.Copy(dst, src)
+		sl = dst.Interface()
 	case *proto.ColStr:
-		vals := make([]string, rows)
-		for i := range rows {
-			vals[i] = c.Row(i)
-		}
+		vals := mapRows(rows, c.Row)
 		data, offs := ckexec.PackStrings(vals)
 		return &ckexec.MemColumn{ColInfo: info, Slice: vals, Bytes: data, Offsets: offs}, nil
-	case *proto.ColBytes:
-		vals := make([][]byte, rows)
-		for i := range rows {
-			vals[i] = slices.Clone(c.Row(i))
-		}
-		return &ckexec.MemColumn{ColInfo: info, Slice: vals}, nil
 	case *proto.ColFixedStr:
-		vals := make([]string, rows)
-		for i := range rows {
-			vals[i] = string(c.Row(i))
-		}
-		return &ckexec.MemColumn{ColInfo: info, Slice: vals}, nil
+		sl = mapRows(rows, func(i int) string { return string(c.Row(i)) })
 	case *proto.ColBFloat16:
-		out := make([]cktype.BFloat16, rows)
-		for i := range rows {
-			out[i] = cktype.BFloat16FromBits((*c)[i])
-		}
-		return &ckexec.MemColumn{ColInfo: info, Slice: out}, nil
-	case *proto.ColUUID:
-		out := make([]cktype.UUID, rows)
-		for i := range rows {
-			out[i] = cktype.UUID(c.Row(i))
-		}
-		return &ckexec.MemColumn{ColInfo: info, Slice: out}, nil
+		sl = mapRows(rows, func(i int) cktype.BFloat16 { return cktype.BFloat16FromBits((*c)[i]) })
 	case *proto.ColDate:
-		out := make([]cktype.Date, rows)
-		for i := range rows {
-			out[i] = cktype.Date((*c)[i])
-		}
-		return &ckexec.MemColumn{ColInfo: info, Slice: out}, nil
+		sl = mapRows(rows, func(i int) cktype.Date { return cktype.Date((*c)[i]) })
 	case *proto.ColDate32:
-		out := make([]cktype.Date32, rows)
-		for i := range rows {
-			out[i] = cktype.Date32((*c)[i])
-		}
-		return &ckexec.MemColumn{ColInfo: info, Slice: out}, nil
-	case *proto.ColDateTime:
-		out := make([]time.Time, rows)
-		for i := range rows {
-			out[i] = c.Row(i)
-		}
-		return &ckexec.MemColumn{ColInfo: info, Slice: out}, nil
+		sl = mapRows(rows, func(i int) cktype.Date32 { return cktype.Date32((*c)[i]) })
 	case *proto.ColDateTime64:
-		out := make([]time.Time, rows)
-		ticks := make([]int64, rows)
-		for i := range rows {
-			out[i] = c.Row(i)
-			ticks[i] = int64(c.Data[i])
-		}
-		return &ckexec.MemColumn{ColInfo: info, Slice: out, Ticks: ticks}, nil
-	case *proto.ColInt128:
-		out := make([]cktype.Int128, rows)
-		for i := range rows {
-			v := c.Row(i)
-			out[i] = cktype.Int128{v.Low, v.High}
-		}
-		return &ckexec.MemColumn{ColInfo: info, Slice: out}, nil
-	case *proto.ColUInt128:
-		out := make([]cktype.UInt128, rows)
-		for i := range rows {
-			v := c.Row(i)
-			out[i] = cktype.UInt128{v.Low, v.High}
-		}
-		return &ckexec.MemColumn{ColInfo: info, Slice: out}, nil
-	case *proto.ColInt256:
-		out := make([]cktype.Int256, rows)
-		for i := range rows {
-			v := c.Row(i)
-			out[i] = cktype.Int256{v.Low.Low, v.Low.High, v.High.Low, v.High.High}
-		}
-		return &ckexec.MemColumn{ColInfo: info, Slice: out}, nil
-	case *proto.ColUInt256:
-		out := make([]cktype.UInt256, rows)
-		for i := range rows {
-			v := c.Row(i)
-			out[i] = cktype.UInt256{v.Low.Low, v.Low.High, v.High.Low, v.High.High}
-		}
-		return &ckexec.MemColumn{ColInfo: info, Slice: out}, nil
-	case *proto.ColDecimal32:
-		prec, scale := parseDecimalMeta(typeSQL, 9, 0)
-		out := make([]cktype.Decimal, rows)
-		for i := range rows {
-			d, err := cktype.DecimalFromUnscaledInt64(int64(c.Row(i)), prec, scale)
-			if err != nil {
-				return nil, ckexec.NewDecodeError("", name, typeSQL, i, c.Row(i), err)
-			}
-			out[i] = d
-		}
-		return &ckexec.MemColumn{ColInfo: info, Slice: out}, nil
-	case *proto.ColDecimal64:
-		prec, scale := parseDecimalMeta(typeSQL, 18, 0)
-		out := make([]cktype.Decimal, rows)
-		for i := range rows {
-			d, err := cktype.DecimalFromUnscaledInt64(int64(c.Row(i)), prec, scale)
-			if err != nil {
-				return nil, ckexec.NewDecodeError("", name, typeSQL, i, c.Row(i), err)
-			}
-			out[i] = d
-		}
-		return &ckexec.MemColumn{ColInfo: info, Slice: out}, nil
-	case *proto.ColDecimal128:
-		prec, scale := parseDecimalMeta(typeSQL, 38, 0)
-		out := make([]cktype.Decimal, rows)
-		for i := range rows {
-			v := c.Row(i)
-			d, err := cktype.DecimalFromUnscaledInt128(cktype.Int128{v.Low, v.High}, prec, scale)
-			if err != nil {
-				return nil, ckexec.NewDecodeError("", name, typeSQL, i, v, err)
-			}
-			out[i] = d
-		}
-		return &ckexec.MemColumn{ColInfo: info, Slice: out}, nil
-	case *proto.ColDecimal256:
-		prec, scale := parseDecimalMeta(typeSQL, 76, 0)
-		out := make([]cktype.Decimal, rows)
-		for i := range rows {
-			v := c.Row(i)
-			d, err := cktype.DecimalFromUnscaledBigInt(int256ToSignedBigInt(proto.Int256(v)), prec, scale)
-			if err != nil {
-				return nil, ckexec.NewDecodeError("", name, typeSQL, i, v, err)
-			}
-			out[i] = d
-		}
-		return &ckexec.MemColumn{ColInfo: info, Slice: out}, nil
-	case *proto.ColIPv4:
-		out := make([]netip.Addr, rows)
-		for i := range rows {
-			out[i] = c.Row(i).ToIP()
-		}
-		return &ckexec.MemColumn{ColInfo: info, Slice: out}, nil
-	case *proto.ColIPv6:
-		out := make([]netip.Addr, rows)
-		for i := range rows {
-			out[i] = c.Row(i).ToIP()
-		}
-		return &ckexec.MemColumn{ColInfo: info, Slice: out}, nil
-	case *proto.ColEnum:
-		return &ckexec.MemColumn{ColInfo: info, Slice: slices.Clone(c.Values)}, nil
+		return &ckexec.MemColumn{ColInfo: info, Slice: mapRows(rows, c.Row), Ticks: mapRows(rows, func(i int) int64 { return int64(c.Data[i]) })}, nil
 	case *proto.ColNothing:
-		return &ckexec.MemColumn{ColInfo: info, Slice: make([]any, rows)}, nil
+		sl = make([]any, rows)
 	default:
-		return extractReflectColumn(name, typeSQL, col, rows)
+		return extractByRow(info, col, rows)
 	}
+	return &ckexec.MemColumn{ColInfo: info, Slice: sl}, nil
 }
-
-func extractReflectColumn(name, typeSQL string, col proto.Column, rows int) (*ckexec.MemColumn, error) {
-	info := ckexec.ColumnInfo{Name: name, Type: typeSQL}
-	rv := reflect.ValueOf(col)
-	rowFn := rv.MethodByName("Row")
+func extractByRow(info ckexec.ColumnInfo, col proto.Column, rows int) (*ckexec.MemColumn, error) {
+	rowFn := reflect.ValueOf(col).MethodByName("Row")
 	if !rowFn.IsValid() || rowFn.Type().NumIn() != 1 || rowFn.Type().NumOut() != 1 {
-		return nil, ckexec.NewDecodeError("", name, typeSQL, 0, nil, fmt.Errorf("chgo: unsupported proto column %T", col))
+		return nil, ckexec.NewDecodeError("", info.Name, info.Type, 0, nil, fmt.Errorf("chgo: unsupported proto column %T", col))
 	}
-	vals := make([]any, rows)
-	innerType := unwrapTypeSQL(typeSQL)
+	vals, innerType := make([]any, rows), unwrapTypeSQL(info.Type)
 	for i := range rows {
 		cell := rowFn.Call([]reflect.Value{reflect.ValueOf(i)})[0].Interface()
 		nv, err := normalizeProtoCell(cell, innerType)
 		if err != nil {
-			return nil, ckexec.NewDecodeError("", name, typeSQL, i, cell, err)
+			return nil, ckexec.NewDecodeError("", info.Name, info.Type, i, cell, err)
 		}
 		vals[i] = nv
 	}
+	if rows > 0 && vals[0] != nil {
+		t := reflect.TypeOf(vals[0])
+		sv := reflect.MakeSlice(reflect.SliceOf(t), rows, rows)
+		for i, v := range vals {
+			if v == nil || reflect.TypeOf(v) != t {
+				return &ckexec.MemColumn{ColInfo: info, Slice: vals}, nil
+			}
+			sv.Index(i).Set(reflect.ValueOf(v))
+		}
+		return &ckexec.MemColumn{ColInfo: info, Slice: sv.Interface()}, nil
+	}
 	return &ckexec.MemColumn{ColInfo: info, Slice: vals}, nil
 }
-
 func normalizeProtoCell(cell any, baseTypeSQL string) (any, error) {
-	if cell == nil {
-		return nil, nil
-	}
-	rv := reflect.ValueOf(cell)
-	if rv.Kind() == reflect.Struct && rv.NumField() == 2 {
-		fSet := rv.FieldByName("Set")
-		fVal := rv.FieldByName("Value")
-		if fSet.IsValid() && fSet.Kind() == reflect.Bool && fVal.IsValid() {
-			if !fSet.Bool() {
-				return nil, nil
-			}
-			return normalizeProtoCell(fVal.Interface(), baseTypeSQL)
+	if n, ok := cell.(interface{ IsSet() bool }); ok {
+		if !n.IsSet() {
+			return nil, nil
 		}
+		cell = reflect.ValueOf(cell).FieldByName("Value").Interface()
 	}
 	switch x := cell.(type) {
+	case []byte:
+		return slices.Clone(x), nil
 	case uuid.UUID:
 		return cktype.UUID(x), nil
-	case proto.Date:
-		return cktype.Date(x), nil
-	case proto.Date32:
-		return cktype.Date32(x), nil
 	case proto.Int128:
 		return cktype.Int128{x.Low, x.High}, nil
 	case proto.UInt128:
@@ -1141,79 +639,71 @@ func normalizeProtoCell(cell any, baseTypeSQL string) (any, error) {
 	case proto.UInt256:
 		return cktype.UInt256{x.Low.Low, x.Low.High, x.High.Low, x.High.High}, nil
 	case proto.Decimal32:
-		prec, scale := parseDecimalMeta(baseTypeSQL, 9, 0)
-		return cktype.DecimalFromUnscaledInt64(int64(x), prec, scale)
+		p, s := parseDecimalMeta(baseTypeSQL, 9, 0)
+		return cktype.DecimalFromUnscaledInt64(int64(x), p, s)
 	case proto.Decimal64:
-		prec, scale := parseDecimalMeta(baseTypeSQL, 18, 0)
-		return cktype.DecimalFromUnscaledInt64(int64(x), prec, scale)
+		p, s := parseDecimalMeta(baseTypeSQL, 18, 0)
+		return cktype.DecimalFromUnscaledInt64(int64(x), p, s)
 	case proto.Decimal128:
-		prec, scale := parseDecimalMeta(baseTypeSQL, 38, 0)
-		return cktype.DecimalFromUnscaledInt128(cktype.Int128{x.Low, x.High}, prec, scale)
+		p, s := parseDecimalMeta(baseTypeSQL, 38, 0)
+		return cktype.DecimalFromUnscaledInt128(cktype.Int128{x.Low, x.High}, p, s)
 	case proto.Decimal256:
-		prec, scale := parseDecimalMeta(baseTypeSQL, 76, 0)
-		return cktype.DecimalFromUnscaledBigInt(int256ToSignedBigInt(proto.Int256(x)), prec, scale)
-	case proto.IPv4:
+		p, s := parseDecimalMeta(baseTypeSQL, 76, 0)
+		return cktype.DecimalFromUnscaledBigInt(cktype.Int256{x.Low.Low, x.Low.High, x.High.Low, x.High.High}.BigInt(), p, s)
+	case interface{ ToIP() netip.Addr }:
 		return x.ToIP(), nil
-	case proto.IPv6:
-		return x.ToIP(), nil
-	default:
-		return cell, nil
 	}
+	return cell, nil
 }
-
-type stagedCol struct {
-	slice   any
-	ticks   []int64
-	bytes   []byte
-	offsets []uint32
-}
-
-type cmdKind uint8
 
 const (
-	cmdFlush cmdKind = iota + 1
-	cmdCommit
-	cmdAbort
+	sinkOpen uint8 = iota
+	sinkCommitted
+	sinkAborted
+	sinkClosed
 )
 
 type insertCmd struct {
-	kind   cmdKind
-	staged []stagedCol
-	reply  chan error
+	commit, abort bool
+	staged        []any
+	reply         chan struct{}
 }
 
 type protoInsertSink struct {
-	specs        []query.InsertColSpec
-	cols         []proto.ColInput
-	input        proto.Input
-	staged       []stagedCol
-	queryID      string
-	obs          *ckexec.Observation
-	tracker      *statsTracker
-	streamCancel context.CancelFunc
-	opCancel     context.CancelFunc
-
-	reqCh      chan insertCmd
-	doDone     chan struct{}
-	doErr      error
-	prevReply  chan error
-	sentBlocks uint64
-	sentRows   uint64
-	sentBytes  uint64
-
-	committed  bool
-	aborted    bool
-	closed     bool
-	finishOnce sync.Once
+	specs                       []query.InsertColSpec
+	input                       proto.Input
+	staged                      []any
+	queryID                     string
+	obs                         *ckexec.Observation
+	tracker                     *statsTracker
+	cancel                      context.CancelFunc
+	reqCh                       chan insertCmd
+	doDone, prevReply           chan struct{}
+	doErr                       error
+	sentBlocks, sentRows, bytes uint64
+	state                       uint8
 }
 
-func (s *protoInsertSink) AppendColumnSlice(colIdx int, slice any) error {
-	if s.closed || s.committed || s.aborted {
+func (s *protoInsertSink) wrapErr(err error) error {
+	return mapDriverError("insert", s.queryID, ckexec.ExecutionStateUnknown, err)
+}
+func (s *protoInsertSink) finishObs(err error) {
+	s.obs.Finish(s.sentRows, s.bytes, false, s.tracker.snapshot(), err)
+}
+func (s *protoInsertSink) Reset()                           { clear(s.staged) }
+func (s *protoInsertSink) Flush(ctx context.Context) error  { return s.flushOrCommit(ctx, false) }
+func (s *protoInsertSink) Commit(ctx context.Context) error { return s.flushOrCommit(ctx, true) }
+func (s *protoInsertSink) stage(colIdx int, val any) error {
+	if s.state != sinkOpen {
 		return validationErr("insert", "chgo: sink already closed or finalized", nil)
 	}
 	if colIdx < 0 || colIdx >= len(s.staged) {
 		return validationErr("insert", fmt.Sprintf("chgo: column index %d out of range [0,%d)", colIdx, len(s.staged)), nil)
 	}
+	s.staged[colIdx] = val
+	return nil
+}
+func (s *protoInsertSink) AppendColumnSlice(colIdx int, slice any) error {
 	if slice == nil {
 		return validationErr("insert", "chgo: nil column slice", nil)
 	}
@@ -1223,287 +713,158 @@ func (s *protoInsertSink) AppendColumnSlice(colIdx int, slice any) error {
 	}
 	cloned := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
 	reflect.Copy(cloned, rv)
-	s.staged[colIdx] = stagedCol{slice: cloned.Interface()}
-	return nil
+	return s.stage(colIdx, cloned.Interface())
 }
-
 func (s *protoInsertSink) AppendColumnTicks(colIdx int, ticks []int64) error {
-	if s.closed || s.committed || s.aborted {
-		return validationErr("insert", "chgo: sink already closed or finalized", nil)
-	}
-	if colIdx < 0 || colIdx >= len(s.staged) {
-		return validationErr("insert", fmt.Sprintf("chgo: column index %d out of range [0,%d)", colIdx, len(s.staged)), nil)
-	}
-	s.staged[colIdx] = stagedCol{ticks: slices.Clone(ticks)}
-	return nil
+	return s.stage(colIdx, mapRows(len(ticks), func(i int) proto.DateTime64 { return proto.DateTime64(ticks[i]) }))
 }
-
 func (s *protoInsertSink) AppendColumnBytes(colIdx int, data []byte, offsets []uint32) error {
-	if s.closed || s.committed || s.aborted {
+	strs := make([]string, len(offsets))
+	var prev uint32
+	for i, off := range offsets {
+		if off < prev || int(off) > len(data) {
+			return validationErr("insert", fmt.Sprintf("chgo: invalid packed string offset %d", off), nil)
+		}
+		strs[i], prev = string(data[prev:off]), off
+	}
+	return s.stage(colIdx, strs)
+}
+func (s *protoInsertSink) flushOrCommit(ctx context.Context, commit bool) error {
+	if commit && s.state == sinkCommitted {
+		return nil
+	}
+	if s.state != sinkOpen {
 		return validationErr("insert", "chgo: sink already closed or finalized", nil)
 	}
-	if colIdx < 0 || colIdx >= len(s.staged) {
-		return validationErr("insert", fmt.Sprintf("chgo: column index %d out of range [0,%d)", colIdx, len(s.staged)), nil)
+	ctx = cmp.Or(ctx, context.Background())
+	if err := ctx.Err(); err != nil {
+		return s.wrapErr(err)
 	}
-	s.staged[colIdx] = stagedCol{bytes: slices.Clone(data), offsets: slices.Clone(offsets)}
-	return nil
-}
-
-func (s *protoInsertSink) Reset() {
-	clear(s.staged)
-}
-
-func (s *protoInsertSink) Flush(ctx context.Context) error {
-	if s.closed || s.committed || s.aborted {
-		return validationErr("insert", "chgo: sink already closed or finalized", nil)
+	rowCount := -1
+	var bytesEst uint64
+	for i, st := range s.staged {
+		if st == nil {
+			continue
+		}
+		bytesEst += estimateSliceBytes(st)
+		if n := reflect.ValueOf(st).Len(); n > 0 {
+			if rowCount >= 0 && n != rowCount {
+				err := validationErr("insert", fmt.Sprintf("chgo: column %q row count %d != %d", s.specs[i].Name, n, rowCount), nil)
+				if commit {
+					s.finishObs(err)
+				}
+				return err
+			}
+			rowCount = n
+		}
 	}
-	if ctx != nil && ctx.Err() != nil {
-		return mapDriverError("insert", s.queryID, ckexec.ExecutionStateUnknown, ctx.Err())
-	}
-	rows, bytesEst, err := validateStaged(s.specs, s.staged)
-	if err != nil {
-		return err
-	}
-	if rows == 0 {
+	rows := uint64(max(rowCount, 0))
+	if !commit && rows == 0 {
 		return nil
 	}
-	snapshot := slices.Clone(s.staged)
-	reply := make(chan error, 1)
-	if err := s.sendCmd(ctx, insertCmd{kind: cmdFlush, staged: snapshot, reply: reply}); err != nil {
-		s.finishObs(err)
-		return err
+	cmd := insertCmd{commit: commit}
+	if !commit {
+		cmd.reply = make(chan struct{})
 	}
-	s.sentRows += rows
-	s.sentBytes += bytesEst
-	clear(s.staged)
-	return nil
-}
-
-func (s *protoInsertSink) Commit(ctx context.Context) error {
-	if s.closed || s.aborted {
-		return validationErr("insert", "chgo: sink already closed or aborted", nil)
+	if rows > 0 {
+		cmd.staged = slices.Clone(s.staged)
 	}
-	if s.committed {
-		return nil
-	}
-	if ctx != nil && ctx.Err() != nil {
-		return mapDriverError("insert", s.queryID, ckexec.ExecutionStateUnknown, ctx.Err())
-	}
-	rows, bytesEst, err := validateStaged(s.specs, s.staged)
-	if err != nil {
-		s.finishObs(err)
-		return err
-	}
-	snapshot := slices.Clone(s.staged)
-	reply := make(chan error, 1)
-	if err := s.sendCmd(ctx, insertCmd{kind: cmdCommit, staged: snapshot, reply: reply}); err != nil {
-		s.finishObs(err)
-		return err
-	}
-	select {
-	case <-s.doDone:
-	case <-ctxDone(ctx):
-		s.streamCancel()
-		<-s.doDone
-		mapped := mapDriverError("insert", s.queryID, ckexec.ExecutionStateUnknown, ctx.Err())
-		s.finishObs(mapped)
-		return mapped
-	}
-	if s.doErr != nil {
-		mapped := mapDriverError("insert", s.queryID, ckexec.ExecutionStateUnknown, s.doErr)
-		s.finishObs(mapped)
-		return mapped
-	}
-	s.sentRows += rows
-	s.sentBytes += bytesEst
-	clear(s.staged)
-	s.committed = true
-	s.finishObs(nil)
-	return nil
-}
-
-func (s *protoInsertSink) Abort(ctx context.Context) error {
-	if s.aborted || s.committed {
-		return nil
-	}
-	s.aborted = true
-	clear(s.staged)
-
-	reply := make(chan error, 1)
 	var err error
 	select {
-	case s.reqCh <- insertCmd{kind: cmdAbort, reply: reply}:
+	case s.reqCh <- cmd:
 		select {
-		case err = <-reply:
+		case <-cmd.reply:
 		case <-s.doDone:
+			err = s.doErr
+		case <-ctx.Done():
+			err = ctx.Err()
 		}
 	case <-s.doDone:
-	default:
-		s.streamCancel()
+		err = cmp.Or(s.doErr, error(validationErr("insert", "chgo: insert stream closed unexpectedly", nil)))
+	case <-ctx.Done():
+		err = ctx.Err()
 	}
-	s.streamCancel()
+	if err != nil {
+		s.cancel()
+		<-s.doDone
+		err = s.wrapErr(err)
+		s.finishObs(err)
+		return err
+	}
+	s.sentRows, s.bytes = s.sentRows+rows, s.bytes+bytesEst
+	clear(s.staged)
+	if commit {
+		s.state = sinkCommitted
+		s.finishObs(nil)
+	}
+	return nil
+}
+func (s *protoInsertSink) Abort(_ context.Context) error {
+	if s.state != sinkOpen {
+		return nil
+	}
+	s.state = sinkAborted
+	clear(s.staged)
+	select {
+	case s.reqCh <- insertCmd{abort: true}:
+	case <-s.doDone:
+	default:
+		s.cancel()
+	}
 	<-s.doDone
-
-	if err == nil && s.doErr != nil && !errors.Is(s.doErr, context.Canceled) {
-		err = mapDriverError("insert", s.queryID, ckexec.ExecutionStateUnknown, s.doErr)
+	s.cancel()
+	var err error
+	if s.doErr != nil && !errors.Is(s.doErr, context.Canceled) {
+		err = s.wrapErr(s.doErr)
 	}
 	s.finishObs(err)
 	return err
 }
-
 func (s *protoInsertSink) Close() error {
-	if s.closed {
+	if s.state == sinkClosed {
 		return nil
 	}
-	s.closed = true
-	var err error
-	if !s.committed && !s.aborted {
-		err = s.Abort(context.Background())
-	} else {
-		s.streamCancel()
-		<-s.doDone
-	}
-	s.finishObs(nil)
-	s.opCancel()
-	return err
-}
-
-func (s *protoInsertSink) sendCmd(ctx context.Context, cmd insertCmd) error {
-	select {
-	case s.reqCh <- cmd:
-	case <-s.doDone:
-		if s.doErr != nil {
-			return mapDriverError("insert", s.queryID, ckexec.ExecutionStateUnknown, s.doErr)
-		}
-		return validationErr("insert", "chgo: insert stream closed unexpectedly", nil)
-	case <-ctxDone(ctx):
-		s.streamCancel()
-		<-s.doDone
-		return mapDriverError("insert", s.queryID, ckexec.ExecutionStateUnknown, ctx.Err())
-	}
-
-	select {
-	case err := <-cmd.reply:
+	if s.state == sinkOpen {
+		err := s.Abort(context.Background())
+		s.state = sinkClosed
 		return err
-	case <-s.doDone:
-		if s.doErr != nil {
-			return mapDriverError("insert", s.queryID, ckexec.ExecutionStateUnknown, s.doErr)
-		}
-		return nil
-	case <-ctxDone(ctx):
-		s.streamCancel()
-		<-s.doDone
-		return mapDriverError("insert", s.queryID, ckexec.ExecutionStateUnknown, ctx.Err())
 	}
+	s.state = sinkClosed
+	s.cancel()
+	<-s.doDone
+	s.finishObs(nil)
+	return nil
 }
-
 func (s *protoInsertSink) onInput(ctx context.Context) error {
 	if s.prevReply != nil {
-		s.prevReply <- nil
+		close(s.prevReply)
 		s.prevReply = nil
 	}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case cmd := <-s.reqCh:
-		switch cmd.kind {
-		case cmdAbort:
-			s.input.Reset()
-			cmd.reply <- nil
+		s.input.Reset()
+		if cmd.abort {
 			if s.sentBlocks == 0 {
 				return io.EOF
 			}
 			return context.Canceled
-		case cmdFlush:
-			s.input.Reset()
-			if err := s.encodeStaged(cmd.staged); err != nil {
-				cmd.reply <- err
-				return err
+		}
+		for i, st := range cmd.staged {
+			if err := appendProtoInputCol(s.input[i].Data, s.specs[i].TypeSQL, st); err != nil {
+				return mapDriverError("insert", s.queryID, ckexec.ExecutionStateNotSent, fmt.Errorf("column %q: %w", s.specs[i].Name, err))
 			}
+		}
+		if len(cmd.staged) > 0 {
 			s.sentBlocks++
-			s.prevReply = cmd.reply
-			return nil
-		case cmdCommit:
-			s.input.Reset()
-			if rows, _, _ := validateStaged(s.specs, cmd.staged); rows > 0 {
-				if err := s.encodeStaged(cmd.staged); err != nil {
-					cmd.reply <- err
-					return err
-				}
-				s.sentBlocks++
-			}
-			cmd.reply <- nil
+		}
+		if cmd.commit {
 			return io.EOF
-		default:
-			err := validationErr("insert", "chgo: unknown insert command", nil)
-			cmd.reply <- err
-			return err
 		}
+		s.prevReply = cmd.reply
+		return nil
 	}
-}
-
-func (s *protoInsertSink) encodeStaged(staged []stagedCol) error {
-	for i, st := range staged {
-		if err := appendProtoInputCol(s.cols[i], s.specs[i].TypeSQL, st); err != nil {
-			return mapDriverError("insert", s.queryID, ckexec.ExecutionStateNotSent, fmt.Errorf("column %q: %w", s.specs[i].Name, err))
-		}
-	}
-	return nil
-}
-
-func (s *protoInsertSink) finishObs(err error) {
-	s.finishOnce.Do(func() {
-		s.obs.Finish(s.sentRows, s.sentBytes, false, s.tracker.snapshot(), err)
-	})
-}
-
-func validateStaged(specs []query.InsertColSpec, staged []stagedCol) (uint64, uint64, error) {
-	rowCount := -1
-	var bytesEst uint64
-	for i, st := range staged {
-		n, b := stagedStats(st)
-		bytesEst += b
-		if n == 0 {
-			continue
-		}
-		if rowCount < 0 {
-			rowCount = n
-		} else if n != rowCount {
-			return 0, 0, validationErr("insert", fmt.Sprintf("chgo: column %q row count %d != %d", specs[i].Name, n, rowCount), nil)
-		}
-	}
-	if rowCount <= 0 {
-		return 0, 0, nil
-	}
-	return uint64(rowCount), bytesEst, nil
-}
-
-func stagedStats(st stagedCol) (int, uint64) {
-	if st.ticks != nil {
-		return len(st.ticks), uint64(len(st.ticks) * 8)
-	}
-	if st.offsets != nil {
-		return len(st.offsets), uint64(len(st.bytes))
-	}
-	if st.slice != nil {
-		rv := reflect.ValueOf(st.slice)
-		return rv.Len(), estimateSliceBytes(rv)
-	}
-	return 0, 0
-}
-
-func buildProtoInput(specs []query.InsertColSpec) ([]proto.ColInput, proto.Input, error) {
-	cols := make([]proto.ColInput, len(specs))
-	input := make(proto.Input, len(specs))
-	for i, spec := range specs {
-		col, err := inferProtoColumn(proto.ColumnType(spec.TypeSQL))
-		if err != nil {
-			return nil, nil, fmt.Errorf("chgo: column %q (%s): %w", spec.Name, spec.TypeSQL, err)
-		}
-		cols[i] = col
-		input[i] = proto.InputColumn{Name: spec.Name, Data: col}
-	}
-	return cols, input, nil
 }
 
 func inferProtoColumn(t proto.ColumnType) (proto.Column, error) {
@@ -1517,599 +878,204 @@ func inferProtoColumn(t proto.ColumnType) (proto.Column, error) {
 	case proto.ColumnTypeLowCardinality.Sub(proto.ColumnTypeBFloat16):
 		return new(proto.ColBFloat16).LowCardinality(), nil
 	}
-	auto := &proto.ColAuto{}
+	var auto proto.ColAuto
 	if err := auto.Infer(t); err != nil {
 		return nil, err
 	}
 	return auto.Data, nil
 }
-
-func appendProtoInputCol(col proto.ColInput, typeSQL string, st stagedCol) error {
-	if st.ticks != nil {
-		dt64, ok := col.(*proto.ColDateTime64)
-		if !ok {
-			return fmt.Errorf("AppendColumnTicks requires DateTime64 column, got %T", col)
-		}
-		for _, tk := range st.ticks {
-			dt64.AppendRaw(proto.DateTime64(tk))
-		}
+func u128(lo, hi uint64) proto.UInt128 { return proto.UInt128{Low: lo, High: hi} }
+func appendProtoInputCol(col proto.ColInput, typeSQL string, slice any) error {
+	if slice == nil {
 		return nil
 	}
-	if st.offsets != nil {
-		sc, ok := col.(*proto.ColStr)
-		if !ok {
-			return fmt.Errorf("AppendColumnBytes requires String column, got %T", col)
-		}
-		var prev uint32
-		for _, off := range st.offsets {
-			if off < prev || int(off) > len(st.bytes) {
-				return fmt.Errorf("invalid packed string offset %d (prev=%d, len=%d)", off, prev, len(st.bytes))
-			}
-			sc.AppendBytes(st.bytes[prev:off])
-			prev = off
-		}
-		return nil
-	}
-	if st.slice == nil {
-		return nil
-	}
-
-	switch s := st.slice.(type) {
-	case []int8:
-		c, ok := col.(*proto.ColInt8)
-		if !ok {
-			return typeMismatchErr(col, s)
-		}
-		c.AppendArr(s)
-	case []int16:
-		c, ok := col.(*proto.ColInt16)
-		if !ok {
-			return typeMismatchErr(col, s)
-		}
-		c.AppendArr(s)
-	case []int32:
-		c, ok := col.(*proto.ColInt32)
-		if !ok {
-			return typeMismatchErr(col, s)
-		}
-		c.AppendArr(s)
-	case []int64:
-		c, ok := col.(*proto.ColInt64)
-		if !ok {
-			return typeMismatchErr(col, s)
-		}
-		c.AppendArr(s)
-	case []uint8:
-		c, ok := col.(*proto.ColUInt8)
-		if !ok {
-			return typeMismatchErr(col, s)
-		}
-		c.AppendArr(s)
-	case []uint16:
-		c, ok := col.(*proto.ColUInt16)
-		if !ok {
-			return typeMismatchErr(col, s)
-		}
-		c.AppendArr(s)
-	case []uint32:
-		c, ok := col.(*proto.ColUInt32)
-		if !ok {
-			return typeMismatchErr(col, s)
-		}
-		c.AppendArr(s)
-	case []uint64:
-		c, ok := col.(*proto.ColUInt64)
-		if !ok {
-			return typeMismatchErr(col, s)
-		}
-		c.AppendArr(s)
-	case []float32:
-		c, ok := col.(*proto.ColFloat32)
-		if !ok {
-			return typeMismatchErr(col, s)
-		}
-		c.AppendArr(s)
-	case []float64:
-		c, ok := col.(*proto.ColFloat64)
-		if !ok {
-			return typeMismatchErr(col, s)
-		}
-		c.AppendArr(s)
-	case []bool:
-		c, ok := col.(*proto.ColBool)
-		if !ok {
-			return typeMismatchErr(col, s)
-		}
-		c.AppendArr(s)
-	case []string:
-		return appendStringSlice(col, s)
-	case [][]byte:
-		c, ok := col.(*proto.ColBytes)
-		if !ok {
-			return typeMismatchErr(col, s)
-		}
-		c.AppendArr(s)
-	case []cktype.BFloat16:
-		c, ok := col.(*proto.ColBFloat16)
-		if !ok {
-			return typeMismatchErr(col, s)
-		}
-		for _, v := range s {
-			*c = append(*c, v.Bits())
-		}
-	case []cktype.UUID:
-		c, ok := col.(*proto.ColUUID)
-		if !ok {
-			return typeMismatchErr(col, s)
-		}
-		for _, u := range s {
-			c.Append(uuid.UUID(u))
-		}
-	case []cktype.Date:
-		c, ok := col.(*proto.ColDate)
-		if !ok {
-			return typeMismatchErr(col, s)
-		}
-		for _, d := range s {
-			*c = append(*c, proto.Date(d))
-		}
-	case []cktype.Date32:
-		c, ok := col.(*proto.ColDate32)
-		if !ok {
-			return typeMismatchErr(col, s)
-		}
-		for _, d := range s {
-			*c = append(*c, proto.Date32(d))
-		}
-	case []time.Time:
-		return appendTimeSlice(col, s)
-	case []cktype.DateTime64:
-		c, ok := col.(*proto.ColDateTime64)
-		if !ok {
-			return typeMismatchErr(col, s)
-		}
-		for _, dt := range s {
-			c.AppendRaw(proto.DateTime64(dt.Ticks()))
-		}
-	case []cktype.Ticks64:
-		c, ok := col.(*proto.ColDateTime64)
-		if !ok {
-			return typeMismatchErr(col, s)
-		}
-		for _, tk := range s {
-			c.AppendRaw(proto.DateTime64(tk.Ticks))
-		}
-	case []cktype.Int128:
-		c, ok := col.(*proto.ColInt128)
-		if !ok {
-			return typeMismatchErr(col, s)
-		}
-		for _, v := range s {
-			c.Append(proto.Int128{Low: v[0], High: v[1]})
-		}
-	case []cktype.UInt128:
-		c, ok := col.(*proto.ColUInt128)
-		if !ok {
-			return typeMismatchErr(col, s)
-		}
-		for _, v := range s {
-			c.Append(proto.UInt128{Low: v[0], High: v[1]})
-		}
-	case []cktype.Int256:
-		c, ok := col.(*proto.ColInt256)
-		if !ok {
-			return typeMismatchErr(col, s)
-		}
-		for _, v := range s {
-			c.Append(proto.Int256{Low: proto.UInt128{Low: v[0], High: v[1]}, High: proto.UInt128{Low: v[2], High: v[3]}})
-		}
-	case []cktype.UInt256:
-		c, ok := col.(*proto.ColUInt256)
-		if !ok {
-			return typeMismatchErr(col, s)
-		}
-		for _, v := range s {
-			c.Append(proto.UInt256{Low: proto.UInt128{Low: v[0], High: v[1]}, High: proto.UInt128{Low: v[2], High: v[3]}})
-		}
-	case []cktype.Decimal:
-		return appendDecimalSlice(col, typeSQL, s)
-	case []netip.Addr:
-		return appendIPSlice(col, s)
-	default:
-		return appendReflectSlice(col, typeSQL, st.slice)
-	}
-	return nil
-}
-
-func appendStringSlice(col proto.ColInput, s []string) error {
-	switch c := col.(type) {
-	case *proto.ColStr:
-		c.AppendArr(s)
-		return nil
-	case *proto.ColFixedStr:
-		for _, v := range s {
-			c.Append([]byte(v))
-		}
-		return nil
-	case *proto.ColEnum:
-		c.AppendArr(s)
-		return nil
-	case *proto.ColLowCardinality[string]:
-		c.AppendArr(s)
-		return nil
-	default:
-		return typeMismatchErr(col, s)
-	}
-}
-
-func appendTimeSlice(col proto.ColInput, s []time.Time) error {
-	switch c := col.(type) {
-	case *proto.ColDateTime:
-		c.AppendArr(s)
-		return nil
-	case *proto.ColDateTime64:
-		c.AppendArr(s)
-		return nil
-	default:
-		return typeMismatchErr(col, s)
-	}
-}
-
-func appendIPSlice(col proto.ColInput, s []netip.Addr) error {
-	switch c := col.(type) {
-	case *proto.ColIPv4:
-		for _, a := range s {
-			if !a.Is4() {
-				return fmt.Errorf("expected IPv4 address, got %v", a)
-			}
-			c.Append(proto.ToIPv4(a))
-		}
-		return nil
-	case *proto.ColIPv6:
-		for _, a := range s {
-			c.Append(proto.ToIPv6(a))
-		}
-		return nil
-	default:
-		return typeMismatchErr(col, s)
-	}
-}
-
-func appendDecimalSlice(col proto.ColInput, typeSQL string, s []cktype.Decimal) error {
-	prec, scale := parseDecimalMeta(typeSQL, 38, 0)
-	spec, err := cktype.NewDecimalSpec(prec, scale)
-	if err != nil {
-		return err
-	}
-	var buf [32]byte
-	for i, d := range s {
-		raw, err := spec.AppendBinary(buf[:0], d)
-		if err != nil {
-			return fmt.Errorf("row %d: %w", i, err)
-		}
-		if err := appendDecimalBinary(col, raw); err != nil {
-			return fmt.Errorf("row %d: %w", i, err)
-		}
-	}
-	return nil
-}
-
-func appendDecimalBinary(col proto.ColInput, raw []byte) error {
-	switch c := col.(type) {
-	case *proto.ColDecimal32:
-		if len(raw) != 4 {
-			return fmt.Errorf("expected 4-byte Decimal32, got %d", len(raw))
-		}
-		c.Append(proto.Decimal32(int32(binary.LittleEndian.Uint32(raw))))
-	case *proto.ColDecimal64:
-		if len(raw) != 8 {
-			return fmt.Errorf("expected 8-byte Decimal64, got %d", len(raw))
-		}
-		c.Append(proto.Decimal64(int64(binary.LittleEndian.Uint64(raw))))
-	case *proto.ColDecimal128:
-		if len(raw) != 16 {
-			return fmt.Errorf("expected 16-byte Decimal128, got %d", len(raw))
-		}
-		c.Append(proto.Decimal128{
-			Low:  binary.LittleEndian.Uint64(raw[0:8]),
-			High: binary.LittleEndian.Uint64(raw[8:16]),
-		})
-	case *proto.ColDecimal256:
-		if len(raw) != 32 {
-			return fmt.Errorf("expected 32-byte Decimal256, got %d", len(raw))
-		}
-		c.Append(proto.Decimal256{
-			Low:  proto.UInt128{Low: binary.LittleEndian.Uint64(raw[0:8]), High: binary.LittleEndian.Uint64(raw[8:16])},
-			High: proto.UInt128{Low: binary.LittleEndian.Uint64(raw[16:24]), High: binary.LittleEndian.Uint64(raw[24:32])},
-		})
-	default:
-		return fmt.Errorf("expected Decimal proto column, got %T", col)
-	}
-	return nil
-}
-
-func appendReflectSlice(col proto.ColInput, typeSQL string, slice any) error {
 	rv := reflect.ValueOf(slice)
-	if !strings.HasPrefix(typeSQL, "Nullable(") {
-		return typeMismatchErr(col, slice)
+	if m := reflect.ValueOf(col).MethodByName("AppendArr"); m.IsValid() && m.Type().NumIn() == 1 && m.Type().NumOut() == 0 && m.Type().In(0) == rv.Type() {
+		m.Call([]reflect.Value{rv})
+		return nil
 	}
-	colVal := reflect.ValueOf(col)
-	if colVal.Kind() != reflect.Pointer {
-		return typeMismatchErr(col, slice)
-	}
-	elem := colVal.Elem()
-	nullsField := elem.FieldByName("Nulls")
-	valuesField := elem.FieldByName("Values")
-	if !nullsField.IsValid() || !valuesField.IsValid() {
-		return typeMismatchErr(col, slice)
-	}
-	nulls, ok := nullsField.Addr().Interface().(*proto.ColUInt8)
-	if !ok {
-		return typeMismatchErr(col, slice)
-	}
-	innerCol, ok := valuesField.Interface().(proto.ColInput)
-	if !ok {
-		return typeMismatchErr(col, slice)
-	}
-	innerSQL := unwrapTypeSQL(typeSQL)
-	n := rv.Len()
-	for i := range n {
-		val, isNull := unwrapNullableOrOption(rv.Index(i).Interface())
-		if isNull {
-			nulls.Append(1)
-			if err := appendZeroRow(innerCol); err != nil {
-				return err
+	var nulls *proto.ColUInt8
+	inner, innerSQL := col, typeSQL
+	if cv := reflect.ValueOf(col); strings.HasPrefix(typeSQL, "Nullable(") && cv.Kind() == reflect.Pointer {
+		if nf, vf := cv.Elem().FieldByName("Nulls"), cv.Elem().FieldByName("Values"); nf.IsValid() && vf.IsValid() {
+			nCol, okN := nf.Addr().Interface().(*proto.ColUInt8)
+			vCol, okV := vf.Interface().(proto.ColInput)
+			if okN && okV {
+				nulls, inner, innerSQL = nCol, vCol, unwrapTypeSQL(typeSQL)
 			}
-			continue
 		}
-		nulls.Append(0)
-		oneSlice := reflect.MakeSlice(reflect.SliceOf(reflect.TypeOf(val)), 1, 1)
-		oneSlice.Index(0).Set(reflect.ValueOf(val))
-		if err := appendProtoInputCol(innerCol, innerSQL, stagedCol{slice: oneSlice.Interface()}); err != nil {
+	}
+	for i := range rv.Len() {
+		val := rv.Index(i).Interface()
+		if nulls != nil {
+			if a, ok := val.(interface{ AnyValue() (any, bool) }); ok {
+				val, _ = a.AnyValue()
+			}
+			var isNull uint8
+			if val == nil {
+				isNull = 1
+			}
+			nulls.Append(isNull)
+		}
+		if err := appendProtoRow(inner, innerSQL, val); err != nil {
 			return err
 		}
 	}
 	return nil
 }
-
-func appendZeroRow(col proto.ColInput) error {
-	switch c := col.(type) {
-	case *proto.ColInt8:
-		c.Append(0)
-	case *proto.ColInt16:
-		c.Append(0)
-	case *proto.ColInt32:
-		c.Append(0)
-	case *proto.ColInt64:
-		c.Append(0)
-	case *proto.ColUInt8:
-		c.Append(0)
-	case *proto.ColUInt16:
-		c.Append(0)
-	case *proto.ColUInt32:
-		c.Append(0)
-	case *proto.ColUInt64:
-		c.Append(0)
-	case *proto.ColFloat32:
-		c.Append(0)
-	case *proto.ColFloat64:
-		c.Append(0)
-	case *proto.ColBool:
-		c.Append(false)
-	case *proto.ColStr:
-		c.Append("")
-	case *proto.ColUUID:
-		c.Append(uuid.UUID{})
-	case *proto.ColDate:
-		*c = append(*c, 0)
-	case *proto.ColDate32:
-		*c = append(*c, 0)
-	case *proto.ColDateTime:
-		c.Append(time.Unix(0, 0).UTC())
-	case *proto.ColDateTime64:
-		c.AppendRaw(0)
-	case *proto.ColDecimal32:
-		c.Append(0)
-	case *proto.ColDecimal64:
-		c.Append(0)
-	case *proto.ColDecimal128:
-		c.Append(proto.Decimal128{})
-	case *proto.ColDecimal256:
-		c.Append(proto.Decimal256{})
-	default:
-		return fmt.Errorf("chgo: unsupported nullable inner column %T", col)
-	}
-	return nil
-}
-
-func unwrapNullableOrOption(v any) (any, bool) {
+func appendProtoRow(col proto.ColInput, typeSQL string, v any) error {
 	switch x := v.(type) {
-	case interface {
-		IsPresent() bool
-		IsNull() bool
-		AnyValue() (any, bool)
-	}:
-		if !x.IsPresent() || x.IsNull() {
-			return nil, true
+	case nil:
+		switch c := col.(type) {
+		case *proto.ColDateTime:
+			v = time.Unix(0, 0).UTC()
+		case *proto.ColDateTime64:
+			v = proto.DateTime64(0)
+		case *proto.ColFixedStr:
+			v = make([]byte, c.Size)
 		}
-		inner, _ := x.AnyValue()
-		return inner, false
-	case interface {
-		AnyValue() (any, bool)
-	}:
-		inner, ok := x.AnyValue()
-		return inner, !ok
-	default:
-		return v, v == nil
-	}
-}
-
-func typeMismatchErr(col proto.ColInput, slice any) error {
-	return fmt.Errorf("chgo: cannot append %T into proto column %T (%s)", slice, col, col.Type())
-}
-
-func unwrapTypeSQL(typeSQL string) string {
-	for {
-		switch {
-		case strings.HasPrefix(typeSQL, "Nullable(") && strings.HasSuffix(typeSQL, ")"):
-			typeSQL = typeSQL[len("Nullable(") : len(typeSQL)-1]
-		case strings.HasPrefix(typeSQL, "LowCardinality(") && strings.HasSuffix(typeSQL, ")"):
-			typeSQL = typeSQL[len("LowCardinality(") : len(typeSQL)-1]
-		default:
-			return typeSQL
+	case string:
+		if _, ok := col.(*proto.ColFixedStr); ok {
+			v = []byte(x)
+		}
+	case cktype.BFloat16:
+		if _, ok := col.(*proto.ColBFloat16); ok {
+			v = x.Bits()
+		}
+	case cktype.UUID:
+		v = uuid.UUID(x)
+	case cktype.Date:
+		v = proto.Date(x)
+	case cktype.Date32:
+		v = proto.Date32(x)
+	case cktype.DateTime64:
+		v = proto.DateTime64(x.Ticks())
+	case cktype.Ticks64:
+		v = proto.DateTime64(x.Ticks)
+	case cktype.Int128:
+		v = proto.Int128{Low: x[0], High: x[1]}
+	case cktype.UInt128:
+		v = u128(x[0], x[1])
+	case cktype.Int256:
+		v = proto.Int256{Low: u128(x[0], x[1]), High: u128(x[2], x[3])}
+	case cktype.UInt256:
+		v = proto.UInt256{Low: u128(x[0], x[1]), High: u128(x[2], x[3])}
+	case netip.Addr:
+		if _, ok := col.(*proto.ColIPv6); ok {
+			v = proto.ToIPv6(x)
+		} else if !x.Is4() {
+			return fmt.Errorf("expected IPv4 address, got %v", x)
+		} else {
+			v = proto.ToIPv4(x)
+		}
+	case cktype.Decimal:
+		spec, err := cktype.NewDecimalSpec(parseDecimalMeta(typeSQL, 38, 0))
+		if err != nil {
+			return err
+		}
+		var buf [32]byte
+		raw, err := spec.AppendBinary(buf[:0], x)
+		if err != nil {
+			return err
+		}
+		u64 := binary.LittleEndian.Uint64
+		switch len(raw) {
+		case 4:
+			v = proto.Decimal32(int32(binary.LittleEndian.Uint32(raw)))
+		case 8:
+			v = proto.Decimal64(int64(u64(raw)))
+		case 16:
+			v = proto.Decimal128{Low: u64(raw[0:]), High: u64(raw[8:])}
+		case 32:
+			v = proto.Decimal256{Low: u128(u64(raw[0:]), u64(raw[8:])), High: u128(u64(raw[16:]), u64(raw[24:]))}
 		}
 	}
+	if dt, ok := col.(*proto.ColDateTime64); ok {
+		if raw, ok := v.(proto.DateTime64); ok {
+			dt.AppendRaw(raw)
+			return nil
+		}
+	}
+	valFor := func(t reflect.Type) (reflect.Value, bool) {
+		if v == nil {
+			return reflect.Zero(t), true
+		}
+		vv := reflect.ValueOf(v)
+		return vv, vv.Type() == t
+	}
+	cv := reflect.ValueOf(col)
+	if cv.Kind() == reflect.Pointer && cv.Elem().Kind() == reflect.Slice {
+		if vv, ok := valFor(cv.Elem().Type().Elem()); ok {
+			cv.Elem().Set(reflect.Append(cv.Elem(), vv))
+			return nil
+		}
+	}
+	if m := cv.MethodByName("Append"); m.IsValid() && m.Type().NumIn() == 1 && m.Type().NumOut() == 0 {
+		if vv, ok := valFor(m.Type().In(0)); ok {
+			m.Call([]reflect.Value{vv})
+			return nil
+		}
+	}
+	return fmt.Errorf("chgo: cannot append %T into proto column %T (%s)", v, col, col.Type())
 }
 
+func unwrapTypeSQL(s string) string {
+	for _, p := range [...]string{"LowCardinality(", "Nullable("} {
+		if inner, ok := strings.CutPrefix(s, p); ok && strings.HasSuffix(inner, ")") {
+			return unwrapTypeSQL(inner[:len(inner)-1])
+		}
+	}
+	return s
+}
 func parseDecimalMeta(typeSQL string, defPrec, defScale uint8) (uint8, uint8) {
-	base := unwrapTypeSQL(typeSQL)
-	switch {
-	case strings.HasPrefix(base, "Decimal32("):
-		if s, ok := parseSingleUint8(base[len("Decimal32(") : len(base)-1]); ok {
-			return 9, s
+	inner, ok := strings.CutSuffix(unwrapTypeSQL(typeSQL), ")")
+	prefix, args, hasParen := strings.Cut(inner, "(")
+	if !ok || !hasParen {
+		return defPrec, defScale
+	}
+	if p, ok := decimalPrecs[prefix]; ok {
+		if s, err := strconv.ParseUint(strings.TrimSpace(args), 10, 8); err == nil {
+			return p, uint8(s)
 		}
-	case strings.HasPrefix(base, "Decimal64("):
-		if s, ok := parseSingleUint8(base[len("Decimal64(") : len(base)-1]); ok {
-			return 18, s
-		}
-	case strings.HasPrefix(base, "Decimal128("):
-		if s, ok := parseSingleUint8(base[len("Decimal128(") : len(base)-1]); ok {
-			return 38, s
-		}
-	case strings.HasPrefix(base, "Decimal256("):
-		if s, ok := parseSingleUint8(base[len("Decimal256(") : len(base)-1]); ok {
-			return 76, s
-		}
-	case strings.HasPrefix(base, "Decimal(") && strings.HasSuffix(base, ")"):
-		inner := base[len("Decimal(") : len(base)-1]
-		pStr, sStr, ok := strings.Cut(inner, ",")
-		if ok {
-			p, okP := parseSingleUint8(pStr)
-			sc, okS := parseSingleUint8(sStr)
-			if okP && okS {
-				return p, sc
-			}
+	} else if pStr, sStr, ok := strings.Cut(args, ","); prefix == "Decimal" && ok {
+		p, errP := strconv.ParseUint(strings.TrimSpace(pStr), 10, 8)
+		sc, errS := strconv.ParseUint(strings.TrimSpace(sStr), 10, 8)
+		if errP == nil && errS == nil {
+			return uint8(p), uint8(sc)
 		}
 	}
 	return defPrec, defScale
 }
-
-func parseSingleUint8(s string) (uint8, bool) {
-	n, err := strconv.ParseUint(strings.TrimSpace(s), 10, 8)
-	return uint8(n), err == nil
-}
-
-func int256ToSignedBigInt(v proto.Int256) *big.Int {
-	var raw [32]byte
-	binary.BigEndian.PutUint64(raw[0:8], v.High.High)
-	binary.BigEndian.PutUint64(raw[8:16], v.High.Low)
-	binary.BigEndian.PutUint64(raw[16:24], v.Low.High)
-	binary.BigEndian.PutUint64(raw[24:32], v.Low.Low)
-	neg := raw[0]&0x80 != 0
-	if !neg {
-		return new(big.Int).SetBytes(raw[:])
-	}
-	var inv [32]byte
-	for i := range raw {
-		inv[i] = ^raw[i]
-	}
-	out := new(big.Int).SetBytes(inv[:])
-	out.Add(out, big.NewInt(1))
-	return out.Neg(out)
-}
-
-func estimateSliceBytes(rv reflect.Value) uint64 {
-	n := rv.Len()
-	if n == 0 {
+func estimateSliceBytes(v any) uint64 {
+	if v == nil {
 		return 0
 	}
-	elem := rv.Type().Elem()
-	if elem.Kind() == reflect.String {
+	if ss, ok := v.([]string); ok {
 		var b uint64
-		for i := range n {
-			b += uint64(rv.Index(i).Len())
+		for _, s := range ss {
+			b += uint64(len(s))
 		}
 		return b
 	}
-	return uint64(n) * uint64(max(elem.Size(), 1))
+	rv := reflect.ValueOf(v)
+	return uint64(rv.Len()) * uint64(max(rv.Type().Elem().Size(), 1))
 }
-
-func estimateBlockBytes(blk ckexec.ColumnBlock) uint64 {
-	cols := blk.Columns()
-	var total uint64
-	for i := range cols {
-		cd, err := blk.Column(i)
-		if err != nil {
-			continue
-		}
-		if data, _, ok := cd.RawBytes(); ok {
-			total += uint64(len(data))
-			continue
-		}
-		if sl := cd.RawSlice(); sl != nil {
-			total += estimateSliceBytes(reflect.ValueOf(sl))
-		}
-	}
-	return total
-}
-
-func ctxDone(ctx context.Context) <-chan struct{} {
-	if ctx == nil {
-		return nil
-	}
-	return ctx.Done()
-}
-
-func statementOp(sqlText, fallback string) string {
-	op, _, _ := strings.Cut(strings.TrimSpace(sqlText), " ")
-	if op == "" {
-		return fallback
-	}
-	return strings.ToUpper(op)
-}
-
 func validationErr(op, msg string, cause error) *ckexec.Error {
-	e := ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, msg, cause)
-	e.Operation = op
-	return e
+	return &ckexec.Error{Kind: ckexec.ErrorKindClientValidation, ExecutionState: ckexec.ExecutionStateNotSent, Operation: op, Message: msg, Cause: cause}
 }
 
 func mapDriverError(op, queryID string, defaultState ckexec.ExecutionState, err error) error {
-	if err == nil {
-		return nil
-	}
-	if ckexec.IsClickHouseError(err) || ckexec.IsDecodeError(err) {
+	if err == nil || ckexec.IsClickHouseError(err) || ckexec.IsDecodeError(err) {
 		return err
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		e := ckexec.NewError(ckexec.ErrorKindTimeout, defaultState, err.Error(), err)
-		e.Operation, e.QueryID = op, queryID
-		return e
-	}
-	if errors.Is(err, context.Canceled) {
-		e := ckexec.NewError(ckexec.ErrorKindAborted, defaultState, err.Error(), err)
-		e.Operation, e.QueryID = op, queryID
-		return e
-	}
 	if ex, ok := ch.AsException(err); ok && ex != nil {
-		return &ckexec.Error{
-			Kind:           ckexec.ErrorKindRequestFailed,
-			ExecutionState: ckexec.ExecutionStateRejected,
-			Operation:      op,
-			QueryID:        queryID,
-			ClickHouseCode: int(ex.Code),
-			ClickHouseName: ex.Name,
-			Message:        ex.Message,
-			Exception: &ckexec.ServerException{
-				Code:    int(ex.Code),
-				Name:    ex.Name,
-				Message: ex.Message,
-				Stack:   ex.Stack,
-			},
-			Cause: err,
-		}
+		return &ckexec.Error{Kind: ckexec.ErrorKindRequestFailed, ExecutionState: ckexec.ExecutionStateRejected, Operation: op, QueryID: queryID, ClickHouseCode: int(ex.Code), ClickHouseName: ex.Name, Message: ex.Message, Exception: &ckexec.ServerException{Code: int(ex.Code), Name: ex.Name, Message: ex.Message, Stack: ex.Stack}, Cause: err}
 	}
-	e := ckexec.NewError(ckexec.ErrorKindRequestFailed, defaultState, err.Error(), err)
-	e.Operation, e.QueryID = op, queryID
-	return e
+	kind := ckexec.ErrorKindRequestFailed
+	if errors.Is(err, context.DeadlineExceeded) {
+		kind = ckexec.ErrorKindTimeout
+	} else if errors.Is(err, context.Canceled) {
+		kind = ckexec.ErrorKindAborted
+	}
+	return &ckexec.Error{Kind: kind, ExecutionState: defaultState, Operation: op, QueryID: queryID, Message: err.Error(), Cause: err}
 }

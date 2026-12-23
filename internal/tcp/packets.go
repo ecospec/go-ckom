@@ -20,31 +20,17 @@ import (
 	"github.com/ecospec/go-ckom/internal/wire"
 )
 
-type Progress struct {
-	Rows, Bytes, TotalRows, WroteRows, WroteBytes, ElapsedNs uint64
-}
+type Progress struct{ Rows, Bytes, TotalRows, WroteRows, WroteBytes, ElapsedNs uint64 }
 
 type ProfileInfo struct {
-	Rows, Blocks, Bytes       uint64
-	AppliedLimit              bool
-	RowsBeforeLimit           uint64
-	CalculatedRowsBeforeLimit bool
+	Rows, Blocks, Bytes, RowsBeforeLimit    uint64
+	AppliedLimit, CalculatedRowsBeforeLimit bool
 }
 
-type TableColumns struct {
-	First, Second string
-}
-
-// Handlers run synchronously during the exchange. Profile events and logs
-// expose the server's named columns and preserve their original wire types.
 type Handlers struct {
-	OnProgress      func(Progress)
-	OnProfileInfo   func(ProfileInfo)
-	OnTotals        func(*nativeblock.Block)
-	OnExtremes      func(*nativeblock.Block)
-	OnProfileEvents func(*nativeblock.Block)
-	OnLogs          func(*nativeblock.Block)
-	OnTableColumns  func(TableColumns)
+	OnProgress                                    func(Progress)
+	OnProfileInfo                                 func(ProfileInfo)
+	OnTotals, OnExtremes, OnProfileEvents, OnLogs func(*nativeblock.Block)
 }
 
 type Exception struct {
@@ -66,10 +52,8 @@ func readException(r *wire.Reader) error {
 	for range 64 {
 		var err error
 		e := &Exception{
-			Code:    readField(&err, r.ReadInt32),
-			Name:    readField(&err, r.ReadString),
-			Message: readField(&err, r.ReadString),
-			Stack:   readField(&err, r.ReadString),
+			Code: readField(&err, r.ReadInt32), Name: readField(&err, r.ReadString),
+			Message: readField(&err, r.ReadString), Stack: readField(&err, r.ReadString),
 		}
 		nested := readField(&err, r.ReadBool)
 		if err != nil {
@@ -97,13 +81,9 @@ func (c *Conn) readBlock(compressible bool) (*nativeblock.Block, error) {
 		r = c.frWire
 	}
 	var block nativeblock.Block
-	if err := block.Decode(r, nativeblock.RevisionTCP); err != nil {
-		return nil, err
-	}
-	return &block, nil
+	return &block, block.Decode(r, nativeblock.RevisionTCP)
 }
 
-// next reads auxiliary packets until a Data block or EndOfStream is reached.
 func (x *exchange) next(ctx context.Context) (*nativeblock.Block, error) {
 	x.reader.Lock()
 	defer x.reader.Unlock()
@@ -114,15 +94,8 @@ func (x *exchange) next(ctx context.Context) (*nativeblock.Block, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		block, eos, err := x.readPacket(true)
-		if err != nil {
-			return nil, err
-		}
-		if eos {
-			return nil, nil
-		}
-		if block != nil {
-			return block, nil
+		if block, eos, err := x.readPacket(true); err != nil || eos || block != nil {
+			return block, err
 		}
 	}
 }
@@ -152,7 +125,6 @@ func (x *exchange) readPacket(dispatch bool) (*nativeblock.Block, bool, error) {
 		var handler func(*nativeblock.Block)
 		switch code {
 		case ServerCodeData:
-			// A schema-less empty block can precede EndOfStream.
 			if len(block.Columns) == 0 && block.Rows == 0 {
 				return nil, false, nil
 			}
@@ -171,10 +143,8 @@ func (x *exchange) readPacket(dispatch bool) (*nativeblock.Block, bool, error) {
 		}
 	case ServerCodeProgress:
 		p := Progress{
-			Rows:       readField(&err, r.ReadUVarInt),
-			Bytes:      readField(&err, r.ReadUVarInt),
-			TotalRows:  readField(&err, r.ReadUVarInt),
-			WroteRows:  readField(&err, r.ReadUVarInt),
+			Rows: readField(&err, r.ReadUVarInt), Bytes: readField(&err, r.ReadUVarInt),
+			TotalRows: readField(&err, r.ReadUVarInt), WroteRows: readField(&err, r.ReadUVarInt),
 			WroteBytes: readField(&err, r.ReadUVarInt),
 		}
 		if x.conn.server.EffectiveRevision >= FeatureServerQueryTimeInProgress {
@@ -185,21 +155,15 @@ func (x *exchange) readPacket(dispatch bool) (*nativeblock.Block, bool, error) {
 		}
 	case ServerCodeProfileInfo:
 		p := ProfileInfo{
-			Rows:                      readField(&err, r.ReadUVarInt),
-			Blocks:                    readField(&err, r.ReadUVarInt),
-			Bytes:                     readField(&err, r.ReadUVarInt),
-			AppliedLimit:              readField(&err, r.ReadBool),
-			RowsBeforeLimit:           readField(&err, r.ReadUVarInt),
-			CalculatedRowsBeforeLimit: readField(&err, r.ReadBool),
+			Rows: readField(&err, r.ReadUVarInt), Blocks: readField(&err, r.ReadUVarInt), Bytes: readField(&err, r.ReadUVarInt),
+			AppliedLimit: readField(&err, r.ReadBool), RowsBeforeLimit: readField(&err, r.ReadUVarInt), CalculatedRowsBeforeLimit: readField(&err, r.ReadBool),
 		}
 		if err == nil && dispatch && x.handlers.OnProfileInfo != nil {
 			x.handlers.OnProfileInfo(p)
 		}
 	case ServerCodeTableColumns:
-		p := TableColumns{First: readField(&err, r.ReadString), Second: readField(&err, r.ReadString)}
-		if err == nil && dispatch && x.handlers.OnTableColumns != nil {
-			x.handlers.OnTableColumns(p)
-		}
+		readField(&err, r.ReadString)
+		readField(&err, r.ReadString)
 	default:
 		return nil, false, unexpectedPacket("query response", code)
 	}

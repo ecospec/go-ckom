@@ -8,7 +8,6 @@ On ClickHouse 26.3, `expr.Sum(probes.Signal).Cast(schema.Decimal(38, 5))` render
 
 ```sh
 go test -v ./examples/decimal-sum
-go run ./examples/decimal-sum -capture-json
 ```
 
 ## Test against ClickHouse 26.3

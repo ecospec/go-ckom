@@ -21,71 +21,59 @@ import (
 )
 
 type driverRows struct {
-	ctx        context.Context
-	conn       *sqlConn
-	stream     ckexec.BlockStream
-	cols       []ckexec.ColumnInfo
-	colDescs   []chtype.TypeDesc
-	curBlock   ckexec.ColumnBlock
-	rowIdx     int
-	primaryEOF bool
-	resultSet  int // 0 = primary, 1 = totals, 2 = extremes
-	totals     ckexec.ColumnBlock
-	extremes   ckexec.ColumnBlock
+	ctx                        context.Context
+	conn                       *sqlConn
+	stream                     ckexec.BlockStream
+	cols                       []ckexec.ColumnInfo
+	colDescs                   []chtype.TypeDesc
+	curBlock, totals, extremes ckexec.ColumnBlock
+	rowIdx, resultSet          int // 0=primary, 1=totals, 2=extremes
+	primaryEOF                 bool
 }
 
 func newDriverRows(ctx context.Context, c *sqlConn, stream ckexec.BlockStream) (*driverRows, error) {
-	r := &driverRows{
-		ctx:    ctx,
-		conn:   c,
-		stream: stream,
-	}
-	// Prime the first block so Columns() metadata is immediately available to database/sql.
-	blk, err := stream.NextBlock(ctx)
-	if err != nil && !errors.Is(err, io.EOF) {
+	r := &driverRows{ctx: ctx, conn: c, stream: stream}
+	if err := r.nextPrimaryBlock(true); err != nil && !errors.Is(err, io.EOF) {
 		_ = stream.Close()
-		return nil, c.streamError(err)
+		return nil, err
 	}
-	if errors.Is(err, io.EOF) {
-		r.primaryEOF = true
-		r.captureAuxiliary()
-		if r.totals != nil {
-			r.setSchema(r.totals.Columns())
-		}
-		return r, nil
-	}
-	if blk != nil {
-		r.curBlock = blk
-		r.setSchema(blk.Columns())
+	if r.primaryEOF && r.totals != nil {
+		r.setSchema(r.totals.Columns())
 	}
 	return r, nil
 }
-
+func nonEmptyBlock(b ckexec.ColumnBlock, ok bool) ckexec.ColumnBlock {
+	if ok && b != nil && b.Rows() > 0 {
+		return b
+	}
+	return nil
+}
+func (r *driverRows) nextPrimaryBlock(allowEmpty bool) error {
+	blk, err := r.stream.NextBlock(r.ctx)
+	if errors.Is(err, io.EOF) {
+		r.primaryEOF, r.curBlock = true, nil
+		r.totals, r.extremes = nonEmptyBlock(r.stream.Totals()), nonEmptyBlock(r.stream.Extremes())
+		return io.EOF
+	}
+	if err != nil {
+		return r.conn.streamError(err)
+	}
+	if blk != nil && (allowEmpty || blk.Rows() > 0) {
+		r.curBlock, r.rowIdx = blk, 0
+		if len(r.cols) == 0 {
+			r.setSchema(blk.Columns())
+		}
+	}
+	return nil
+}
 func (r *driverRows) setSchema(cols []ckexec.ColumnInfo) {
-	r.cols = cols
-	r.colDescs = make([]chtype.TypeDesc, len(cols))
+	r.cols, r.colDescs = cols, make([]chtype.TypeDesc, len(cols))
 	for i, c := range cols {
 		if c.Type != "" {
-			if td, err := chtype.Parse(c.Type); err == nil {
-				r.colDescs[i] = td
-			}
+			r.colDescs[i], _ = chtype.Parse(c.Type)
 		}
 	}
 }
-
-func (r *driverRows) captureAuxiliary() {
-	if r.totals == nil {
-		if tb, ok := r.stream.Totals(); ok && tb != nil && tb.Rows() > 0 {
-			r.totals = tb
-		}
-	}
-	if r.extremes == nil {
-		if eb, ok := r.stream.Extremes(); ok && eb != nil && eb.Rows() > 0 {
-			r.extremes = eb
-		}
-	}
-}
-
 func (r *driverRows) Columns() []string {
 	out := make([]string, len(r.cols))
 	for i, c := range r.cols {
@@ -93,304 +81,170 @@ func (r *driverRows) Columns() []string {
 	}
 	return out
 }
-
-func (r *driverRows) Close() error {
-	return r.conn.streamError(r.stream.Close())
-}
-
+func (r *driverRows) Close() error { return r.conn.streamError(r.stream.Close()) }
 func (r *driverRows) Next(dest []driver.Value) error {
 	if len(dest) != len(r.cols) {
 		return fmt.Errorf("stdsql: expected %d destinations, got %d", len(r.cols), len(dest))
 	}
-	for {
-		if r.curBlock != nil && r.rowIdx < r.curBlock.Rows() {
-			row := r.rowIdx
-			r.rowIdx++
-			for i := range r.cols {
-				cd, err := r.curBlock.Column(i)
-				if err != nil {
-					return r.conn.streamError(err)
-				}
-				cell, err := cd.Cell(row)
-				if err != nil {
-					return r.conn.streamError(err)
-				}
-				dv, err := cellToDriverValue(cell, r.colDescs[i], r.conn.connector.opts.strictUInt64)
-				if err != nil {
-					return r.conn.streamError(fmt.Errorf("stdsql: column %q: %w", r.cols[i].Name, err))
-				}
-				dest[i] = dv
-			}
-			return nil
-		}
+	for r.curBlock == nil || r.rowIdx >= r.curBlock.Rows() {
 		if r.resultSet > 0 || r.primaryEOF {
 			return io.EOF
 		}
-		blk, err := r.stream.NextBlock(r.ctx)
-		if errors.Is(err, io.EOF) {
-			r.primaryEOF = true
-			r.curBlock = nil
-			r.captureAuxiliary()
-			return io.EOF
+		if err := r.nextPrimaryBlock(false); err != nil {
+			return err
+		}
+	}
+	row := r.rowIdx
+	r.rowIdx++
+	for i := range r.cols {
+		cd, err := r.curBlock.Column(i)
+		var cell any
+		if err == nil {
+			cell, err = cd.Cell(row)
+		}
+		if err == nil {
+			dest[i], err = cellToDriverValue(cell, r.conn.connector.opts.strictUInt64)
 		}
 		if err != nil {
-			return r.conn.streamError(err)
-		}
-		if blk == nil || blk.Rows() == 0 {
-			continue
-		}
-		r.curBlock = blk
-		r.rowIdx = 0
-		if len(r.cols) == 0 {
-			r.setSchema(blk.Columns())
+			return r.conn.streamError(fmt.Errorf("stdsql: column %q: %w", r.cols[i].Name, err))
 		}
 	}
+	return nil
 }
-
-// HasNextResultSet implements driver.RowsNextResultSet so ClickHouse WITH TOTALS
-// (and EXTREMES) are surfaced cleanly through (*sql.Rows).NextResultSet().
-func (r *driverRows) HasNextResultSet() bool {
+func (r *driverRows) nextAux() (int, ckexec.ColumnBlock) {
 	if r.resultSet == 0 {
-		if !r.primaryEOF {
-			// Drain primary if caller calls NextResultSet() early.
-			for {
-				blk, err := r.stream.NextBlock(r.ctx)
-				if err != nil {
-					r.primaryEOF = true
-					break
-				}
-				if blk != nil && len(r.cols) == 0 {
-					r.setSchema(blk.Columns())
-				}
-			}
-			r.captureAuxiliary()
+		for !r.primaryEOF && r.nextPrimaryBlock(true) == nil {
 		}
-		return r.totals != nil || r.extremes != nil
-	}
-	if r.resultSet == 1 {
-		return r.extremes != nil
-	}
-	return false
-}
-
-// NextResultSet advances to ClickHouse WITH TOTALS (result set 1) or EXTREMES (result set 2).
-func (r *driverRows) NextResultSet() error {
-	if r.resultSet == 0 {
-		if !r.primaryEOF {
-			for {
-				if _, err := r.stream.NextBlock(r.ctx); err != nil {
-					r.primaryEOF = true
-					break
-				}
-			}
-			r.captureAuxiliary()
-		}
+		r.primaryEOF = true
 		if r.totals != nil {
-			r.resultSet = 1
-			r.curBlock = r.totals
-			r.rowIdx = 0
-			r.setSchema(r.totals.Columns())
-			return nil
+			return 1, r.totals
 		}
-		if r.extremes != nil {
-			r.resultSet = 2
-			r.curBlock = r.extremes
-			r.rowIdx = 0
-			r.setSchema(r.extremes.Columns())
-			return nil
-		}
+	}
+	if r.resultSet <= 1 && r.extremes != nil {
+		return 2, r.extremes
+	}
+	return 0, nil
+}
+func (r *driverRows) HasNextResultSet() bool { _, b := r.nextAux(); return b != nil }
+func (r *driverRows) NextResultSet() error {
+	set, b := r.nextAux()
+	if b == nil {
 		return io.EOF
 	}
-	if r.resultSet == 1 && r.extremes != nil {
-		r.resultSet = 2
-		r.curBlock = r.extremes
-		r.rowIdx = 0
-		r.setSchema(r.extremes.Columns())
-		return nil
-	}
-	return io.EOF
+	r.resultSet, r.curBlock, r.rowIdx = set, b, 0
+	r.setSchema(b.Columns())
+	return nil
 }
-
-func (r *driverRows) ColumnTypeDatabaseTypeName(index int) string {
-	if index < 0 || index >= len(r.cols) {
-		return ""
+func (r *driverRows) descPair(i int) (raw, inner chtype.TypeDesc, ok bool) {
+	if i >= 0 && i < len(r.colDescs) && r.colDescs[i].Valid() {
+		return r.colDescs[i], chtype.UnwrapValueType(r.colDescs[i]), true
 	}
-	if r.colDescs[index].Valid() {
-		return r.colDescs[index].Format()
-	}
-	return r.cols[index].Type
+	return chtype.TypeDesc{}, chtype.TypeDesc{}, false
 }
-
-func (r *driverRows) ColumnTypeNullable(index int) (nullable, ok bool) {
-	if index < 0 || index >= len(r.colDescs) || !r.colDescs[index].Valid() {
-		return false, false
-	}
-	return isNullableDesc(r.colDescs[index]), true
+func isNullableDesc(td chtype.TypeDesc) bool {
+	return td.Kind() == chtype.Nullable || (td.Kind() == chtype.LowCardinality && td.Elem().Kind() == chtype.Nullable)
 }
-
-func (r *driverRows) ColumnTypePrecisionScale(index int) (precision, scale int64, ok bool) {
-	if index < 0 || index >= len(r.colDescs) || !r.colDescs[index].Valid() {
-		return 0, 0, false
+func (r *driverRows) ColumnTypeDatabaseTypeName(i int) string {
+	if td, _, ok := r.descPair(i); ok {
+		return td.Format()
 	}
-	td := unwrapTypeDesc(r.colDescs[index])
-	if td.Kind() == chtype.Decimal {
-		spec := td.DecimalSpec()
-		return int64(spec.Precision), int64(spec.Scale), true
+	if i >= 0 && i < len(r.cols) {
+		return r.cols[i].Type
+	}
+	return ""
+}
+func (r *driverRows) ColumnTypeNullable(i int) (bool, bool) {
+	td, _, ok := r.descPair(i)
+	return ok && isNullableDesc(td), ok
+}
+func (r *driverRows) ColumnTypePrecisionScale(i int) (int64, int64, bool) {
+	if _, u, ok := r.descPair(i); ok && u.Kind() == chtype.Decimal {
+		s := u.DecimalSpec()
+		return int64(s.Precision), int64(s.Scale), true
 	}
 	return 0, 0, false
 }
-
-func (r *driverRows) ColumnTypeLength(index int) (length int64, ok bool) {
-	if index < 0 || index >= len(r.colDescs) || !r.colDescs[index].Valid() {
-		return 0, false
-	}
-	td := unwrapTypeDesc(r.colDescs[index])
-	if td.Kind() == chtype.FixedString {
-		return int64(td.FixedLen()), true
+func (r *driverRows) ColumnTypeLength(i int) (int64, bool) {
+	if _, u, ok := r.descPair(i); ok && u.Kind() == chtype.FixedString {
+		return int64(u.FixedLen()), true
 	}
 	return 0, false
 }
 
-func (r *driverRows) ColumnTypeScanType(index int) reflect.Type {
-	if index < 0 || index >= len(r.colDescs) || !r.colDescs[index].Valid() {
+var scanTypeMap = map[chtype.Kind]reflect.Type{
+	chtype.Bool: reflect.TypeFor[bool](), chtype.Int8: reflect.TypeFor[int64](), chtype.Int16: reflect.TypeFor[int64](), chtype.Int32: reflect.TypeFor[int64](),
+	chtype.Int64: reflect.TypeFor[int64](), chtype.UInt8: reflect.TypeFor[int64](), chtype.UInt16: reflect.TypeFor[int64](), chtype.UInt32: reflect.TypeFor[int64](),
+	chtype.UInt64: reflect.TypeFor[uint64](), chtype.Float32: reflect.TypeFor[float64](), chtype.Float64: reflect.TypeFor[float64](), chtype.BFloat16: reflect.TypeFor[float64](),
+	chtype.Date: reflect.TypeFor[time.Time](), chtype.Date32: reflect.TypeFor[time.Time](), chtype.DateTime: reflect.TypeFor[time.Time](), chtype.DateTime32: reflect.TypeFor[time.Time](),
+	chtype.DateTime64: reflect.TypeFor[time.Time](), chtype.Nothing: reflect.TypeFor[any](), chtype.Null: reflect.TypeFor[any](),
+}
+
+func (r *driverRows) ColumnTypeScanType(i int) reflect.Type {
+	td, u, ok := r.descPair(i)
+	if !ok {
 		return reflect.TypeFor[any]()
 	}
-	td := r.colDescs[index]
-	base := reflect.TypeFor[string]()
-	switch unwrapTypeDesc(td).Kind() {
-	case chtype.Bool:
-		base = reflect.TypeFor[bool]()
-	case chtype.Int8, chtype.Int16, chtype.Int32, chtype.Int64, chtype.UInt8, chtype.UInt16, chtype.UInt32:
-		base = reflect.TypeFor[int64]()
-	case chtype.UInt64:
-		base = reflect.TypeFor[uint64]()
-	case chtype.Float32, chtype.Float64, chtype.BFloat16:
-		base = reflect.TypeFor[float64]()
-	case chtype.Date, chtype.Date32, chtype.DateTime, chtype.DateTime32, chtype.DateTime64:
-		base = reflect.TypeFor[time.Time]()
-	case chtype.Nothing, chtype.Null:
-		base = reflect.TypeFor[any]()
+	base := scanTypeMap[u.Kind()]
+	if base == nil {
+		base = reflect.TypeFor[string]()
 	}
 	if isNullableDesc(td) {
 		return reflect.PointerTo(base)
 	}
 	return base
 }
-
-func isNullableDesc(td chtype.TypeDesc) bool {
-	if td.Kind() == chtype.Nullable {
-		return true
+func scalarToDriverValue(val any, strictUInt64 bool) (driver.Value, bool, error) {
+	switch v := val.(type) {
+	case bool, int64, float64, []byte, string, time.Time:
+		return v, true, nil
+	case int, int8, int16, int32:
+		return reflect.ValueOf(val).Int(), true, nil
+	case uint, uint8, uint16, uint32, uint64:
+		if u := reflect.ValueOf(val).Uint(); u <= math.MaxInt64 {
+			return int64(u), true, nil
+		} else if strictUInt64 {
+			return nil, true, fmt.Errorf("stdsql: UInt64 %d overflows int64", u)
+		} else {
+			return strconv.FormatUint(u, 10), true, nil
+		}
+	case float32:
+		return float64(v), true, nil
 	}
-	return td.Kind() == chtype.LowCardinality && td.Elem().Kind() == chtype.Nullable
+	return nil, false, nil
 }
-
-func unwrapTypeDesc(td chtype.TypeDesc) chtype.TypeDesc {
-	for td.Kind() == chtype.Nullable || td.Kind() == chtype.LowCardinality {
-		td = td.Elem()
-	}
-	return td
-}
-
-func cellToDriverValue(val any, td chtype.TypeDesc, strictUInt64 bool) (driver.Value, error) {
-	if val == nil {
-		return nil, nil
-	}
+func cellToDriverValue(val any, strictUInt64 bool) (driver.Value, error) {
 	if raw, ok := val.(jsontext.Value); ok {
 		if len(raw) == 0 || raw.Kind() == 'n' {
 			return nil, nil
 		}
 		if raw.Kind() == '0' {
-			val = stdjson.Number(raw)
-		} else {
-			var decoded any
-			if err := jsonv2.Unmarshal(raw, &decoded); err != nil {
-				return nil, err
-			}
-			val = decoded
+			return string(raw), nil
+		}
+		if err := jsonv2.Unmarshal(raw, &val); err != nil {
+			return nil, err
 		}
 	}
 	if val == nil {
 		return nil, nil
 	}
 	if num, ok := val.(stdjson.Number); ok {
-		val = num.String()
+		return num.String(), nil
 	}
-	if nul, ok := val.(interface {
-		IsNull() bool
-		AnyValue() (any, bool)
-	}); ok {
-		if nul.IsNull() {
-			return nil, nil
-		}
-		inner, _ := nul.AnyValue()
-		return cellToDriverValue(inner, td, strictUInt64)
+	if inner, unwrapped, _ := unwrapWrapper(val, false); unwrapped {
+		return cellToDriverValue(inner, strictUInt64)
 	}
-	if opt, ok := val.(interface {
-		State() cktype.OptionState
-		AnyValue() (any, bool)
-	}); ok {
-		if opt.State() != cktype.Present {
-			return nil, nil
-		}
-		inner, _ := opt.AnyValue()
-		return cellToDriverValue(inner, td, strictUInt64)
+	if dv, ok, err := scalarToDriverValue(val, strictUInt64); ok {
+		return dv, err
 	}
-
 	switch v := val.(type) {
-	case bool, int64, float64, []byte, string, time.Time:
-		return v, nil
-	case int:
-		return int64(v), nil
-	case int8:
-		return int64(v), nil
-	case int16:
-		return int64(v), nil
-	case int32:
-		return int64(v), nil
-	case uint8:
-		return int64(v), nil
-	case uint16:
-		return int64(v), nil
-	case uint32:
-		return int64(v), nil
-	case uint:
-		return uint64ToDriver(uint64(v), strictUInt64)
-	case uint64:
-		return uint64ToDriver(v, strictUInt64)
-	case float32:
-		return float64(v), nil
-	case cktype.BFloat16:
-		return float64(v.Float32()), nil
-	case cktype.Date:
-		return v.Time(), nil
-	case cktype.Date32:
-		return v.Time(), nil
-	case cktype.DateTime64:
+	case interface{ Time() time.Time }:
 		return v.Time(), nil
 	case cktype.Ticks64:
 		return v.Time()
-	case cktype.Decimal:
-		return v.String(), nil
-	case cktype.UUID:
-		return v.String(), nil
-	case cktype.Int128:
-		return v.String(), nil
-	case cktype.UInt128:
-		return v.String(), nil
-	case cktype.Int256:
-		return v.String(), nil
-	case cktype.UInt256:
-		return v.String(), nil
-	case cktype.Time:
-		return v.String(), nil
-	case cktype.Time64:
-		return v.String(), nil
 	case netip.Addr:
 		return v.String(), nil
-	}
-
-	if sv, ok := val.(interface{ SQLValue() (any, error) }); ok {
-		return sv.SQLValue()
+	case interface{ SQLValue() (any, error) }:
+		return v.SQLValue()
 	}
 	text, err := jsonv2.Marshal(val, jsonv2.Deterministic(true))
 	if err != nil {
@@ -401,23 +255,3 @@ func cellToDriverValue(val any, td chtype.TypeDesc, strictUInt64 bool) (driver.V
 	}
 	return string(text), nil
 }
-
-func uint64ToDriver(u uint64, strict bool) (driver.Value, error) {
-	if u <= math.MaxInt64 {
-		return int64(u), nil
-	}
-	if strict {
-		return nil, fmt.Errorf("stdsql: UInt64 %d overflows int64", u)
-	}
-	return strconv.FormatUint(u, 10), nil
-}
-
-var (
-	_ driver.Rows                           = (*driverRows)(nil)
-	_ driver.RowsNextResultSet              = (*driverRows)(nil)
-	_ driver.RowsColumnTypeDatabaseTypeName = (*driverRows)(nil)
-	_ driver.RowsColumnTypeNullable         = (*driverRows)(nil)
-	_ driver.RowsColumnTypePrecisionScale   = (*driverRows)(nil)
-	_ driver.RowsColumnTypeLength           = (*driverRows)(nil)
-	_ driver.RowsColumnTypeScanType         = (*driverRows)(nil)
-)

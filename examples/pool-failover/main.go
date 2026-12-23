@@ -4,19 +4,14 @@ package main
 import (
 	"cmp"
 	"context"
-	"encoding/json/jsontext"
-	"encoding/json/v2"
+	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"strings"
-	"sync"
 	"time"
 
 	"github.com/ecospec/go-ckom/ckexec"
@@ -37,11 +32,11 @@ func poolConfig(cfg ckhttp.Config, strategy ckhttp.FailoverStrategy) ckhttp.Conf
 }
 
 func closedEndpoint() (string, error) {
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return "", err
 	}
-	return "http://" + listener.Addr().String(), listener.Close()
+	return "http://" + ln.Addr().String(), ln.Close()
 }
 
 func selectHealthyClient(ctx context.Context, cfg ckhttp.Config) (*ckhttp.Client, error) {
@@ -80,22 +75,10 @@ func queryNode(ctx context.Context, exec ckexec.Executor) (nodeResult, error) {
 	if err != nil {
 		return nodeResult{}, err
 	}
-	if len(res.Rows) == 0 {
-		return nodeResult{}, ckexec.ErrNoRows
+	if len(res.Rows) != 1 || res.Rows[0].Ready != 1 || res.Rows[0].Node == "" || res.Rows[0].Database == "" {
+		return nodeResult{}, fmt.Errorf("unexpected node response: %+v", res.Rows)
 	}
-	if len(res.Rows) > 1 {
-		return nodeResult{}, ckexec.ErrMultipleRows
-	}
-	result := res.Rows[0]
-	if result.Ready != 1 || result.Node == "" || result.Database == "" {
-		return nodeResult{}, fmt.Errorf("unexpected node response: %+v", result)
-	}
-	return result, nil
-}
-
-func run(ctx context.Context, exec ckexec.Executor) error {
-	_, err := queryNode(ctx, exec)
-	return err
+	return res.Rows[0], nil
 }
 
 func demonstrate(ctx context.Context, cfg ckhttp.Config) (nodeResult, error) {
@@ -126,27 +109,19 @@ func demonstrate(ctx context.Context, cfg ckhttp.Config) (nodeResult, error) {
 	if err != nil {
 		return nodeResult{}, err
 	}
-	return result, errors.Join(run(ctx, healthy), healthy.Close())
+	_, qErr := queryNode(ctx, healthy)
+	return result, errors.Join(qErr, healthy.Close())
 }
 
 func main() {
-	captureJSON := flag.Bool("capture-json", false, "print deterministic SQL capture without a server")
-	flag.Parse()
-	if err := execute(*captureJSON); err != nil {
+	if err := runMain(); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func execute(captureJSON bool) error {
+func runMain() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if captureJSON {
-		payload, err := capture(ctx)
-		if err != nil {
-			return err
-		}
-		return printJSON(payload)
-	}
 	cfg := poolConfig(ckhttp.Config{
 		Endpoints: []string{cmp.Or(os.Getenv("CKOM_URL"), "http://localhost:8123")},
 		Database:  os.Getenv("CKOM_DATABASE"),
@@ -156,98 +131,7 @@ func execute(captureJSON bool) error {
 	if err != nil {
 		return err
 	}
-	return printJSON(map[string]any{"automatic_failover": result, "health_probe_routing": true})
-}
-
-type capturePayload struct {
-	Name       string             `json:"name"`
-	Title      string             `json:"title"`
-	Transport  string             `json:"transport"`
-	Statements []captureStatement `json:"statements"`
-}
-
-type captureStatement struct {
-	Label    string            `json:"label"`
-	SQL      string            `json:"sql"`
-	Params   map[string]string `json:"params"`
-	Settings map[string]string `json:"settings"`
-	Format   string            `json:"format"`
-}
-
-func printJSON(value any) error {
-	data, err := json.Marshal(value, json.Deterministic(true), jsontext.WithIndent("  "))
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintln(os.Stdout, string(data))
-	return err
-}
-
-func capture(ctx context.Context) (capturePayload, error) {
-	payload := capturePayload{
-		Name:      "pool-failover",
-		Title:     "Pooled HTTP requests and endpoint failover",
-		Transport: "http",
-	}
-	var (
-		mu         sync.Mutex
-		statements []captureStatement
-	)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		queryParams := r.URL.Query()
-		sql := queryParams.Get("query")
-		if sql == "" {
-			body, err := io.ReadAll(r.Body)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			sql = string(body)
-		}
-		format := cmp.Or(queryParams.Get("default_format"), "JSON")
-		if trimmed, ok := strings.CutSuffix(sql, "\nFORMAT JSON"); ok {
-			sql = trimmed
-			format = "JSON"
-		} else if trimmed, ok := strings.CutSuffix(sql, " FORMAT JSON"); ok {
-			sql = trimmed
-			format = "JSON"
-		}
-		settings := map[string]string{}
-		for key, values := range queryParams {
-			if len(values) == 0 {
-				continue
-			}
-			switch key {
-			case "query", "query_id", "session_id", "session_check", "session_timeout", "database", "default_format":
-			default:
-				settings[key] = values[0]
-			}
-		}
-		mu.Lock()
-		statements = append(statements, captureStatement{
-			Label:    "read the healthy node",
-			SQL:      sql,
-			Params:   map[string]string{},
-			Settings: settings,
-			Format:   format,
-		})
-		mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"meta":[{"name":"ready","type":"UInt8"},{"name":"node","type":"String"},{"name":"database","type":"String"}],"data":[{"ready":1,"node":"fixture","database":"default"}],"rows":1}`)
-	}))
-	defer server.Close()
-
-	cfg := poolConfig(ckhttp.Config{Endpoints: []string{server.URL}, DisableProxy: true}, ckhttp.FailoverInOrder)
-	client, err := ckhttp.Open(cfg)
-	if err != nil {
-		return payload, err
-	}
-	if err := errors.Join(run(ctx, client), client.Close()); err != nil {
-		return payload, err
-	}
-	if len(statements) != 1 {
-		return payload, fmt.Errorf("captured %d requests, want 1", len(statements))
-	}
-	payload.Statements = statements
-	return payload, nil
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(map[string]any{"automatic_failover": result, "health_probe_routing": true})
 }

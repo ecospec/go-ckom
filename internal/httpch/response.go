@@ -26,16 +26,50 @@ type response struct {
 	tag         string
 	legacyOnEOF bool
 	legacyStart int64
+	plan        *requestPlan
 	upload      *upload
-	close       func() error
+	cancel      context.CancelFunc
+	bodyCloser  io.Closer
+	decoder     io.Closer
+	framed      *frameBody
+
+	closeOnce sync.Once
+	closeErr  error
 
 	mu      sync.Mutex
 	closed  bool
 	readErr error
 }
 
-type responseWireReader struct{ io.Reader }
+func (r *response) close() error {
+	r.closeOnce.Do(func() {
+		r.cancel()
+		bodyErr := r.bodyCloser.Close()
+		r.mu.Lock()
+		r.closed = true
+		if r.framed != nil {
+			r.framed.data = nil
+			r.framed.raw.release()
+			pool.PutFrameReader(r.framed.frames)
+			pool.PutBufferedReader(r.framed.buffer)
+		}
+		if r.tail != nil {
+			r.tail.release()
+		}
+		if r.decoder != nil {
+			bodyErr = cmp.Or(bodyErr, r.decoder.Close())
+		}
+		r.mu.Unlock()
+		r.plan.releasePayload()
+		if r.upload != nil {
+			r.upload.close()
+		}
+		r.closeErr = bodyErr
+	})
+	return r.closeErr
+}
 
+type responseWireReader struct{ io.Reader }
 type responseWireError struct{ cause error }
 
 func (e *responseWireError) Error() string { return e.cause.Error() }
@@ -64,44 +98,36 @@ func decodeContent(body io.Reader, encoding string) (io.Reader, io.Closer, error
 	}
 }
 
-func (t *Transport) openResponse(ctx context.Context, p *requestPlan, res *http.Response, up *upload, cancel context.CancelFunc, release func() error) (*response, error) {
+func (t *Transport) openResponse(ctx context.Context, p *requestPlan, res *http.Response, up *upload, cancel context.CancelFunc) (*response, error) {
 	meta := p.meta
 	meta.HTTPStatus = res.StatusCode
-	meta.Headers = res.Header.Clone()
-	meta.QueryID = responseQueryID(meta.Headers, meta.QueryID)
-	meta.Format = meta.Headers.Get("X-ClickHouse-Format")
-	meta.Timezone = meta.Headers.Get("X-ClickHouse-Timezone")
-	meta.Summary = meta.Headers.Get("X-ClickHouse-Summary")
+	if len(res.Header) > 0 {
+		meta.Headers = res.Header.Clone()
+		meta.QueryID = responseQueryID(meta.Headers, meta.QueryID)
+		meta.Format = meta.Headers.Get("X-Clickhouse-Format")
+		meta.Timezone = meta.Headers.Get("X-Clickhouse-Timezone")
+		meta.Summary = meta.Headers.Get("X-Clickhouse-Summary")
+	}
 	if res.Body == nil {
 		res.Body = http.NoBody
 	}
-	r := &response{
-		ctx: ctx, meta: meta, tag: meta.Headers.Get("X-ClickHouse-Exception-Tag"),
-		legacyOnEOF: p.legacyOnEOF, upload: up,
+	var tag string
+	if len(meta.Headers) > 0 {
+		tag = meta.Headers.Get("X-Clickhouse-Exception-Tag")
 	}
-	var decoder io.Closer
-	var framed *frameBody
-	r.close = sync.OnceValue(func() error {
-		cancel()
-		bodyErr := res.Body.Close()
-		r.mu.Lock()
-		r.closed = true
-		if framed != nil {
-			framed.data = nil
-			pool.PutFrameReader(framed.frames)
-			pool.PutBufferedReader(framed.buffer)
-		}
-		if decoder != nil {
-			bodyErr = cmp.Or(bodyErr, decoder.Close())
-		}
-		r.mu.Unlock()
-		return cmp.Or(bodyErr, release())
-	})
+	r := &response{
+		ctx: ctx, meta: meta, tag: tag, legacyOnEOF: p.legacyOnEOF,
+		plan: p, upload: up, cancel: cancel, bodyCloser: res.Body,
+	}
 	ok := res.StatusCode >= 200 && res.StatusCode < 300
 	if !ok && up != nil {
 		up.stopPipe()
 	}
-	body, closer, err := decodeContent(responseWireReader{res.Body}, meta.Headers.Get("Content-Encoding"))
+	var contentEnc string
+	if len(meta.Headers) > 0 {
+		contentEnc = meta.Headers.Get("Content-Encoding")
+	}
+	body, closer, err := decodeContent(responseWireReader{res.Body}, contentEnc)
 	if err != nil {
 		if !ok {
 			err = meta.serverError("", err)
@@ -111,7 +137,7 @@ func (t *Transport) openResponse(ctx context.Context, p *requestPlan, res *http.
 		_ = r.close()
 		return nil, err
 	}
-	decoder = closer
+	r.decoder = closer
 	if !ok {
 		text, readErr := io.ReadAll(io.LimitReader(body, maxErrorBody))
 		if p.compression == CompressionLZ4 && len(text) != 0 {
@@ -129,14 +155,14 @@ func (t *Transport) openResponse(ctx context.Context, p *requestPlan, res *http.
 	if p.compression == CompressionLZ4 {
 		raw := &capturingReader{src: body}
 		input := pool.BufferedReader(raw)
-		frames := pool.FrameReader(input, chframe.WithZSTD(nil, t.cfg.ZSTDDecoder))
-		framed = &frameBody{frames: frames, buffer: input, raw: raw, meta: meta, tag: r.tag}
-		body = framed
+		r.framed = &frameBody{frames: pool.FrameReader(input, chframe.WithZSTD(nil, t.cfg.ZSTDDecoder)), buffer: input, raw: raw, meta: meta, tag: r.tag}
+		body = r.framed
 	}
-	r.tail = &capturingReader{src: body}
-	r.reader = r.tail
 	if r.tag != "" {
-		r.reader = newTaggedReader(r.tail, r.tag, r.meta)
+		r.reader = newTaggedReader(body, r.tag, r.meta)
+	} else {
+		r.tail = &capturingReader{src: body}
+		r.reader = r.tail
 	}
 	return r, nil
 }
@@ -155,17 +181,16 @@ func (r *response) Read(p []byte) (int, error) {
 }
 
 func (r *response) failure(cause error) error {
-	if e, ok := errors.AsType[*Error](r.readErr); ok {
+	if e, ok := errors.AsType[*Error](cmp.Or(r.readErr, cause)); ok {
 		return e
 	}
 	if e, ok := errors.AsType[*Error](cause); ok {
 		return e
 	}
 	failure := cmp.Or(r.readErr, cause)
-	_, wireFailure := errors.AsType[*responseWireError](failure)
-	_, networkFailure := errors.AsType[net.Error](failure)
-	exchangeFailed := wireFailure || networkFailure || r.ctx.Err() != nil ||
-		errors.Is(failure, context.Canceled) || errors.Is(failure, context.DeadlineExceeded)
+	_, wireFail := errors.AsType[*responseWireError](failure)
+	_, netFail := errors.AsType[net.Error](failure)
+	exchangeFailed := wireFail || netFail || r.ctx.Err() != nil || errors.Is(failure, context.Canceled) || errors.Is(failure, context.DeadlineExceeded)
 	if r.tag == "" && r.tail != nil {
 		if cause != nil && !exchangeFailed {
 			_, _ = io.Copy(io.Discard, io.LimitReader(r, tailLimit))
@@ -190,10 +215,9 @@ func (r *response) legacy() []byte {
 
 func (r *response) finish(cause error) error {
 	var err error
-	switch {
-	case cause != nil || r.readErr != nil:
+	if cause != nil || r.readErr != nil {
 		err = r.failure(cause)
-	case r.legacyOnEOF && r.tag == "":
+	} else if r.legacyOnEOF && r.tag == "" {
 		if text := r.legacy(); len(text) != 0 {
 			err = r.meta.serverError(string(text), nil)
 		}
@@ -203,8 +227,7 @@ func (r *response) finish(cause error) error {
 			err = exchangeError(r.ctx, r.meta, StateUnknown, uploadErr)
 		}
 	}
-	closeErr := r.close()
-	if err == nil && closeErr != nil {
+	if closeErr := r.close(); err == nil && closeErr != nil {
 		err = r.meta.err(KindRequestFailed, StateUnknown, "could not close the request or response body", closeErr)
 	}
 	return err
@@ -242,36 +265,32 @@ func (r *frameBody) Read(p []byte) (int, error) {
 func (r *frameBody) diagnose(start int64, err error) error {
 	tail, atLineStart := r.raw.tail()
 	from := start - (r.raw.total - int64(len(tail)))
-	data := tail[max(0, from):]
-	atLineStart = from >= 0 || atLineStart
+	data, atLineStart := tail[max(0, from):], from >= 0 || atLineStart
+	rem := func(captured int) io.Reader {
+		_, _ = r.buffer.Discard(r.buffer.Buffered())
+		return io.LimitReader(r.buffer, int64(max(0, tailLimit-captured)))
+	}
 	if r.tag != "" {
 		s := newTaggedReader(bytes.NewReader(data), r.tag, r.meta)
 		s.first = from >= 0
-		if len(data) < tailLimit &&
-			(bytes.HasPrefix(s.prefix, data) || bytes.HasPrefix(data, s.prefix) ||
-				bytes.HasPrefix(s.prefix[2:], data) || bytes.HasPrefix(data, s.prefix[2:])) {
-			s.src = io.MultiReader(s.src, r.remaining(len(data)))
+		if len(data) < tailLimit && (bytes.HasPrefix(s.prefix, data) || bytes.HasPrefix(data, s.prefix) ||
+			bytes.HasPrefix(s.prefix[2:], data) || bytes.HasPrefix(data, s.prefix[2:])) {
+			s.src = io.MultiReader(s.src, rem(len(data)))
 		}
 		if _, scanErr := io.Copy(io.Discard, s); scanErr != nil {
 			if e, ok := errors.AsType[*Error](scanErr); ok {
 				return e
 			}
 		}
-	} else if text := legacyException(data, atLineStart); len(text) != 0 || probableLegacyException(data) {
-		extra, _ := io.ReadAll(r.remaining(len(data)))
-		if text := legacyException(append(bytes.Clone(data), extra...), atLineStart); len(text) != 0 {
-			return r.meta.serverError(string(text), nil)
+	} else {
+		trimmed := bytes.TrimLeft(data, " \t\r\n")
+		if len(legacyException(data, atLineStart)) != 0 ||
+			len(trimmed) > 0 && (bytes.HasPrefix(trimmed, []byte("Code:")) || bytes.HasPrefix(trimmed, excMarkerBytes)) {
+			extra, _ := io.ReadAll(rem(len(data)))
+			if text := legacyException(append(bytes.Clone(data), extra...), atLineStart); len(text) != 0 {
+				return r.meta.serverError(string(text), nil)
+			}
 		}
 	}
 	return err
-}
-
-func (r *frameBody) remaining(captured int) io.Reader {
-	_, _ = r.buffer.Discard(r.buffer.Buffered())
-	return io.LimitReader(r.buffer, int64(max(0, tailLimit-captured)))
-}
-
-func probableLegacyException(data []byte) bool {
-	data = bytes.TrimLeft(data, " \t\r\n")
-	return len(data) > 0 && (bytes.HasPrefix(data, []byte("Code:")) || bytes.HasPrefix(data, []byte("__exception__")))
 }

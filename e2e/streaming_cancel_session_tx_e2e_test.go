@@ -36,228 +36,111 @@ func TestStreamingReadTiersAndInsertBlockLifecycle(t *testing.T) {
 		Label     string    `ch:"label"`
 		CreatedAt time.Time `ch:"created_at"`
 	}
-
 	forEachTransport(t, func(t *testing.T, kind transportKind, drv e2eExec) {
 		ctx := t.Context()
-
 		tbl := schema.Define(uniqueIdent("st_tiers"), func(t *streamRowTable, d *schema.Def[schema.CapMergeTree]) {
-			t.ID = d.Col("id", schema.UInt64())
-			t.Label = d.Col("label", schema.String())
-			t.CreatedAt = d.Col("created_at", schema.DateTime64(3, "UTC"))
-			t.EphNote = d.Ephemeral("eph_note", schema.String())
+			t.ID, t.Label = d.Col("id", schema.UInt64()), d.Col("label", schema.String())
+			t.CreatedAt, t.EphNote = d.Col("created_at", schema.DateTime64(3, "UTC")), d.Ephemeral("eph_note", schema.String())
 			d.Engine(schema.MergeTree())
 			d.OrderBy(t.ID)
 		})
-		createManagedTable(t, ctx, drv, tbl)
+		createTable(t, drv, tbl)
 
-		// 1. Multi-chunk reusable InsertBlock (Col, Append, AppendSlice, AppendTicks, AppendBytes, Flush, Reset, Commit).
 		spec, err := query.InsertInto(tbl).Columns(tbl.ID, tbl.Label, tbl.CreatedAt, tbl.EphNote).BatchSpec()
-		if err != nil {
-			t.Fatalf("BatchSpec: %v", err)
-		}
-		ib, err := ckexec.NewInsertBlock(ctx, drv, spec)
-		if err != nil {
-			t.Fatalf("NewInsertBlock: %v", err)
-		}
-		defer func() { _ = ib.Close() }()
-
-		wID, err := ib.Col(tbl.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		wLbl, err := ib.Col(tbl.Label)
-		if err != nil {
-			t.Fatal(err)
-		}
-		wTS, err := ib.Col(tbl.CreatedAt)
-		if err != nil {
-			t.Fatal(err)
-		}
-		wEph, err := ib.Col(tbl.EphNote)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		// Populate temporary buffered rows and verify Reset() discards them before Flush.
+		ib := newInsert(t, drv, spec, err)
+		wID, wLbl, wTS, wEph := must(ib.Col(tbl.ID))(t), must(ib.Col(tbl.Label))(t), must(ib.Col(tbl.CreatedAt))(t), must(ib.Col(tbl.EphNote))(t)
 		wID.Append(999)
 		wLbl.Append("discarded")
 		wTS.Append(time.Unix(1700000000, 0).UTC())
 		wEph.Append("discarded")
-		if ib.Rows() != 1 || ib.Bytes() == 0 {
-			t.Fatalf("InsertBlock buffered rows=%d bytes=%d before Reset", ib.Rows(), ib.Bytes())
-		}
+		assert(t, ib.Rows() == 1 && ib.Bytes() > 0, "buffered rows=%d bytes=%d", ib.Rows(), ib.Bytes())
 		ib.Reset()
-		if ib.Rows() != 0 {
-			t.Fatalf("InsertBlock rows=%d after Reset, want 0", ib.Rows())
-		}
+		assert(t, ib.Rows() == 0, "rows=%d after Reset", ib.Rows())
 
-		// Chunk 1 via AppendSlice + AppendBytes + AppendTicks.
-		baseMS := int64(1766361600_000) // ms precision ticks
+		baseMS := int64(1766361600_000)
 		wID.AppendSlice([]uint64{1, 2})
-		if err := ckexec.AppendBytes(wLbl, [][]byte{[]byte("alpha"), []byte("beta")}); err != nil {
-			t.Fatal(err)
-		}
-		if err := ckexec.AppendTicks(wTS, []int64{baseMS, baseMS + 10}); err != nil {
-			t.Fatal(err)
-		}
+		mustOK(t, ckexec.AppendBytes(wLbl, [][]byte{[]byte("alpha"), []byte("beta")}))
+		mustOK(t, ckexec.AppendTicks(wTS, []int64{baseMS, baseMS + 10}))
 		wEph.AppendSlice([]string{"eph1", "eph2"})
-		if err := ib.Flush(ctx); err != nil {
-			t.Fatalf("InsertBlock Flush chunk 1: %v", err)
-		}
-
-		// Chunk 2 via scalar Append + Commit.
+		mustOK(t, ib.Flush(ctx))
 		wID.Append(3)
 		wLbl.Append("gamma")
 		wTS.Append(time.UnixMilli(baseMS + 20).UTC())
 		wEph.Append("eph3")
-		if err := ib.Commit(ctx); err != nil {
-			t.Fatalf("InsertBlock Commit chunk 2: %v", err)
-		}
+		mustOK(t, ib.Commit(ctx))
 
-		// Abort + Close on an uncommitted InsertBlock writes zero rows.
-		ibAbort, err := ckexec.NewInsertBlock(ctx, drv, spec)
-		if err != nil {
-			t.Fatal(err)
-		}
-		aID, _ := ibAbort.Col(tbl.ID)
-		aLbl, _ := ibAbort.Col(tbl.Label)
-		aTS, _ := ibAbort.Col(tbl.CreatedAt)
-		aEph, _ := ibAbort.Col(tbl.EphNote)
-		aID.Append(888)
-		aLbl.Append("aborted")
-		aTS.Append(time.UnixMilli(baseMS).UTC())
-		aEph.Append("aborted")
-		if err := ibAbort.Abort(ctx); err != nil {
-			t.Fatalf("InsertBlock Abort: %v", err)
-		}
-		if err := ibAbort.Close(); err != nil {
-			t.Fatalf("InsertBlock Close after Abort: %v", err)
-		}
+		ibAbort := newInsert(t, drv, spec, nil)
+		must(ibAbort.Col(tbl.ID))(t).Append(888)
+		must(ibAbort.Col(tbl.Label))(t).Append("aborted")
+		must(ibAbort.Col(tbl.CreatedAt))(t).Append(time.UnixMilli(baseMS).UTC())
+		must(ibAbort.Col(tbl.EphNote))(t).Append("aborted")
+		mustOK(t, ibAbort.Abort(ctx))
+		mustOK(t, ibAbort.Close())
 
-		// 2. InsertStructs writes row 4 cleanly.
-		structSpec, err := query.InsertInto(tbl).Columns(tbl.ID, tbl.Label, tbl.CreatedAt).BatchSpec()
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = ckexec.InsertStructs(ctx, drv, structSpec, []mappedRow{
-			{ID: 4, Label: "delta", CreatedAt: time.UnixMilli(baseMS + 30).UTC()},
-		})
-		if err != nil {
-			t.Fatalf("InsertStructs: %v", err)
-		}
+		structSpec := must(query.InsertInto(tbl).Columns(tbl.ID, tbl.Label, tbl.CreatedAt).BatchSpec())(t)
+		mustOK(t, ckexec.InsertStructs(ctx, drv, structSpec, []mappedRow{{4, "delta", time.UnixMilli(baseMS + 30).UTC()}}))
 
-		// Tier 1: Scalar
-		cnt, err := ckexec.Scalar[uint64](ctx, drv, query.From(tbl).Select(expr.Count()))
-		if err != nil || cnt != 4 {
-			t.Fatalf("Tier 1 Scalar count = (%d, %v), want 4", cnt, err)
-		}
-
+		assert(t, scalarQ[uint64](t, drv, query.From(tbl).Select(expr.Count())) == 4, "Tier 1 count != 4")
 		selQ := query.From(tbl).Select(tbl.ID, tbl.Label, tbl.CreatedAt).OrderBy(tbl.ID.Asc())
-
-		// Tier 2: ScanStructs
-		t2, err := ckexec.ScanStructs[mappedRow](ctx, drv, selQ)
-		if err != nil || len(t2.Rows) != 4 || t2.Rows[3].Label != "delta" {
-			t.Fatalf("Tier 2 ScanStructs = (%+v, %v)", t2.Rows, err)
-		}
-
-		// Tier 3a/3b/3c: Bind + QueryMapped + ReadInto (reusing slice capacity) + StreamMapped.
+		t2 := scanQ[mappedRow](t, drv, selQ)
+		assert(t, len(t2.Rows) == 4 && t2.Rows[3].Label == "delta", "Tier 2 = %+v", t2.Rows)
 		rp := ckexec.Bind(func(b *ckexec.Binder[mappedRow], r *mappedRow) {
 			b.Bind(tbl.ID, &r.ID)
 			b.BindName("label", &r.Label)
 			b.BindAt(2, &r.CreatedAt)
 		})
-		if err := rp.Err(); err != nil {
-			t.Fatalf("Bind: %v", err)
-		}
-		t3, err := ckexec.QueryMapped(ctx, drv, selQ, rp)
-		if err != nil || len(t3.Rows) != 4 || t3.Rows[0].ID != 1 {
-			t.Fatalf("Tier 3 QueryMapped = (%+v, %v)", t3.Rows, err)
-		}
+		mustOK(t, rp.Err())
+		t3 := must(ckexec.QueryMapped(ctx, drv, selQ, rp))(t)
+		assert(t, len(t3.Rows) == 4 && t3.Rows[0].ID == 1, "Tier 3 = %+v", t3.Rows)
 		buf := make([]mappedRow, 0, 8)
-		if _, err := ckexec.ReadInto(ctx, drv, selQ, rp, &buf); err != nil || len(buf) != 4 || buf[2].Label != "gamma" {
-			t.Fatalf("Tier 3 ReadInto = (%+v, %v)", buf, err)
-		}
+		must(ckexec.ReadInto(ctx, drv, selQ, rp, &buf))(t)
+		assert(t, len(buf) == 4 && buf[2].Label == "gamma", "ReadInto = %+v", buf)
 		var streamed []uint64
 		for row, err := range ckexec.StreamMapped(ctx, drv, selQ, rp) {
-			if err != nil {
-				t.Fatalf("Tier 3 StreamMapped: %v", err)
-			}
+			mustOK(t, err)
 			streamed = append(streamed, row.ID)
 		}
-		if !slices.Equal(streamed, []uint64{1, 2, 3, 4}) {
-			t.Fatalf("StreamMapped IDs = %v, want [1 2 3 4]", streamed)
-		}
-
-		// Tier 4: ReadBlocks + ColSlice + ColTicks + ColBytes.
+		assert(t, slices.Equal(streamed, []uint64{1, 2, 3, 4}), "StreamMapped = %v", streamed)
 		var gotIDs []uint64
 		var gotTicks []int64
 		var gotStrings []string
-		_, err = ckexec.ReadBlocks(ctx, drv, selQ, func(blk ckexec.ColumnBlock) error {
-			ids, okID := ckexec.ColSlice(blk, tbl.ID)
-			ticks, okTK := ckexec.ColTicks(blk, tbl.CreatedAt)
-			raw, offs, okBY := ckexec.ColBytes(blk, tbl.Label)
-			if !okID || !okTK || !okBY || len(ids) != blk.Rows() || len(ticks) != blk.Rows() || len(offs) != blk.Rows() {
-				t.Fatalf("ReadBlocks column mismatch ok=(%t,%t,%t) rows=%d", okID, okTK, okBY, blk.Rows())
-			}
-			gotIDs = append(gotIDs, ids...)
-			gotTicks = append(gotTicks, ticks...)
+		must(ckexec.ReadBlocks(ctx, drv, selQ, func(blk ckexec.ColumnBlock) error {
+			ids, ok1 := ckexec.ColSlice(blk, tbl.ID)
+			ticks, ok2 := ckexec.ColTicks(blk, tbl.CreatedAt)
+			raw, offs, ok3 := ckexec.ColBytes(blk, tbl.Label)
+			assert(t, ok1 && ok2 && ok3 && len(ids) == blk.Rows() && len(ticks) == blk.Rows() && len(offs) == blk.Rows(), "ReadBlocks mismatch")
+			gotIDs, gotTicks = append(gotIDs, ids...), append(gotTicks, ticks...)
 			var prev uint32
 			for _, end := range offs {
-				gotStrings = append(gotStrings, string(raw[prev:end]))
-				prev = end
+				gotStrings, prev = append(gotStrings, string(raw[prev:end])), end
 			}
 			return nil
-		})
-		if err != nil || !slices.Equal(gotIDs, []uint64{1, 2, 3, 4}) ||
-			!slices.Equal(gotStrings, []string{"alpha", "beta", "gamma", "delta"}) ||
-			len(gotTicks) != 4 || gotTicks[0] != baseMS || gotTicks[3] != baseMS+30 {
-			t.Fatalf("Tier 4 ReadBlocks = (ids=%v, strs=%v, ticks=%v, err=%v)", gotIDs, gotStrings, gotTicks, err)
-		}
+		}))(t)
+		assert(t, slices.Equal(gotIDs, []uint64{1, 2, 3, 4}) && slices.Equal(gotStrings, []string{"alpha", "beta", "gamma", "delta"}) &&
+			len(gotTicks) == 4 && gotTicks[0] == baseMS && gotTicks[3] == baseMS+30, "Tier 4 = (%v, %v, %v)", gotIDs, gotStrings, gotTicks)
 
-		// Tier 5: QueryDynamic.
-		dyn, err := ckexec.QueryDynamic(ctx, drv, selQ)
-		if err != nil {
-			t.Fatalf("Tier 5 QueryDynamic: %v", err)
-		}
+		dyn := must(ckexec.QueryDynamic(ctx, drv, selQ))(t)
 		defer func() { _ = dyn.Close() }()
-		var dynCount int
+		dynCount := 0
 		for dyn.Next(ctx) {
 			dynCount++
 		}
-		if dyn.Err() != nil || dynCount != 4 {
-			t.Fatalf("Tier 5 QueryDynamic count=%d err=%v", dynCount, dyn.Err())
-		}
+		assert(t, dyn.Err() == nil && dynCount == 4, "Tier 5 count=%d err=%v", dynCount, dyn.Err())
 
-		// Bounded early break on single-slot/single-conn pool releases connection cleanly.
 		var single e2eExec
-		sessID := ckexec.CreateSessionID()
 		if kind == transportNative {
-			single = openNativeClient(t, func(cfg *native.Config) {
-				cfg.MaxOpenConns = 1
-				cfg.MaxIdleConns = 1
-			})
+			single = openNativeClient(t, func(c *native.Config) { c.MaxOpenConns, c.MaxIdleConns = 1, 1 })
 		} else {
-			single = openHTTPClient(t, func(cfg *ckhttp.Config) {
-				cfg.SessionID = sessID
-				cfg.SessionMaxConcurrentRequests = 1
-			})
+			single = openHTTPClient(t, func(c *ckhttp.Config) { c.SessionID, c.SessionMaxConcurrentRequests = ckexec.CreateSessionID(), 1 })
 		}
 		var prefix []uint64
 		for row, err := range ckexec.StreamMapped(ctx, single, selQ, rp) {
-			if err != nil {
-				t.Fatalf("early-break StreamMapped: %v", err)
-			}
-			prefix = append(prefix, row.ID)
-			if len(prefix) == 2 {
+			mustOK(t, err)
+			if prefix = append(prefix, row.ID); len(prefix) == 2 {
 				break
 			}
 		}
-		if len(prefix) != 2 {
-			t.Fatalf("early-break prefix=%v", prefix)
-		}
-		if err := single.Ping(ctx); err != nil {
-			t.Fatalf("follow-up Ping after early StreamMapped break failed: %v", err)
-		}
+		assert(t, len(prefix) == 2 && single.Ping(ctx) == nil, "early-break prefix=%v", prefix)
 	})
 }
 
@@ -265,84 +148,49 @@ func TestStreamingLoadBoundedHeapMillionRows(t *testing.T) {
 	if os.Getenv("CKOM_E2E_LOAD") != "1" {
 		t.Skip("set CKOM_E2E_LOAD=1 to run 1M-row streaming heap check")
 	}
-	const (
-		totalRows = 1_000_000
-		chunkRows = 50_000
-	)
+	const totalRows, chunkRows = 1_000_000, 50_000
 	type loadTable struct {
 		schema.Table[loadTable, schema.CapMergeTree]
 		ID schema.Col[uint64]
 	}
-	type loadRow struct {
-		ID uint64 `ch:"id"`
-	}
-
 	forEachTransport(t, func(t *testing.T, _ transportKind, drv e2eExec) {
-		ctx := t.Context()
 		tbl := schema.Define(uniqueIdent("st_load_1m"), func(t *loadTable, d *schema.Def[schema.CapMergeTree]) {
 			t.ID = d.Col("id", schema.UInt64())
 			d.Engine(schema.MergeTree())
 			d.OrderBy(t.ID)
 		})
-		createManagedTable(t, ctx, drv, tbl)
+		createTable(t, drv, tbl)
 
 		var baseline, sample runtime.MemStats
 		runtime.GC()
 		runtime.ReadMemStats(&baseline)
 		peakHeap := baseline.HeapAlloc
-
 		spec, err := query.InsertInto(tbl).Columns(tbl.ID).BatchSpec()
-		if err != nil {
-			t.Fatal(err)
-		}
-		ib, err := ckexec.NewInsertBlock(ctx, drv, spec)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = ib.Close() }()
-		wID, _ := ib.Col(tbl.ID)
-
-		vals := make([]uint64, chunkRows)
+		ib := newInsert(t, drv, spec, err)
+		wID, vals := must(ib.Col(tbl.ID))(t), make([]uint64, chunkRows)
 		for offset := 0; offset < totalRows; offset += chunkRows {
 			for i := range vals {
 				vals[i] = uint64(offset + i + 1)
 			}
 			wID.AppendSlice(vals)
-			if err := ib.Flush(ctx); err != nil {
-				t.Fatalf("Flush at %d: %v", offset, err)
-			}
+			mustOK(t, ib.Flush(t.Context()))
 			runtime.ReadMemStats(&sample)
 			peakHeap = max(peakHeap, sample.HeapAlloc)
 		}
-		if err := ib.Commit(ctx); err != nil {
-			t.Fatal(err)
-		}
+		mustOK(t, ib.Commit(t.Context()))
 
-		rp, err := ckexec.ScanPlan[loadRow]()
-		if err != nil {
-			t.Fatal(err)
-		}
+		rp := must(ckexec.ScanPlan[struct {
+			ID uint64 `ch:"id"`
+		}]())(t)
 		var count uint64
-		for row, err := range ckexec.StreamMapped(ctx, drv, query.From(tbl).Select(tbl.ID), rp,
-			ckexec.WithSettings(query.Setting("max_block_size", 4096))) {
-			if err != nil {
-				t.Fatalf("StreamMapped 1M: %v", err)
-			}
-			if row.ID == 0 {
-				t.Fatal("unexpected zero row ID")
-			}
-			count++
-			if count%chunkRows == 0 {
+		for row, err := range ckexec.StreamMapped(t.Context(), drv, query.From(tbl).Select(tbl.ID), rp, ckexec.WithSettings(query.Setting("max_block_size", 4096))) {
+			assert(t, err == nil && row.ID != 0, "StreamMapped 1M: %+v %v", row, err)
+			if count++; count%chunkRows == 0 {
 				runtime.ReadMemStats(&sample)
 				peakHeap = max(peakHeap, sample.HeapAlloc)
 			}
 		}
-		if count != totalRows {
-			t.Fatalf("streamed %d rows, want %d", count, totalRows)
-		}
-		if peakHeap > baseline.HeapAlloc && peakHeap-baseline.HeapAlloc > 200<<20 {
-			t.Fatalf("heap grew by %d bytes, limit 200 MiB", peakHeap-baseline.HeapAlloc)
-		}
+		assert(t, count == totalRows && (peakHeap <= baseline.HeapAlloc || peakHeap-baseline.HeapAlloc <= 200<<20), "streamed=%d peakDelta=%d", count, peakHeap-baseline.HeapAlloc)
 	})
 }
 
@@ -350,428 +198,195 @@ func TestStreamingCancellationAndKillQuery(t *testing.T) {
 	forEachTransport(t, func(t *testing.T, kind transportKind, _ e2eExec) {
 		var drv e2eExec
 		if kind == transportNative {
-			drv = openNativeClient(t, func(cfg *native.Config) {
-				cfg.MaxOpenConns = 1
-				cfg.MaxIdleConns = 1
-			})
+			drv = openNativeClient(t, func(c *native.Config) { c.MaxOpenConns, c.MaxIdleConns = 1, 1 })
 		} else {
-			drv = openHTTPClient(t, func(cfg *ckhttp.Config) {
-				cfg.Compression = ckhttp.CompressionNone
-			})
+			drv = openHTTPClient(t, func(c *ckhttp.Config) { c.Compression = ckhttp.CompressionNone })
 		}
-		admin := openAdminClient(t, kind)
+		admin := openKind(t, kind, "default", "", "", nil)
 
-		// 1. Cancel long sleepEachRow via ctx and verify client pool remains healthy.
 		t.Run("ctx_cancel_inflight", func(t *testing.T) {
 			qid := uniqueIdent("cancel_inflight")
 			qCtx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-
-			settings := []query.SettingKV{
-				query.Setting("max_block_size", 1),
-				query.Setting("max_threads", 1),
-				query.Setting("max_execution_time", 15),
-			}
+			settings := []query.SettingKV{query.Setting("max_block_size", 1), query.Setting("max_threads", 1), query.Setting("max_execution_time", 15)}
 			if kind == transportHTTP {
-				settings = append(settings,
-					query.Setting("http_response_buffer_size", 1024),
-					query.Setting("cancel_http_readonly_queries_on_client_close", 1),
-				)
+				settings = append(settings, query.Setting("http_response_buffer_size", 1024), query.Setting("cancel_http_readonly_queries_on_client_close", 1))
 			}
-			const slowSQL = "SELECT number, repeat('x', 8192) AS pad FROM numbers(200) WHERE (number % 20 = 0) + sleepEachRow(0.05) = 1"
-			stream, err := drv.QueryBlocks(qCtx, query.CompiledPlan{Statement: slowSQL},
-				ckexec.WithQueryID(qid),
-				ckexec.WithSettings(settings...),
-			)
-			if err != nil {
-				t.Fatalf("QueryBlocks: %v", err)
-			}
+			stream := must(drv.QueryBlocks(qCtx, query.CompiledPlan{Statement: "SELECT number, repeat('x', 8192) AS pad FROM numbers(200) WHERE (number % 20 = 0) + sleepEachRow(0.05) = 1"}, ckexec.WithQueryID(qid), ckexec.WithSettings(settings...)))(t)
 			defer func() { _ = stream.Close() }()
-
-			blk, err := stream.NextBlock(qCtx)
-			if err != nil || blk == nil || blk.Rows() == 0 {
-				t.Fatalf("first streaming block = (%v, %v)", blk, err)
-			}
-
-			// Verify active in system.processes, then cancel via context.
-			procPlan, _ := cksql.SQL("SELECT count() FROM system.processes WHERE query_id = ?", qid).
-				ToSQL(query.WithTarget(admin.CompileTarget()))
-			active, err := ckexec.ScalarPlan[uint64](t.Context(), admin, procPlan)
-			if err != nil || active != 1 {
-				t.Fatalf("active query in system.processes = (%d, %v), want 1", active, err)
-			}
+			blk := must(stream.NextBlock(qCtx))(t)
+			assert(t, blk != nil && blk.Rows() > 0, "empty first block")
+			procPlan := must(cksql.SQL("SELECT count() FROM system.processes WHERE query_id = ?", qid).ToSQL(query.WithTarget(admin.CompileTarget())))(t)
+			assert(t, must(ckexec.ScalarPlan[uint64](t.Context(), admin, procPlan))(t) == 1, "query not active in system.processes")
 			cancel()
-
 			for {
-				_, nextErr := stream.NextBlock(qCtx)
-				if nextErr != nil {
+				if _, nextErr := stream.NextBlock(qCtx); nextErr != nil {
 					ce, ok := ckexec.AsClickHouseError(nextErr)
-					if !ok || ce.Kind != ckexec.ErrorKindAborted || !errors.Is(nextErr, context.Canceled) {
-						t.Fatalf("canceled stream ended with (%#v, %v), want ErrorKindAborted/context.Canceled", ce, nextErr)
-					}
+					assert(t, ok && ce.Kind == ckexec.ErrorKindAborted && errors.Is(nextErr, context.Canceled), "canceled stream = (%#v, %v)", ce, nextErr)
 					break
 				}
 			}
 			_ = stream.Close()
-
-			// Same single-conn / client pool must stay healthy.
-			mustCheckConn(t, t.Context(), drv)
+			mustCheckConn(t, drv)
 		})
 
-		// 2. Server-side termination via ckadmin.KillQuery(id).Sync().
 		t.Run("ckadmin_kill_query_sync", func(t *testing.T) {
 			qid := uniqueIdent("kill_target")
 			qCtx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-
 			errCh := make(chan error, 1)
 			go func() {
 				_, err := ckexec.ScalarPlan[uint8](qCtx, drv, query.CompiledPlan{Statement: "SELECT sleep(2.5)"}, ckexec.WithQueryID(qid))
 				errCh <- err
 			}()
-
-			procPlan, _ := cksql.SQL("SELECT count() FROM system.processes WHERE query_id = ?", qid).
-				ToSQL(query.WithTarget(admin.CompileTarget()))
-			probeCtx, stopProbe := context.WithTimeout(t.Context(), 4*time.Second)
-			defer stopProbe()
+			procPlan := must(cksql.SQL("SELECT count() FROM system.processes WHERE query_id = ?", qid).ToSQL(query.WithTarget(admin.CompileTarget())))(t)
+			probeCtx, stop := context.WithTimeout(t.Context(), 4*time.Second)
+			defer stop()
 			ticker := time.NewTicker(25 * time.Millisecond)
 			defer ticker.Stop()
-
 			for {
-				cnt, err := ckexec.ScalarPlan[uint64](probeCtx, admin, procPlan)
-				if err == nil && cnt == 1 {
+				if cnt, err := ckexec.ScalarPlan[uint64](probeCtx, admin, procPlan); err == nil && cnt == 1 {
 					break
 				}
 				select {
 				case <-probeCtx.Done():
-					t.Fatalf("query %s did not appear in system.processes in time", qid)
+					t.Fatalf("query %s missing in system.processes", qid)
 				case <-ticker.C:
 				}
 			}
-
-			killPlan, err := ckadmin.KillQuery(qid).Sync().ToSQL(query.WithTarget(admin.CompileTarget()))
-			if err != nil {
-				t.Fatalf("KillQuery ToSQL: %v", err)
-			}
-			if _, err := ckexec.Run(t.Context(), admin, killPlan); err != nil {
-				t.Fatalf("KillQuery Sync exec: %v", err)
-			}
-
-			targetErr := <-errCh
-			if targetErr == nil {
-				t.Fatal("killed query succeeded, expected server cancellation error")
-			}
-			mustCheckConn(t, t.Context(), drv)
+			execQ(t, admin, ckadmin.KillQuery(qid).Sync())
+			assert(t, <-errCh != nil, "killed query succeeded")
+			mustCheckConn(t, drv)
 		})
 	})
 }
 
-func TestPinnedSessionTempTablesAndFIFOWaiters(t *testing.T) {
-	type tmpRowTable struct {
-		schema.Table[tmpRowTable, schema.CapPlain]
-		ID   schema.Col[uint64]
-		Name schema.Col[string]
-	}
-
-	forEachTransport(t, func(t *testing.T, _ transportKind, drv e2eExec) {
-		ctx := t.Context()
-
-		t.Run("lifo_temp_table_and_nested_id_rejection", func(t *testing.T) {
+func TestPinnedSessionTxAndCkadmin(t *testing.T) {
+	t.Run("session_temp_tables_and_fifo", func(t *testing.T) {
+		type tmpRowTable struct {
+			schema.Table[tmpRowTable, schema.CapPlain]
+			ID   schema.Col[uint64]
+			Name schema.Col[string]
+		}
+		forEachTransport(t, func(t *testing.T, _ transportKind, drv e2eExec) {
 			tmpA := schema.DefineTemporary(uniqueIdent("sess_tmp_a"), func(t *tmpRowTable, d *schema.Def[schema.CapPlain]) {
-				t.ID = d.Col("id", schema.UInt64())
-				t.Name = d.Col("name", schema.String())
+				t.ID, t.Name = d.Col("id", schema.UInt64()), d.Col("name", schema.String())
 				d.Engine(schema.Memory())
 			})
 			rawName := uniqueIdent("sess_tmp_raw")
-			sessID := ckexec.CreateSessionID()
+			mustOK(t, inSession(t.Context(), drv, func(ctx context.Context, s *ckexec.Session) error {
+				mustOK(t, s.CreateTemporaryTable(ctx, tmpA))
+				mustOK(t, s.CreateTemporaryTableRaw(ctx, rawName, "CREATE TEMPORARY TABLE "+rawName+" (id UInt64)"))
+				execQ(t, s, query.InsertInto(tmpA).Row(tmpA.ID.Set(1), tmpA.Name.Set("one")).Row(tmpA.ID.Set(2), tmpA.Name.Set("two")))
+				assert(t, scalarQ[uint64](t, s, query.From(tmpA).Select(expr.Count())) == 2, "temp count != 2")
+				exPlan := must(cksql.SQL("EXISTS TEMPORARY TABLE ?", cksql.Ident(tmpA.TableName())).ToSQL(query.WithTarget(s.CompileTarget())))(t)
+				assert(t, must(ckexec.ScalarPlan[uint8](ctx, s, exPlan))(t) == 1, "temp table missing")
+				ce, ok := ckexec.AsClickHouseError(inSession(ctx, s, func(context.Context, *ckexec.Session) error { return nil }, ckexec.WithSessionID(s.ID())))
+				assert(t, ok && ce.Kind == ckexec.ErrorKindSession, "nested session ID = %#v", ce)
+				return nil
+			}, ckexec.WithSessionID(ckexec.CreateSessionID()), ckexec.WithSessionTimeout(30)))
+			exAfter := must(cksql.SQL("EXISTS TEMPORARY TABLE ?", cksql.Ident(tmpA.TableName())).ToSQL(query.WithTarget(drv.CompileTarget())))(t)
+			assert(t, must(ckexec.ScalarPlan[uint8](t.Context(), drv, exAfter))(t) == 0, "temp table leaked")
 
-			_, err := ckexec.RunInSession(ctx, drv, func(ctx context.Context, s *ckexec.Session) (struct{}, error) {
-				if err := s.CreateTemporaryTable(ctx, tmpA); err != nil {
-					return struct{}{}, err
-				}
-				if err := s.CreateTemporaryTableRaw(ctx, rawName, "CREATE TEMPORARY TABLE "+rawName+" (id UInt64)"); err != nil {
-					return struct{}{}, err
-				}
-
-				ins, err := query.InsertInto(tmpA).
-					Row(tmpA.ID.Set(1), tmpA.Name.Set("one")).
-					Row(tmpA.ID.Set(2), tmpA.Name.Set("two")).
-					ToSQL(query.WithTarget(s.CompileTarget()))
-				if err != nil {
-					return struct{}{}, err
-				}
-				if _, err := ckexec.Run(ctx, s, ins); err != nil {
-					return struct{}{}, err
-				}
-
-				cnt, err := ckexec.Scalar[uint64](ctx, s, query.From(tmpA).Select(expr.Count()))
-				if err != nil || cnt != 2 {
-					t.Fatalf("temp table row count = (%d, %v), want 2", cnt, err)
-				}
-
-				// Exists inside session.
-				exPlan, _ := cksql.SQL("EXISTS TEMPORARY TABLE ?", cksql.Ident(tmpA.TableName())).ToSQL(query.WithTarget(s.CompileTarget()))
-				exists, err := ckexec.ScalarPlan[uint8](ctx, s, exPlan)
-				if err != nil || exists != 1 {
-					t.Fatalf("EXISTS TEMPORARY TABLE inside session = (%d, %v), want 1", exists, err)
-				}
-
-				// Nested RunInSession reusing ancestor session ID MUST be rejected.
-				_, nestErr := ckexec.RunInSession(ctx, s, func(context.Context, *ckexec.Session) (struct{}, error) {
-					return struct{}{}, nil
-				}, ckexec.WithSessionID(s.ID()))
-				if ce, ok := ckexec.AsClickHouseError(nestErr); !ok || ce.Kind != ckexec.ErrorKindSession {
-					t.Fatalf("nested ancestor session ID = (%#v, %v), want ErrorKindSession", ce, nestErr)
-				}
-				return struct{}{}, nil
-			}, ckexec.WithSessionID(sessID), ckexec.WithSessionTimeout(30))
-			if err != nil {
-				t.Fatalf("RunInSession: %v", err)
-			}
-
-			// Verify LIFO cleanup removed temp tables / stateless check sees 0.
-			exAfterPlan, _ := cksql.SQL("EXISTS TEMPORARY TABLE ?", cksql.Ident(tmpA.TableName())).ToSQL(query.WithTarget(drv.CompileTarget()))
-			existsAfter, err := ckexec.ScalarPlan[uint8](ctx, drv, exAfterPlan)
-			if err != nil || existsAfter != 0 {
-				t.Fatalf("EXISTS TEMPORARY TABLE after session exit = (%d, %v), want 0", existsAfter, err)
-			}
-		})
-
-		t.Run("concurrent_fifo_waiter_timeout_and_release", func(t *testing.T) {
-			sessID := ckexec.CreateSessionID()
-			_, err := ckexec.RunInSession(ctx, drv, func(ctx context.Context, s *ckexec.Session) (struct{}, error) {
-				stream, err := s.QueryBlocks(ctx, query.CompiledPlan{Statement: "SELECT number FROM numbers(1000)"},
-					ckexec.WithSettings(query.Setting("max_block_size", 10)),
-				)
-				if err != nil {
-					return struct{}{}, err
-				}
+			mustOK(t, inSession(t.Context(), drv, func(ctx context.Context, s *ckexec.Session) error {
+				stream := must(s.QueryBlocks(ctx, query.CompiledPlan{Statement: "SELECT number FROM numbers(1000)"}, ckexec.WithSettings(query.Setting("max_block_size", 10))))(t)
 				defer func() { _ = stream.Close() }()
-
-				blk, err := stream.NextBlock(ctx)
-				if err != nil || blk == nil || blk.Rows() == 0 {
-					t.Fatalf("open stream first block = (%v, %v)", blk, err)
-				}
-
-				// Hold session FIFO slot open; a second waiter on the same session must respect deadline with ExecutionStateNotSent.
+				blk := must(stream.NextBlock(ctx))(t)
+				assert(t, blk != nil && blk.Rows() > 0, "empty first block")
 				waitCtx, waitCancel := context.WithTimeout(ctx, 150*time.Millisecond)
 				_, waitErr := ckexec.ScalarPlan[uint8](waitCtx, s, query.CompiledPlan{Statement: "SELECT 1"})
 				waitCancel()
-				if ce, ok := ckexec.AsClickHouseError(waitErr); !ok ||
-					ce.ExecutionState != ckexec.ExecutionStateNotSent ||
-					!errors.Is(waitErr, context.DeadlineExceeded) {
-					_ = stream.Close()
-					t.Fatalf("queued session waiter = (%#v, %v), want pre-send DeadlineExceeded", ce, waitErr)
-				}
-
-				// Drain stream to EOF before closing so pinned Native TCP sockets stay healthy
-				// (abandoning an in-flight Native stream intentionally retires the pinned lease).
+				ce, ok := ckexec.AsClickHouseError(waitErr)
+				assert(t, ok && ce.ExecutionState == ckexec.ExecutionStateNotSent && errors.Is(waitErr, context.DeadlineExceeded), "queued waiter = (%#v, %v)", ce, waitErr)
 				for {
-					_, drainErr := stream.NextBlock(ctx)
-					if errors.Is(drainErr, io.EOF) {
+					if _, drainErr := stream.NextBlock(ctx); errors.Is(drainErr, io.EOF) {
 						break
-					}
-					if drainErr != nil {
-						return struct{}{}, drainErr
+					} else if drainErr != nil {
+						return drainErr
 					}
 				}
-				if err := stream.Close(); err != nil {
-					return struct{}{}, err
-				}
+				mustOK(t, stream.Close())
 
 				var wg sync.WaitGroup
 				errs := make(chan error, 3)
-				for i := range 3 {
-					wg.Add(1)
-					go func(idx int) {
-						defer wg.Done()
-						got, gErr := ckexec.ScalarPlan[uint8](ctx, s, query.CompiledPlan{Statement: "SELECT 1"})
-						if gErr != nil || got != 1 {
+				for range 3 {
+					wg.Go(func() {
+						if got, gErr := ckexec.ScalarPlan[uint8](ctx, s, query.CompiledPlan{Statement: "SELECT 1"}); gErr != nil || got != 1 {
 							errs <- gErr
 						}
-						_ = idx
-					}(i)
+					})
 				}
 				wg.Wait()
 				close(errs)
 				for e := range errs {
-					if e != nil {
-						t.Fatalf("concurrent session call failed: %v", e)
-					}
+					mustOK(t, e)
 				}
-				return struct{}{}, nil
-			}, ckexec.WithSessionID(sessID))
-			if err != nil {
-				t.Fatalf("session FIFO test: %v", err)
-			}
+				return nil
+			}, ckexec.WithSessionID(ckexec.CreateSessionID())))
 		})
 	})
-}
 
-func TestTransactionSessionCommitRollbackOrServerPassthrough(t *testing.T) {
-	type txTable struct {
-		schema.Table[txTable, schema.CapMergeTree]
-		ID   schema.Col[uint64]
-		Note schema.Col[string]
-	}
+	t.Run("tx_and_ckadmin", func(t *testing.T) {
+		type partTable struct {
+			schema.Table[partTable, schema.CapFinalizable]
+			ID, Ver   schema.Col[uint64]
+			Status    schema.Col[string]
+			TS        schema.Col[time.Time]
+			IsDeleted schema.Col[uint8]
+		}
+		forEachTransport(t, func(t *testing.T, _ transportKind, drv e2eExec) {
+			tbl := schema.Define(uniqueIdent("st_admin"), func(t *partTable, d *schema.Def[schema.CapFinalizable]) {
+				t.ID, t.Status, t.TS = d.Col("id", schema.UInt64()), d.Col("status", schema.String()), d.Col("ts", schema.DateTime("UTC"))
+				t.Ver, t.IsDeleted = d.Col("ver", schema.UInt64()), d.Col("is_deleted", schema.UInt8())
+				d.Engine(schema.ReplacingMergeTree(t.Ver, t.IsDeleted))
+				d.PartitionBy(expr.ToYYYYMM(t.TS))
+				d.OrderBy(t.ID)
+				d.Settings(schema.Setting("allow_experimental_replacing_merge_with_cleanup", 1))
+			})
+			createTable(t, drv, tbl)
 
-	forEachTransport(t, func(t *testing.T, _ transportKind, drv e2eExec) {
-		ctx := t.Context()
-
-		tbl := schema.Define(uniqueIdent("st_tx"), func(t *txTable, d *schema.Def[schema.CapMergeTree]) {
-			t.ID = d.Col("id", schema.UInt64())
-			t.Note = d.Col("note", schema.String())
-			d.Engine(schema.MergeTree())
-			d.OrderBy(t.ID)
-		})
-		createManagedTable(t, ctx, drv, tbl)
-
-		if !e2eCapabilities.Transactions {
-			// Verify explicit ClickHouse server error passthrough when allow_experimental_transactions is disabled.
-			_, err := ckexec.RunInSession(ctx, drv, func(ctx context.Context, s *ckexec.Session) (struct{}, error) {
-				return struct{}{}, s.RunInTx(ctx, func(ctx context.Context, tx *ckexec.Tx) error {
+			nov, dec := time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC), time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+			if !e2eCapabilities.Transactions {
+				txErr := inTx(t.Context(), drv, func(ctx context.Context, tx *ckexec.Tx) error {
 					_, e := ckexec.ScalarPlan[uint8](ctx, tx, query.CompiledPlan{Statement: "SELECT 1"})
 					return e
 				})
-			})
-			ce, ok := ckexec.AsClickHouseError(err)
-			if !ok || ce.Kind != ckexec.ErrorKindRequestFailed || ce.ExecutionState != ckexec.ExecutionStateRejected || ce.ClickHouseCode == 0 {
-				t.Fatalf("expected ClickHouse server error passthrough when transactions disabled, got %#v (%v)", ce, err)
+				ce, ok := ckexec.AsClickHouseError(txErr)
+				assert(t, ok && ce.Kind == ckexec.ErrorKindRequestFailed && ce.ExecutionState == ckexec.ExecutionStateRejected && ce.ClickHouseCode != 0, "disabled tx = (%#v, %v)", ce, txErr)
+			} else {
+				mustOK(t, inTx(t.Context(), drv, func(ctx context.Context, tx *ckexec.Tx) error {
+					execQ(t, tx, query.InsertInto(tbl).Row(tbl.ID.Set(99), tbl.Status.Set("tx"), tbl.TS.Set(dec), tbl.Ver.Set(1), tbl.IsDeleted.Set(0)))
+					assert(t, scalarQ[uint64](t, tx, query.From(tbl).Select(expr.Count())) == 1, "tx row not visible")
+					return nil
+				}))
+				sentinel := errors.New("abort tx")
+				rbErr := inTx(t.Context(), drv, func(ctx context.Context, tx *ckexec.Tx) error {
+					execQ(t, tx, query.InsertInto(tbl).Row(tbl.ID.Set(100), tbl.Status.Set("rb"), tbl.TS.Set(dec), tbl.Ver.Set(1), tbl.IsDeleted.Set(0)))
+					return sentinel
+				})
+				assert(t, errors.Is(rbErr, sentinel) && scalarQ[uint64](t, drv, query.From(tbl).Select(expr.Count())) == 1, "tx rollback err=%v", rbErr)
+				execQ(t, drv, ckadmin.LightweightDelete(tbl, tbl.ID.Eq(99)).LightweightDeletesSync(1))
 			}
-			t.Logf("experimental transactions disabled on server (%s: %d %s); verified explicit error passthrough",
-				e2eCapabilities.Version, ce.ClickHouseCode, ce.ClickHouseName)
-			return
-		}
 
-		// Commit path.
-		_, err := ckexec.RunInSession(ctx, drv, func(ctx context.Context, s *ckexec.Session) (struct{}, error) {
-			return struct{}{}, s.RunInTx(ctx, func(ctx context.Context, tx *ckexec.Tx) error {
-				ins, err := query.InsertInto(tbl).
-					Row(tbl.ID.Set(1), tbl.Note.Set("committed")).
-					ToSQL(query.WithTarget(tx.CompileTarget()))
-				if err != nil {
-					return err
-				}
-				if _, err := ckexec.Run(ctx, tx, ins); err != nil {
-					return err
-				}
-				cnt, err := ckexec.Scalar[uint64](ctx, tx, query.From(tbl).Select(expr.Count()))
-				if err != nil || cnt != 1 {
-					t.Fatalf("inside commit tx count = (%d, %v), want 1", cnt, err)
-				}
-				return nil
-			})
-		})
-		if err != nil {
-			t.Fatalf("RunInTx commit failed: %v", err)
-		}
+			execQ(t, drv, query.InsertInto(tbl).
+				Row(tbl.ID.Set(1), tbl.Status.Set("open"), tbl.TS.Set(dec), tbl.Ver.Set(1), tbl.IsDeleted.Set(0)).
+				Row(tbl.ID.Set(2), tbl.Status.Set("open"), tbl.TS.Set(dec), tbl.Ver.Set(1), tbl.IsDeleted.Set(0)).
+				Row(tbl.ID.Set(3), tbl.Status.Set("open"), tbl.TS.Set(dec), tbl.Ver.Set(1), tbl.IsDeleted.Set(0)).
+				Row(tbl.ID.Set(4), tbl.Status.Set("dup"), tbl.TS.Set(dec), tbl.Ver.Set(1), tbl.IsDeleted.Set(0)).
+				Row(tbl.ID.Set(4), tbl.Status.Set("dup"), tbl.TS.Set(dec), tbl.Ver.Set(2), tbl.IsDeleted.Set(1)).
+				Row(tbl.ID.Set(5), tbl.Status.Set("old_part"), tbl.TS.Set(nov), tbl.Ver.Set(1), tbl.IsDeleted.Set(0)))
+			execQ(t, drv, ckadmin.LightweightDelete(tbl, tbl.ID.Eq(1)).LightweightDeletesSync(1))
+			execQ(t, drv, ckadmin.AlterUpdate(tbl, []schema.Assignment{tbl.Status.Set("archived")}, tbl.ID.Eq(2)).MutationsSync(1))
+			execQ(t, drv, ckadmin.AlterDelete(tbl, tbl.ID.Eq(3)).MutationsSync(1))
+			execQ(t, drv, ckadmin.Optimize(tbl, ckadmin.OptimizeOptions{Final: true, Cleanup: true, Sync: true}))
+			execQ(t, drv, ckadmin.DropPartition(tbl, "202611").Sync())
 
-		// Rollback path.
-		sentinel := errors.New("abort transaction intentionally")
-		_, err = ckexec.RunInSession(ctx, drv, func(ctx context.Context, s *ckexec.Session) (struct{}, error) {
-			return struct{}{}, s.RunInTx(ctx, func(ctx context.Context, tx *ckexec.Tx) error {
-				ins, err := query.InsertInto(tbl).
-					Row(tbl.ID.Set(2), tbl.Note.Set("rolled_back")).
-					ToSQL(query.WithTarget(tx.CompileTarget()))
-				if err != nil {
-					return err
-				}
-				if _, err := ckexec.Run(ctx, tx, ins); err != nil {
-					return err
-				}
-				return sentinel
-			})
-		})
-		if !errors.Is(err, sentinel) {
-			t.Fatalf("RunInTx rollback err = %v, want %v", err, sentinel)
-		}
-
-		ids, err := ckexec.ScanStructs[struct {
-			ID uint64 `ch:"id"`
-		}](ctx, drv, query.From(tbl).Select(tbl.ID).OrderBy(tbl.ID.Asc()))
-		if err != nil || len(ids.Rows) != 1 || ids.Rows[0].ID != 1 {
-			t.Fatalf("post-tx rows = (%+v, %v), want only committed id=1", ids.Rows, err)
-		}
-	})
-}
-
-func TestCkadminMutationsOptimizeAndDropPartition(t *testing.T) {
-	type partTable struct {
-		schema.Table[partTable, schema.CapFinalizable]
-		ID        schema.Col[uint64]
-		Status    schema.Col[string]
-		TS        schema.Col[time.Time]
-		Ver       schema.Col[uint64]
-		IsDeleted schema.Col[uint8]
-	}
-
-	forEachTransport(t, func(t *testing.T, _ transportKind, drv e2eExec) {
-		ctx := t.Context()
-
-		tbl := schema.Define(uniqueIdent("st_admin"), func(t *partTable, d *schema.Def[schema.CapFinalizable]) {
-			t.ID = d.Col("id", schema.UInt64())
-			t.Status = d.Col("status", schema.String())
-			t.TS = d.Col("ts", schema.DateTime("UTC"))
-			t.Ver = d.Col("ver", schema.UInt64())
-			t.IsDeleted = d.Col("is_deleted", schema.UInt8())
-			d.Engine(schema.ReplacingMergeTree(t.Ver, t.IsDeleted))
-			d.PartitionBy(expr.ToYYYYMM(t.TS))
-			d.OrderBy(t.ID)
-			d.Settings(schema.Setting("allow_experimental_replacing_merge_with_cleanup", 1))
-		})
-		createManagedTable(t, ctx, drv, tbl)
-
-		nov := time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC)
-		dec := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
-		ins, err := query.InsertInto(tbl).
-			Row(tbl.ID.Set(1), tbl.Status.Set("open"), tbl.TS.Set(dec), tbl.Ver.Set(1), tbl.IsDeleted.Set(0)).
-			Row(tbl.ID.Set(2), tbl.Status.Set("open"), tbl.TS.Set(dec), tbl.Ver.Set(1), tbl.IsDeleted.Set(0)).
-			Row(tbl.ID.Set(3), tbl.Status.Set("open"), tbl.TS.Set(dec), tbl.Ver.Set(1), tbl.IsDeleted.Set(0)).
-			Row(tbl.ID.Set(4), tbl.Status.Set("dup"), tbl.TS.Set(dec), tbl.Ver.Set(1), tbl.IsDeleted.Set(0)).
-			Row(tbl.ID.Set(4), tbl.Status.Set("dup"), tbl.TS.Set(dec), tbl.Ver.Set(2), tbl.IsDeleted.Set(1)).
-			Row(tbl.ID.Set(5), tbl.Status.Set("old_part"), tbl.TS.Set(nov), tbl.Ver.Set(1), tbl.IsDeleted.Set(0)).
-			ToSQL(query.WithTarget(drv.CompileTarget()))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := ckexec.Run(ctx, drv, ins); err != nil {
-			t.Fatal(err)
-		}
-
-		runAdmin := func(label string, planFn func(...query.CompileOption) (query.CompiledPlan, error)) {
-			t.Helper()
-			p, err := planFn(query.WithTarget(drv.CompileTarget()))
-			if err != nil {
-				t.Fatalf("%s compile: %v", label, err)
+			type finalRow struct {
+				ID     uint64 `ch:"id"`
+				Status string `ch:"status"`
 			}
-			if _, err := ckexec.Run(ctx, drv, p); err != nil {
-				t.Fatalf("%s exec: %v", label, err)
-			}
-		}
-
-		// LightweightDelete row 1.
-		runAdmin("LightweightDelete", ckadmin.LightweightDelete(tbl, tbl.ID.Eq(1)).LightweightDeletesSync(1).ToSQL)
-		// AlterUpdate row 2 status -> archived.
-		runAdmin("AlterUpdate", ckadmin.AlterUpdate(tbl, []schema.Assignment{tbl.Status.Set("archived")}, tbl.ID.Eq(2)).MutationsSync(1).ToSQL)
-		// AlterDelete row 3.
-		runAdmin("AlterDelete", ckadmin.AlterDelete(tbl, tbl.ID.Eq(3)).MutationsSync(1).ToSQL)
-		// Optimize FINAL CLEANUP merges duplicates and physically purges is_deleted=1 (row 4).
-		runAdmin("OptimizeFinalCleanup", ckadmin.Optimize(tbl, ckadmin.OptimizeOptions{Final: true, Cleanup: true, Sync: true}).ToSQL)
-		// DropPartition 202611 removes row 5.
-		runAdmin("DropPartition", ckadmin.DropPartition(tbl, "202611").Sync().ToSQL)
-
-		type finalRow struct {
-			ID     uint64 `ch:"id"`
-			Status string `ch:"status"`
-		}
-		res, err := ckexec.ScanStructs[finalRow](ctx, drv,
-			query.From(tbl).
-				Select(tbl.ID, tbl.Status).
-				OrderBy(tbl.ID.Asc()),
-		)
-		want := []finalRow{{ID: 2, Status: "archived"}}
-		if err != nil || !slices.Equal(res.Rows, want) {
-			t.Fatalf("post-ckadmin rows = (%+v, %v), want %+v", res.Rows, err, want)
-		}
+			res := scanQ[finalRow](t, drv, query.From(tbl).Select(tbl.ID, tbl.Status).OrderBy(tbl.ID.Asc()))
+			assert(t, slices.Equal(res.Rows, []finalRow{{2, "archived"}}), "post-ckadmin = %+v", res.Rows)
+		})
 	})
 }

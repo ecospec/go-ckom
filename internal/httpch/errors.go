@@ -39,23 +39,19 @@ const (
 const maxErrorBody = 512 << 10
 
 type Error struct {
-	Kind           Kind
-	ExecutionState ExecutionState
-	Message        string
-	QueryID        string
-	SessionID      string
-	HTTPStatus     int
-	ClickHouseCode int
-	ClickHouseName string
-	ResponseText   string
-	RequestTimeout time.Duration
-	Cause          error
+	Kind                         Kind
+	ExecutionState               ExecutionState
+	Message, QueryID, SessionID  string
+	HTTPStatus, ClickHouseCode   int
+	ClickHouseName, ResponseText string
+	RequestTimeout               time.Duration
+	Cause                        error
 }
 
 func (e *Error) Error() string {
 	if e.ClickHouseCode != 0 {
 		name, _ := errcodes.LookupClickHouseError(e.ClickHouseCode)
-		if name := cmp.Or(name, e.ClickHouseName); name != "" {
+		if name = cmp.Or(name, e.ClickHouseName); name != "" {
 			return fmt.Sprintf("httpch: ClickHouse error %d (%s)", e.ClickHouseCode, name)
 		}
 		return fmt.Sprintf("httpch: ClickHouse error %d", e.ClickHouseCode)
@@ -75,14 +71,11 @@ func (e *Error) Error() string {
 func (e *Error) Unwrap() error { return e.Cause }
 
 type ResponseMeta struct {
-	HTTPStatus     int
-	QueryID        string
-	SessionID      string
-	RequestTimeout time.Duration
-	Format         string
-	Timezone       string
-	Summary        string
-	Headers        http.Header
+	HTTPStatus                int
+	QueryID, SessionID        string
+	RequestTimeout            time.Duration
+	Format, Timezone, Summary string
+	Headers                   http.Header
 }
 
 func (m ResponseMeta) err(kind Kind, state ExecutionState, message string, cause error) *Error {
@@ -92,8 +85,7 @@ func (m ResponseMeta) err(kind Kind, state ExecutionState, message string, cause
 	}
 	return &Error{
 		Kind: kind, ExecutionState: state, Message: message, Cause: cause,
-		QueryID: m.QueryID, SessionID: m.SessionID, HTTPStatus: m.HTTPStatus,
-		RequestTimeout: m.RequestTimeout,
+		QueryID: m.QueryID, SessionID: m.SessionID, HTTPStatus: m.HTTPStatus, RequestTimeout: m.RequestTimeout,
 	}
 }
 
@@ -102,10 +94,10 @@ func validation(message string) *Error {
 }
 
 func exchangeError(ctx context.Context, meta ResponseMeta, state ExecutionState, cause error) *Error {
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(cause, context.DeadlineExceeded) {
+	switch {
+	case errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(cause, context.DeadlineExceeded):
 		return meta.err(KindTimeout, state, "request timed out", cmp.Or(context.Cause(ctx), cause))
-	}
-	if errors.Is(ctx.Err(), context.Canceled) || errors.Is(cause, context.Canceled) {
+	case errors.Is(ctx.Err(), context.Canceled) || errors.Is(cause, context.Canceled):
 		return meta.err(KindAborted, state, "request canceled", cmp.Or(context.Cause(ctx), cause))
 	}
 	if ne, ok := errors.AsType[net.Error](cause); ok && ne.Timeout() {
@@ -115,16 +107,25 @@ func exchangeError(ctx context.Context, meta ResponseMeta, state ExecutionState,
 }
 
 var (
-	bodyCode      = regexp.MustCompile(`\bCode:[ \t]*([0-9]+)\.[ \t]*DB::[A-Za-z]`)
-	bodyName      = regexp.MustCompile(`\(([A-Z][A-Z0-9_]+)\)`)
-	exceptionName = regexp.MustCompile(`^[A-Z][A-Z0-9_]+$`)
-	legacyMarker  = regexp.MustCompile(`(?m)^[ \t]*__exception__[ \t]*\r?$`)
-	legacyCode    = regexp.MustCompile(`(?m)^[ \t]*Code:[ \t]*[0-9]+\.[ \t]*DB::[A-Za-z]`)
+	bodyCode = regexp.MustCompile(`\bCode:[ \t]*([0-9]+)\.[ \t]*DB::[A-Za-z]`)
+	bodyName = regexp.MustCompile(`\(([A-Z][A-Z0-9_]+)\)`)
 )
+
+func isExceptionName(s string) bool {
+	if len(s) == 0 || len(s) > 128 || s[0] < 'A' || s[0] > 'Z' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if c := s[i]; (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_' {
+			return false
+		}
+	}
+	return true
+}
 
 func (m ResponseMeta) serverError(text string, cause error) *Error {
 	text = strings.TrimSpace(text[:min(len(text), maxErrorBody)])
-	code := exceptionCode(m.Headers.Get("X-ClickHouse-Exception-Code"))
+	code := exceptionCode(m.Headers.Get("X-Clickhouse-Exception-Code"))
 	if code <= 0 {
 		if match := bodyCode.FindStringSubmatch(text); match != nil {
 			code = exceptionCode(match[1])
@@ -135,8 +136,7 @@ func (m ResponseMeta) serverError(text string, cause error) *Error {
 		name, known = errcodes.LookupClickHouseError(code)
 	}
 	if !known && !credentialRejection(m.HTTPStatus, name) {
-		name = m.Headers.Get("X-ClickHouse-Exception-Name")
-		if len(name) > 128 || !exceptionName.MatchString(name) {
+		if name = m.Headers.Get("X-Clickhouse-Exception-Name"); !isExceptionName(name) {
 			name = ""
 			if bodyCode.MatchString(text) {
 				for rest := text; ; {
@@ -144,9 +144,8 @@ func (m ResponseMeta) serverError(text string, cause error) *Error {
 					if match == nil {
 						break
 					}
-					candidate := rest[match[2]:match[3]]
-					name = candidate[:min(len(candidate), 128)]
-					rest = rest[match[1]:]
+					cand := rest[match[2]:match[3]]
+					name, rest = cand[:min(len(cand), 128)], rest[match[1]:]
 				}
 			}
 		}
@@ -156,27 +155,23 @@ func (m ResponseMeta) serverError(text string, cause error) *Error {
 		e.ClickHouseCode, e.ClickHouseName = code, name
 		return e
 	}
-	var message string
+	msg := ""
 	if code == 0 && name == "" {
-		message = "ClickHouse rejected the request"
+		msg = "ClickHouse rejected the request"
 	}
-	e := m.err(KindRequestFailed, StateRejected, message, cause)
+	e := m.err(KindRequestFailed, StateRejected, msg, cause)
 	e.ClickHouseCode, e.ClickHouseName, e.ResponseText = code, name, text
 	return e
 }
 
 func exceptionCode(s string) int {
-	code, err := strconv.Atoi(strings.TrimSpace(s))
-	if err != nil || code < 0 {
-		return 0
+	if code, err := strconv.Atoi(strings.TrimSpace(s)); err == nil && code > 0 {
+		return code
 	}
-	return code
+	return 0
 }
 
 func credentialRejection(status int, name string) bool {
-	switch name {
-	case "AUTHENTICATION_FAILED", "WRONG_PASSWORD", "REQUIRED_PASSWORD", "UNKNOWN_USER":
-		return true
-	}
-	return status == http.StatusUnauthorized || status == http.StatusProxyAuthRequired
+	return status == http.StatusUnauthorized || status == http.StatusProxyAuthRequired ||
+		name == "AUTHENTICATION_FAILED" || name == "WRONG_PASSWORD" || name == "REQUIRED_PASSWORD" || name == "UNKNOWN_USER"
 }

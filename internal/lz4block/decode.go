@@ -57,13 +57,11 @@ func UncompressBlock(src, dst []byte) (int, error) {
 		if lLen > len(src)-si || lLen > len(dst)-di {
 			return 0, ErrInvalidSourceShortBuffer
 		}
-		if lLen == 16 {
-			copy(dst[di:di+16], src[si:si+16])
-		} else {
+		if lLen > 0 {
 			copy(dst[di:di+lLen], src[si:si+lLen])
+			di += lLen
+			si += lLen
 		}
-		di += lLen
-		si += lLen
 
 		mLen := int(token & 0x0f)
 		if si == len(src) && mLen == 0 {
@@ -91,16 +89,18 @@ func UncompressBlock(src, dst []byte) (int, error) {
 			return 0, ErrInvalidSourceShortBuffer
 		}
 		match := dst[di-offset : di+mLen]
-		if offset >= 8 && mLen >= 8 && mLen <= 32 {
-			// Copy only within the match so dst after the decoded bytes
-			// is untouched. Each word reads eight initialized bytes.
+		switch {
+		case offset >= mLen:
+			copy(match[offset:], match[:mLen])
+		case offset >= 8:
 			for i := 0; i+8 <= mLen; i += 8 {
-				word := binary.NativeEndian.Uint64(match[i:])
-				binary.NativeEndian.PutUint64(match[offset+i:], word)
+				binary.NativeEndian.PutUint64(match[offset+i:], binary.NativeEndian.Uint64(match[i:]))
 			}
-			i := mLen &^ 7
-			copy(match[offset+i:], match[i:i+mLen%8])
-		} else {
+			if rem := mLen & 7; rem != 0 {
+				i := mLen - rem
+				copy(match[offset+i:], match[i:mLen])
+			}
+		default:
 			for i := offset; i < len(match); {
 				i += copy(match[i:], match[:i])
 			}

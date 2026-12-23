@@ -21,10 +21,7 @@ type pinnedConn struct {
 	lost *atomic.Bool
 }
 
-func (c *pinnedConn) Close() error {
-	c.lost.Store(true)
-	return c.Conn.Close()
-}
+func (c *pinnedConn) Close() error { c.lost.Store(true); return c.Conn.Close() }
 
 type nativeSession struct {
 	parent   *Client
@@ -49,26 +46,20 @@ var (
 // reconnect to a fresh stateless socket.
 func (c *Client) OpenSession(ctx context.Context, cfg ckexec.SessionConfig) (ckexec.SessionHandle, error) {
 	if ctx == nil {
-		return nil, ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, "missing context", nil)
+		return nil, valErr("missing context", nil)
 	}
 	if c == nil || c.ctx.Err() != nil {
 		return nil, ckexec.NewError(ckexec.ErrorKindSession, ckexec.ExecutionStateNotSent, "native client is closed", nil)
 	}
 	addr := c.cfg.Addrs[c.pickEndpointIndex()]
 	pinnedCfg := c.tcpCfg
-	pinnedCfg.Pinned = true
-	pinnedCfg.Addrs = []string{addr}
-	pinnedCfg.MaxOpenConns = 1
-	pinnedCfg.MaxIdleConns = 1
-	pinnedCfg.ConnMaxLifetime = 0
-	pinnedCfg.ConnMaxIdleTime = 0
-
+	pinnedCfg.Pinned, pinnedCfg.Addrs, pinnedCfg.MaxOpenConns, pinnedCfg.MaxIdleConns = true, []string{addr}, 1, 1
+	pinnedCfg.ConnMaxLifetime, pinnedCfg.ConnMaxIdleTime = 0, 0
 	dial := pinnedCfg.DialContext
 	if dial == nil {
 		dial = (&net.Dialer{Timeout: pinnedCfg.DialTimeout}).DialContext
 	}
-	used := new(atomic.Bool)
-	lost := new(atomic.Bool)
+	used, lost := new(atomic.Bool), new(atomic.Bool)
 	pinnedCfg.DialContext = func(dctx context.Context, network, _ string) (net.Conn, error) {
 		if used.Load() {
 			return nil, errPinnedConnectionLost
@@ -88,22 +79,12 @@ func (c *Client) OpenSession(ctx context.Context, cfg ckexec.SessionConfig) (cke
 	if err != nil {
 		return nil, ckexec.NewError(ckexec.ErrorKindSession, ckexec.ExecutionStateNotSent, "could not open pinned native session", err)
 	}
-	ns := &nativeSession{
-		parent:   c,
-		id:       cfg.ID,
-		addr:     addr,
-		tr:       tr,
-		settings: slices.Clone(cfg.Settings),
-		lost:     lost,
-	}
-	ns.closeFn = sync.OnceValue(func() error {
-		ns.retired.Store(true)
-		return tr.Close()
-	})
+	ns := &nativeSession{parent: c, id: cfg.ID, addr: addr, tr: tr, settings: slices.Clone(cfg.Settings), lost: lost}
+	ns.closeFn = sync.OnceValue(func() error { ns.retired.Store(true); return tr.Close() })
 	return ns, nil
 }
 
-func (s *nativeSession) SessionID() string            { return s.id }
+func (s *nativeSession) SessionID() string              { return s.id }
 func (s *nativeSession) Capabilities() ckexec.DriverCap { return s.parent.Capabilities() }
 func (s *nativeSession) CompileTarget() query.CompileTarget {
 	return s.parent.CompileTarget()
@@ -116,34 +97,38 @@ func (s *nativeSession) checkPinned() error {
 	return nil
 }
 
-func (s *nativeSession) classifyPinnedErr(err error) error {
-	if err == nil {
-		return nil
-	}
-	if s.lost.Load() {
-		if e, ok := ckexec.AsClickHouseError(err); ok {
-			if e.ClickHouseCode != 0 || e.Kind == ckexec.ErrorKindAborted || e.Kind == ckexec.ErrorKindTimeout {
-				return err
-			}
-		}
-		if errors.Is(err, errPinnedConnectionLost) {
-			return ckexec.NewError(ckexec.ErrorKindSession, ckexec.ExecutionStateNotSent, errPinnedConnectionLost.Error(), err)
-		}
-		return ckexec.NewError(ckexec.ErrorKindSession, ckexec.ExecutionStateUnknown, errPinnedConnectionLost.Error(), err)
-	}
-	return err
-}
-
-func (s *nativeSession) QueryBlocks(ctx context.Context, plan query.CompiledPlan, opts ...ckexec.ExecOption) (ckexec.BlockStream, error) {
+func (s *nativeSession) acquire(ctx context.Context, op string) (func(), error) {
 	if err := s.checkPinned(); err != nil {
 		return nil, err
 	}
 	release, err := s.slots.Acquire(ctx, s.id, 1)
 	if err != nil {
-		return nil, mapError(ctx, "QUERY", "", s.id, 0, ckexec.ExecutionStateNotSent, err)
+		return nil, mapError(ctx, op, "", s.id, 0, ckexec.ExecutionStateNotSent, err)
 	}
 	if err := s.checkPinned(); err != nil {
 		release()
+		return nil, err
+	}
+	return release, nil
+}
+
+func (s *nativeSession) classifyPinnedErr(err error) error {
+	if err == nil || !s.lost.Load() {
+		return err
+	}
+	if e, ok := ckexec.AsClickHouseError(err); ok && (e.ClickHouseCode != 0 || e.Kind == ckexec.ErrorKindAborted || e.Kind == ckexec.ErrorKindTimeout) {
+		return err
+	}
+	state := ckexec.ExecutionStateUnknown
+	if errors.Is(err, errPinnedConnectionLost) {
+		state = ckexec.ExecutionStateNotSent
+	}
+	return ckexec.NewError(ckexec.ErrorKindSession, state, errPinnedConnectionLost.Error(), err)
+}
+
+func (s *nativeSession) QueryBlocks(ctx context.Context, plan query.CompiledPlan, opts ...ckexec.ExecOption) (ckexec.BlockStream, error) {
+	release, err := s.acquire(ctx, "QUERY")
+	if err != nil {
 		return nil, err
 	}
 	stream, err := s.parent.queryBlocksOn(ctx, s.tr, s.id, s.addr, s.settings, plan, opts...)
@@ -160,31 +145,18 @@ func (s *nativeSession) QueryBlocks(ctx context.Context, plan query.CompiledPlan
 }
 
 func (s *nativeSession) ExecPlan(ctx context.Context, plan query.CompiledPlan, opts ...ckexec.ExecOption) (ckexec.ExecSummary, error) {
-	if err := s.checkPinned(); err != nil {
-		return ckexec.ExecSummary{}, err
-	}
-	release, err := s.slots.Acquire(ctx, s.id, 1)
+	release, err := s.acquire(ctx, "EXEC")
 	if err != nil {
-		return ckexec.ExecSummary{}, mapError(ctx, "EXEC", "", s.id, 0, ckexec.ExecutionStateNotSent, err)
+		return ckexec.ExecSummary{}, err
 	}
 	defer release()
-	if err := s.checkPinned(); err != nil {
-		return ckexec.ExecSummary{}, err
-	}
 	sum, err := s.parent.execPlanOn(ctx, s.tr, s.id, s.addr, s.settings, plan, opts...)
 	return sum, s.classifyPinnedErr(err)
 }
 
 func (s *nativeSession) OpenInsert(ctx context.Context, spec query.InsertSpec, opts ...ckexec.ExecOption) (ckexec.ColumnSliceSink, error) {
-	if err := s.checkPinned(); err != nil {
-		return nil, err
-	}
-	release, err := s.slots.Acquire(ctx, s.id, 1)
+	release, err := s.acquire(ctx, "INSERT")
 	if err != nil {
-		return nil, mapError(ctx, "INSERT", "", s.id, 0, ckexec.ExecutionStateNotSent, err)
-	}
-	if err := s.checkPinned(); err != nil {
-		release()
 		return nil, err
 	}
 	sink, err := s.parent.openInsertOn(ctx, s.tr, s.id, s.addr, s.settings, spec, opts...)
@@ -204,15 +176,8 @@ func (s *nativeSession) InsertJSONEachRowStream(ctx context.Context, spec query.
 	if err := s.checkPinned(); err != nil {
 		return err
 	}
-	err := s.parent.insertJSONEachRowStreamWith(ctx, s.OpenInsert, spec, r, chunkRows, opts...)
-	return s.classifyPinnedErr(err)
+	return s.classifyPinnedErr(s.parent.insertJSONEachRowStreamWith(ctx, s.OpenInsert, spec, r, chunkRows, opts...))
 }
 
-func (s *nativeSession) Retire() error {
-	s.lost.Store(true)
-	return s.closeFn()
-}
-
-func (s *nativeSession) Close() error {
-	return s.closeFn()
-}
+func (s *nativeSession) Retire() error { s.lost.Store(true); return s.closeFn() }
+func (s *nativeSession) Close() error  { return s.closeFn() }

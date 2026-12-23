@@ -34,43 +34,33 @@ var (
 // control and abandoned-stream background KILL QUERY SYNC + SESSION_IS_LOCKED recovery.
 func (c *Client) OpenSession(ctx context.Context, cfg ckexec.SessionConfig) (ckexec.SessionHandle, error) {
 	if ctx == nil {
-		return nil, ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, "missing context", nil)
+		return nil, valErr("missing context", nil)
 	}
 	if c == nil || c.ctx.Err() != nil {
 		return nil, ckexec.NewError(ckexec.ErrorKindSession, ckexec.ExecutionStateNotSent, "http client is closed", nil)
 	}
-	idx := c.pickEndpointIndex()
-	ep := c.cfg.Endpoints[idx]
-	tr := c.tr
+	ep, tr := c.cfg.Endpoints[c.pickEndpointIndex()], c.tr
 	if len(c.cfg.Endpoints) > 1 {
-		pinnedCfg := c.httpCfg
-		pinnedCfg.Endpoints = []string{ep}
-		pinnedCfg.RoundTripper = c.rt
-		pinnedCfg.TransportFunc = nil
+		pinned := c.httpCfg
+		pinned.Endpoints, pinned.RoundTripper, pinned.TransportFunc = []string{ep}, c.rt, nil
 		var err error
-		tr, err = httpch.New(pinnedCfg)
-		if err != nil {
+		if tr, err = httpch.New(pinned); err != nil {
 			return nil, ckexec.NewError(ckexec.ErrorKindSession, ckexec.ExecutionStateNotSent, "could not pin HTTP session endpoint", err)
 		}
 	}
 	hs := &httpSession{
-		parent:   c,
-		meta:     sessionMeta{id: cfg.ID, timeout: cfg.Timeout, check: cfg.Check, settings: slices.Clone(cfg.Settings)},
-		endpoint: ep,
-		tr:       tr,
+		parent: c, endpoint: ep, tr: tr,
+		meta: sessionMeta{id: cfg.ID, timeout: cfg.Timeout, check: cfg.Check, settings: slices.Clone(cfg.Settings)},
 	}
-	hs.closeFn = sync.OnceValue(func() error {
-		hs.retired.Store(true)
-		return nil
-	})
+	hs.closeFn = sync.OnceValue(func() error { hs.retired.Store(true); return nil })
 	return hs, nil
 }
 
-func (s *httpSession) SessionID() string            { return s.meta.id }
-func (s *httpSession) Capabilities() ckexec.DriverCap { return s.parent.Capabilities() }
-func (s *httpSession) CompileTarget() query.CompileTarget {
-	return s.parent.CompileTarget()
-}
+func (s *httpSession) SessionID() string                  { return s.meta.id }
+func (s *httpSession) Capabilities() ckexec.DriverCap     { return s.parent.Capabilities() }
+func (s *httpSession) CompileTarget() query.CompileTarget { return s.parent.CompileTarget() }
+func (s *httpSession) Retire() error                      { return s.closeFn() }
+func (s *httpSession) Close() error                       { return s.closeFn() }
 
 func (s *httpSession) checkOpen() error {
 	if s.retired.Load() {
@@ -107,83 +97,43 @@ func (s *httpSession) InsertJSONEachRowStream(ctx context.Context, spec query.In
 	return s.parent.insertJSONEachRowStreamOn(ctx, s.tr, s.meta, s.endpoint, spec, r, chunkRows, opts...)
 }
 
-func (s *httpSession) Retire() error { return s.closeFn() }
-func (s *httpSession) Close() error  { return s.closeFn() }
-
-// recoverSession asynchronously issues KILL QUERY WHERE query_id = {ckp_1:String} SYNC
-// for an abandoned named HTTP session stream, then probes SELECT 1 with 10ms -> 250ms
-// exponential backoff while ClickHouse reports Code 373 (SESSION_IS_LOCKED), holding
-// the FIFO concurrency slot until the session unlocks cleanly.
 func (c *Client) recoverSession(tr *httpch.Transport, sess sessionMeta, abandonedQueryID string, timeout time.Duration, release func()) {
-	if sess.id == "" || abandonedQueryID == "" {
-		release()
-		return
-	}
-	if !c.addWork() {
+	if sess.id == "" || abandonedQueryID == "" || !c.addWork() {
 		release()
 		return
 	}
 	go func() {
-		defer c.finishWork()
+		defer c.wg.Done()
 		defer release()
-
-		c.mu.Lock()
-		closed := c.closed
-		c.mu.Unlock()
-		if closed || c.ctx.Err() != nil {
+		if c.ctx.Err() != nil {
 			return
 		}
-
 		recTimeout := cmp.Or(timeout, c.cfg.RequestTimeout, 30*time.Second)
 		recCtx, cancel := context.WithTimeout(c.ctx, recTimeout)
 		defer cancel()
-
-		// Step 1: Send KILL QUERY WHERE query_id = {ckp_1:String} SYNC outside the locked session.
 		if killPlan, err := ckadmin.KillQuery(abandonedQueryID).Sync().ToSQL(query.WithTarget(query.HTTPTarget())); err == nil {
 			rawParams := make(map[string]string, len(killPlan.OrderedParams))
 			for _, p := range killPlan.OrderedParams {
 				rawParams[p.Name] = p.HTTPText
 			}
-			_, _ = tr.Command(recCtx, httpch.CommandRequest{
-				QueryRequest: httpch.QueryRequest{
-					RequestOptions: httpch.RequestOptions{
-						QueryID:        ckexec.CreateSessionID(),
-						Database:       c.cfg.Database,
-						DisableSession: true,
-						RequestTimeout: recTimeout,
-					},
-					SQL:       killPlan.Statement,
-					RawParams: rawParams,
-				},
-			})
+			_, _ = tr.Exec(recCtx, httpch.CommandRequest{QueryRequest: httpch.QueryRequest{
+				RequestOptions: httpch.RequestOptions{QueryID: ckexec.CreateSessionID(), Database: c.cfg.Database, DisableSession: true, RequestTimeout: recTimeout},
+				SQL:            killPlan.Statement, RawParams: rawParams,
+			}})
 		}
-
-		// Step 2: Probe SELECT 1 on the session until ClickHouse clears SESSION_IS_LOCKED (373).
 		for delay := 10 * time.Millisecond; recCtx.Err() == nil; delay = min(2*delay, 250*time.Millisecond) {
-			_, err := tr.Command(recCtx, httpch.CommandRequest{
-				QueryRequest: httpch.QueryRequest{
-					RequestOptions: httpch.RequestOptions{
-						QueryID:        ckexec.CreateSessionID(),
-						Database:       c.cfg.Database,
-						SessionID:      sess.id,
-						SessionTimeout: sess.timeout,
-						SessionCheck:   false,
-						ReplicaTag:     sess.id,
-						RequestTimeout: recTimeout,
-					},
-					SQL: "SELECT 1",
-				},
-			})
-			mapped := mapError(recCtx, "SELECT", "", sess.id, recTimeout, ckexec.ExecutionStateUnknown, err)
-			ce, ok := ckexec.AsClickHouseError(mapped)
-			if !ok || (ce.ClickHouseCode != 373 && ce.ClickHouseName != "SESSION_IS_LOCKED") {
+			_, err := tr.Exec(recCtx, httpch.CommandRequest{QueryRequest: httpch.QueryRequest{
+				RequestOptions: httpch.RequestOptions{QueryID: ckexec.CreateSessionID(), Database: c.cfg.Database, SessionID: sess.id, SessionTimeout: sess.timeout, ReplicaTag: sess.id, RequestTimeout: recTimeout},
+				SQL:            "SELECT 1",
+			}})
+			if ce, ok := ckexec.AsClickHouseError(mapError(recCtx, "SELECT", "", sess.id, recTimeout, ckexec.ExecutionStateUnknown, err)); !ok || (ce.ClickHouseCode != 373 && ce.ClickHouseName != "SESSION_IS_LOCKED") {
 				return
 			}
-			timer := time.NewTimer(delay)
+			t := time.NewTimer(delay)
 			select {
-			case <-timer.C:
+			case <-t.C:
 			case <-recCtx.Done():
-				timer.Stop()
+				t.Stop()
 				return
 			}
 		}

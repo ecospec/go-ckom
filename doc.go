@@ -19,7 +19,7 @@
 //   - Layer 4: [github.com/ecospec/go-ckom/ckexec] — open Executor/BatchExecutor
 //     contracts, 5-tier typed read stack, reusable columnar InsertBlock, pinned
 //     sessions, and QueryPlugin/slog observability, with optional transports in
-//     ckexec/native, ckexec/ckhttp, ckexec/stdsql, and ckexec/ckotel.
+//     ckexec/native, ckexec/ckhttp, and ckexec/stdsql.
 //
 // Third-party driver and OpenTelemetry SDK adapters live in independent
 // submodules under contrib/ (contrib/otel, contrib/clickhousev2, contrib/chgo).

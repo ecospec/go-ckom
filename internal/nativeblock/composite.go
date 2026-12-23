@@ -1,6 +1,8 @@
 package nativeblock
 
 import (
+	"cmp"
+	"encoding/json/jsontext"
 	"fmt"
 	"reflect"
 	"slices"
@@ -11,15 +13,27 @@ import (
 	"github.com/ecospec/go-ckom/internal/wire"
 )
 
+func checkNullMask(nulls []byte) error {
+	for _, b := range nulls {
+		if b > 1 {
+			return wire.ErrInvalidBool
+		}
+	}
+	return nil
+}
+
 type ColNullable struct {
 	Nulls []byte
 	Inner Column
 }
 
-func (c *ColNullable) Type() string   { return "Nullable(" + c.Inner.Type() + ")" }
-func (c *ColNullable) Rows() int      { return len(c.Nulls) }
-func (c *ColNullable) Reset()         { c.Nulls = c.Nulls[:0]; c.Inner.Reset() }
-func (c *ColNullable) truncate(n int) { c.Nulls = c.Nulls[:n]; truncate(c.Inner, n) }
+func (c *ColNullable) Type() string                            { return "Nullable(" + c.Inner.Type() + ")" }
+func (c *ColNullable) Rows() int                               { return len(c.Nulls) }
+func (c *ColNullable) Reset()                                  { c.Nulls = c.Nulls[:0]; c.Inner.Reset() }
+func (c *ColNullable) truncate(n int)                          { c.Nulls = c.Nulls[:n]; truncate(c.Inner, n) }
+func (c *ColNullable) validateEncode() error                   { return checkNullMask(c.Nulls) }
+func (c *ColNullable) encodeState(w output) error              { return encodeStates(w, c.Inner) }
+func (c *ColNullable) decodeState(r *wire.Reader, d int) error { return decodeStates(r, d, c.Inner) }
 func (c *ColNullable) appendDefault() error {
 	if err := appendDefault(c.Inner); err != nil {
 		return err
@@ -51,10 +65,8 @@ func (c *ColNullable) encode(w output) error {
 	if err := checkChildren(c.Rows(), c.Inner); err != nil {
 		return err
 	}
-	for _, b := range c.Nulls {
-		if b > 1 {
-			return wire.ErrInvalidBool
-		}
+	if err := checkNullMask(c.Nulls); err != nil {
+		return err
 	}
 	if err := w.raw(c.Nulls); err != nil {
 		return err
@@ -69,20 +81,14 @@ func (c *ColNullable) DecodeColumn(r *wire.Reader, rows int) error {
 	if err != nil {
 		return err
 	}
-	for _, b := range nulls {
-		if b > 1 {
-			return wire.ErrInvalidBool
-		}
+	if err := checkNullMask(nulls); err != nil {
+		return err
 	}
 	c.Nulls = append(c.Nulls[:0], nulls...)
 	if mc, ok := c.Inner.(maskedColumn); ok {
 		return mc.decodeColumnMasked(r, rows, c.Nulls)
 	}
 	return c.Inner.DecodeColumn(r, rows)
-}
-func (c *ColNullable) encodeState(w output) error { return encodeStates(w, c.Inner) }
-func (c *ColNullable) decodeState(r *wire.Reader, depth int) error {
-	return decodeStates(r, depth, c.Inner)
 }
 
 func offsetEnd(offsets []uint64, row int) int {
@@ -91,7 +97,6 @@ func offsetEnd(offsets []uint64, row int) int {
 	}
 	return int(offsets[row])
 }
-
 func checkOffsets(offsets []uint64, end *uint64) error {
 	for _, offset := range offsets {
 		if offset < *end {
@@ -104,14 +109,6 @@ func checkOffsets(offsets []uint64, end *uint64) error {
 	}
 	return nil
 }
-
-func readOffsets(r *wire.Reader, dst []uint64, rows int) ([]uint64, int, error) {
-	v := values[uint64]{Data: dst[:0]}
-	var end uint64
-	err := readFixed(&v, r, rows, func(offsets []uint64) error { return checkOffsets(offsets, &end) })
-	return v.Data, int(end), err
-}
-
 func writeOffsetColumns(w output, offsets []uint64, children ...Column) error {
 	var end uint64
 	if err := checkOffsets(offsets, &end); err != nil {
@@ -130,15 +127,15 @@ func writeOffsetColumns(w output, offsets []uint64, children ...Column) error {
 	}
 	return w.Err()
 }
-
 func readOffsetColumns(r *wire.Reader, rows int, offsets *[]uint64, children ...Column) error {
-	data, count, err := readOffsets(r, *offsets, rows)
-	if err != nil {
+	v := values[uint64]{Data: (*offsets)[:0]}
+	var end uint64
+	if err := readFixed(&v, r, rows, func(part []uint64) error { return checkOffsets(part, &end) }); err != nil {
 		return err
 	}
-	*offsets = data
+	*offsets = v.Data
 	for _, child := range children {
-		if err := child.DecodeColumn(r, count); err != nil {
+		if err := child.DecodeColumn(r, int(end)); err != nil {
 			return err
 		}
 	}
@@ -151,14 +148,9 @@ type ColArray struct {
 	decl    string
 }
 
-func (c *ColArray) Type() string {
-	if c.decl != "" {
-		return c.decl
-	}
-	return "Array(" + c.Values.Type() + ")"
-}
-func (c *ColArray) Rows() int { return len(c.Offsets) }
-func (c *ColArray) Reset()    { c.Offsets = c.Offsets[:0]; c.Values.Reset() }
+func (c *ColArray) Type() string { return cmp.Or(c.decl, "Array("+c.Values.Type()+")") }
+func (c *ColArray) Rows() int    { return len(c.Offsets) }
+func (c *ColArray) Reset()       { c.Offsets = c.Offsets[:0]; c.Values.Reset() }
 func (c *ColArray) truncate(n int) {
 	truncate(c.Values, offsetEnd(c.Offsets, n-1))
 	c.Offsets = c.Offsets[:n]
@@ -167,16 +159,20 @@ func (c *ColArray) appendDefault() error {
 	c.Offsets = append(c.Offsets, uint64(c.Values.Rows()))
 	return nil
 }
+func (c *ColArray) encode(w output) error { return writeOffsetColumns(w, c.Offsets, c.Values) }
+func (c *ColArray) DecodeColumn(r *wire.Reader, n int) error {
+	return readOffsetColumns(r, n, &c.Offsets, c.Values)
+}
+func (c *ColArray) encodeState(w output) error              { return encodeStates(w, c.Values) }
+func (c *ColArray) decodeState(r *wire.Reader, d int) error { return decodeStates(r, d, c.Values) }
 
 // ByteValues returns row offsets and the contiguous backing data for Array(UInt8).
 func (c *ColArray) ByteValues() ([]uint64, []byte, bool) {
-	child, ok := c.Values.(*ColUInt8)
-	if !ok || child == nil {
-		return nil, nil, false
+	if child, ok := c.Values.(*ColUInt8); ok && child != nil {
+		return c.Offsets, child.Values(), true
 	}
-	return c.Offsets, child.Values(), true
+	return nil, nil, false
 }
-
 func (c *ColArray) AppendByteSlices(rows [][]byte) error {
 	child, ok := c.Values.(*ColUInt8)
 	if !ok || child == nil {
@@ -189,15 +185,13 @@ func (c *ColArray) AppendByteSlices(rows [][]byte) error {
 		}
 		end += len(row)
 	}
-	child.Data = slices.Grow(child.Data, end-child.Rows())
-	c.Offsets = slices.Grow(c.Offsets, len(rows))
+	child.Data, c.Offsets = slices.Grow(child.Data, end-child.Rows()), slices.Grow(c.Offsets, len(rows))
 	for _, row := range rows {
 		child.Data = append(child.Data, row...)
 		c.Offsets = append(c.Offsets, uint64(child.Rows()))
 	}
 	return nil
 }
-
 func (c *ColArray) AppendAny(v any) error {
 	if row, ok := v.([]byte); ok {
 		if child, ok := c.Values.(*ColUInt8); ok && child != nil {
@@ -232,20 +226,10 @@ func (c *ColArray) RowAny(row int) any {
 	}
 	return out
 }
-func (c *ColArray) encode(w output) error {
-	return writeOffsetColumns(w, c.Offsets, c.Values)
-}
-func (c *ColArray) DecodeColumn(r *wire.Reader, rows int) error {
-	return readOffsetColumns(r, rows, &c.Offsets, c.Values)
-}
-func (c *ColArray) encodeState(w output) error { return encodeStates(w, c.Values) }
-func (c *ColArray) decodeState(r *wire.Reader, depth int) error {
-	return decodeStates(r, depth, c.Values)
-}
 
 type ColTuple struct {
 	Fields []NamedColumn
-	rows   int // Used when the tuple has no fields.
+	rows   int
 }
 
 func (c *ColTuple) Type() string {
@@ -292,50 +276,32 @@ func (c *ColTuple) appendDefault() error {
 	return nil
 }
 
-// Tuple rows accept ordered slices/arrays, structs in field order, and maps
-// keyed by tuple field names. RowAny returns ordered []any.
+// Tuple rows accept ordered slices/arrays, structs in field order, and maps keyed by field names.
 func (c *ColTuple) AppendAny(v any) error {
-	if named, ok := v.(map[string]any); ok {
-		if len(named) != len(c.Fields) {
-			return badValue(c.Type(), v)
-		}
-		return c.appendFields(func(i int) (any, bool) {
-			name := c.Fields[i].Name
-			x, ok := named[name]
-			return x, ok && name != ""
-		})
-	}
-	rv := reflect.ValueOf(v)
-	switch rv.Kind() {
-	case reflect.Slice, reflect.Array:
-		if rv.Len() != len(c.Fields) {
-			return badValue(c.Type(), v)
-		}
-		return c.appendFields(func(i int) (any, bool) { return rv.Index(i).Interface(), true })
-	case reflect.Struct:
-		if rv.NumField() != len(c.Fields) {
-			return badValue(c.Type(), v)
-		}
-		return c.appendFields(func(i int) (any, bool) {
-			f := rv.Field(i)
-			if !f.CanInterface() {
-				return nil, false
+	var at func(int) (any, bool)
+	if named, ok := v.(map[string]any); ok && len(named) == len(c.Fields) {
+		at = func(i int) (any, bool) { x, ok := named[c.Fields[i].Name]; return x, ok && c.Fields[i].Name != "" }
+	} else if rv := reflect.ValueOf(v); (rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array) && rv.Len() == len(c.Fields) {
+		at = func(i int) (any, bool) { return rv.Index(i).Interface(), true }
+	} else if rv.Kind() == reflect.Struct && rv.NumField() == len(c.Fields) {
+		at = func(i int) (any, bool) {
+			if f := rv.Field(i); f.CanInterface() {
+				return f.Interface(), true
 			}
-			return f.Interface(), true
-		})
-	default:
+			return nil, false
+		}
+	}
+	if at == nil {
 		return badValue(c.Type(), v)
 	}
-}
-func (c *ColTuple) appendFields(at func(int) (any, bool)) error {
 	start := c.Rows()
 	for i, f := range c.Fields {
-		v, ok := at(i)
+		val, ok := at(i)
 		if !ok {
 			c.truncate(start)
 			return fmt.Errorf("nativeblock: missing tuple field %d", i)
 		}
-		if err := f.Column.AppendAny(v); err != nil {
+		if err := f.Column.AppendAny(val); err != nil {
 			c.truncate(start)
 			return fmt.Errorf("nativeblock: tuple field %d: %w", i, err)
 		}
@@ -350,24 +316,22 @@ func (c *ColTuple) RowAny(row int) any {
 	}
 	return out
 }
-func (c *ColTuple) encode(w output) error {
-	return writeNamedColumns(w, c.Rows(), c.Fields)
+func (c *ColTuple) encode(w output) error { return writeNamed(w, c.Rows(), c.Fields) }
+func (c *ColTuple) encodeState(w output) error {
+	return visitNamed(func(col Column) error { return encodeStates(w, col) }, c.Fields)
+}
+func (c *ColTuple) decodeState(r *wire.Reader, d int) error {
+	return visitNamed(func(col Column) error { return decodeStates(r, d, col) }, c.Fields)
 }
 func (c *ColTuple) DecodeColumn(r *wire.Reader, rows int) error {
 	if err := checkCount(rows, maxItems); err != nil {
 		return err
 	}
-	if err := readNamedColumns(r, rows, c.Fields); err != nil {
+	if err := visitNamed(func(col Column) error { return col.DecodeColumn(r, rows) }, c.Fields); err != nil {
 		return err
 	}
 	c.rows = rows
 	return nil
-}
-func (c *ColTuple) encodeState(w output) error {
-	return encodeNamedStates(w, c.Fields)
-}
-func (c *ColTuple) decodeState(r *wire.Reader, depth int) error {
-	return decodeNamedStates(r, depth, c.Fields)
 }
 
 type ColMap struct {
@@ -378,19 +342,27 @@ type ColMap struct {
 func (c *ColMap) Type() string { return "Map(" + c.Keys.Type() + ", " + c.Values.Type() + ")" }
 func (c *ColMap) Rows() int    { return len(c.Offsets) }
 func (c *ColMap) Reset()       { c.Offsets = c.Offsets[:0]; c.Keys.Reset(); c.Values.Reset() }
+func (c *ColMap) appendDefault() error {
+	c.Offsets = append(c.Offsets, uint64(c.Keys.Rows()))
+	return nil
+}
+func (c *ColMap) encode(w output) error { return writeOffsetColumns(w, c.Offsets, c.Keys, c.Values) }
+func (c *ColMap) DecodeColumn(r *wire.Reader, n int) error {
+	return readOffsetColumns(r, n, &c.Offsets, c.Keys, c.Values)
+}
+func (c *ColMap) encodeState(w output) error { return encodeStates(w, c.Keys, c.Values) }
+func (c *ColMap) decodeState(r *wire.Reader, d int) error {
+	return decodeStates(r, d, c.Keys, c.Values)
+}
 func (c *ColMap) truncate(n int) {
 	end := offsetEnd(c.Offsets, n-1)
 	truncate(c.Keys, end)
 	truncate(c.Values, end)
 	c.Offsets = c.Offsets[:n]
 }
-func (c *ColMap) appendDefault() error {
-	c.Offsets = append(c.Offsets, uint64(c.Keys.Rows()))
-	return nil
-}
 func (c *ColMap) AppendAny(v any) error {
 	start := c.Keys.Rows()
-	appendEntry := func(key, value any) error {
+	add := func(key, value any) error {
 		if c.Keys.Rows() >= maxItems {
 			return wire.ErrSizeLimitExceeded
 		}
@@ -399,51 +371,42 @@ func (c *ColMap) AppendAny(v any) error {
 		}
 		return c.Values.AppendAny(value)
 	}
-	entries, err := mapEntries(v, appendEntry)
+	var err error
+	if items, ok := v.([]cktype.MapEntry[any, any]); ok {
+		for _, e := range items {
+			if err = add(e.Key, e.Value); err != nil {
+				break
+			}
+		}
+	} else {
+		switch rv := reflect.ValueOf(v); rv.Kind() {
+		case reflect.Map:
+			for it := rv.MapRange(); it.Next(); {
+				if err = add(it.Key().Interface(), it.Value().Interface()); err != nil {
+					break
+				}
+			}
+		case reflect.Slice:
+			t, base := rv.Type().Elem(), reflect.TypeFor[cktype.MapEntry[any, any]]()
+			if t.PkgPath() != base.PkgPath() || !strings.HasPrefix(t.Name(), "MapEntry[") {
+				return badValue(c.Type(), v)
+			}
+			for i := range rv.Len() {
+				e := rv.Index(i)
+				if err = add(e.Field(0).Interface(), e.Field(1).Interface()); err != nil {
+					break
+				}
+			}
+		default:
+			return badValue(c.Type(), v)
+		}
+	}
 	if err != nil {
 		truncate(c.Keys, start)
 		truncate(c.Values, start)
 		return err
 	}
-	if !entries {
-		return badValue(c.Type(), v)
-	}
 	return c.appendDefault()
-}
-func mapEntries(v any, appendEntry func(any, any) error) (bool, error) {
-	if items, ok := v.([]cktype.MapEntry[any, any]); ok {
-		for _, e := range items {
-			if err := appendEntry(e.Key, e.Value); err != nil {
-				return true, err
-			}
-		}
-		return true, nil
-	}
-	rv := reflect.ValueOf(v)
-	switch rv.Kind() {
-	case reflect.Map:
-		it := rv.MapRange()
-		for it.Next() {
-			if err := appendEntry(it.Key().Interface(), it.Value().Interface()); err != nil {
-				return true, err
-			}
-		}
-	case reflect.Slice:
-		t := rv.Type().Elem()
-		base := reflect.TypeFor[cktype.MapEntry[any, any]]()
-		if t.PkgPath() != base.PkgPath() || !strings.HasPrefix(t.Name(), "MapEntry[") {
-			return false, nil
-		}
-		for i := range rv.Len() {
-			e := rv.Index(i)
-			if err := appendEntry(e.Field(0).Interface(), e.Field(1).Interface()); err != nil {
-				return true, err
-			}
-		}
-	default:
-		return false, nil
-	}
-	return true, nil
 }
 func (c *ColMap) RowAny(row int) any {
 	start, end := offsetEnd(c.Offsets, row-1), offsetEnd(c.Offsets, row)
@@ -452,16 +415,6 @@ func (c *ColMap) RowAny(row int) any {
 		out[i] = cktype.MapEntry[any, any]{Key: c.Keys.RowAny(start + i), Value: c.Values.RowAny(start + i)}
 	}
 	return out
-}
-func (c *ColMap) encode(w output) error {
-	return writeOffsetColumns(w, c.Offsets, c.Keys, c.Values)
-}
-func (c *ColMap) DecodeColumn(r *wire.Reader, rows int) error {
-	return readOffsetColumns(r, rows, &c.Offsets, c.Keys, c.Values)
-}
-func (c *ColMap) encodeState(w output) error { return encodeStates(w, c.Keys, c.Values) }
-func (c *ColMap) decodeState(r *wire.Reader, depth int) error {
-	return decodeStates(r, depth, c.Keys, c.Values)
 }
 
 type ColSimpleAggregate struct {
@@ -472,10 +425,192 @@ type ColSimpleAggregate struct {
 func (c *ColSimpleAggregate) Type() string {
 	return "SimpleAggregateFunction(" + c.Function + ", " + c.Column.Type() + ")"
 }
+func (c *ColSimpleAggregate) validateEncode() error      { _, err := parseType(c.Type()); return err }
 func (c *ColSimpleAggregate) truncate(n int)             { truncate(c.Column, n) }
 func (c *ColSimpleAggregate) appendDefault() error       { return appendDefault(c.Column) }
 func (c *ColSimpleAggregate) encode(w output) error      { return writeColumn(w, c.Column) }
 func (c *ColSimpleAggregate) encodeState(w output) error { return encodeStates(w, c.Column) }
-func (c *ColSimpleAggregate) decodeState(r *wire.Reader, depth int) error {
-	return decodeStates(r, depth, c.Column)
+func (c *ColSimpleAggregate) decodeState(r *wire.Reader, d int) error {
+	return decodeStates(r, d, c.Column)
+}
+
+// ColPoint stores typed rows and writes the Native Tuple(Float64, Float64) layout.
+type ColPoint struct{ values[cktype.Point] }
+
+func (*ColPoint) Type() string { return "Point" }
+func (c *ColPoint) AppendAny(v any) error {
+	p, ok := v.(cktype.Point)
+	if !ok {
+		return badValue(c.Type(), v)
+	}
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	return c.values.AppendAny(p)
+}
+func (c *ColPoint) validateEncode() error {
+	for _, p := range c.Data {
+		if err := p.Validate(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func (c *ColPoint) encode(w output) error {
+	if err := c.validateEncode(); err != nil {
+		return err
+	}
+	for axis := range 2 {
+		if err := encodeValues(w, c.Data, func(w output, p cktype.Point) error { return w.WriteFloat64(p[axis]) }); err != nil {
+			return err
+		}
+	}
+	return w.Err()
+}
+func (c *ColPoint) DecodeColumn(r *wire.Reader, rows int) error {
+	if err := checkCount(rows, maxItems); err != nil {
+		return err
+	}
+	c.Reset()
+	c.Data = slices.Grow(c.Data, min(rows, 256))
+	for range rows {
+		x, err := r.ReadFloat64()
+		if err != nil {
+			c.Reset()
+			return err
+		}
+		c.Data = append(c.Data, cktype.Point{x, 0})
+	}
+	for i := range c.Data {
+		y, err := r.ReadFloat64()
+		if err == nil {
+			c.Data[i][1] = y
+			err = c.Data[i].Validate()
+		}
+		if err != nil {
+			c.truncate(i)
+			return err
+		}
+	}
+	return nil
+}
+
+type (
+	ColRing            = geoArray[cktype.Ring, cktype.Point, ColPoint]
+	ColLineString      = geoArray[cktype.LineString, cktype.Point, ColPoint]
+	ColMultiPoint      = geoArray[cktype.MultiPoint, cktype.Point, ColPoint]
+	ColMultiLineString = geoArray[cktype.MultiLineString, cktype.LineString, ColLineString]
+	ColPolygon         = geoArray[cktype.Polygon, cktype.Ring, ColRing]
+	ColMultiPolygon    = geoArray[cktype.MultiPolygon, cktype.Polygon, ColPolygon]
+)
+
+type geoArray[G ~[]E, E any, C any] struct {
+	arr   ColArray
+	child C
+}
+
+func (c *geoArray[G, E, C]) init() {
+	if c.arr.Values == nil {
+		c.arr.Values = any(&c.child).(Column)
+	}
+}
+func (*geoArray[G, E, C]) Type() string            { return reflect.TypeFor[G]().Name() }
+func (c *geoArray[G, E, C]) Rows() int             { return c.arr.Rows() }
+func (c *geoArray[G, E, C]) Reset()                { c.init(); c.arr.Reset() }
+func (c *geoArray[G, E, C]) truncate(n int)        { c.arr.truncate(n) }
+func (c *geoArray[G, E, C]) appendDefault() error  { c.init(); return c.arr.appendDefault() }
+func (c *geoArray[G, E, C]) encode(w output) error { c.init(); return c.arr.encode(w) }
+func (c *geoArray[G, E, C]) DecodeColumn(r *wire.Reader, n int) error {
+	c.init()
+	return c.arr.DecodeColumn(r, n)
+}
+func (*geoArray[G, E, C]) jsonValue(raw jsontext.Value) (any, error) { return decodeJSONAs[G](raw) }
+func (c *geoArray[G, E, C]) AppendAny(v any) error {
+	c.init()
+	g, ok := v.(G)
+	if !ok {
+		s, ok := v.([]E)
+		if !ok {
+			return badValue(c.Type(), v)
+		}
+		g = G(s)
+	}
+	start := c.arr.Values.Rows()
+	if len(g) > maxItems-start {
+		return wire.ErrSizeLimitExceeded
+	}
+	for _, p := range g {
+		if err := c.arr.Values.AppendAny(p); err != nil {
+			truncate(c.arr.Values, start)
+			return err
+		}
+	}
+	return c.arr.appendDefault()
+}
+func (c *geoArray[G, E, C]) RowAny(row int) any {
+	start, end := offsetEnd(c.arr.Offsets, row-1), offsetEnd(c.arr.Offsets, row)
+	out := make(G, end-start)
+	for i := range out {
+		out[i] = c.arr.Values.RowAny(start + i).(E)
+	}
+	return out
+}
+
+var geoMemberTypes = [...]reflect.Type{
+	reflect.TypeFor[cktype.LineString](), reflect.TypeFor[cktype.MultiLineString](),
+	reflect.TypeFor[cktype.MultiPolygon](), reflect.TypeFor[cktype.Point](),
+	reflect.TypeFor[cktype.Polygon](), reflect.TypeFor[cktype.Ring](), reflect.TypeFor[cktype.MultiPoint](),
+}
+
+// ColGeometry encodes ClickHouse Geometry using the fixed 7-member Variant layout.
+type ColGeometry struct{ denseColumns }
+
+func (c *ColGeometry) init() {
+	if len(c.columns) == 0 {
+		c.columns = []Column{
+			&ColLineString{}, &ColMultiLineString{}, &ColMultiPolygon{},
+			&ColPoint{}, &ColPolygon{}, &ColRing{}, &ColMultiPoint{},
+		}
+	}
+}
+func (*ColGeometry) Type() string                 { return "Geometry" }
+func (c *ColGeometry) Reset()                     { c.init(); c.denseColumns.Reset() }
+func (c *ColGeometry) appendDefault() error       { c.init(); return c.denseColumns.appendDefault() }
+func (c *ColGeometry) At(row int) cktype.Geometry { return c.RowAny(row).(cktype.Geometry) }
+func (c *ColGeometry) encode(w output) error      { c.init(); return c.encodeBody(w, variantLayout()) }
+func (c *ColGeometry) DecodeColumn(r *wire.Reader, n int) error {
+	c.init()
+	return c.decodeBody(r, n, variantLayout())
+}
+func (c *ColGeometry) encodeState(w output) error {
+	c.init()
+	return encodeStateMode(w, 0, c.columns...)
+}
+func (c *ColGeometry) decodeState(r *wire.Reader, d int) error {
+	c.init()
+	return decodeStateMode(r, d, "Geometry", 0, c.columns...)
+}
+func (c *ColGeometry) RowAny(row int) any {
+	if _, v := c.row(row); v != nil {
+		g, _ := cktype.NewGeometry(v)
+		return g
+	}
+	return cktype.NullGeometry()
+}
+func (c *ColGeometry) AppendAny(v any) error {
+	c.init()
+	if v == nil {
+		return c.appendDefault()
+	}
+	if g, ok := v.(cktype.Geometry); ok {
+		if g.IsNull() {
+			return c.appendDefault()
+		}
+		v = g.Value()
+	}
+	idx := slices.Index(geoMemberTypes[:], reflect.TypeOf(v))
+	if idx < 0 {
+		return badValue(c.Type(), v)
+	}
+	return c.appendMember(idx, v)
 }

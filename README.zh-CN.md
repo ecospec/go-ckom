@@ -8,9 +8,7 @@ go-ckom v2 是面向 Go 1.27+ 的**泛型优先 ClickHouse SQL 构建器**与模
 - **根模块 `go.mod` 零外部依赖**：声明 `go 1.27`，零条 `require` 指令，支持 `CGO_ENABLED=0` 全量构建。第三方适配桥接（`contrib/otel`、`contrib/clickhousev2`、`contrib/chgo`）隔离在独立子模块中。
 - **Go 1.27 具体类型泛型方法**：`Query[C].Pipe[A any]`、`Expr[T].Cast[U any]`、`Expr[T].TryCast[U any]`、`(*Def[C]).Col[T any]`、`(*InsertBlock).Col[T any]` 与 `(*Binder[R]).Bind[T any]` 均在编译期强类型检查，零 `any` 装箱。
 - **严格 4 层单向 DAG**：由 `make check-dag`、`architecture_test.go` 与 `golangci-lint` 的 `depguard` 规则持续强制校验。
-- **解耦的 Layer 4 执行层（`ckexec`）**：开放未密封的 `Executor`/`BatchExecutor` 接口、5 级类型化读栈（`Scalar`、`ScanStructs`、`QueryMapped`/`ReadInto`/`StreamMapped`、零拷贝 `ReadBlocks`、`QueryDynamic`）、可复用列式 `InsertBlock`、一等 `ctx` 取消终止（`ClientCancel` / `KILL QUERY`）、支持 LIFO 临时表清理与显式 `RunInTx` 事务的固定会话，以及 `log/slog` 与分层 OpenTelemetry（`ckexec/ckotel` + `contrib/otel`）。
-
-<!-- src:README.md:26d4e54e -->
+- **解耦的 Layer 4 执行层（`ckexec`）**：开放未密封的 `Executor`/`BatchExecutor` 接口、5 级类型化读栈（`Scalar`、`ScanStructs`、`QueryMapped`/`ReadInto`/`StreamMapped`、零拷贝 `ReadBlocks`、`QueryDynamic`）、可复用列式 `InsertBlock`、一等 `ctx` 取消终止（`ClientCancel` / `KILL QUERY`）、支持 LIFO 临时表清理与显式 `RunInTx` 事务的固定会话，以及 `log/slog`、W3C `TraceContext` 与 OpenTelemetry SDK 接入（`contrib/otel`）。
 
 ## 架构与包总览
 
@@ -24,9 +22,8 @@ go-ckom v2 是面向 Go 1.27+ 的**泛型优先 ClickHouse SQL 构建器**与模
 | Layer 3b | `cksql` | 编译期常量 `SQL` 与编译器密封 `Embed(embed.FS, ...)` 模板，直接输出 `query.CompiledPlan` |
 | Layer 3c | `ckadmin` | 纯编译 `LightweightDelete`、`AlterDelete`、`AlterUpdate`、`Optimize`、`DropPartition`、`ReplacePartition`、`KillQuery` 与显式事务语句 |
 | Layer 4 | `ckexec` | 开放 `Executor`/`BatchExecutor`/`SessionExecutor`、5 级读栈、`InsertBlock`、`InsertStructs`、`RunInSession` + `RunInTx`、`QueryPlugin` 与 `NewSlogPlugin` |
-| Layer 4 | `ckexec/native`、`ckexec/ckhttp`、`ckexec/stdsql`、`ckexec/ckotel` | 内置零依赖 Native TCP 与 HTTP(S) 驱动、全仓唯一 `database/sql` 桥接（`Compile`、`Wrap`、`OpenDB`）、零依赖 W3C/OTel 契约 |
+| Layer 4 | `ckexec/native`、`ckexec/ckhttp`、`ckexec/stdsql` | 内置零依赖 Native TCP 与 HTTP(S) 驱动、全仓唯一 `database/sql` 桥接（`Compile`、`Wrap`、`OpenDB`） |
 | 独立子模块 | `contrib/otel`、`contrib/clickhousev2`、`contrib/chgo` | 拥有独立 `go.mod` 的 OpenTelemetry Go SDK、`clickhouse-go/v2` 与 `ch-go` 桥接模块 |
-| 工具 | `cmd/ckgen` | 可选模式行类型与类型化 `InsertBlock` 代码生成器 |
 
 ## 安装
 
@@ -34,7 +31,7 @@ go-ckom v2 是面向 Go 1.27+ 的**泛型优先 ClickHouse SQL 构建器**与模
 go get github.com/ecospec/go-ckom
 ```
 
-需要 Go 1.27 或更高版本。ClickHouse 兼容性契约覆盖 24.x–26.x，Native TCP 客户端修订号为 `54460`。在源码工作区中运行 `make check-zerodep` 和 `make check-dag` 可验证零外部依赖与分层隔离。[架构文档](docs/architecture.md) · [公共 API 参考](docs/api.md)
+需要 Go 1.27 或更高版本。ClickHouse 兼容性契约覆盖 24.x–26.x，Native TCP 客户端修订号为 `54460`。在源码工作区中运行 `make check-zerodep` 和 `make check-dag` 可验证零外部依赖与分层隔离。[架构文档](docs/architecture.md) · [安装指南](docs/guide/01-installation.md)
 
 ## 快速上手
 
@@ -151,7 +148,7 @@ func main() {
 - 纯编译 `ckadmin.LightweightDelete`（强制校验非省略、非污染 `WHERE`）与搭配 `ckexec.WithQueryID` 使用的 `ckadmin.KillQuery`。
 - 预编译 `ckexec.Bind` + `ReadInto` / `StreamMapped`、零拷贝 `ReadBlocks`（`ColSlice`），以及使用 Go 1.27 泛型方法 `ib.Col(col)` 的可复用列式 `InsertBlock`。
 - 基于 `RunInSession` 的固定会话、LIFO 临时表清理与显式 `s.RunInTx` 事务会话。
-- 结构化 `log/slog`（`ckexec.NewSlogPlugin`）与零依赖 OpenTelemetry 契约（`ckotel.NewTracingPlugin` / `ckotel.NewMetricsPlugin`；接入 OpenTelemetry Go SDK 时使用 `github.com/ecospec/go-ckom/contrib/otel`）。
+- 结构化 `log/slog`（`ckexec.NewSlogPlugin`）、W3C 链路追踪（`ckexec.TraceContext`）与自定义 `ckexec.QueryPlugin`（接入 OpenTelemetry Go SDK 时使用 `github.com/ecospec/go-ckom/contrib/otel`）。
 
 ```go id="readme-workflows" kind="package"
 package workflows
@@ -165,7 +162,6 @@ import (
 
 	"github.com/ecospec/go-ckom/ckadmin"
 	"github.com/ecospec/go-ckom/ckexec"
-	"github.com/ecospec/go-ckom/ckexec/ckotel"
 	"github.com/ecospec/go-ckom/ckexec/native"
 	"github.com/ecospec/go-ckom/cksql"
 	"github.com/ecospec/go-ckom/cktype"
@@ -280,14 +276,11 @@ func ColumnarIO(ctx context.Context, drv ckexec.Executor, bx ckexec.BatchExecuto
 	return err
 }
 
-// Open a Native TCP client with slog + ckotel plugins and run an explicit transaction session.
-func OpenAndRunTx(ctx context.Context, dsn string, logger *slog.Logger, tracer ckotel.Tracer, metrics ckotel.MetricsRecorder, stmt query.CompiledPlan) (err error) {
+// Open a Native TCP client with slog and extra QueryPlugins and run an explicit transaction session.
+func OpenAndRunTx(ctx context.Context, dsn string, logger *slog.Logger, extra []ckexec.QueryPlugin, stmt query.CompiledPlan) (err error) {
+	plugins := append([]ckexec.QueryPlugin{ckexec.NewSlogPlugin(logger)}, extra...)
 	client, err := native.OpenDSN(ctx, dsn,
-		native.WithPlugins(
-			ckexec.NewSlogPlugin(logger),
-			ckotel.NewTracingPlugin(tracer),
-			ckotel.NewMetricsPlugin(metrics),
-		),
+		native.WithPlugins(plugins...),
 	)
 	if err != nil {
 		return err
@@ -324,18 +317,14 @@ make test:e2e        # 基于 Native TCP 与 HTTP(S) 的 ClickHouse 端到端实
 make lint            # golangci-lint v2 静态检查与 depguard 分层守护
 make check-dag       # 验证 Layers 1-3 零传输、database/sql 或 log/slog 依赖
 make check-zerodep   # 验证根 go.mod 零 require 指令且支持 CGO_ENABLED=0 构建
-make docs-check      # 校验 docgen 产物、中英文同步、相对链接与 Go 代码块编译
+make docs-check      # 校验相对链接与 Go 代码块编译
 ```
 
 ## 文档
 
-- [英文参考手册（完整版）](docs/reference.md) · [简体中文参考手册](docs/zh-hans/reference.md)
-- [公共 API 参考（全层级与 Go 1.27 泛型方法）](docs/api.md)
-- [安装](docs/reference/01-installation.md) · [兼容性与基准测试](docs/reference/20-compatibility-and-benchmarks.md)
-- [架构与工程决策记录](docs/architecture.md) · [文档风格指南](docs/src/STYLE.md)
-- [示例目录（18 个可运行示例）](docs/examples/index.md) · [`examples/`](examples/decimal-sum/README.md)
-- [LLM 索引（`llms.txt`）](docs/llms.txt) · [完整文档合集（`llms-full.txt`）](docs/llms-full.txt)
-- [端到端测试指南](e2e/README.md) · [基准测试指南](e2e/bench/README.md)
+- [安装](docs/guide/01-installation.md) · [快速上手](docs/guide/02-quickstart.md) · [兼容性与基准测试](docs/guide/20-compatibility-and-benchmarks.md)
+- [架构与工程决策记录](docs/architecture.md)
+- [示例](examples/decimal-sum/README.md) · [端到端测试指南](e2e/README.md) · [基准测试指南](e2e/bench/README.md)
 
 ## 许可证
 

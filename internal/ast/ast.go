@@ -3,7 +3,9 @@
 package ast
 
 import (
+	"cmp"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/ecospec/go-ckom/internal/chtype"
@@ -21,14 +23,13 @@ const (
 	ParamInlineLiteral                            // inlined SQL literals (DDL / diagnostics)
 )
 
-// AliasMode controls context-aware rendering of AliasedExpr so callers never
-// need an error-prone explicit .Ref() method.
+// AliasMode controls context-aware rendering of AliasedExpr.
 type AliasMode uint8
 
 const (
-	AliasEmitInner         AliasMode = iota // WHERE / subexpressions: emit inner expr only
-	AliasEmitDefinition                     // top-level SELECT: emit `inner AS alias`
-	AliasEmitRefIfDeclared                  // GROUP BY/HAVING/QUALIFY/ORDER BY/LIMIT BY/INTERPOLATE: emit `alias` if declared
+	AliasEmitInner AliasMode = iota
+	AliasEmitDefinition
+	AliasEmitRefIfDeclared
 )
 
 // BoundParam is one compiled query parameter emitted by the unified collector.
@@ -39,6 +40,12 @@ type BoundParam struct {
 	Value      any
 	HTTPText   string
 	NativeText string
+}
+
+var defaultParamNames = [33]string{
+	"", "ckp_1", "ckp_2", "ckp_3", "ckp_4", "ckp_5", "ckp_6", "ckp_7", "ckp_8", "ckp_9", "ckp_10",
+	"ckp_11", "ckp_12", "ckp_13", "ckp_14", "ckp_15", "ckp_16", "ckp_17", "ckp_18", "ckp_19", "ckp_20",
+	"ckp_21", "ckp_22", "ckp_23", "ckp_24", "ckp_25", "ckp_26", "ckp_27", "ckp_28", "ckp_29", "ckp_30", "ckp_31", "ckp_32",
 }
 
 // RenderContext collects bound parameters, forced settings, active CTEs,
@@ -52,172 +59,191 @@ type RenderContext struct {
 	AliasMode       AliasMode
 	DeclaredAliases map[string]struct{}
 	UnqualifiedCols bool
+	HasRawSQL       bool
+	Extra           any
 	Err             error
 }
 
-// NewRenderContext creates a RenderContext with default ClickHouse Native dialect
-// and non-reserved "ckp_" parameter prefix.
-func NewRenderContext(dialect ParamDialect, prefix string) *RenderContext {
-	if dialect == 0 {
-		dialect = ParamClickHouseNative
-	}
-	if prefix == "" {
-		prefix = "ckp_"
-	}
-	return &RenderContext{
-		Dialect:         dialect,
-		ParamPrefix:     prefix,
-		ForcedSettings:  make(map[string]any),
-		ActiveCTEs:      make(map[string]struct{}),
-		DeclaredAliases: make(map[string]struct{}),
-	}
-}
-
-// Fail records the first compilation error encountered during rendering.
-func (rc *RenderContext) Fail(err error) {
-	if rc.Err == nil && err != nil {
-		rc.Err = err
-	}
-}
-
-// ForceSetting registers a semantically required ClickHouse setting (e.g. join_use_nulls = 1).
+// NewRenderContext creates a RenderContext with lazy maps and default Native dialect.
+func NewRenderContext(dialect ParamDialect, prefix string) *RenderContext { return &RenderContext{Dialect: cmp.Or(dialect, ParamClickHouseNative), ParamPrefix: cmp.Or(prefix, "ckp_")} }
+func (rc *RenderContext) Fail(err error)                                  { rc.Err = cmp.Or(rc.Err, err) }
+func (rc *RenderContext) failWrite(b *strings.Builder, err error, fb string) { rc.Fail(err); b.WriteString(fb) }
 func (rc *RenderContext) ForceSetting(key string, val any) {
-	if prev, ok := rc.ForcedSettings[key]; ok && fmt.Sprint(prev) != fmt.Sprint(val) {
+	if rc.ForcedSettings == nil {
+		rc.ForcedSettings = make(map[string]any, 2)
+	} else if prev, ok := rc.ForcedSettings[key]; ok && prev != val && fmt.Sprint(prev) != fmt.Sprint(val) {
 		rc.Fail(fmt.Errorf("ast: conflicting forced setting %q (%v vs %v)", key, prev, val))
 		return
 	}
 	rc.ForcedSettings[key] = val
 }
-
-// SaveAliasScope isolates alias rendering across nested subqueries and CTEs.
 func (rc *RenderContext) SaveAliasScope() func() {
-	prevMode := rc.AliasMode
-	prevAliases := rc.DeclaredAliases
-	rc.AliasMode = AliasEmitInner
-	rc.DeclaredAliases = make(map[string]struct{})
-	return func() {
-		rc.AliasMode = prevMode
-		rc.DeclaredAliases = prevAliases
-	}
+	prevMode, prevAliases := rc.AliasMode, rc.DeclaredAliases
+	rc.AliasMode, rc.DeclaredAliases = AliasEmitInner, nil
+	return func() { rc.AliasMode, rc.DeclaredAliases = prevMode, prevAliases }
 }
-
-// DeclareAlias registers a SELECT alias name in the active scope.
 func (rc *RenderContext) DeclareAlias(name string) {
 	if name == "" {
 		return
 	}
 	if rc.DeclaredAliases == nil {
-		rc.DeclaredAliases = make(map[string]struct{})
+		rc.DeclaredAliases = make(map[string]struct{}, 4)
 	}
 	rc.DeclaredAliases[name] = struct{}{}
 }
+func (rc *RenderContext) HasAlias(name string) bool { _, ok := rc.DeclaredAliases[name]; return ok }
 
-// HasAlias reports whether name was declared in the current SELECT projection list.
-func (rc *RenderContext) HasAlias(name string) bool {
-	if rc.DeclaredAliases == nil {
-		return false
+// WriteIdent validates and writes a backtick-quoted SQL identifier directly into b.
+func (rc *RenderContext) WriteIdent(b *strings.Builder, name string) {
+	if err := sqllex.WriteQuotedIdentifier(b, name); err != nil {
+		rc.failWrite(b, err, "`invalid`")
 	}
-	_, ok := rc.DeclaredAliases[name]
-	return ok
 }
-
-// QuoteIdent strictly validates and quotes name using backticks and records an error in rc on invalid input.
 func (rc *RenderContext) QuoteIdent(name string) string {
-	q, err := sqllex.QuoteIdentifier(name)
-	if err != nil {
+	if q, err := sqllex.QuoteIdentifier(name); err == nil {
+		return q
+	} else {
 		rc.Fail(err)
 		return "`invalid`"
 	}
-	return q
 }
+func QuoteString(s string) string { return sqllex.QuoteSQLString(s) }
 
-// QuoteString quotes s as a ClickHouse single-quoted SQL string literal.
-func QuoteString(s string) string {
-	return "'" + sqllex.EscapeSQLSingleQuoted(s) + "'"
-}
-
-// AddParam binds a typed value into the unified collector and returns its SQL placeholder.
-func (rc *RenderContext) AddParam(desc chtype.TypeDesc, val any) string {
-	rebound := desc
+// WriteParam binds a typed value and writes its SQL placeholder directly into b.
+func (rc *RenderContext) WriteParam(b *strings.Builder, desc chtype.TypeDesc, val any) {
 	if desc.Kind() != chtype.Identifier {
-		r, err := chtype.RebindParameterType(desc, val)
-		if err != nil {
-			rc.Fail(err)
-			return "NULL"
+		var err error
+		if desc, err = chtype.RebindParameterType(desc, val); err != nil {
+			rc.failWrite(b, err, "NULL")
+			return
 		}
-		rebound = r
 	}
 	if rc.Dialect == ParamInlineLiteral {
-		if rebound.Kind() == chtype.Identifier {
-			s, err := chtype.FormatHTTPParam(rebound, val)
-			if err != nil {
-				rc.Fail(err)
-				return "`invalid`"
+		if desc.Kind() == chtype.Identifier {
+			if s, err := chtype.FormatHTTPParam(desc, val); err != nil {
+				rc.failWrite(b, err, "`invalid`")
+			} else {
+				rc.WriteIdent(b, s)
 			}
-			return rc.QuoteIdent(s)
+		} else if lit, err := chtype.FormatTypedSQLLiteral(desc, val); err != nil {
+			rc.failWrite(b, err, "NULL")
+		} else {
+			b.WriteString(lit)
 		}
-		lit, err := chtype.FormatTypedSQLLiteral(rebound, val)
-		if err != nil {
-			rc.Fail(err)
-			return "NULL"
-		}
-		return lit
+		return
 	}
-	httpText, err := chtype.FormatHTTPParam(rebound, val)
+	httpText, err := chtype.FormatHTTPParam(desc, val)
 	if err != nil {
-		rc.Fail(err)
-		return "NULL"
+		rc.failWrite(b, err, "NULL")
+		return
 	}
-	nativeText, err := chtype.FormatNativeParam(rebound, val)
-	if err != nil {
-		rc.Fail(err)
-		return "NULL"
+	ord, name := len(rc.Params)+1, rc.ParamPrefix
+	if name == "ckp_" && ord < len(defaultParamNames) {
+		name = defaultParamNames[ord]
+	} else {
+		name += strconv.Itoa(ord)
 	}
-	ord := len(rc.Params) + 1
-	name := fmt.Sprintf("%s%d", rc.ParamPrefix, ord)
-	rc.Params = append(rc.Params, BoundParam{
-		Name:       name,
-		Ordinal:    ord,
-		Type:       rebound,
-		Value:      val,
-		HTTPText:   httpText,
-		NativeText: nativeText,
-	})
+	rc.Params = append(rc.Params, BoundParam{Name: name, Ordinal: ord, Type: desc, Value: val, HTTPText: httpText, NativeText: sqllex.QuoteNativeFieldDump(httpText)})
 	if rc.Dialect == ParamPositionalQMark {
-		return "?"
+		b.WriteByte('?')
+		return
 	}
-	return fmt.Sprintf("{%s:%s}", name, rebound.Format())
+	write3(b, "{", name, ":")
+	write2(b, desc.Format(), "}")
 }
 
-// WrapNullableDesc wraps desc in Nullable(...) when it is not already nullable
-// and ClickHouse permits Nullable around that type.
+// AddParam binds a typed value and returns its SQL placeholder.
+func (rc *RenderContext) AddParam(desc chtype.TypeDesc, val any) string { var b strings.Builder; rc.WriteParam(&b, desc, val); return b.String() }
+
+// RenderExprList renders exprs separated by sep into b.
+func RenderExprList(rc *RenderContext, b *strings.Builder, sep string, exprs []Expr) {
+	for i, e := range exprs {
+		writeSep(b, i, sep)
+		e.Render(rc, b)
+	}
+}
+func walk2(fn func(Expr) bool, a, b Expr) { Walk(a, fn); Walk(b, fn) }
+func walkSlice(exprs []Expr, fn func(Expr) bool) {
+	for _, e := range exprs {
+		Walk(e, fn)
+	}
+}
+
+// Walk traverses an AST without re-boxing value-receiver Expr nodes onto the heap.
+func Walk(e Expr, fn func(Expr) bool) {
+	if e == nil || !fn(e) {
+		return
+	}
+	switch n := e.(type) {
+	case ColRef, AliasRef, ScalarCTERef, LambdaParamRef, ParamExpr, LiteralExpr, RawTokenExpr, IntervalExpr, ErrExpr, LiftedNullExpr, ScalarSubqueryExpr:
+	case AliasedExpr:
+		Walk(n.Inner, fn)
+	case UnaryExpr:
+		Walk(n.Inner, fn)
+	case CastExpr:
+		Walk(n.Inner, fn)
+	case InSubqueryExpr:
+		Walk(n.Target, fn)
+	case JSONSubcolExpr:
+		Walk(n.Target, fn)
+	case DynamicExtractExpr:
+		Walk(n.Target, fn)
+	case LambdaExpr:
+		Walk(n.Body, fn)
+	case BinaryExpr:
+		walk2(fn, n.Left, n.Right)
+	case IndexExpr:
+		walk2(fn, n.Target, n.Key)
+	case BetweenExpr:
+		Walk(n.Target, fn)
+		walk2(fn, n.Low, n.High)
+	case LogicExpr:
+		walkSlice(n.Items, fn)
+	case TupleExpr:
+		walkSlice(n.Items, fn)
+	case FuncExpr:
+		walkSlice(n.Params, fn)
+		walkSlice(n.Args, fn)
+		Walk(n.Filter, fn)
+		n.WindowSpec.walk(fn)
+	case OverExpr:
+		Walk(n.Inner, fn)
+		n.WindowSpec.walk(fn)
+	case FragmentExpr:
+		for _, ch := range n.Chunks {
+			Walk(ch.Expr, fn)
+		}
+	case CaseExpr:
+		Walk(n.Target, fn)
+		for _, br := range n.Branches {
+			walk2(fn, br.When, br.Then)
+		}
+		Walk(n.Else, fn)
+	default:
+		if w, ok := e.(interface{ WalkChildren(func(Expr) bool) }); ok {
+			w.WalkChildren(fn)
+		}
+	}
+}
+
+// WrapNullableDesc wraps desc in Nullable(...) when not already nullable and ClickHouse permits it.
 func WrapNullableDesc(desc chtype.TypeDesc) chtype.TypeDesc {
-	if !desc.Valid() || chtype.IsNullable(desc) {
-		return desc
+	if desc.Valid() && !chtype.IsNullable(desc) {
+		if wrapped, err := chtype.Parse("Nullable(" + desc.Format() + ")"); err == nil {
+			return wrapped
+		}
 	}
-	wrapped, err := chtype.Parse("Nullable(" + desc.Format() + ")")
-	if err != nil {
-		return desc
-	}
-	return wrapped
+	return desc
 }
-
-// NeedsBackticksInDynamicCast reports whether ClickHouse's `.:Type` / `.Type`
-// syntax requires backticks around desc (compound types with parens/spaces/commas).
-func NeedsBackticksInDynamicCast(desc chtype.TypeDesc) bool {
-	s := desc.Format()
-	return strings.ContainsAny(s, "(), '`.")
-}
+func NeedsBackticksInDynamicCast(desc chtype.TypeDesc) bool { return strings.ContainsAny(desc.Format(), "(), '`.") }
 
 // Expr is the internal AST interface for every SQL expression.
 type Expr interface {
 	Render(rc *RenderContext, b *strings.Builder)
 	TypeDesc() chtype.TypeDesc
-	Walk(fn func(Expr) bool)
 }
 
-// RelationSource is implemented by tables, modified tables (FINAL/SAMPLE), CTEs,
-// and subqueries so query and cksql render them cleanly with zero reflection.
+// RelationSource is implemented by tables, modified tables, CTEs, and subqueries.
 type RelationSource interface {
 	RelationAST() Relation
 }
@@ -243,54 +269,32 @@ type Relation struct {
 	IsCTE         bool
 	TableFunction Expr
 }
+func (r Relation) RefName() string { return cmp.Or(r.Alias, r.Name) }
 
-// RefName returns the identifier used to qualify columns from r.
-func (r Relation) RefName() string {
-	if r.Alias != "" {
-		return r.Alias
-	}
-	return r.Name
-}
-
-// Render emits the canonical ClickHouse relation syntax:
-// [db.]table [AS alias] [FINAL] [SAMPLE ratio [OFFSET offset]]
+// Render emits [db.]table [AS alias] [FINAL] [SAMPLE ratio [OFFSET offset]].
 func (r Relation) Render(rc *RenderContext, b *strings.Builder) {
 	switch {
 	case r.Subquery != nil:
-		b.WriteByte('(')
-		r.Subquery.RenderQuery(rc, b)
-		b.WriteByte(')')
-		if r.Alias != "" {
-			b.WriteString(" AS ")
-			b.WriteString(rc.QuoteIdent(r.Alias))
-		}
+		renderQueryParen(rc, b, r.Subquery)
 	case r.TableFunction != nil:
 		r.TableFunction.Render(rc, b)
-		if r.Alias != "" {
-			b.WriteString(" AS ")
-			b.WriteString(rc.QuoteIdent(r.Alias))
-		}
-		if r.Final {
-			b.WriteString(" FINAL")
-		}
 	default:
 		if r.Database != "" && !r.IsCTE {
-			b.WriteString(rc.QuoteIdent(r.Database))
-			b.WriteByte('.')
+			writeIdentDot(rc, b, r.Database)
 		}
-		b.WriteString(rc.QuoteIdent(r.Name))
-		if r.Alias != "" && r.Alias != r.Name {
-			b.WriteString(" AS ")
-			b.WriteString(rc.QuoteIdent(r.Alias))
-		}
-		if r.Final {
-			b.WriteString(" FINAL")
-		}
-		if r.HasSample {
-			fmt.Fprintf(b, " SAMPLE %g", r.SampleRatio)
-			if r.HasOffset {
-				fmt.Fprintf(b, " OFFSET %g", r.SampleOffset)
-			}
+		rc.WriteIdent(b, r.Name)
+	}
+	if r.Alias != "" && (r.Subquery != nil || r.TableFunction != nil || r.Alias != r.Name) {
+		writeIdentPrefixed(rc, b, " AS ", r.Alias)
+	}
+	writeIf(b, r.Subquery == nil && r.Final, " FINAL")
+	if r.Subquery == nil && r.TableFunction == nil && r.HasSample {
+		var num [32]byte
+		b.WriteString(" SAMPLE ")
+		b.Write(strconv.AppendFloat(num[:0], r.SampleRatio, 'g', -1, 64))
+		if r.HasOffset {
+			b.WriteString(" OFFSET ")
+			b.Write(strconv.AppendFloat(num[:0], r.SampleOffset, 'g', -1, 64))
 		}
 	}
 }

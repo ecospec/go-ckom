@@ -37,16 +37,14 @@ func (r *Reader) Reset(src io.Reader) {
 	r.byteSrc, _ = src.(io.ByteReader)
 }
 
-// Recycle detaches the source and keeps a cleared, bounded scratch allocation.
+// Recycle detaches the source and keeps a bounded scratch allocation.
 func (r *Reader) Recycle(maxScratch int) {
 	r.Reset(nil)
 	if cap(r.scratch) > maxScratch {
 		r.scratch = nil
 	} else {
-		clear(r.scratch[:cap(r.scratch)])
 		r.scratch = r.scratch[:0]
 	}
-	clear(r.scalar[:])
 }
 
 func (r *Reader) Read(p []byte) (int, error) { return r.src.Read(p) }
@@ -67,11 +65,18 @@ func (r *Reader) ReadByte() (byte, error) {
 }
 
 func (r *Reader) ReadUVarInt() (uint64, error) {
-	var v uint64
-	for i := range binary.MaxVarintLen64 {
+	b, err := r.ReadByte()
+	if err != nil {
+		return 0, err
+	}
+	if b < 0x80 {
+		return uint64(b), nil
+	}
+	v := uint64(b & 0x7f)
+	for i := 1; i < binary.MaxVarintLen64; i++ {
 		b, err := r.ReadByte()
 		if err != nil {
-			if i > 0 && errors.Is(err, io.EOF) {
+			if errors.Is(err, io.EOF) {
 				return 0, io.ErrUnexpectedEOF
 			}
 			return 0, err

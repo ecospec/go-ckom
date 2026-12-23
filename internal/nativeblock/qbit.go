@@ -29,9 +29,10 @@ func NewColQBit(element chtype.Kind, dim int) (*ColQBit, error) {
 	_, _, err := c.shape()
 	return c, err
 }
-func (c *ColQBit) Type() string { return fmt.Sprintf("QBit(%s, %d)", c.Element, c.Dim) }
-func (c *ColQBit) Rows() int    { return c.rows }
-func (c *ColQBit) Reset()       { c.truncate(0) }
+func (c *ColQBit) Type() string         { return fmt.Sprintf("QBit(%s, %d)", c.Element, c.Dim) }
+func (c *ColQBit) Rows() int            { return c.rows }
+func (c *ColQBit) Reset()               { c.truncate(0) }
+func (c *ColQBit) appendDefault() error { return c.appendBits(c.Dim, func(int) uint64 { return 0 }) }
 func (c *ColQBit) truncate(n int) {
 	for i, p := range c.planes {
 		c.planes[i] = p[:n*((c.Dim+7)/8)]
@@ -39,21 +40,14 @@ func (c *ColQBit) truncate(n int) {
 	c.rows = n
 }
 func (c *ColQBit) shape() (int, int, error) {
-	var bits int
-	switch c.Element {
-	case chtype.BFloat16:
-		bits = 16
-	case chtype.Float32:
-		bits = 32
-	case chtype.Float64:
-		bits = 64
-	default:
+	width := map[chtype.Kind]int{chtype.BFloat16: 16, chtype.Float32: 32, chtype.Float64: 64}[c.Element]
+	if width == 0 {
 		return 0, 0, fmt.Errorf("nativeblock: invalid QBit element %s", c.Element)
 	}
 	if c.Dim <= 0 || c.Dim > maxColumnDim {
 		return 0, 0, fmt.Errorf("nativeblock: invalid QBit dimension %d: %w", c.Dim, wire.ErrSizeLimitExceeded)
 	}
-	return bits, (c.Dim + 7) / 8, nil
+	return width, (c.Dim + 7) / 8, nil
 }
 func (c *ColQBit) AppendAny(v any) error {
 	switch x := v.(type) {
@@ -78,7 +72,6 @@ func (c *ColQBit) AppendAny(v any) error {
 	}
 	return badValue(c.Type(), v)
 }
-func (c *ColQBit) appendDefault() error { return c.appendBits(c.Dim, func(int) uint64 { return 0 }) }
 func (c *ColQBit) appendBits(dim int, bitsAt func(int) uint64) error {
 	width, bytesPerRow, err := c.shape()
 	if err != nil {
@@ -98,9 +91,7 @@ func (c *ColQBit) appendBits(dim int, bitsAt func(int) uint64) error {
 		c.planes[plane] = append(c.planes[plane], make([]byte, bytesPerRow)...)
 	}
 	for elem := range dim {
-		v := bitsAt(elem)
-		offset := start + bytesPerRow - 1 - elem/8
-		mask := byte(1 << (elem % 8))
+		v, offset, mask := bitsAt(elem), start+bytesPerRow-1-elem/8, byte(1<<(elem%8))
 		for plane, p := range c.planes {
 			if v>>(width-1-plane)&1 != 0 {
 				p[offset] |= mask
@@ -109,6 +100,13 @@ func (c *ColQBit) appendBits(dim int, bitsAt func(int) uint64) error {
 	}
 	c.rows++
 	return nil
+}
+func decodeQBitRow[T any](dim int, bitsAt func(int) uint64, conv func(uint64) T) []T {
+	out := make([]T, dim)
+	for i := range out {
+		out[i] = conv(bitsAt(i))
+	}
+	return out
 }
 func (c *ColQBit) RowAny(row int) any {
 	width, size, _ := c.shape()
@@ -122,26 +120,14 @@ func (c *ColQBit) RowAny(row int) any {
 	}
 	switch width {
 	case 16:
-		v := make([]cktype.BFloat16, c.Dim)
-		for i := range v {
-			v[i] = cktype.BFloat16FromBits(uint16(bitsAt(i)))
-		}
-		return v
+		return decodeQBitRow(c.Dim, bitsAt, func(b uint64) cktype.BFloat16 { return cktype.BFloat16FromBits(uint16(b)) })
 	case 32:
-		v := make([]float32, c.Dim)
-		for i := range v {
-			v[i] = math.Float32frombits(uint32(bitsAt(i)))
-		}
-		return v
+		return decodeQBitRow(c.Dim, bitsAt, func(b uint64) float32 { return math.Float32frombits(uint32(b)) })
 	default:
-		v := make([]float64, c.Dim)
-		for i := range v {
-			v[i] = math.Float64frombits(bitsAt(i))
-		}
-		return v
+		return decodeQBitRow(c.Dim, bitsAt, math.Float64frombits)
 	}
 }
-func (c *ColQBit) encode(w output) error {
+func (c *ColQBit) validateEncode() error {
 	width, size, err := c.shape()
 	if err != nil {
 		return err
@@ -153,6 +139,14 @@ func (c *ColQBit) encode(w output) error {
 		if len(p) != c.rows*size {
 			return fmt.Errorf("nativeblock: invalid QBit plane size")
 		}
+	}
+	return nil
+}
+func (c *ColQBit) encode(w output) error {
+	if err := c.validateEncode(); err != nil {
+		return err
+	}
+	for _, p := range c.planes {
 		if err := w.raw(p); err != nil {
 			return err
 		}

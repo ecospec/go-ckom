@@ -3,6 +3,7 @@ package query
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/ecospec/go-ckom/expr"
@@ -13,10 +14,8 @@ import (
 )
 
 // InsertBuilder builds immutable ClickHouse INSERT INTO ... VALUES / SELECT / BatchSpec plans.
-// Compile-time column role gating rejects ComputedCol (MATERIALIZED / ALIAS) while
-// permitting Col and EphemeralCol.
 type InsertBuilder[C schema.Cap] struct {
-	info     schema.TableInfo
+	info     *schema.TableInfo
 	cols     []schema.InsertColumn
 	rows     [][]schema.Assignment
 	fromSel  AnyQuery
@@ -24,372 +23,289 @@ type InsertBuilder[C schema.Cap] struct {
 	err      error
 }
 
-// InsertInto starts an immutable INSERT builder for tbl.
-func InsertInto[C schema.Cap](tbl schema.TableSource[C]) InsertBuilder[C] {
-	info := tbl.TableMetaInfo()
-	return InsertBuilder[C]{info: info, err: info.Err}
-}
+func InsertInto[C schema.Cap](tbl schema.TableSource[C]) InsertBuilder[C]          { info := tbl.TableMetaInfo(); return InsertBuilder[C]{info: &info, err: info.Err} }
+func (ib InsertBuilder[C]) Columns(cols ...schema.InsertColumn) InsertBuilder[C]   { ib.cols = slices.Clone(cols); return ib }
+func (ib InsertBuilder[C]) Row(assigns ...schema.Assignment) InsertBuilder[C]      { ib.rows = appendSlice(ib.rows, slices.Clone(assigns)); return ib }
+func (ib InsertBuilder[C]) FromSelect(q AnyQuery) InsertBuilder[C]                 { ib.fromSel = q; return ib }
+func (ib InsertBuilder[C]) Settings(kvs ...SettingKV) InsertBuilder[C]             { ib.settings = appendSlice(ib.settings, kvs...); return ib }
+func (ib InsertBuilder[C]) validateCommon() error                                  { if ib.err != nil { return ib.err }; return ValidateSettings(ib.settings) }
+func (ib InsertBuilder[C]) writeTableQualified(b *strings.Builder) error           { if ib.info.Temporary { return sqllex.WriteQuotedBacktick(b, ib.info.Name) }; return writeQualifiedBacktick(b, ib.info.Database, ib.info.Name) }
 
-// Columns specifies the target columns (rejects ComputedCol at compile time).
-func (ib InsertBuilder[C]) Columns(cols ...schema.InsertColumn) InsertBuilder[C] {
-	ib.cols = append([]schema.InsertColumn(nil), cols...)
-	return ib
-}
-
-// Row appends a typed row of assignments (`col.Set(v)`, `col.SetDefault()`, `col.SetOptional(...)`).
-func (ib InsertBuilder[C]) Row(assigns ...schema.Assignment) InsertBuilder[C] {
-	out := append([][]schema.Assignment(nil), ib.rows...)
-	out = append(out, append([]schema.Assignment(nil), assigns...))
-	ib.rows = out
-	return ib
-}
-
-// FromSelect configures `INSERT INTO tbl (cols...) SELECT ...`.
-func (ib InsertBuilder[C]) FromSelect(q AnyQuery) InsertBuilder[C] {
-	ib.fromSel = q
-	return ib
-}
-
-// Settings attaches query-level ClickHouse settings to the INSERT.
-func (ib InsertBuilder[C]) Settings(kvs ...SettingKV) InsertBuilder[C] {
-	out := append([]SettingKV(nil), ib.settings...)
-	out = append(out, kvs...)
-	ib.settings = out
-	return ib
-}
-
-func (ib InsertBuilder[C]) tableQualified() (string, error) {
-	qName, err := sqllex.QuoteBacktick(ib.info.Name)
-	if err != nil {
-		return "", err
+func checkWritableRole(table, nm string, role schema.ColumnRole, ok bool) error {
+	switch {
+	case !ok:
+		return fmt.Errorf("query.InsertInto: column %q not found on table %q", nm, table)
+	case role == schema.RoleMaterialized || role == schema.RoleAlias:
+		return fmt.Errorf("query.InsertInto: computed column %q is read-only", nm)
 	}
-	if ib.info.Database != "" && !ib.info.Temporary {
-		qDB, err := sqllex.QuoteBacktick(ib.info.Database)
-		if err != nil {
-			return "", err
+	return nil
+}
+
+func validateWritable[T any](info *schema.TableInfo, items []T, nameOf func(T) string) error {
+	if len(info.Columns) <= 16 && len(items) <= 16 {
+		for i, it := range items {
+			nm := nameOf(it)
+			for j := range i {
+				if nameOf(items[j]) == nm {
+					return fmt.Errorf("query.InsertInto: duplicate column %q", nm)
+				}
+			}
+			idx := slices.IndexFunc(info.Columns, func(c schema.ColumnMeta) bool { return c.Name == nm })
+			var role schema.ColumnRole
+			if idx >= 0 {
+				role = info.Columns[idx].Role
+			}
+			if err := checkWritableRole(info.Name, nm, role, idx >= 0); err != nil {
+				return err
+			}
 		}
-		return qDB + "." + qName, nil
+		return nil
 	}
-	return qName, nil
-}
-
-func (ib InsertBuilder[C]) validateWritableCols(names []string) error {
-	if ib.err != nil {
-		return ib.err
-	}
-	roleByName := make(map[string]schema.ColumnRole, len(ib.info.Columns))
-	for _, c := range ib.info.Columns {
+	roleByName := make(map[string]schema.ColumnRole, len(info.Columns))
+	for _, c := range info.Columns {
 		roleByName[c.Name] = c.Role
 	}
-	seen := make(map[string]struct{}, len(names))
-	for _, nm := range names {
-		if _, dup := seen[nm]; dup {
+	seen := make(map[string]bool, len(items))
+	for _, it := range items {
+		nm := nameOf(it)
+		if seen[nm] {
 			return fmt.Errorf("query.InsertInto: duplicate column %q", nm)
 		}
-		seen[nm] = struct{}{}
+		seen[nm] = true
 		role, ok := roleByName[nm]
-		if !ok {
-			return fmt.Errorf("query.InsertInto: column %q not found on table %q", nm, ib.info.Name)
-		}
-		if role == schema.RoleMaterialized || role == schema.RoleAlias {
-			return fmt.Errorf("query.InsertInto: computed column %q is read-only", nm)
+		if err := checkWritableRole(info.Name, nm, role, ok); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func (ib InsertBuilder[C]) validateSelectAggStateMatch(dstCols []schema.ColumnMeta, sel AnyQuery) error {
+func (ib InsertBuilder[C]) validateSelectAggStateMatch(sel AnyQuery) error {
 	provider, ok := sel.(interface{ selectItems() []expr.SelectItem })
 	if !ok {
 		return nil
 	}
 	projs := provider.selectItems()
-	if len(projs) == 0 || len(projs) != len(dstCols) {
+	if len(projs) == 0 {
+		return nil
+	}
+	dstCols := make([]schema.ColumnMeta, 0, len(ib.info.Columns))
+	if len(ib.cols) > 0 {
+		for _, c := range ib.cols {
+			dstCols = append(dstCols, schema.ColumnMeta{Name: c.ColumnName(), Type: c.TypeDesc()})
+		}
+	} else {
+		for _, c := range ib.info.Columns {
+			if c.Role != schema.RoleMaterialized && c.Role != schema.RoleAlias {
+				dstCols = append(dstCols, c)
+			}
+		}
+	}
+	if len(projs) != len(dstCols) {
 		return nil
 	}
 	for i, dst := range dstCols {
 		srcDesc := projs[i].TypeDesc()
-		dstIsAgg := dst.Type.Kind() == chtype.AggregateFunction
-		srcIsAgg := srcDesc.Kind() == chtype.AggregateFunction
-		if !dstIsAgg && !srcIsAgg {
-			continue
-		}
-		if !dstIsAgg || !srcIsAgg || !dst.Type.Equal(srcDesc) {
-			return fmt.Errorf(
-				"query.InsertInto: column %q expects %s, but SELECT projection %d produces %s (ClickHouse Code 43 AggregateFunction mismatch)",
-				dst.Name, dst.Type.Format(), i, srcDesc.Format(),
-			)
+		dstAgg, srcAgg := dst.Type.Kind() == chtype.AggregateFunction, srcDesc.Kind() == chtype.AggregateFunction
+		if (dstAgg || srcAgg) && (!dstAgg || !srcAgg || !dst.Type.Equal(srcDesc)) {
+			return fmt.Errorf("query.InsertInto: column %q expects %s, but SELECT projection %d produces %s (ClickHouse Code 43 AggregateFunction mismatch)", dst.Name, dst.Type.Format(), i, srcDesc.Format())
 		}
 	}
 	return nil
 }
 
-func (ib InsertBuilder[C]) targetColumnMetas() []schema.ColumnMeta {
-	if len(ib.cols) > 0 {
-		out := make([]schema.ColumnMeta, len(ib.cols))
-		for i, c := range ib.cols {
-			out[i] = schema.ColumnMeta{Name: c.ColumnName(), Type: c.TypeDesc(), Role: c.Role()}
-		}
-		return out
-	}
-	out := make([]schema.ColumnMeta, 0, len(ib.info.Columns))
-	for _, c := range ib.info.Columns {
-		if c.Role == schema.RoleMaterialized || c.Role == schema.RoleAlias {
-			continue
-		}
-		out = append(out, c)
-	}
-	return out
-}
-
-// BatchSpec builds a decoupled Layer 3 InsertSpec for Layer 4 columnar batch writers.
 func (ib InsertBuilder[C]) BatchSpec() (InsertSpec, error) {
-	if ib.err != nil {
-		return InsertSpec{}, ib.err
-	}
-	if err := ValidateSettings(ib.settings); err != nil {
+	if err := ib.validateCommon(); err != nil {
 		return InsertSpec{}, err
 	}
-	metas := ib.targetColumnMetas()
-	if len(metas) == 0 {
-		return InsertSpec{}, errors.New("query.InsertInto: no writable columns in BatchSpec")
-	}
-	colSpecs := make([]InsertColSpec, len(metas))
-	colNames := make([]string, len(metas))
+	var colSpecs []InsertColSpec
 	caps := CapBatch
-	for i, m := range metas {
-		colNames[i] = m.Name
-		colSpecs[i] = InsertColSpec{Index: i, Name: m.Name, Type: m.Type, TypeSQL: m.Type.Format()}
-		caps |= capsFromTypeDesc(m.Type)
-	}
-	if err := ib.validateWritableCols(colNames); err != nil {
-		return InsertSpec{}, err
-	}
-	tblSQL, err := ib.tableQualified()
-	if err != nil {
-		return InsertSpec{}, err
-	}
-	var b strings.Builder
-	b.WriteString("INSERT INTO ")
-	b.WriteString(tblSQL)
-	b.WriteString(" (")
-	for i, c := range colSpecs {
-		if i > 0 {
-			b.WriteString(", ")
+	if len(ib.cols) > 0 {
+		colSpecs = make([]InsertColSpec, len(ib.cols))
+		for i, c := range ib.cols {
+			td := c.TypeDesc()
+			colSpecs[i] = InsertColSpec{Index: i, Name: c.ColumnName(), Type: td, TypeSQL: td.Format()}
+			caps |= capsFromTypeDesc(td)
 		}
-		q, err := sqllex.QuoteBacktick(c.Name)
-		if err != nil {
+		if err := validateWritable(ib.info, colSpecs, func(c InsertColSpec) string { return c.Name }); err != nil {
 			return InsertSpec{}, err
 		}
-		b.WriteString(q)
+	} else {
+		colSpecs = make([]InsertColSpec, 0, len(ib.info.Columns))
+		for _, c := range ib.info.Columns {
+			if c.Role != schema.RoleMaterialized && c.Role != schema.RoleAlias {
+				colSpecs = append(colSpecs, InsertColSpec{Index: len(colSpecs), Name: c.Name, Type: c.Type, TypeSQL: c.Type.Format()})
+				caps |= capsFromTypeDesc(c.Type)
+			}
+		}
+	}
+	if len(colSpecs) == 0 {
+		return InsertSpec{}, errors.New("query.InsertInto: no writable columns in BatchSpec")
+	}
+	var b strings.Builder
+	b.Grow(48 + len(ib.info.Name) + len(colSpecs)*16)
+	b.WriteString("INSERT INTO ")
+	if err := ib.writeTableQualified(&b); err != nil {
+		return InsertSpec{}, err
+	}
+	b.WriteString(" (")
+	for i, c := range colSpecs {
+		writeComma(&b, i)
+		if err := sqllex.WriteQuotedBacktick(&b, c.Name); err != nil {
+			return InsertSpec{}, err
+		}
 	}
 	b.WriteString(") FORMAT Native")
 	return InsertSpec{
-		Database:     ib.info.Database,
-		Table:        ib.info.Name,
-		Statement:    b.String(),
-		Columns:      colSpecs,
-		Settings:     append([]SettingKV(nil), ib.settings...),
-		RequiredCaps: caps,
+		Database: ib.info.Database, Table: ib.info.Name, Statement: b.String(),
+		Columns: colSpecs, Settings: slices.Clone(ib.settings), RequiredCaps: caps,
 	}, nil
 }
 
-// ToSQL compiles INSERT INTO ... VALUES or INSERT INTO ... SELECT into a CompiledPlan.
+func writeBareLiteral(rc *ast.RenderContext, b *strings.Builder, typ chtype.TypeDesc, val any) {
+	rebound, err := chtype.RebindParameterType(typ, val)
+	if err == nil {
+		var lit string
+		if lit, err = chtype.FormatSQLLiteral(rebound, val); err == nil {
+			b.WriteString(lit)
+			return
+		}
+	}
+	rc.Fail(err)
+	b.WriteString("NULL")
+}
+
 func (ib InsertBuilder[C]) ToSQL(opts ...CompileOption) (CompiledPlan, error) {
-	if ib.err != nil {
-		return CompiledPlan{}, ib.err
-	}
-	if err := ValidateSettings(ib.settings); err != nil {
-		return CompiledPlan{}, err
-	}
-	tblSQL, err := ib.tableQualified()
-	if err != nil {
+	if err := ib.validateCommon(); err != nil {
 		return CompiledPlan{}, err
 	}
 	target := ResolveTarget(opts)
 	rc := ast.NewRenderContext(target.ParamDialect, target.ParamPrefix)
 	var b strings.Builder
-
+	b.Grow(128 + len(ib.rows)*48)
+	b.WriteString("INSERT INTO ")
+	if err := ib.writeTableQualified(&b); err != nil {
+		return CompiledPlan{}, err
+	}
 	if ib.fromSel != nil {
 		if len(ib.rows) > 0 {
 			return CompiledPlan{}, errors.New("query.InsertInto: cannot combine Row() and FromSelect()")
 		}
-		b.WriteString("INSERT INTO ")
-		b.WriteString(tblSQL)
 		if len(ib.cols) > 0 {
-			names := make([]string, len(ib.cols))
-			for i, c := range ib.cols {
-				names[i] = c.ColumnName()
-			}
-			if err := ib.validateWritableCols(names); err != nil {
+			if err := validateWritable(ib.info, ib.cols, schema.InsertColumn.ColumnName); err != nil {
 				return CompiledPlan{}, err
 			}
 			if got := ib.fromSel.ProjectionCount(); got > 0 && got != len(ib.cols) {
 				return CompiledPlan{}, fmt.Errorf("query.InsertInto: %d target columns != %d SELECT projections", len(ib.cols), got)
 			}
 			b.WriteString(" (")
-			for i, nm := range names {
-				if i > 0 {
-					b.WriteString(", ")
-				}
-				b.WriteString(rc.QuoteIdent(nm))
+			for i, c := range ib.cols {
+				writeComma(&b, i)
+				rc.WriteIdent(&b, c.ColumnName())
 			}
 			b.WriteByte(')')
 		}
-		if err := ib.validateSelectAggStateMatch(ib.targetColumnMetas(), ib.fromSel); err != nil {
+		if err := ib.validateSelectAggStateMatch(ib.fromSel); err != nil {
 			return CompiledPlan{}, err
 		}
-
-		// Propagate ExternalTables, UserSettings, and RequiredCaps from the inner SELECT.
-		meta := newPlanMeta()
-		collectAnyQueryMeta(ib.fromSel, meta, make(map[uint64]bool))
-		meta.addSettings(ib.settings)
-		if err := meta.validate(); err != nil {
-			return CompiledPlan{}, err
-		}
-
+		var meta planMeta
+		rc.Extra = &meta
 		b.WriteByte(' ')
 		ib.fromSel.RenderQuery(rc, &b)
 		if rc.Err != nil {
 			return CompiledPlan{}, rc.Err
 		}
-		AppendInlineSettings(&b, target.SettingsMode, rc.ForcedSettings, meta.userSettings)
-		sqlText, err := sqllex.ValidateSingleStatement(b.String())
-		if err != nil {
+		if err := meta.addSettings(ib.settings); err != nil {
 			return CompiledPlan{}, err
 		}
-		caps := meta.requiredCaps
-		if len(meta.externalTables) > 0 {
-			caps |= CapExternalTables
-		}
-		if len(rc.Params) > 0 && target.ParamDialect == ParamClickHouseNative {
-			caps |= CapNativeParams
-		}
-		return CompiledPlan{
-			Statement:      sqlText,
-			OrderedParams:  ConvertParams(rc.Params),
-			ForcedSettings: rc.ForcedSettings,
-			UserSettings:   append([]SettingKV(nil), meta.userSettings...),
-			RequiredCaps:   caps,
-			ExternalTables: append([]ExternalTableSpec(nil), meta.externalTables...),
-		}, nil
+		return buildPlan(rc, &b, target, CompiledPlan{
+			UserSettings: meta.userSettings, RequiredCaps: meta.requiredCaps, ExternalTables: meta.externalTables,
+		}, "")
 	}
-
 	if len(ib.rows) == 0 {
 		return CompiledPlan{}, errors.New("query.InsertInto: requires at least one Row() or FromSelect()")
 	}
-
-	// Determine column order from explicit .Columns(...) or first Row().
 	var colNames []string
 	if len(ib.cols) > 0 {
-		colNames = make([]string, len(ib.cols))
-		for i, c := range ib.cols {
-			colNames[i] = c.ColumnName()
-		}
+		colNames = appendMapped(nil, ib.cols, schema.InsertColumn.ColumnName)
 	} else {
-		colNames = make([]string, len(ib.rows[0]))
-		for i, a := range ib.rows[0] {
-			colNames[i] = a.Column
-		}
+		colNames = appendMapped(nil, ib.rows[0], func(a schema.Assignment) string { return a.Column })
 	}
-	if err := ib.validateWritableCols(colNames); err != nil {
+	if err := validateWritable(ib.info, colNames, func(s string) string { return s }); err != nil {
 		return CompiledPlan{}, err
 	}
 
-	// Pre-index rows and detect columns containing DEFAULT in any row so ClickHouse
-	// ValuesBlockInputFormat stays on its streaming fast path without Code 47.
-	rowMaps := make([]map[string]schema.Assignment, len(ib.rows))
-	colHasDefault := make(map[string]bool, len(colNames))
+	// Fast positional path: avoid map allocations when rows match colNames order.
+	var defaultStack [64]bool
+	var colHasDefault []bool
+	if len(colNames) <= len(defaultStack) {
+		colHasDefault = defaultStack[:len(colNames)]
+	} else {
+		colHasDefault = make([]bool, len(colNames))
+	}
+	var rowMaps []map[string]schema.Assignment
 	for rIdx, row := range ib.rows {
+		aligned := len(row) == len(colNames)
+		for i := 0; aligned && i < len(colNames); i++ {
+			aligned = row[i].Column == colNames[i]
+		}
+		if aligned {
+			for i, a := range row {
+				colHasDefault[i] = colHasDefault[i] || a.Default
+			}
+			continue
+		}
+		if rowMaps == nil {
+			rowMaps = make([]map[string]schema.Assignment, len(ib.rows))
+		}
 		byCol := make(map[string]schema.Assignment, len(row))
 		for _, a := range row {
 			byCol[a.Column] = a
 		}
 		rowMaps[rIdx] = byCol
-		for _, nm := range colNames {
+		for i, nm := range colNames {
 			a, ok := byCol[nm]
-			if !ok || a.Default {
-				colHasDefault[nm] = true
-			}
+			colHasDefault[i] = colHasDefault[i] || !ok || a.Default
 		}
 	}
 
-	b.WriteString("INSERT INTO ")
-	b.WriteString(tblSQL)
 	b.WriteString(" (")
 	for i, nm := range colNames {
-		if i > 0 {
-			b.WriteString(", ")
-		}
-		b.WriteString(rc.QuoteIdent(nm))
+		writeComma(&b, i)
+		rc.WriteIdent(&b, nm)
 	}
 	b.WriteString(") VALUES ")
-
-	for rIdx, byCol := range rowMaps {
-		if rIdx > 0 {
-			b.WriteString(", ")
-		}
+	rc.Params = make([]ast.BoundParam, 0, len(ib.rows)*len(colNames))
+	for rIdx, row := range ib.rows {
+		writeComma(&b, rIdx)
 		b.WriteByte('(')
 		for cIdx, nm := range colNames {
-			if cIdx > 0 {
-				b.WriteString(", ")
+			writeComma(&b, cIdx)
+			a, ok := schema.Assignment{}, true
+			if rowMaps != nil && rowMaps[rIdx] != nil {
+				a, ok = rowMaps[rIdx][nm]
+			} else {
+				a = row[cIdx]
 			}
-			a, ok := byCol[nm]
-			if !ok || a.Default {
+			switch {
+			case !ok || a.Default:
 				b.WriteString("DEFAULT")
-				continue
-			}
-			if a.Expr != nil {
+			case a.Expr != nil:
 				checkNoDDLOnly(rc, a.Expr)
-				if colHasDefault[nm] {
-					litRC := ast.NewRenderContext(ast.ParamInlineLiteral, "")
-					litRC.UnqualifiedCols = true
+				if colHasDefault[cIdx] {
+					litRC := &ast.RenderContext{Dialect: ast.ParamInlineLiteral, UnqualifiedCols: true}
 					a.Expr.Render(litRC, &b)
-					if litRC.Err != nil {
-						rc.Fail(litRC.Err)
-					}
+					rc.Fail(litRC.Err)
 				} else {
 					a.Expr.Render(rc, &b)
 				}
-				continue
+			case colHasDefault[cIdx]:
+				writeBareLiteral(rc, &b, a.Type, a.Value)
+			default:
+				rc.WriteParam(&b, a.Type, a.Value)
 			}
-			if colHasDefault[nm] {
-				rebound, err := chtype.RebindParameterType(a.Type, a.Value)
-				if err != nil {
-					rc.Fail(err)
-					b.WriteString("NULL")
-					continue
-				}
-				lit, err := chtype.FormatSQLLiteral(rebound, a.Value)
-				if err != nil {
-					rc.Fail(err)
-					b.WriteString("NULL")
-					continue
-				}
-				b.WriteString(lit)
-				continue
-			}
-			b.WriteString(rc.AddParam(a.Type, a.Value))
 		}
 		b.WriteByte(')')
 	}
-	if rc.Err != nil {
-		return CompiledPlan{}, rc.Err
-	}
-	AppendInlineSettings(&b, target.SettingsMode, rc.ForcedSettings, ib.settings)
-	sqlText, err := sqllex.ValidateSingleStatement(b.String())
-	if err != nil {
-		return CompiledPlan{}, err
-	}
-	var caps DriverCapabilities
-	if len(rc.Params) > 0 && target.ParamDialect == ParamClickHouseNative {
-		caps |= CapNativeParams
-	}
-	return CompiledPlan{
-		Statement:      sqlText,
-		OrderedParams:  ConvertParams(rc.Params),
-		ForcedSettings: rc.ForcedSettings,
-		UserSettings:   append([]SettingKV(nil), ib.settings...),
-		RequiredCaps:   caps,
-	}, nil
+	return buildPlan(rc, &b, target, CompiledPlan{UserSettings: slices.Clone(ib.settings)}, "")
 }

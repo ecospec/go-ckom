@@ -88,10 +88,3 @@ An individual case can be selected with an anchored filter for each slash-separa
 ```sh
 GOWORK=off go test -run='^$' -bench='^BenchmarkLiveWrite100k$/^go-ckom$/^Native-InsertBlock$' -benchtime=3x -count=3 -benchmem .
 ```
-
-## Historical v1 baseline artifacts
-
-The saved logs under `results/` record earlier v1 runs on Apple M1 Max (`darwin/arm64`, Go `1.27.4`, ClickHouse `26.3.77.6` at revision `5877eb6` and baseline `9c32cfa`) for historical reference:
-
-- [v1 live & offline sample log](results/phase4.txt)
-- [v1 offline baseline output](results/offline-baseline.txt)

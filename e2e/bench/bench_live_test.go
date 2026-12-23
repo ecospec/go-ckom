@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -29,10 +28,7 @@ import (
 	"gorm.io/gorm/logger"
 )
 
-const (
-	liveRows = 100_000
-	columns  = "id, label, delta, weight, event_at"
-)
+const liveRows, columns = 100_000, "id, label, delta, weight, event_at"
 
 type event struct {
 	ID      uint64    `ch:"id" gorm:"autoIncrement:false"`
@@ -41,25 +37,6 @@ type event struct {
 	Weight  float64   `ch:"weight"`
 	EventAt time.Time `ch:"event_at"`
 }
-
-type eventColumns struct {
-	id      proto.ColUInt64
-	label   proto.ColStr
-	delta   proto.ColInt64
-	weight  proto.ColFloat64
-	eventAt proto.ColDateTime
-}
-
-func (c *eventColumns) input() proto.Input {
-	return proto.Input{
-		{Name: "id", Data: &c.id},
-		{Name: "label", Data: &c.label},
-		{Name: "delta", Data: &c.delta},
-		{Name: "weight", Data: &c.weight},
-		{Name: "event_at", Data: &c.eventAt},
-	}
-}
-
 type eventTable struct {
 	schema.Table[eventTable, schema.CapPlain]
 	ID      schema.Col[uint64]
@@ -68,694 +45,365 @@ type eventTable struct {
 	Weight  schema.Col[float64]
 	EventAt schema.Col[time.Time]
 }
-
-func createEventTable(b *testing.B, drv ckexec.Executor) eventTable {
-	b.Helper()
-	table := schema.Define("bench_"+ckexec.CreateSessionID(), func(t *eventTable, d *schema.Def[schema.CapPlain]) {
-		t.ID = d.Col("id", schema.UInt64())
-		t.Label = d.Col("label", schema.String())
-		t.Delta = d.Col("delta", schema.Int64())
-		t.Weight = d.Col("weight", schema.Float64())
-		t.EventAt = d.Col("event_at", schema.DateTime("UTC"))
-		d.Engine(schema.Memory())
-	})
-	ddl, err := table.CreateDDL()
-	check(b, err)
-	_, err = ckexec.Run(b.Context(), drv, query.CompiledPlan{Statement: ddl})
-	check(b, err)
-	b.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		dropSQL, dropErr := table.DropDDL(true)
-		check(b, dropErr)
-		_, execErr := ckexec.Run(ctx, drv, query.CompiledPlan{Statement: dropSQL})
-		check(b, execErr)
-	})
-	return table
+type chgoCols struct {
+	id      proto.ColUInt64
+	label   proto.ColStr
+	delta   proto.ColInt64
+	weight  proto.ColFloat64
+	eventAt proto.ColDateTime
+}
+type liveDriver interface {
+	ckexec.Executor
+	ckexec.BatchExecutor
+}
+type liveEnv struct {
+	nativeAddr, httpURL string
+	auth                clickhouse.Auth
 }
 
 func check(b *testing.B, err error) {
-	if err == nil {
-		return
+	if err != nil {
+		b.Helper()
+		b.Fatal(err)
 	}
-	b.Helper()
-	if e, ok := ckexec.AsClickHouseError(err); ok {
-		b.Fatalf("%v (cause: %v, response: %q, exception: %+v)", err, e.Cause, e.ResponseText, e.Exception)
-	}
-	b.Fatal(err)
 }
-
 func checkCount(b *testing.B, got, want int) {
 	if got != want {
 		b.Helper()
 		b.Fatalf("got %d rows, want %d", got, want)
 	}
 }
-
-func measureRows(b *testing.B, n int, operation func()) {
+func measureRows(b *testing.B, n int, op func()) {
 	b.ReportAllocs()
 	for b.Loop() {
-		operation()
+		op()
 	}
 	reportRows(b, n)
 }
-
 func reportRows(b *testing.B, n int) {
 	b.ReportMetric(float64(b.N)*float64(n)/b.Elapsed().Seconds(), "rows/s")
 }
-
-func envValue(primary, fallback string) string {
-	if v, ok := os.LookupEnv(primary); ok {
-		return v
-	}
-	return os.Getenv(fallback)
+func mustB[T any](v T, err error) func(*testing.B) T {
+	return func(b *testing.B) T { check(b, err); return v }
+}
+func closeB[T io.Closer](b *testing.B, c T) T { b.Cleanup(func() { check(b, c.Close()) }); return c }
+func colOK[T any](blk ckexec.ColumnBlock, col schema.Col[T]) bool {
+	s, ok := ckexec.ColSlice(blk, col)
+	return ok && len(s) == blk.Rows()
 }
 
-type liveEndpoints struct {
-	nativeAddr string
-	httpURL    string
-	auth       clickhouse.Auth
-}
-
-func getLiveEndpoints(b *testing.B) liveEndpoints {
-	b.Helper()
-	env := liveEndpoints{
-		nativeAddr: envValue("CKOM_BENCH_NATIVE_ADDR", "CKOM_E2E_NATIVE_ADDR"),
-		httpURL:    envValue("CKOM_BENCH_HTTP_URL", "CKOM_E2E_HTTP_URL"),
-		auth: clickhouse.Auth{
-			Database: cmp.Or(envValue("CKOM_BENCH_DATABASE", "CKOM_E2E_DATABASE"), "default"),
-			Username: cmp.Or(envValue("CKOM_BENCH_USER", "CKOM_E2E_USER"), "default"),
-			Password: envValue("CKOM_BENCH_PASSWORD", "CKOM_E2E_PASSWORD"),
-		},
+func getLiveEnv(b *testing.B) liveEnv {
+	pick := func(k string) string {
+		if v, ok := os.LookupEnv("CKOM_BENCH_" + k); ok {
+			return v
+		}
+		return os.Getenv("CKOM_E2E_" + k)
 	}
-	if env.nativeAddr == "" && env.httpURL == "" {
-		b.Skip("set CKOM_BENCH_NATIVE_ADDR/CKOM_BENCH_HTTP_URL or CKOM_E2E_NATIVE_ADDR/CKOM_E2E_HTTP_URL")
+	e := liveEnv{pick("NATIVE_ADDR"), pick("HTTP_URL"), clickhouse.Auth{Database: cmp.Or(pick("DATABASE"), "default"), Username: cmp.Or(pick("USER"), "default"), Password: pick("PASSWORD")}}
+	if e.nativeAddr == "" && e.httpURL == "" {
+		b.Skip("set CKOM_BENCH_NATIVE_ADDR/CKOM_BENCH_HTTP_URL or CKOM_E2E_*")
 	}
-	return env
+	return e
 }
-
-func (env liveEndpoints) requireNative(b *testing.B) {
-	b.Helper()
-	if env.nativeAddr == "" {
+func (e liveEnv) v2Opts(b *testing.B) *clickhouse.Options {
+	if e.nativeAddr == "" {
 		b.Skip("CKOM_BENCH_NATIVE_ADDR is unset")
 	}
+	return &clickhouse.Options{Addr: []string{e.nativeAddr}, Auth: e.auth, Protocol: clickhouse.Native, MaxOpenConns: 1, MaxIdleConns: 1}
 }
-
-func (env liveEndpoints) nativeClient(b *testing.B) *native.Client {
-	b.Helper()
-	env.requireNative(b)
-	client, err := native.Open(b.Context(), native.Config{
-		Addrs:        []string{env.nativeAddr},
-		Database:     env.auth.Database,
-		Username:     env.auth.Username,
-		Password:     env.auth.Password,
-		MaxOpenConns: 1,
-		MaxIdleConns: 1,
-	})
-	check(b, err)
-	b.Cleanup(func() { check(b, client.Close()) })
-	check(b, client.Ping(b.Context()))
-	return client
-}
-
-func (env liveEndpoints) httpClient(b *testing.B, defaultFormat string) *ckhttp.Client {
-	b.Helper()
-	if env.httpURL == "" {
-		b.Skip("CKOM_BENCH_HTTP_URL is unset")
+func (e liveEnv) ckom(b *testing.B, httpFmt string) liveDriver {
+	if httpFmt != "" {
+		if e.httpURL == "" {
+			b.Skip("CKOM_BENCH_HTTP_URL is unset")
+		}
+		c := closeB(b, mustB(ckhttp.Open(ckhttp.Config{Endpoints: []string{e.httpURL}, Database: e.auth.Database, Auth: ckhttp.Auth{Mode: ckhttp.AuthBasic, Username: e.auth.Username, Password: e.auth.Password}, DisableProxy: true, DefaultFormat: httpFmt}))(b))
+		check(b, c.Ping(b.Context()))
+		return c
 	}
-	client, err := ckhttp.Open(ckhttp.Config{
-		Endpoints:     []string{env.httpURL},
-		Database:      env.auth.Database,
-		Auth:          ckhttp.Auth{Mode: ckhttp.AuthBasic, Username: env.auth.Username, Password: env.auth.Password},
-		DisableProxy:  true,
-		DefaultFormat: defaultFormat,
-	})
-	check(b, err)
-	b.Cleanup(func() { check(b, client.Close()) })
-	check(b, client.Ping(b.Context()))
-	return client
+	e.v2Opts(b)
+	c := closeB(b, mustB(native.Open(b.Context(), native.Config{Addrs: []string{e.nativeAddr}, Database: e.auth.Database, Username: e.auth.Username, Password: e.auth.Password, MaxOpenConns: 1, MaxIdleConns: 1}))(b))
+	check(b, c.Ping(b.Context()))
+	return c
 }
-
-func (env liveEndpoints) nativeOptions(b *testing.B) *clickhouse.Options {
-	b.Helper()
-	env.requireNative(b)
-	return &clickhouse.Options{
-		Addr:         []string{env.nativeAddr},
-		Auth:         env.auth,
-		Protocol:     clickhouse.Native,
-		MaxOpenConns: 1,
-		MaxIdleConns: 1,
-	}
-}
-
-func (env liveEndpoints) officialDB(b *testing.B) *sql.DB {
-	b.Helper()
-	db := clickhouse.OpenDB(env.nativeOptions(b))
-	b.Cleanup(func() { check(b, db.Close()) })
+func (e liveEnv) prepDB(b *testing.B, db *sql.DB) *sql.DB {
+	closeB(b, db)
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	check(b, db.PingContext(b.Context()))
 	return db
 }
-
-func (env liveEndpoints) protoClient(b *testing.B, compression chgo.Compression) *chgo.Client {
-	b.Helper()
-	env.requireNative(b)
-	client, err := chgo.Dial(b.Context(), chgo.Options{
-		Address:     env.nativeAddr,
-		Database:    env.auth.Database,
-		User:        env.auth.Username,
-		Password:    env.auth.Password,
-		Compression: compression,
+func (e liveEnv) openDB(b *testing.B, v2 bool) *sql.DB {
+	if v2 {
+		return e.prepDB(b, clickhouse.OpenDB(e.v2Opts(b)))
+	}
+	return e.prepDB(b, mustB(stdsql.OpenDB(e.ckom(b, "").(*native.Client)))(b))
+}
+func (e liveEnv) table(b *testing.B) (ckexec.Executor, eventTable) {
+	httpFmt := ""
+	if e.nativeAddr == "" {
+		httpFmt = "Native"
+	}
+	drv := e.ckom(b, httpFmt)
+	tbl := schema.Define("bench_"+ckexec.CreateSessionID(), func(t *eventTable, d *schema.Def[schema.CapPlain]) {
+		t.ID, t.Label, t.Delta, t.Weight, t.EventAt = d.Col("id", schema.UInt64()), d.Col("label", schema.String()), d.Col("delta", schema.Int64()), d.Col("weight", schema.Float64()), d.Col("event_at", schema.DateTime("UTC"))
+		d.Engine(schema.Memory())
 	})
-	check(b, err)
-	b.Cleanup(func() { check(b, client.Close()) })
-	return client
-}
-
-func (env liveEndpoints) uptraceClient(b *testing.B) *uptrace.DB {
-	b.Helper()
-	env.requireNative(b)
-	client := uptrace.Connect(
-		uptrace.WithAddr(env.nativeAddr),
-		uptrace.WithDatabase(env.auth.Database),
-		uptrace.WithUser(env.auth.Username),
-		uptrace.WithPassword(env.auth.Password),
-		uptrace.WithPoolSize(1),
-		uptrace.WithCompression(false),
-	)
-	b.Cleanup(func() { check(b, client.Close()) })
-	check(b, client.Ping(b.Context()))
-	return client
-}
-
-func (env liveEndpoints) gormDB(b *testing.B) *gorm.DB {
-	b.Helper()
-	db, err := gorm.Open(gormch.New(gormch.Config{Conn: env.officialDB(b)}), &gorm.Config{
-		Logger: logger.Default.LogMode(logger.Error),
+	mustB(ckexec.Run(b.Context(), drv, query.CompiledPlan{Statement: mustB(tbl.CreateDDL())(b)}))(b)
+	b.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		mustB(ckexec.Run(ctx, drv, query.CompiledPlan{Statement: mustB(tbl.DropDDL(true))(b)}))(b)
 	})
-	check(b, err)
-	return db.WithContext(b.Context())
-}
-
-func openStdSQL(b *testing.B, drv ckexec.Executor) *sql.DB {
-	b.Helper()
-	db, err := stdsql.OpenDB(drv)
-	check(b, err)
-	b.Cleanup(func() { check(b, db.Close()) })
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-	check(b, db.PingContext(b.Context()))
-	return db
-}
-
-func (env liveEndpoints) controlClient(b *testing.B) ckexec.Executor {
-	if env.nativeAddr != "" {
-		return env.nativeClient(b)
-	}
-	return env.httpClient(b, "Native")
-}
-
-func measureWrite(b *testing.B, drv ckexec.Executor, table eventTable, write func()) {
-	ctx := b.Context()
-	countQ := query.From(table).Select(expr.Count())
-	truncPlan, err := cksql.SQL("TRUNCATE TABLE ?", table).ToSQL(query.WithTarget(drv.CompileTarget()))
-	check(b, err)
-	reset := func() {
-		n, err := ckexec.Scalar[uint64](ctx, drv, countQ)
-		check(b, err)
-		checkCount(b, int(n), liveRows)
-		_, err = ckexec.Run(ctx, drv, truncPlan)
-		check(b, err)
-	}
-	write()
-	reset()
-	b.ReportAllocs()
-	for b.Loop() {
-		write()
-		b.StopTimer()
-		reset()
-		b.StartTimer()
-	}
-	reportRows(b, liveRows)
-}
-
-func appendEventJSON(dst []byte, row event) []byte {
-	dst = append(dst, `{"id":`...)
-	dst = strconv.AppendUint(dst, row.ID, 10)
-	dst = append(dst, `,"label":`...)
-	dst = strconv.AppendQuote(dst, row.Label)
-	dst = append(dst, `,"delta":`...)
-	dst = strconv.AppendInt(dst, row.Delta, 10)
-	dst = append(dst, `,"weight":`...)
-	dst = strconv.AppendFloat(dst, row.Weight, 'g', -1, 64)
-	dst = append(dst, `,"event_at":"`...)
-	dst = row.EventAt.UTC().AppendFormat(dst, time.DateTime)
-	dst = append(dst, `"}`...)
-	return dst
+	return drv, tbl
 }
 
 func BenchmarkLiveWrite100k(b *testing.B) {
-	env := getLiveEndpoints(b)
-	control := env.controlClient(b)
-	rows := make([]event, liveRows)
-	start := time.Date(2025, time.January, 2, 3, 4, 5, 0, time.UTC)
+	env, rows := getLiveEnv(b), make([]event, liveRows)
+	id, label, delta, weight, eventAt := make([]uint64, liveRows), make([]string, liveRows), make([]int64, liveRows), make([]float64, liveRows), make([]time.Time, liveRows)
+	start := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
 	for i := range rows {
-		rows[i] = event{
-			ID:      uint64(i),
-			Label:   fmt.Sprintf("event-%d", i%1_024),
-			Delta:   int64(i%2_001 - 1_000),
-			Weight:  float64(i%8_192) / 8,
-			EventAt: start.Add(time.Duration(i%86_400) * time.Second),
-		}
+		r := event{uint64(i), fmt.Sprintf("event-%d", i%1_024), int64(i%2_001 - 1_000), float64(i%8_192) / 8, start.Add(time.Duration(i%86_400) * time.Second)}
+		rows[i], id[i], label[i], delta[i], weight[i], eventAt[i] = r, r.ID, r.Label, r.Delta, r.Weight, r.EventAt
 	}
-	id := make([]uint64, liveRows)
-	label := make([]string, liveRows)
-	delta := make([]int64, liveRows)
-	weight := make([]float64, liveRows)
-	eventAt := make([]time.Time, liveRows)
-	for i, row := range rows {
-		id[i], label[i], delta[i], weight[i], eventAt[i] = row.ID, row.Label, row.Delta, row.Weight, row.EventAt
-	}
-	const insertValues = " VALUES (?, ?, ?, ?, ?)"
-	run := func(name string, setup func(*testing.B, eventTable) func()) {
+	run := func(name string, setup func(*testing.B, eventTable, query.InsertSpec) func() error) {
 		b.Run(name, func(b *testing.B) {
-			table := createEventTable(b, control)
-			measureWrite(b, control, table, setup(b, table))
+			ctrl, t := env.table(b)
+			spec := mustB(query.InsertInto(t).Columns(t.ID, t.Label, t.Delta, t.Weight, t.EventAt).BatchSpec())(b)
+			write, countQ, trunc := setup(b, t, spec), query.From(t).Select(expr.Count()), mustB(cksql.SQL("TRUNCATE TABLE ?", t).ToSQL(query.WithTarget(ctrl.CompileTarget())))(b)
+			reset := func() {
+				checkCount(b, int(mustB(ckexec.Scalar[uint64](b.Context(), ctrl, countQ))(b)), liveRows)
+				mustB(ckexec.Run(b.Context(), ctrl, trunc))(b)
+			}
+			check(b, write())
+			reset()
+			measureRows(b, liveRows, func() { check(b, write()); b.StopTimer(); reset(); b.StartTimer() })
 		})
 	}
-	insertSQL := func(table eventTable) string {
-		return "INSERT INTO " + table.TableName() + " (" + columns + ")"
-	}
-	insertSpec := func(table eventTable) query.InsertSpec {
-		spec, err := query.InsertInto(table).
-			Columns(table.ID, table.Label, table.Delta, table.Weight, table.EventAt).
-			BatchSpec()
-		check(b, err)
-		return spec
-	}
-
-	writeBlockSlices := func(ctx context.Context, bx ckexec.BatchExecutor, table eventTable, spec query.InsertSpec) {
-		ib, err := ckexec.NewInsertBlock(ctx, bx, spec)
-		check(b, err)
-		defer func() { check(b, ib.Close()) }()
-
-		idW, err := ib.Col(table.ID)
-		check(b, err)
-		labelW, err := ib.Col(table.Label)
-		check(b, err)
-		deltaW, err := ib.Col(table.Delta)
-		check(b, err)
-		weightW, err := ib.Col(table.Weight)
-		check(b, err)
-		eventAtW, err := ib.Col(table.EventAt)
-		check(b, err)
-
-		idW.AppendSlice(id)
-		labelW.AppendSlice(label)
-		deltaW.AppendSlice(delta)
-		weightW.AppendSlice(weight)
-		eventAtW.AppendSlice(eventAt)
-		check(b, ib.Commit(ctx))
-	}
-
-	run("go-ckom/Native-InsertBlock", func(b *testing.B, table eventTable) func() {
-		client := env.nativeClient(b)
-		spec := insertSpec(table)
-		ctx := b.Context()
-		return func() { writeBlockSlices(ctx, client, table, spec) }
-	})
-
-	run("go-ckom/Native-InsertBlock-Rows", func(b *testing.B, table eventTable) func() {
-		client := env.nativeClient(b)
-		spec := insertSpec(table)
-		ctx := b.Context()
-		return func() {
-			ib, err := ckexec.NewInsertBlock(ctx, client, spec)
-			check(b, err)
-			defer func() { check(b, ib.Close()) }()
-
-			idW, err := ib.Col(table.ID)
-			check(b, err)
-			labelW, err := ib.Col(table.Label)
-			check(b, err)
-			deltaW, err := ib.Col(table.Delta)
-			check(b, err)
-			weightW, err := ib.Col(table.Weight)
-			check(b, err)
-			eventAtW, err := ib.Col(table.EventAt)
-			check(b, err)
-
-			for _, row := range rows {
-				idW.Append(row.ID)
-				labelW.Append(row.Label)
-				deltaW.Append(row.Delta)
-				weightW.Append(row.Weight)
-				eventAtW.Append(row.EventAt)
+	for i, name := range []string{"go-ckom/Native-InsertBlock", "go-ckom/Native-InsertBlock-Rows", "go-ckom/HTTP-Native"} {
+		run(name, func(b *testing.B, t eventTable, spec query.InsertSpec) func() error {
+			bx := env.ckom(b, []string{"", "", "Native"}[i])
+			return func() error {
+				ib := mustB(ckexec.NewInsertBlock(b.Context(), bx, spec))(b)
+				defer func() { check(b, ib.Close()) }()
+				w1, w2, w3, w4, w5 := mustB(ib.Col(t.ID))(b), mustB(ib.Col(t.Label))(b), mustB(ib.Col(t.Delta))(b), mustB(ib.Col(t.Weight))(b), mustB(ib.Col(t.EventAt))(b)
+				if i == 1 {
+					for _, r := range rows {
+						w1.Append(r.ID)
+						w2.Append(r.Label)
+						w3.Append(r.Delta)
+						w4.Append(r.Weight)
+						w5.Append(r.EventAt)
+					}
+				} else {
+					w1.AppendSlice(id)
+					w2.AppendSlice(label)
+					w3.AppendSlice(delta)
+					w4.AppendSlice(weight)
+					w5.AppendSlice(eventAt)
+				}
+				return ib.Commit(b.Context())
 			}
-			check(b, ib.Commit(ctx))
-		}
+		})
+	}
+	run("go-ckom/Native-InsertStructs", func(b *testing.B, _ eventTable, spec query.InsertSpec) func() error {
+		c := env.ckom(b, "")
+		return func() error { return ckexec.InsertStructs(b.Context(), c, spec, rows) }
 	})
-
-	run("go-ckom/Native-InsertStructs", func(b *testing.B, table eventTable) func() {
-		client := env.nativeClient(b)
-		spec := insertSpec(table)
-		ctx := b.Context()
-		return func() { check(b, ckexec.InsertStructs(ctx, client, spec, rows)) }
-	})
-
-	run("go-ckom/HTTP-Native", func(b *testing.B, table eventTable) func() {
-		client := env.httpClient(b, "Native")
-		spec := insertSpec(table)
-		ctx := b.Context()
-		return func() { writeBlockSlices(ctx, client, table, spec) }
-	})
-
-	run("go-ckom/HTTP-JSONEachRow", func(b *testing.B, table eventTable) func() {
-		client := env.httpClient(b, "JSON")
-		spec := insertSpec(table)
-		ctx := b.Context()
-		return func() {
+	run("go-ckom/HTTP-JSONEachRow", func(b *testing.B, _ eventTable, spec query.InsertSpec) func() error {
+		c := env.ckom(b, "JSON").(*ckhttp.Client)
+		return func() error {
 			pr, pw := io.Pipe()
 			go func() {
-				var buf [256]byte
-				for _, row := range rows {
-					line := append(appendEventJSON(buf[:0], row), '\n')
-					if _, err := pw.Write(line); err != nil {
-						_ = pw.CloseWithError(err)
-						return
+				var err error
+				for _, r := range rows {
+					if _, err = fmt.Fprintf(pw, "{\"id\":%d,\"label\":%q,\"delta\":%d,\"weight\":%g,\"event_at\":\"%s\"}\n", r.ID, r.Label, r.Delta, r.Weight, r.EventAt.UTC().Format(time.DateTime)); err != nil {
+						break
 					}
 				}
-				_ = pw.Close()
+				_ = pw.CloseWithError(err)
 			}()
-			check(b, client.InsertJSONEachRowStream(ctx, spec, pr, 4096))
+			return c.InsertJSONEachRowStream(b.Context(), spec, pr, 4096)
 		}
 	})
-
-	run("go-ckom/stdsql-Native-TxBatch", func(b *testing.B, table eventTable) func() {
-		db := openStdSQL(b, env.nativeClient(b))
-		return func() { writeSQLBatch(b, db, insertSQL(table)+insertValues, rows) }
-	})
-
-	run("go-ckom/stdsql-Values", func(b *testing.B, table eventTable) func() {
-		db := openStdSQL(b, env.nativeClient(b))
-		const chunkSize = 1_000
-		prefix := insertSQL(table) + " VALUES "
-		return func() {
-			for start := 0; start < len(rows); start += chunkSize {
-				var stmt strings.Builder
-				stmt.Grow(len(prefix) + chunkSize*64)
-				stmt.WriteString(prefix)
-				for i, row := range rows[start:min(start+chunkSize, len(rows))] {
-					if i > 0 {
-						stmt.WriteByte(',')
-					}
-					// The fixture generates only numeric values, event-N labels and UTC timestamps.
-					fmt.Fprintf(&stmt, "(%d,'%s',%d,%g,'%s')", row.ID, row.Label, row.Delta, row.Weight, row.EventAt.Format(time.DateTime))
+	for i, name := range []string{"go-ckom/stdsql-Native-TxBatch", "clickhouse-go-v2/OpenDB"} {
+		run(name, func(b *testing.B, t eventTable, _ query.InsertSpec) func() error {
+			db, stmtSQL := env.openDB(b, i == 1), "INSERT INTO "+t.TableName()+" ("+columns+") VALUES (?, ?, ?, ?, ?)"
+			return func() error {
+				tx := mustB(db.BeginTx(b.Context(), nil))(b)
+				defer func() { _ = tx.Rollback() }()
+				stmt := closeB(b, mustB(tx.PrepareContext(b.Context(), stmtSQL))(b))
+				for _, r := range rows {
+					mustB(stmt.ExecContext(b.Context(), r.ID, r.Label, r.Delta, r.Weight, r.EventAt))(b)
 				}
-				_, err := db.ExecContext(b.Context(), stmt.String())
-				check(b, err)
-			}
-		}
-	})
-
-	for _, mode := range protoModes {
-		run("ch-go/"+mode.name, func(b *testing.B, table eventTable) func() {
-			client := env.protoClient(b, mode.compression)
-			data := eventColumns{
-				id:      proto.ColUInt64(id),
-				delta:   proto.ColInt64(delta),
-				weight:  proto.ColFloat64(weight),
-				eventAt: proto.ColDateTime{Location: time.UTC},
-			}
-			input := data.input()
-			q := chgo.Query{Body: input.Into(table.TableName()), Input: input}
-			return func() {
-				data.label.Reset()
-				data.eventAt.Reset()
-				for i := range label {
-					data.label.Append(label[i])
-					data.eventAt.Append(eventAt[i])
-				}
-				check(b, client.Do(b.Context(), q))
+				return tx.Commit()
 			}
 		})
 	}
-
+	run("go-ckom/stdsql-Values", func(b *testing.B, t eventTable, _ query.InsertSpec) func() error {
+		db, prefix := env.openDB(b, false), "INSERT INTO "+t.TableName()+" ("+columns+") VALUES "
+		var sb strings.Builder
+		return func() error {
+			for s := 0; s < len(rows); s += 1_000 {
+				sb.Reset()
+				sb.WriteString(prefix)
+				for i, r := range rows[s:min(s+1_000, len(rows))] {
+					sep := ","
+					if i == 0 {
+						sep = ""
+					}
+					fmt.Fprintf(&sb, "%s(%d,'%s',%d,%g,'%s')", sep, r.ID, r.Label, r.Delta, r.Weight, r.EventAt.Format(time.DateTime))
+				}
+				mustB(db.ExecContext(b.Context(), sb.String()))(b)
+			}
+			return nil
+		}
+	})
+	for i, name := range []string{"ch-go/Proto", "ch-go/Proto-LZ4"} {
+		run(name, func(b *testing.B, t eventTable, _ query.InsertSpec) func() error {
+			env.v2Opts(b)
+			c, d := closeB(b, mustB(chgo.Dial(b.Context(), chgo.Options{Address: env.nativeAddr, Database: env.auth.Database, User: env.auth.Username, Password: env.auth.Password, Compression: []chgo.Compression{chgo.CompressionDisabled, chgo.CompressionLZ4}[i]}))(b)), chgoCols{id: proto.ColUInt64(id), delta: proto.ColInt64(delta), weight: proto.ColFloat64(weight), eventAt: proto.ColDateTime{Location: time.UTC}}
+			in := proto.Input{{Name: "id", Data: &d.id}, {Name: "label", Data: &d.label}, {Name: "delta", Data: &d.delta}, {Name: "weight", Data: &d.weight}, {Name: "event_at", Data: &d.eventAt}}
+			q := chgo.Query{Body: in.Into(t.TableName()), Input: in}
+			return func() error {
+				d.label.Reset()
+				d.eventAt.Reset()
+				for j := range label {
+					d.label.Append(label[j])
+					d.eventAt.Append(eventAt[j])
+				}
+				return c.Do(b.Context(), q)
+			}
+		})
+	}
 	for _, mode := range []string{"Native-Batch", "AppendStruct"} {
-		run("clickhouse-go-v2/"+mode, func(b *testing.B, table eventTable) func() {
-			conn, err := clickhouse.Open(env.nativeOptions(b))
-			check(b, err)
-			b.Cleanup(func() { check(b, conn.Close()) })
-			ctx := b.Context()
-			return func() {
-				batch, err := conn.PrepareBatch(ctx, insertSQL(table))
-				check(b, err)
-				defer func() {
-					if !batch.IsSent() {
-						check(b, batch.Close())
-					}
-				}()
+		run("clickhouse-go-v2/"+mode, func(b *testing.B, t eventTable, _ query.InsertSpec) func() error {
+			conn, ins := closeB(b, mustB(clickhouse.Open(env.v2Opts(b)))(b)), "INSERT INTO "+t.TableName()+" ("+columns+")"
+			return func() error {
+				batch := mustB(conn.PrepareBatch(b.Context(), ins))(b)
+				defer func() { _ = batch.Close() }()
 				for i := range rows {
-					row := &rows[i]
 					if mode == "AppendStruct" {
-						check(b, batch.AppendStruct(row))
+						check(b, batch.AppendStruct(&rows[i]))
 					} else {
-						check(b, batch.Append(row.ID, row.Label, row.Delta, row.Weight, row.EventAt))
+						check(b, batch.Append(rows[i].ID, rows[i].Label, rows[i].Delta, rows[i].Weight, rows[i].EventAt))
 					}
 				}
-				check(b, batch.Send())
+				return batch.Send()
 			}
 		})
 	}
-
-	run("clickhouse-go-v2/OpenDB", func(b *testing.B, table eventTable) func() {
-		db := env.officialDB(b)
-		return func() { writeSQLBatch(b, db, insertSQL(table)+insertValues, rows) }
-	})
-
-	run("uptrace-go-clickhouse/Insert", func(b *testing.B, table eventTable) func() {
-		client := env.uptraceClient(b)
-		return func() {
-			_, err := client.NewInsert().Model(&rows).ModelTableExpr(table.TableName()).Exec(b.Context())
-			check(b, err)
+	run("uptrace-go-clickhouse/Insert", func(b *testing.B, t eventTable, _ query.InsertSpec) func() error {
+		env.v2Opts(b)
+		c := closeB(b, uptrace.Connect(uptrace.WithAddr(env.nativeAddr), uptrace.WithDatabase(env.auth.Database), uptrace.WithUser(env.auth.Username), uptrace.WithPassword(env.auth.Password), uptrace.WithPoolSize(1), uptrace.WithCompression(false)))
+		check(b, c.Ping(b.Context()))
+		return func() error {
+			_, err := c.NewInsert().Model(&rows).ModelTableExpr(t.TableName()).Exec(b.Context())
+			return err
 		}
 	})
-
-	run("gorm-clickhouse/CreateInBatches", func(b *testing.B, table eventTable) func() {
-		db := env.gormDB(b)
-		return func() { check(b, db.Table(table.TableName()).CreateInBatches(&rows, liveRows).Error) }
+	run("gorm-clickhouse/CreateInBatches", func(b *testing.B, t eventTable, _ query.InsertSpec) func() error {
+		gdb := mustB(gorm.Open(gormch.New(gormch.Config{Conn: env.openDB(b, true)}), &gorm.Config{Logger: logger.Default.LogMode(logger.Error)}))(b).WithContext(b.Context())
+		return func() error { return gdb.Table(t.TableName()).CreateInBatches(&rows, liveRows).Error }
 	})
-}
-
-var protoModes = [...]struct {
-	name        string
-	compression chgo.Compression
-}{
-	{"Proto", chgo.CompressionDisabled},
-	{"Proto-LZ4", chgo.CompressionLZ4},
-}
-
-func writeSQLBatch(b *testing.B, db *sql.DB, insert string, rows []event) {
-	ctx := b.Context()
-	tx, err := db.BeginTx(ctx, nil)
-	check(b, err)
-	defer func() { _ = tx.Rollback() }()
-	stmt, err := tx.PrepareContext(ctx, insert)
-	check(b, err)
-	defer func() { check(b, stmt.Close()) }()
-	for _, row := range rows {
-		_, err := stmt.ExecContext(ctx, row.ID, row.Label, row.Delta, row.Weight, row.EventAt)
-		check(b, err)
-	}
-	check(b, tx.Commit())
 }
 
 func BenchmarkLiveRead100k(b *testing.B) {
-	env := getLiveEndpoints(b)
-	control := env.controlClient(b)
-	table := createEventTable(b, control)
-	name := table.TableName()
-	seedSQL := fmt.Sprintf(`INSERT INTO %s (%s)
-SELECT number, concat('event-', toString(number %% 1024)),
-       toInt64(number %% 2001) - 1000, toFloat64(number %% 8192) / 8,
-       toDateTime('2025-01-02 03:04:05', 'UTC') + toUInt32(number %% 86400)
-FROM numbers(%d)`, name, columns, liveRows)
-	_, err := ckexec.Run(b.Context(), control, query.CompiledPlan{Statement: seedSQL})
-	check(b, err)
+	env := getLiveEnv(b)
+	ctrl, tbl := env.table(b)
+	name := tbl.TableName()
+	mustB(ckexec.Run(b.Context(), ctrl, query.CompiledPlan{Statement: fmt.Sprintf(
+		`INSERT INTO %s (%s) SELECT number, concat('event-', toString(number %% 1024)), toInt64(number %% 2001) - 1000, toFloat64(number %% 8192) / 8, toDateTime('2025-01-02 03:04:05', 'UTC') + toUInt32(number %% 86400) FROM numbers(%d)`,
+		name, columns, liveRows)}))(b)
 
-	selected := query.From(table).Select(table.ID, table.Label, table.Delta, table.Weight, table.EventAt)
-	rowPlan := ckexec.Bind(func(bd *ckexec.Binder[event], row *event) {
-		bd.Bind(table.ID, &row.ID)
-		bd.Bind(table.Label, &row.Label)
-		bd.Bind(table.Delta, &row.Delta)
-		bd.Bind(table.Weight, &row.Weight)
-		bd.Bind(table.EventAt, &row.EventAt)
+	sel, sqlText := query.From(tbl).Select(tbl.ID, tbl.Label, tbl.Delta, tbl.Weight, tbl.EventAt), "SELECT "+columns+" FROM "+name
+	rp := ckexec.Bind(func(bd *ckexec.Binder[event], r *event) {
+		bd.Bind(tbl.ID, &r.ID)
+		bd.Bind(tbl.Label, &r.Label)
+		bd.Bind(tbl.Delta, &r.Delta)
+		bd.Bind(tbl.Weight, &r.Weight)
+		bd.Bind(tbl.EventAt, &r.EventAt)
 	})
-	check(b, rowPlan.Err())
-
-	sqlText := "SELECT " + columns + " FROM " + name
-	run := func(name string, setup func(*testing.B) func()) {
-		b.Run(name, func(b *testing.B) {
+	check(b, rp.Err())
+	run := func(n string, setup func(*testing.B) func() (int, error)) {
+		b.Run(n, func(b *testing.B) {
 			read := setup(b)
-			read()
-			measureRows(b, liveRows, read)
+			op := func() { n, err := read(); check(b, err); checkCount(b, n, liveRows) }
+			op()
+			measureRows(b, liveRows, op)
 		})
 	}
-	readInto := func(b *testing.B, drv ckexec.Executor) func() {
-		dst := make([]event, 0, liveRows)
-		ctx := b.Context()
-		return func() {
-			_, err := ckexec.ReadInto(ctx, drv, selected, rowPlan, &dst)
-			check(b, err)
-			checkCount(b, len(dst), liveRows)
+	scanRows := func(rows interface {
+		Next() bool
+		Scan(...any) error
+		Err() error
+		Close() error
+	}) (int, error) {
+		defer func() { _ = rows.Close() }()
+		var r event
+		var n int
+		for ; rows.Next(); n++ {
+			if err := rows.Scan(&r.ID, &r.Label, &r.Delta, &r.Weight, &r.EventAt); err != nil {
+				return n, err
+			}
 		}
+		return n, rows.Err()
 	}
-
-	run("go-ckom/Native-ReadInto", func(b *testing.B) func() {
-		return readInto(b, env.nativeClient(b))
-	})
-
-	run("go-ckom/Native-ReadBlocks", func(b *testing.B) func() {
-		client := env.nativeClient(b)
-		ctx := b.Context()
-		return func() {
-			var count int
-			_, err := ckexec.ReadBlocks(ctx, client, selected, func(blk ckexec.ColumnBlock) error {
-				ids, ok1 := ckexec.ColSlice(blk, table.ID)
-				labels, ok2 := ckexec.ColSlice(blk, table.Label)
-				deltas, ok3 := ckexec.ColSlice(blk, table.Delta)
-				weights, ok4 := ckexec.ColSlice(blk, table.Weight)
-				eventsAt, ok5 := ckexec.ColSlice(blk, table.EventAt)
-				if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 {
-					return fmt.Errorf("missing expected ColSlice (%v,%v,%v,%v,%v)", ok1, ok2, ok3, ok4, ok5)
+	for i, n := range []string{"go-ckom/Native-ReadInto", "go-ckom/HTTP-Native", "go-ckom/HTTP-JSON"} {
+		run(n, func(b *testing.B) func() (int, error) {
+			drv, dst := env.ckom(b, []string{"", "Native", "JSON"}[i]), make([]event, 0, liveRows)
+			return func() (int, error) { _, err := ckexec.ReadInto(b.Context(), drv, sel, rp, &dst); return len(dst), err }
+		})
+	}
+	run("go-ckom/Native-ReadBlocks", func(b *testing.B) func() (int, error) {
+		c := env.ckom(b, "")
+		return func() (int, error) {
+			n := 0
+			_, err := ckexec.ReadBlocks(b.Context(), c, sel, func(blk ckexec.ColumnBlock) error {
+				if !colOK(blk, tbl.ID) || !colOK(blk, tbl.Label) || !colOK(blk, tbl.Delta) || !colOK(blk, tbl.Weight) || !colOK(blk, tbl.EventAt) {
+					return fmt.Errorf("col mismatch at %d", blk.Rows())
 				}
-				n := blk.Rows()
-				if len(ids) != n || len(labels) != n || len(deltas) != n || len(weights) != n || len(eventsAt) != n {
-					return fmt.Errorf("column slice length mismatch at %d rows", n)
-				}
-				count += n
+				n += blk.Rows()
 				return nil
 			})
-			check(b, err)
-			checkCount(b, count, liveRows)
+			return n, err
 		}
 	})
-
-	run("go-ckom/Native-ScanStructs", func(b *testing.B) func() {
-		client := env.nativeClient(b)
-		ctx := b.Context()
-		return func() {
-			res, err := ckexec.ScanStructs[event](ctx, client, selected)
-			check(b, err)
-			checkCount(b, len(res.Rows), liveRows)
-		}
+	run("go-ckom/Native-ScanStructs", func(b *testing.B) func() (int, error) {
+		c := env.ckom(b, "")
+		return func() (int, error) { r, err := ckexec.ScanStructs[event](b.Context(), c, sel); return len(r.Rows), err }
 	})
-
-	run("go-ckom/HTTP-Native", func(b *testing.B) func() {
-		return readInto(b, env.httpClient(b, "Native"))
-	})
-
-	run("go-ckom/HTTP-JSON", func(b *testing.B) func() {
-		return readInto(b, env.httpClient(b, "JSON"))
-	})
-
-	run("go-ckom/stdsql-Native", func(b *testing.B) func() {
-		return sqlRead(b, openStdSQL(b, env.nativeClient(b)), sqlText)
-	})
-
-	for _, mode := range protoModes {
-		run("ch-go/"+mode.name, func(b *testing.B) func() {
-			client := env.protoClient(b, mode.compression)
-			data := eventColumns{eventAt: proto.ColDateTime{Location: time.UTC}}
-			var count int
-			q := chgo.Query{
-				Body: sqlText,
-				Result: proto.Results{
-					{Name: "id", Data: &data.id},
-					{Name: "label", Data: &data.label},
-					{Name: "delta", Data: &data.delta},
-					{Name: "weight", Data: &data.weight},
-					{Name: "event_at", Data: &data.eventAt},
-				},
-				OnResult: func(_ context.Context, block proto.Block) error {
-					count += block.Rows
-					return nil
-				},
-			}
-			return func() {
-				count = 0
-				check(b, client.Do(b.Context(), q))
-				checkCount(b, count, liveRows)
-			}
-		})
-	}
-
-	for _, mode := range []string{"Native-Query", "Native-Select"} {
-		run("clickhouse-go-v2/"+mode, func(b *testing.B) func() {
-			conn, err := clickhouse.Open(env.nativeOptions(b))
-			check(b, err)
-			b.Cleanup(func() { check(b, conn.Close()) })
-			ctx := b.Context()
-			if mode == "Native-Select" {
-				return func() {
-					var rows []event
-					check(b, conn.Select(ctx, &rows, sqlText))
-					checkCount(b, len(rows), liveRows)
+	for i, n := range []string{"go-ckom/stdsql-Native", "clickhouse-go-v2/OpenDB", "clickhouse-go-v2/Native-Query", "clickhouse-go-v2/Native-Select"} {
+		run(n, func(b *testing.B) func() (int, error) {
+			if i >= 2 {
+				conn := closeB(b, mustB(clickhouse.Open(env.v2Opts(b)))(b))
+				if i == 3 {
+					return func() (int, error) { var r []event; return len(r), conn.Select(b.Context(), &r, sqlText) }
 				}
+				return func() (int, error) { return scanRows(mustB(conn.Query(b.Context(), sqlText))(b)) }
 			}
-			return func() {
-				rows, err := conn.Query(ctx, sqlText)
-				check(b, err)
-				scanRows(b, rows)
-			}
+			db := env.openDB(b, i == 1)
+			return func() (int, error) { return scanRows(mustB(db.QueryContext(b.Context(), sqlText))(b)) }
 		})
 	}
-
-	run("clickhouse-go-v2/OpenDB", func(b *testing.B) func() {
-		return sqlRead(b, env.officialDB(b), sqlText)
-	})
-
-	run("uptrace-go-clickhouse/Select", func(b *testing.B) func() {
-		client := env.uptraceClient(b)
-		return func() {
-			var rows []event
-			check(b, client.NewSelect().Model(&rows).ModelTableExpr(name).ColumnExpr(columns).Scan(b.Context()))
-			checkCount(b, len(rows), liveRows)
+	for i, n := range []string{"ch-go/Proto", "ch-go/Proto-LZ4"} {
+		run(n, func(b *testing.B) func() (int, error) {
+			env.v2Opts(b)
+			c, d, count := closeB(b, mustB(chgo.Dial(b.Context(), chgo.Options{Address: env.nativeAddr, Database: env.auth.Database, User: env.auth.Username, Password: env.auth.Password, Compression: []chgo.Compression{chgo.CompressionDisabled, chgo.CompressionLZ4}[i]}))(b)), chgoCols{eventAt: proto.ColDateTime{Location: time.UTC}}, 0
+			q := chgo.Query{Body: sqlText, Result: proto.Results{{Name: "id", Data: &d.id}, {Name: "label", Data: &d.label}, {Name: "delta", Data: &d.delta}, {Name: "weight", Data: &d.weight}, {Name: "event_at", Data: &d.eventAt}}, OnResult: func(_ context.Context, block proto.Block) error { count += block.Rows; return nil }}
+			return func() (int, error) { count = 0; err := c.Do(b.Context(), q); return count, err }
+		})
+	}
+	run("uptrace-go-clickhouse/Select", func(b *testing.B) func() (int, error) {
+		env.v2Opts(b)
+		c := closeB(b, uptrace.Connect(uptrace.WithAddr(env.nativeAddr), uptrace.WithDatabase(env.auth.Database), uptrace.WithUser(env.auth.Username), uptrace.WithPassword(env.auth.Password), uptrace.WithPoolSize(1), uptrace.WithCompression(false)))
+		check(b, c.Ping(b.Context()))
+		return func() (int, error) {
+			var r []event
+			return len(r), c.NewSelect().Model(&r).ModelTableExpr(name).ColumnExpr(columns).Scan(b.Context())
 		}
 	})
-
-	run("gorm-clickhouse/Find", func(b *testing.B) func() {
-		db := env.gormDB(b)
-		return func() {
-			var rows []event
-			check(b, db.Table(name).Select(columns).Find(&rows).Error)
-			checkCount(b, len(rows), liveRows)
-		}
+	run("gorm-clickhouse/Find", func(b *testing.B) func() (int, error) {
+		gdb := mustB(gorm.Open(gormch.New(gormch.Config{Conn: env.openDB(b, true)}), &gorm.Config{Logger: logger.Default.LogMode(logger.Error)}))(b).WithContext(b.Context())
+		return func() (int, error) { var r []event; return len(r), gdb.Table(name).Select(columns).Find(&r).Error }
 	})
-}
-
-func sqlRead(b *testing.B, db *sql.DB, query string) func() {
-	return func() {
-		rows, err := db.QueryContext(b.Context(), query)
-		check(b, err)
-		scanRows(b, rows)
-	}
-}
-
-func scanRows(b *testing.B, rows interface {
-	Next() bool
-	Scan(...any) error
-	Err() error
-	Close() error
-}) {
-	defer func() { check(b, rows.Close()) }()
-	var row event
-	var count int
-	for rows.Next() {
-		check(b, rows.Scan(&row.ID, &row.Label, &row.Delta, &row.Weight, &row.EventAt))
-		count++
-	}
-	check(b, rows.Err())
-	checkCount(b, count, liveRows)
 }

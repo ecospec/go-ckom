@@ -70,10 +70,9 @@ func (r *FrameReader) ResetWithOptions(src io.Reader, opts ...ReaderOption) {
 	}
 }
 
-// Recycle clears the previous source, configuration and payload before reuse.
+// Recycle detaches the source, resets configuration, and keeps bounded backing buffers.
 func (r *FrameReader) Recycle(retain int) {
 	r.Reset(nil)
-	clear(r.header[:])
 	clear(r.codecs)
 	r.maxCompressedSize = DefaultMaxCompressedSize
 	r.maxUncompressedSize = DefaultMaxUncompressedSize
@@ -81,7 +80,6 @@ func (r *FrameReader) Recycle(retain int) {
 		if cap(*buf) > retain {
 			*buf = nil
 		} else {
-			clear((*buf)[:cap(*buf)])
 			*buf = (*buf)[:0]
 		}
 	}
@@ -211,12 +209,4 @@ func (r *FrameReader) ReadFrame() ([]byte, error) {
 	data := r.data[r.pos:len(r.data):len(r.data)]
 	r.pos = len(r.data)
 	return data, nil
-}
-
-func (r *FrameReader) ReadFrameAppend(dst []byte) ([]byte, error) {
-	data, err := r.ReadFrame()
-	if err != nil {
-		return dst, err
-	}
-	return append(dst, data...), nil
 }

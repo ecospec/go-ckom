@@ -10,6 +10,7 @@
 package nativeblock
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"reflect"
@@ -39,23 +40,20 @@ func (c *ColLowCardinality) Type() string {
 	}
 	return "LowCardinality(" + t + ")"
 }
-func (c *ColLowCardinality) Rows() int { return len(c.indexes) }
-func (c *ColLowCardinality) Reset() {
-	c.Dictionary.Reset()
-	c.indexes = c.indexes[:0]
-	clear(c.dedup)
-}
-func (c *ColLowCardinality) truncate(n int) {
-	// Unused dictionary entries are valid and can be reused by the next append.
-	c.indexes = c.indexes[:n]
+func (c *ColLowCardinality) Rows() int                  { return len(c.indexes) }
+func (c *ColLowCardinality) Reset()                     { c.Dictionary.Reset(); c.indexes = c.indexes[:0]; clear(c.dedup) }
+func (c *ColLowCardinality) truncate(n int)             { c.indexes = c.indexes[:n] }
+func (c *ColLowCardinality) encodeState(w output) error { return encodeStateMode(w, 1, c.Dictionary) }
+func (c *ColLowCardinality) decodeState(r *wire.Reader, d int) error {
+	return decodeStateMode(r, d, "LowCardinality", 1, c.Dictionary)
 }
 func (c *ColLowCardinality) RowAny(row int) any {
-	index := c.indexes[row]
-	if c.Nullable && index == 0 {
-		return nil
+	if index := c.indexes[row]; !c.Nullable || index != 0 {
+		return c.Dictionary.RowAny(int(index))
 	}
-	return c.Dictionary.RowAny(int(index))
+	return nil
 }
+
 func dictionaryKey(v any) (any, bool) {
 	switch x := v.(type) {
 	case float32:
@@ -83,8 +81,7 @@ func (c *ColLowCardinality) appendDefault() error {
 func (c *ColLowCardinality) AppendAny(v any) error {
 	if c.Nullable {
 		var err error
-		v, err = nullableValue(v)
-		if err != nil {
+		if v, err = nullableValue(v); err != nil {
 			return err
 		}
 	}
@@ -119,11 +116,10 @@ func (c *ColLowCardinality) appendValue(v any, useDefault bool) error {
 	if c.dedup == nil {
 		c.dedup = make(map[any]uint64)
 		for i := range n {
-			if i == 0 && c.Nullable {
-				continue
-			}
-			if key, ok := dictionaryKey(c.Dictionary.RowAny(i)); ok {
-				c.dedup[key] = uint64(i)
+			if !c.Nullable || i != 0 {
+				if key, ok := dictionaryKey(c.Dictionary.RowAny(i)); ok {
+					c.dedup[key] = uint64(i)
+				}
 			}
 		}
 	}
@@ -141,53 +137,29 @@ func (c *ColLowCardinality) appendValue(v any, useDefault bool) error {
 }
 
 func indexWidth(maxIndex uint64) uint64 {
-	switch {
-	case maxIndex <= math.MaxUint8:
-		return 0
-	case maxIndex <= math.MaxUint16:
-		return 1
-	case maxIndex <= math.MaxUint32:
-		return 2
-	default:
-		return 3
+	for i, limit := range [3]uint64{math.MaxUint8, math.MaxUint16, math.MaxUint32} {
+		if maxIndex <= limit {
+			return uint64(i)
+		}
 	}
+	return 3
 }
 func writeIndex(w output, width, index uint64) error {
-	switch width {
-	case 0:
-		return w.WriteUInt8(uint8(index))
-	case 1:
-		return w.WriteUInt16(uint16(index))
-	case 2:
-		return w.WriteUInt32(uint32(index))
-	default:
-		return w.WriteUInt64(index)
-	}
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], index)
+	return w.WriteRaw(b[:1<<width])
 }
 func readIndex(r *wire.Reader, width uint64) (uint64, error) {
-	switch width {
-	case 0:
-		v, err := r.ReadUInt8()
-		return uint64(v), err
-	case 1:
-		v, err := r.ReadUInt16()
-		return uint64(v), err
-	case 2:
-		v, err := r.ReadUInt32()
-		return uint64(v), err
-	default:
-		return r.ReadUInt64()
+	var b [8]byte
+	if err := r.ReadFull(b[:1<<width]); err != nil {
+		return 0, err
 	}
+	return binary.LittleEndian.Uint64(b[:]), nil
 }
-func (c *ColLowCardinality) encodeState(w output) error {
-	return encodeStateMode(w, 1, c.Dictionary)
-}
-func (c *ColLowCardinality) decodeState(r *wire.Reader, depth int) error {
-	return decodeStateMode(r, depth, "LowCardinality", 1, c.Dictionary)
-}
-func (c *ColLowCardinality) encode(w output) error {
+
+func (c *ColLowCardinality) validateEncode() error {
 	if c.Rows() == 0 {
-		return w.Err()
+		return nil
 	}
 	n := c.Dictionary.Rows()
 	if err := checkCount(n, maxItems); err != nil {
@@ -196,10 +168,23 @@ func (c *ColLowCardinality) encode(w output) error {
 	if n == 0 {
 		return fmt.Errorf("nativeblock: empty LowCardinality dictionary")
 	}
-	width := indexWidth(uint64(n - 1))
-	if err := w.WriteUInt64(lcAdditional | lcUpdate | width); err != nil {
+	for _, i := range c.indexes {
+		if i >= uint64(n) {
+			return fmt.Errorf("nativeblock: invalid dictionary index %d", i)
+		}
+	}
+	return nil
+}
+func (c *ColLowCardinality) encode(w output) error {
+	if c.Rows() == 0 {
+		return w.Err()
+	}
+	if err := c.validateEncode(); err != nil {
 		return err
 	}
+	n := c.Dictionary.Rows()
+	width := indexWidth(uint64(n - 1))
+	_ = w.WriteUInt64(lcAdditional | lcUpdate | width)
 	if err := w.WriteUInt64(uint64(n)); err != nil {
 		return err
 	}
@@ -209,19 +194,13 @@ func (c *ColLowCardinality) encode(w output) error {
 	if err := w.WriteUInt64(uint64(c.Rows())); err != nil {
 		return err
 	}
-	return encodeValues(w, c.indexes, func(w output, i uint64) error {
-		if i >= uint64(n) {
-			return fmt.Errorf("nativeblock: invalid dictionary index %d", i)
-		}
-		return writeIndex(w, width, i)
-	})
+	return encodeValues(w, c.indexes, func(w output, i uint64) error { return writeIndex(w, width, i) })
 }
 func (c *ColLowCardinality) DecodeColumn(r *wire.Reader, rows int) error {
 	if err := checkCount(rows, maxItems); err != nil {
 		return err
 	}
-	c.indexes = c.indexes[:0]
-	c.dedup = nil
+	c.indexes, c.dedup = c.indexes[:0], nil
 	if rows == 0 {
 		return c.Dictionary.DecodeColumn(r, 0)
 	}
@@ -239,17 +218,14 @@ func (c *ColLowCardinality) DecodeColumn(r *wire.Reader, rows int) error {
 	if n == 0 {
 		return fmt.Errorf("nativeblock: empty LowCardinality dictionary")
 	}
-	if c.Nullable && n > 0 {
-		if mc, ok := c.Dictionary.(maskedColumn); ok {
-			nulls := make([]byte, n)
-			nulls[0] = 1
-			if err := mc.decodeColumnMasked(r, n, nulls); err != nil {
-				return err
-			}
-		} else if err := c.Dictionary.DecodeColumn(r, n); err != nil {
-			return err
-		}
-	} else if err := c.Dictionary.DecodeColumn(r, n); err != nil {
+	if mc, ok := c.Dictionary.(maskedColumn); c.Nullable && ok {
+		nulls := make([]byte, n)
+		nulls[0] = 1
+		err = mc.decodeColumnMasked(r, n, nulls)
+	} else {
+		err = c.Dictionary.DecodeColumn(r, n)
+	}
+	if err != nil {
 		return err
 	}
 	keys, err := readCount(r, maxItems, true)

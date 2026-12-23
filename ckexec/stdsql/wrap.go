@@ -1,6 +1,7 @@
 package stdsql
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -8,254 +9,128 @@ import (
 	"io"
 	"reflect"
 	"strings"
-	"time"
 
 	"github.com/ecospec/go-ckom/ckexec"
 	"github.com/ecospec/go-ckom/cktype"
 	"github.com/ecospec/go-ckom/internal/chtype"
-	"github.com/ecospec/go-ckom/internal/sqllex"
 	"github.com/ecospec/go-ckom/query"
 )
 
-// DBTX is the minimal database/sql execution interface satisfied by *sql.DB, *sql.Conn, and *sql.Tx.
 type DBTX interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
-
 type txBeginner interface {
-	BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
+	BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
 }
-
-var (
-	_ DBTX       = (*sql.DB)(nil)
-	_ DBTX       = (*sql.Conn)(nil)
-	_ DBTX       = (*sql.Tx)(nil)
-	_ txBeginner = (*sql.DB)(nil)
-	_ txBeginner = (*sql.Conn)(nil)
-)
-
-// WrapOption configures a Wrapper returned by Wrap.
 type WrapOption func(*Wrapper)
 
-// WithPositional lowers queries using `?` placeholders instead of `{ckp_N:Type}` named args.
-func WithPositional() WrapOption {
-	return func(w *Wrapper) { w.positional = true }
+func WithPositional() WrapOption { return func(w *Wrapper) { w.positional = true } }
+func WithCapabilities(c ckexec.DriverCap) WrapOption {
+	return func(w *Wrapper) { w.caps, w.capsSet = c, true }
 }
-
-// WithCapabilities overrides the advertised ckexec.DriverCap bitmask on Wrapper.
-func WithCapabilities(caps ckexec.DriverCap) WrapOption {
-	return func(w *Wrapper) { w.caps = caps; w.capsSet = true }
-}
-
-// WithBlockSize sets the maximum number of rows grouped per streamed ColumnBlock (default 1024).
 func WithBlockSize(n int) WrapOption {
-	return func(w *Wrapper) {
-		if n > 0 {
-			w.blockSize = n
-		}
-	}
+	return func(w *Wrapper) { w.blockSize = cmp.Or(max(n, 0), w.blockSize) }
 }
 
-// Wrapper adapts *sql.DB, *sql.Conn, or *sql.Tx to implement ckexec.Executor
-// (and ckexec.BatchExecutor when backed by a *sql.DB or *sql.Conn supporting BeginTx).
 type Wrapper struct {
-	db         DBTX
-	positional bool
-	caps       ckexec.DriverCap
-	capsSet    bool
-	blockSize  int
+	db                  DBTX
+	positional, capsSet bool
+	caps                ckexec.DriverCap
+	blockSize           int
 }
 
-var (
-	_ ckexec.Executor      = (*Wrapper)(nil)
-	_ ckexec.BatchExecutor = (*Wrapper)(nil)
-)
-
-// Wrap wraps a *sql.DB, *sql.Conn, or *sql.Tx into a ckexec.Executor.
 func Wrap(db DBTX, opts ...WrapOption) *Wrapper {
-	w := &Wrapper{
-		db:        db,
-		blockSize: 1024,
-	}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(w)
-		}
-	}
+	w := &Wrapper{db: db, blockSize: 1024}
+	applyOpts(w, opts)
 	if !w.capsSet {
-		caps := ckexec.CapTotals | ckexec.CapStreaming | ckexec.CapNativeParams | ckexec.CapHTTPParams
+		w.caps = ckexec.CapTotals | ckexec.CapStreaming | ckexec.CapNativeParams | ckexec.CapHTTPParams
 		if _, ok := db.(txBeginner); ok {
-			caps |= ckexec.CapColumnarBatch
+			w.caps |= ckexec.CapColumnarBatch
 		}
-		w.caps = caps
 	}
 	return w
 }
-
-// Capabilities reports the driver capabilities supported by this Wrapper.
-func (w *Wrapper) Capabilities() ckexec.DriverCap { return w.caps }
-
-// CompileTarget returns the database/sql-safe CompileTarget (SettingsInlineForced + "ckp_").
+func (w *Wrapper) Capabilities() ckexec.DriverCap     { return w.caps }
 func (w *Wrapper) CompileTarget() query.CompileTarget { return Target(w.positional) }
-
-// QueryBlocks executes plan via DBTX.QueryContext, streaming rows in bounded blocks and
-// extracting ClickHouse WITH TOTALS from rows.NextResultSet() when present.
-func (w *Wrapper) QueryBlocks(ctx context.Context, plan query.CompiledPlan, opts ...ckexec.ExecOption) (ckexec.BlockStream, error) {
-	if ctx == nil {
-		return nil, ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, "missing context", nil)
+func clientValErr(msg string, err error) error {
+	return ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, msg, err)
+}
+func (w *Wrapper) prepareCall(ctx context.Context, plan query.CompiledPlan, opts []ckexec.ExecOption) (context.Context, context.CancelFunc, Call, ckexec.ExecConfig, error) {
+	if ctx == nil || w == nil || w.db == nil {
+		return nil, nil, Call{}, ckexec.ExecConfig{}, clientValErr("stdsql: missing context or DBTX", nil)
 	}
-	if w == nil || w.db == nil {
-		return nil, ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, "stdsql: nil DBTX", nil)
-	}
-	execCfg := ckexec.ResolveExecOptions(opts...)
-	var cancel context.CancelFunc
-	if execCfg.Timeout > 0 {
-		ctx, cancel = context.WithTimeout(ctx, execCfg.Timeout)
-	}
+	cfg := ckexec.ResolveExecOptions(opts...)
 	call, err := Compile(plan, w.positional)
 	if err != nil {
-		if cancel != nil {
-			cancel()
-		}
-		return nil, ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, err.Error(), err)
+		return nil, nil, Call{}, cfg, clientValErr(err.Error(), err)
+	}
+	cancel := func() {}
+	if cfg.Timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, cfg.Timeout)
+	}
+	return ctx, cancel, call, cfg, nil
+}
+func (w *Wrapper) QueryBlocks(ctx context.Context, plan query.CompiledPlan, opts ...ckexec.ExecOption) (ckexec.BlockStream, error) {
+	ctx, cancel, call, _, err := w.prepareCall(ctx, plan, opts)
+	if err != nil {
+		return nil, err
 	}
 	rows, err := w.db.QueryContext(ctx, call.SQL, call.Args...)
 	if err != nil {
-		if cancel != nil {
-			cancel()
-		}
+		cancel()
 		return nil, err
 	}
-	keepRows := false
-	defer func() {
-		if !keepRows {
-			_ = rows.Close()
-			if cancel != nil {
-				cancel()
-			}
-		}
-	}()
-	colInfos, err := extractSQLColumns(rows)
+	infos, err := extractSQLColumns(rows)
 	if err != nil {
+		defer func() { _ = rows.Close() }()
+		cancel()
 		return nil, err
 	}
-	keepRows = true
-	return &wrappedBlockStream{
-		rows:      rows,
-		colInfos:  colInfos,
-		blockSize: w.blockSize,
-		cancel:    cancel,
-	}, nil
+	return &wrappedBlockStream{rows: rows, colInfos: infos, blockSize: w.blockSize, cancel: cancel}, nil
 }
-
-// ExecPlan executes plan via DBTX.ExecContext and returns an ExecSummary.
 func (w *Wrapper) ExecPlan(ctx context.Context, plan query.CompiledPlan, opts ...ckexec.ExecOption) (ckexec.ExecSummary, error) {
-	if ctx == nil {
-		return ckexec.ExecSummary{}, ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, "missing context", nil)
-	}
-	if w == nil || w.db == nil {
-		return ckexec.ExecSummary{}, ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, "stdsql: nil DBTX", nil)
-	}
-	execCfg := ckexec.ResolveExecOptions(opts...)
-	if execCfg.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, execCfg.Timeout)
-		defer cancel()
-	}
-	call, err := Compile(plan, w.positional)
-	if err != nil {
-		return ckexec.ExecSummary{}, ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, err.Error(), err)
-	}
-	res, err := w.db.ExecContext(ctx, call.SQL, call.Args...)
+	ctx, cancel, call, cfg, err := w.prepareCall(ctx, plan, opts)
 	if err != nil {
 		return ckexec.ExecSummary{}, err
 	}
-	var sum ckexec.ExecSummary
-	sum.QueryID = execCfg.QueryID
-	if res != nil {
-		if affected, err := res.RowsAffected(); err == nil && affected > 0 {
-			sum.WrittenRows = uint64(affected)
+	defer cancel()
+	res, err := w.db.ExecContext(ctx, call.SQL, call.Args...)
+	sum := ckexec.ExecSummary{QueryID: cfg.QueryID}
+	if err == nil && res != nil {
+		if n, rErr := res.RowsAffected(); rErr == nil && n > 0 {
+			sum.WrittenRows = uint64(n)
 		}
 	}
-	return sum, nil
+	return sum, err
 }
-
-// OpenInsert opens a database/sql transaction-backed batch insert sink when the wrapped
-// DBTX supports BeginTx (e.g. *sql.DB or *sql.Conn).
-func (w *Wrapper) OpenInsert(ctx context.Context, spec query.InsertSpec, opts ...ckexec.ExecOption) (ckexec.ColumnSliceSink, error) {
-	if ctx == nil {
-		return nil, ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, "missing context", nil)
-	}
-	if w == nil || w.db == nil {
-		return nil, ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, "stdsql: nil DBTX", nil)
+func (w *Wrapper) OpenInsert(ctx context.Context, spec query.InsertSpec, _ ...ckexec.ExecOption) (ckexec.ColumnSliceSink, error) {
+	if ctx == nil || w == nil || w.db == nil || len(spec.Columns) == 0 {
+		return nil, clientValErr("stdsql: missing context, DBTX, or columns", nil)
 	}
 	beginner, ok := w.db.(txBeginner)
 	if !ok {
 		return nil, fmt.Errorf("%w: wrapped DBTX does not support BeginTx batch inserts", ckexec.ErrMissingCapability)
 	}
-	if len(spec.Columns) == 0 {
-		return nil, ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, "stdsql: InsertSpec has no columns", nil)
+	names := make([]string, len(spec.Columns))
+	for i, c := range spec.Columns {
+		names[i] = c.Name
 	}
-	insertSQL, err := buildSQLInsertStmt(spec)
+	hdr, err := insertHeader(spec.Database, spec.Table, names)
 	if err != nil {
-		return nil, ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, err.Error(), err)
+		return nil, clientValErr(err.Error(), err)
 	}
 	tx, err := beginner.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	stmt, err := tx.PrepareContext(ctx, insertSQL)
+	stmt, err := tx.PrepareContext(ctx, hdr+" VALUES ("+strings.Repeat("?, ", len(spec.Columns)-1)+"?)")
 	if err != nil {
 		_ = tx.Rollback()
 		return nil, err
 	}
-	return &sqlBatchSink{
-		tx:      tx,
-		stmt:    stmt,
-		spec:    spec,
-		colData: make([][]any, len(spec.Columns)),
-	}, nil
+	return &sqlBatchSink{tx: tx, stmt: stmt, spec: spec, colData: make([][]any, len(spec.Columns))}, nil
 }
-
-func buildSQLInsertStmt(spec query.InsertSpec) (string, error) {
-	var b strings.Builder
-	b.WriteString("INSERT INTO ")
-	if spec.Database != "" {
-		qdb, err := sqllex.QuoteBacktick(spec.Database)
-		if err != nil {
-			return "", err
-		}
-		b.WriteString(qdb)
-		b.WriteByte('.')
-	}
-	qtbl, err := sqllex.QuoteBacktick(spec.Table)
-	if err != nil {
-		return "", err
-	}
-	b.WriteString(qtbl)
-	b.WriteString(" (")
-	for i, c := range spec.Columns {
-		if i > 0 {
-			b.WriteString(", ")
-		}
-		qc, err := sqllex.QuoteBacktick(c.Name)
-		if err != nil {
-			return "", err
-		}
-		b.WriteString(qc)
-	}
-	b.WriteString(") VALUES (")
-	for i := range spec.Columns {
-		if i > 0 {
-			b.WriteString(", ")
-		}
-		b.WriteByte('?')
-	}
-	b.WriteByte(')')
-	return b.String(), nil
-}
-
 func extractSQLColumns(rows *sql.Rows) ([]ckexec.ColumnInfo, error) {
 	names, err := rows.Columns()
 	if err != nil {
@@ -264,25 +139,53 @@ func extractSQLColumns(rows *sql.Rows) ([]ckexec.ColumnInfo, error) {
 	colTypes, _ := rows.ColumnTypes()
 	out := make([]ckexec.ColumnInfo, len(names))
 	for i, nm := range names {
-		var dbType string
+		out[i].Name = nm
 		if i < len(colTypes) && colTypes[i] != nil {
-			dbType = colTypes[i].DatabaseTypeName()
+			out[i].Type = colTypes[i].DatabaseTypeName()
 		}
-		out[i] = ckexec.ColumnInfo{Name: nm, Type: dbType}
 	}
 	return out, nil
 }
+func scanSQLBlock(rows *sql.Rows, colInfos []ckexec.ColumnInfo, limit int) (*ckexec.MemBlock, error) {
+	if colInfos == nil {
+		var err error
+		if colInfos, err = extractSQLColumns(rows); err != nil {
+			return nil, err
+		}
+	}
+	n := len(colInfos)
+	colVals, vals, scanDst, rowCount := make([][]any, n), make([]any, n), make([]any, n), 0
+	for i := range vals {
+		scanDst[i] = &vals[i]
+	}
+	for (limit <= 0 || rowCount < limit) && rows.Next() {
+		clear(vals)
+		if err := rows.Scan(scanDst...); err != nil {
+			return nil, err
+		}
+		for i := range n {
+			colVals[i] = append(colVals[i], vals[i])
+		}
+		rowCount++
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	cols := make([]*ckexec.MemColumn, n)
+	for i, ci := range colInfos {
+		cols[i] = &ckexec.MemColumn{ColInfo: ci, Slice: colVals[i]}
+	}
+	return &ckexec.MemBlock{RowCount: rowCount, Cols: cols}, nil
+}
 
 type wrappedBlockStream struct {
-	rows      *sql.Rows
-	colInfos  []ckexec.ColumnInfo
-	blockSize int
-	cancel    context.CancelFunc
-	totals    ckexec.ColumnBlock
-	extremes  ckexec.ColumnBlock
-	stats     ckexec.QueryStats
-	eof       bool
-	closed    bool
+	rows             *sql.Rows
+	colInfos         []ckexec.ColumnInfo
+	blockSize        int
+	cancel           context.CancelFunc
+	totals, extremes ckexec.ColumnBlock
+	stats            ckexec.QueryStats
+	eof, closed      bool
 }
 
 func (s *wrappedBlockStream) NextBlock(ctx context.Context) (ckexec.ColumnBlock, error) {
@@ -292,210 +195,119 @@ func (s *wrappedBlockStream) NextBlock(ctx context.Context) (ckexec.ColumnBlock,
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	nCols := len(s.colInfos)
-	colVals := make([][]any, nCols)
-	scanDst := make([]any, nCols)
-	rowCount := 0
-
-	for rowCount < s.blockSize && s.rows.Next() {
-		vals := make([]any, nCols)
-		for i := range vals {
-			scanDst[i] = &vals[i]
-		}
-		if err := s.rows.Scan(scanDst...); err != nil {
-			return nil, err
-		}
-		for i := range nCols {
-			colVals[i] = append(colVals[i], vals[i])
-		}
-		rowCount++
-	}
-	if err := s.rows.Err(); err != nil {
-		return nil, err
-	}
-	if rowCount == 0 {
-		s.eof = true
-		if err := s.readAuxiliaryResultSets(); err != nil {
-			return nil, err
-		}
-		return nil, io.EOF
-	}
-	cols := make([]*ckexec.MemColumn, nCols)
-	for i, ci := range s.colInfos {
-		cols[i] = &ckexec.MemColumn{ColInfo: ci, Slice: colVals[i]}
-	}
-	s.stats.Rows += uint64(rowCount)
-	s.stats.ReadRows += uint64(rowCount)
-	s.stats.BlocksRead++
-	return &ckexec.MemBlock{RowCount: rowCount, Cols: cols}, nil
-}
-
-func (s *wrappedBlockStream) readAuxiliaryResultSets() error {
-	if s.rows.NextResultSet() {
-		tb, err := readFullResultSet(s.rows)
-		if err != nil {
-			return err
-		}
-		if tb != nil && tb.Rows() > 0 {
-			s.totals = tb
-		}
-		if s.rows.NextResultSet() {
-			eb, err := readFullResultSet(s.rows)
-			if err != nil {
-				return err
-			}
-			if eb != nil && eb.Rows() > 0 {
-				s.extremes = eb
-			}
-		}
-	}
-	return s.rows.Err()
-}
-
-func readFullResultSet(rows *sql.Rows) (*ckexec.MemBlock, error) {
-	colInfos, err := extractSQLColumns(rows)
+	blk, err := scanSQLBlock(s.rows, s.colInfos, s.blockSize)
 	if err != nil {
 		return nil, err
 	}
-	nCols := len(colInfos)
-	colVals := make([][]any, nCols)
-	scanDst := make([]any, nCols)
-	rowCount := 0
-	for rows.Next() {
-		vals := make([]any, nCols)
-		for i := range vals {
-			scanDst[i] = &vals[i]
+	if blk.RowCount == 0 {
+		s.eof = true
+		for _, dst := range []*ckexec.ColumnBlock{&s.totals, &s.extremes} {
+			if !s.rows.NextResultSet() {
+				break
+			}
+			if aux, err := scanSQLBlock(s.rows, nil, 0); err != nil {
+				return nil, err
+			} else if aux.Rows() > 0 {
+				*dst = aux
+			}
 		}
-		if err := rows.Scan(scanDst...); err != nil {
-			return nil, err
-		}
-		for i := range nCols {
-			colVals[i] = append(colVals[i], vals[i])
-		}
-		rowCount++
+		return nil, cmp.Or(s.rows.Err(), io.EOF)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	cols := make([]*ckexec.MemColumn, nCols)
-	for i, ci := range colInfos {
-		cols[i] = &ckexec.MemColumn{ColInfo: ci, Slice: colVals[i]}
-	}
-	return &ckexec.MemBlock{RowCount: rowCount, Cols: cols}, nil
+	s.stats.Rows, s.stats.ReadRows, s.stats.BlocksRead = s.stats.Rows+uint64(blk.RowCount), s.stats.ReadRows+uint64(blk.RowCount), s.stats.BlocksRead+1
+	return blk, nil
 }
-
-func (s *wrappedBlockStream) Totals() (ckexec.ColumnBlock, bool) {
-	return s.totals, s.totals != nil && s.totals.Rows() > 0
-}
-
+func (s *wrappedBlockStream) Totals() (ckexec.ColumnBlock, bool) { return s.totals, s.totals != nil }
 func (s *wrappedBlockStream) Extremes() (ckexec.ColumnBlock, bool) {
-	return s.extremes, s.extremes != nil && s.extremes.Rows() > 0
+	return s.extremes, s.extremes != nil
 }
-
 func (s *wrappedBlockStream) Stats() ckexec.QueryStats { return s.stats }
-
 func (s *wrappedBlockStream) Close() error {
 	if s.closed {
 		return nil
 	}
 	s.closed = true
-	err := s.rows.Close()
-	if s.cancel != nil {
-		s.cancel()
-	}
-	return err
+	defer s.cancel()
+	return s.rows.Close()
 }
 
 type sqlBatchSink struct {
-	tx        *sql.Tx
-	stmt      *sql.Stmt
-	spec      query.InsertSpec
-	colData   [][]any
-	committed bool
-	aborted   bool
-	closed    bool
+	tx      *sql.Tx
+	stmt    *sql.Stmt
+	spec    query.InsertSpec
+	colData [][]any
+	done    bool
 }
 
-func (s *sqlBatchSink) AppendColumnSlice(colIdx int, slice any) error {
+func (s *sqlBatchSink) colType(colIdx int) (chtype.TypeDesc, error) {
 	if colIdx < 0 || colIdx >= len(s.colData) {
-		return fmt.Errorf("stdsql: column index %d out of range", colIdx)
+		return chtype.TypeDesc{}, fmt.Errorf("stdsql: column index %d out of range", colIdx)
+	}
+	c := s.spec.Columns[colIdx]
+	if td := c.Type; td.Valid() {
+		return td, nil
+	}
+	td, _ := chtype.Parse(c.TypeSQL)
+	return td, nil
+}
+func (s *sqlBatchSink) AppendColumnSlice(colIdx int, slice any) error {
+	colTD, err := s.colType(colIdx)
+	if err != nil {
+		return err
 	}
 	rv := reflect.ValueOf(slice)
 	if rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array {
 		return fmt.Errorf("stdsql: expected slice for column %d, got %T", colIdx, slice)
 	}
-	var colTD chtype.TypeDesc
-	if colIdx < len(s.spec.Columns) {
-		colTD = s.spec.Columns[colIdx].Type
-		if !colTD.Valid() && s.spec.Columns[colIdx].TypeSQL != "" {
-			colTD, _ = chtype.Parse(s.spec.Columns[colIdx].TypeSQL)
-		}
-	}
-	dst := s.colData[colIdx]
 	for i := range rv.Len() {
 		arg, err := toDriverArg(rv.Index(i).Interface(), colTD, "")
 		if err != nil {
 			return err
 		}
-		dst = append(dst, arg)
+		s.colData[colIdx] = append(s.colData[colIdx], arg)
 	}
-	s.colData[colIdx] = dst
 	return nil
 }
-
 func (s *sqlBatchSink) AppendColumnTicks(colIdx int, ticks []int64) error {
-	if colIdx < 0 || colIdx >= len(s.colData) {
-		return fmt.Errorf("stdsql: column index %d out of range", colIdx)
+	td, err := s.colType(colIdx)
+	if err != nil {
+		return err
 	}
-	prec := uint8(3)
-	tz := ""
-	if colIdx < len(s.spec.Columns) && s.spec.Columns[colIdx].Type.Valid() {
-		prec = s.spec.Columns[colIdx].Type.Precision()
-		tz = s.spec.Columns[colIdx].Type.Timezone()
+	prec, tz := uint8(3), td.Timezone()
+	if td.Valid() {
+		prec = td.Precision()
 	}
-	dst := s.colData[colIdx]
 	for _, tk := range ticks {
 		tm, err := (cktype.Ticks64{Ticks: tk, Precision: prec, TZ: tz}).Time()
 		if err != nil {
 			return err
 		}
-		dst = append(dst, tm)
+		s.colData[colIdx] = append(s.colData[colIdx], tm)
 	}
-	s.colData[colIdx] = dst
 	return nil
 }
-
 func (s *sqlBatchSink) AppendColumnBytes(colIdx int, data []byte, offsets []uint32) error {
-	if colIdx < 0 || colIdx >= len(s.colData) {
-		return fmt.Errorf("stdsql: column index %d out of range", colIdx)
+	if _, err := s.colType(colIdx); err != nil {
+		return err
 	}
-	dst := s.colData[colIdx]
 	var prev uint32
 	for _, end := range offsets {
 		if end < prev || int(end) > len(data) {
 			return fmt.Errorf("stdsql: invalid byte offset %d", end)
 		}
-		dst = append(dst, string(data[prev:end]))
-		prev = end
+		s.colData[colIdx], prev = append(s.colData[colIdx], string(data[prev:end])), end
 	}
-	s.colData[colIdx] = dst
 	return nil
 }
-
 func (s *sqlBatchSink) Flush(ctx context.Context) error {
-	if len(s.colData) == 0 {
+	if len(s.colData) == 0 || len(s.colData[0]) == 0 {
 		return nil
 	}
-	nRows := len(s.colData[0])
-	if nRows == 0 {
-		return nil
-	}
+	nRows, args := len(s.colData[0]), make([]any, len(s.colData))
 	for i, col := range s.colData {
 		if len(col) != nRows {
 			return fmt.Errorf("stdsql: column %d has %d rows, expected %d", i, len(col), nRows)
 		}
 	}
-	args := make([]any, len(s.colData))
 	for r := range nRows {
 		for c := range s.colData {
 			args[c] = s.colData[c][r]
@@ -507,49 +319,31 @@ func (s *sqlBatchSink) Flush(ctx context.Context) error {
 	s.Reset()
 	return nil
 }
-
 func (s *sqlBatchSink) Reset() {
 	for i := range s.colData {
 		clear(s.colData[i])
 		s.colData[i] = s.colData[i][:0]
 	}
 }
-
-func (s *sqlBatchSink) Commit(ctx context.Context) error {
-	if s.committed {
+func (s *sqlBatchSink) finish(commit bool) error {
+	if s.done {
 		return nil
 	}
-	if err := s.Flush(ctx); err != nil {
-		_ = s.Abort(ctx)
-		return err
+	s.done = true
+	if commit {
+		return errors.Join(s.stmt.Close(), s.tx.Commit())
 	}
-	s.committed = true
-	stmtErr := s.stmt.Close()
-	commitErr := s.tx.Commit()
-	return errors.Join(stmtErr, commitErr)
-}
-
-func (s *sqlBatchSink) Abort(_ context.Context) error {
-	if s.aborted || s.committed {
-		return nil
-	}
-	s.aborted = true
 	s.Reset()
-	stmtErr := s.stmt.Close()
-	rbErr := s.tx.Rollback()
-	return errors.Join(stmtErr, rbErr)
+	return errors.Join(s.stmt.Close(), s.tx.Rollback())
 }
-
-func (s *sqlBatchSink) Close() error {
-	if s.closed {
-		return nil
+func (s *sqlBatchSink) Commit(ctx context.Context) error {
+	if !s.done {
+		if err := s.Flush(ctx); err != nil {
+			_ = s.finish(false)
+			return err
+		}
 	}
-	s.closed = true
-	if !s.committed && !s.aborted {
-		return s.Abort(context.Background())
-	}
-	return nil
+	return s.finish(true)
 }
-
-// Helper to suppress unused import warning if time isn't directly referenced elsewhere in wrap.go.
-var _ time.Time
+func (s *sqlBatchSink) Abort(context.Context) error { return s.finish(false) }
+func (s *sqlBatchSink) Close() error                { return s.finish(false) }

@@ -5,7 +5,6 @@ Configure a pooled `ckexec/ckhttp` client and try a closed loopback port before 
 Run from the repository root.
 
 ```sh
-go run ./examples/pool-failover -capture-json
 CKOM_URL=http://localhost:8123 go run ./examples/pool-failover
 go test -race ./examples/pool-failover
 ```

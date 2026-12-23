@@ -11,12 +11,15 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
 
+	"github.com/ecospec/go-ckom/internal/chtype"
 	"github.com/ecospec/go-ckom/internal/nativeblock"
 	"github.com/ecospec/go-ckom/internal/pool"
+	"github.com/ecospec/go-ckom/internal/sqllex"
 	"github.com/ecospec/go-ckom/internal/wire"
 )
 
@@ -25,90 +28,42 @@ type JSONMetaColumn struct {
 	Type string `json:"type"`
 }
 
-type JSONStatistics struct {
-	Elapsed   float64 `json:"elapsed"`
-	RowsRead  uint64  `json:"rows_read"`
-	BytesRead uint64  `json:"bytes_read"`
-}
+const (
+	nativeFormat               = "Native"
+	rowBinaryWithNamesAndTypes = "RowBinaryWithNamesAndTypes"
+	maxResponseBody            = 16 << 20
+	maxJSONEachRowLine         = 64 << 20
+)
 
-type jsonResult[Data any] struct {
-	Meta                   []JSONMetaColumn `json:"meta"`
-	Data                   Data             `json:"data"`
-	Rows                   int64            `json:"rows"`
-	RowsBeforeLimitAtLeast *int64           `json:"rows_before_limit_at_least"`
-	Statistics             *JSONStatistics  `json:"statistics"`
-	Totals                 jsontext.Value   `json:"totals"`
-	Extremes               jsontext.Value   `json:"extremes"`
-	MetaHeaders            ResponseMeta     `json:"-"`
-}
+var (
+	errJSONObject       = errors.New("expected a JSON object")
+	errJSONEachRowLimit = errors.New("JSONEachRow line exceeds size limit")
+)
 
-type JSONResult = jsonResult[[]map[string]jsontext.Value]
-type JSONRawResult = jsonResult[jsontext.Value]
-
-var jsonEnvelopeNumbers = json.WithUnmarshalers(json.JoinUnmarshalers(
-	json.UnmarshalFromFunc(unmarshalNumber[int64]),
-	json.UnmarshalFromFunc(unmarshalNumber[uint64]),
-	json.UnmarshalFromFunc(unmarshalNumber[float64]),
-))
-
-func unmarshalNumber[T int64 | uint64 | float64](dec *jsontext.Decoder, out *T) error {
-	if dec.PeekKind() != '"' {
-		return errors.ErrUnsupported
-	}
-	return json.UnmarshalDecode(dec, out, json.WithUnmarshalers(nil), json.StringifyNumbers(true))
-}
-
-func (t *Transport) QueryJSON(ctx context.Context, req QueryRequest) (*JSONResult, error) {
-	return queryJSON[[]map[string]jsontext.Value](ctx, t, req)
-}
-
-func (t *Transport) QueryJSONRaw(ctx context.Context, req QueryRequest) (*JSONRawResult, error) {
-	return queryJSON[jsontext.Value](ctx, t, req)
-}
-
-func queryJSON[Data any](ctx context.Context, t *Transport, req QueryRequest) (*jsonResult[Data], error) {
+func (t *Transport) QueryJSONDecode(ctx context.Context, req QueryRequest, decode func(io.Reader) (jsontext.Value, error)) (ResponseMeta, error) {
 	p, err := t.statement(ctx, req, "JSON", false, true, false)
 	if err != nil {
-		return nil, err
+		return ResponseMeta{}, err
 	}
 	r, err := t.send(ctx, p)
 	if err != nil {
-		return nil, err
+		return ResponseMeta{}, err
 	}
-	var doc *struct {
-		jsonResult[Data]
-		Exception jsontext.Value `json:"exception"`
+	exc, err := decode(r)
+	if err != nil {
+		return ResponseMeta{}, r.finish(err)
 	}
-	if err := json.UnmarshalRead(r, &doc, jsonEnvelopeNumbers); err != nil {
-		return nil, r.finish(err)
-	}
-	if doc == nil {
-		return nil, r.finish(errJSONObject)
-	}
-	if doc.Exception != nil {
-		message := string(doc.Exception)
-		if doc.Exception.Kind() == '"' {
-			_ = json.Unmarshal(doc.Exception, &message)
+	if exc != nil {
+		msg := string(exc)
+		if exc.Kind() == '"' {
+			_ = json.Unmarshal(exc, &msg)
 		}
-		err := r.meta.serverError(message, nil)
+		err := r.meta.serverError(msg, nil)
 		_ = r.close()
-		return nil, err
+		return ResponseMeta{}, err
 	}
-	if err := r.finish(nil); err != nil {
-		return nil, err
-	}
-	doc.MetaHeaders = r.meta
-	return &doc.jsonResult, nil
+	return r.meta, r.finish(nil)
 }
-
-var errJSONObject = errors.New("expected a JSON object")
-
-const (
-	maxResponseBody    = 16 << 20
-	maxJSONEachRowLine = 64 << 20
-)
-
-var errJSONEachRowLimit = errors.New("JSONEachRow line exceeds size limit")
 
 type streamState struct {
 	response  *response
@@ -193,7 +148,6 @@ func (t *Transport) QueryJSONEachRow(ctx context.Context, req QueryRequest) (*JS
 	return &JSONEachRowStream{streamState: streamState{response: r, input: pool.BufferedReader(r)}}, nil
 }
 
-// Row is valid until the next call to Next.
 func (s *JSONEachRowStream) Row() jsontext.Value { return s.row }
 
 func (s *JSONEachRowStream) Next() bool {
@@ -207,30 +161,26 @@ func (s *JSONEachRowStream) Next() bool {
 		}
 		raw, err := readLine(s.input, s.scratch[:0], maxJSONEachRowLine)
 		s.scratch = raw
-		line := bytes.TrimSpace(raw)
 		if errors.Is(err, errJSONEachRowLimit) {
-			message := fmt.Sprintf("JSONEachRow line exceeds %d bytes", maxJSONEachRowLine)
-			return s.stop(s.response.meta.err(KindDecode, StateRejected, message, err))
+			return s.stop(s.response.meta.err(KindDecode, StateRejected, fmt.Sprintf("JSONEachRow line exceeds %d bytes", maxJSONEachRowLine), err))
 		}
 		s.terminal = err
+		line := bytes.TrimSpace(raw)
 		if len(line) == 0 {
 			continue
 		}
-		row := jsontext.Value(line)
-		if s.response.tag == "" && legacyMarker.Match(line) {
+		if s.response.tag == "" && isLegacyMarkerLine(line) {
 			diagnostic, _ := io.ReadAll(io.LimitReader(s.input, tailLimit))
-			text := cmp.Or(string(bytes.TrimSpace(diagnostic)), "__exception__")
-			return s.stop(s.response.meta.serverError(text, nil))
+			return s.stop(s.response.meta.serverError(cmp.Or(string(bytes.TrimSpace(diagnostic)), "__exception__"), nil))
 		}
-		if row.Kind() != '{' || !row.IsValid() {
+		if row := jsontext.Value(line); row.Kind() != '{' || !row.IsValid() {
 			return s.stop(errJSONObject)
+		} else if !s.stopped.Load() {
+			s.row = row
+			s.delivered++
+			return true
 		}
-		if s.stopped.Load() {
-			return false
-		}
-		s.row = row
-		s.delivered++
-		return true
+		return false
 	}
 }
 
@@ -250,8 +200,180 @@ func readLine(input *bufio.Reader, dst []byte, limit int) ([]byte, error) {
 	}
 }
 
-func (t *Transport) InsertJSONEachRow(ctx context.Context, req InsertRequest, rows [][]byte) error {
-	return t.InsertJSONEachRowStream(ctx, req, produceSlice(rows))
+type NativeStream struct {
+	streamState
+	block  *nativeblock.Block
+	blocks int64
+}
+
+func (t *Transport) QueryNative(ctx context.Context, req QueryRequest) (*NativeStream, error) {
+	r, err := t.openStream(ctx, req, nativeFormat)
+	if err != nil {
+		return nil, err
+	}
+	input := pool.BufferedReader(r)
+	return &NativeStream{streamState: streamState{response: r, input: input, wire: pool.WireReader(input)}}, nil
+}
+
+func (s *NativeStream) Block() *nativeblock.Block { return s.block }
+func (s *NativeStream) DeliveredBlocks() int64    { return s.blocks }
+
+func (s *NativeStream) Next() bool {
+	if !s.begin() {
+		return false
+	}
+	defer s.end()
+	if s.response.tag == "" {
+		s.response.legacyStart = s.response.tail.total - int64(s.input.Buffered())
+	}
+	if _, err := s.input.Peek(1); err != nil {
+		return s.stopAtBoundary(err)
+	}
+	block := new(nativeblock.Block)
+	if err := block.Decode(s.wire, nativeblock.RevisionTCP); err != nil {
+		return s.stop(nonEOFPipeErr(err))
+	}
+	if s.stopped.Load() {
+		return false
+	}
+	s.block, s.blocks, s.delivered = block, s.blocks+1, s.delivered+int64(block.Rows)
+	return true
+}
+
+type RowBinaryStream struct {
+	streamState
+	pos     *readPosition
+	columns []chtype.ColumnSchema
+	row     []any
+}
+
+type readPosition struct {
+	io.Reader
+	total int64
+}
+
+func (r *readPosition) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	r.total += int64(n)
+	return n, err
+}
+
+func (t *Transport) QueryRowBinaryWithNamesAndTypes(ctx context.Context, req QueryRequest) (*RowBinaryStream, error) {
+	r, err := t.openStream(ctx, req, rowBinaryWithNamesAndTypes)
+	if err != nil {
+		return nil, err
+	}
+	pos := &readPosition{Reader: r}
+	input := pool.BufferedReader(pos)
+	s := &RowBinaryStream{streamState: streamState{response: r, input: input, wire: pool.WireReader(input)}, pos: pos}
+	if _, err := input.Peek(1); err != nil {
+		if errors.Is(err, io.EOF) {
+			s.stop(nil)
+			_ = s.Close()
+			return s, s.Err()
+		}
+		s.stop(err)
+		_ = s.Close()
+		return nil, s.Err()
+	}
+	if s.columns, err = chtype.ReadRowBinaryHeader(s.wire); err != nil {
+		s.stop(nonEOFPipeErr(err))
+		_ = s.Close()
+		return nil, s.Err()
+	}
+	return s, nil
+}
+
+func (s *RowBinaryStream) Columns() []chtype.ColumnSchema { return slices.Clone(s.columns) }
+func (s *RowBinaryStream) Row() []any                     { return s.row }
+
+func (s *RowBinaryStream) Next() bool {
+	if !s.begin() {
+		return false
+	}
+	defer s.end()
+	if _, err := s.input.Peek(1); err != nil {
+		return s.stopAtBoundary(err)
+	}
+	start, row := s.pos.total-int64(s.input.Buffered()), make([]any, len(s.columns))
+	for i, col := range s.columns {
+		val, err := chtype.ReadRowBinaryValue(s.wire, col.Type)
+		if err != nil {
+			return s.stop(nonEOFPipeErr(err))
+		}
+		row[i] = val
+	}
+	if s.pos.total-int64(s.input.Buffered()) == start {
+		return s.stop(errors.New("RowBinary row consumed no data"))
+	}
+	if s.stopped.Load() {
+		return false
+	}
+	s.row, s.delivered = row, s.delivered+1
+	return true
+}
+
+func (t *Transport) insertPlan(ctx context.Context, req InsertRequest, format, contentType string) (*requestPlan, error) {
+	if req.SQL == "" || sqllex.ClassifyOperation(req.SQL) != "INSERT" {
+		return nil, validation("insert requires INSERT SQL")
+	}
+	p, err := t.statement(ctx, req.QueryRequest, format, false, false, true)
+	if err != nil {
+		return nil, err
+	}
+	p.legacyOnEOF = true
+	p.headers.Set("Content-Type", contentType)
+	return p, nil
+}
+
+func (t *Transport) insert(ctx context.Context, req InsertRequest, format, contentType string, produce func(context.Context, io.Writer) error) error {
+	p, err := t.insertPlan(ctx, req, format, contentType)
+	if err != nil {
+		return err
+	}
+	p.produce = produce
+	r, err := t.send(ctx, p)
+	if err != nil {
+		return err
+	}
+	_, readErr := io.Copy(io.Discard, r)
+	return r.finish(readErr)
+}
+
+func (t *Transport) InsertNativeBytes(ctx context.Context, req InsertRequest, payload []byte) (ResponseMeta, error) {
+	p, err := t.insertPlan(ctx, req, nativeFormat, "application/octet-stream")
+	if err != nil {
+		return ResponseMeta{}, err
+	}
+	if len(payload) != 0 {
+		if p.requestCompression != CompressionNone {
+			if err := compressPayload(ctx, p, payload); err != nil {
+				return ResponseMeta{}, err
+			}
+		} else {
+			p.payloadBytes = payload
+		}
+	}
+	r, err := t.send(ctx, p)
+	if err != nil {
+		return ResponseMeta{}, err
+	}
+	_, readErr := io.Copy(io.Discard, r)
+	return r.meta, r.finish(readErr)
+}
+
+func (t *Transport) InsertNativeStream(ctx context.Context, req InsertRequest, producer func(context.Context, func(*nativeblock.Block) error) error) error {
+	if producer == nil {
+		return validation("missing Native producer")
+	}
+	return t.insert(ctx, req, nativeFormat, "application/octet-stream", func(ctx context.Context, w io.Writer) error {
+		return emitRows(ctx, producer, func(block *nativeblock.Block) error {
+			if block == nil {
+				return errors.New("missing Native block")
+			}
+			return block.EncodeTo(w, nativeblock.RevisionHTTP)
+		})
+	})
 }
 
 func (t *Transport) InsertJSONEachRowStream(ctx context.Context, req InsertRequest, producer func(context.Context, func([]byte) error) error) error {
@@ -275,85 +397,55 @@ func (t *Transport) InsertJSONEachRowStream(ctx context.Context, req InsertReque
 	})
 }
 
-type CommandResult struct {
-	Body []byte
-	Meta ResponseMeta
+func emitRows[T any](ctx context.Context, producer func(context.Context, func(T) error) error, write func(T) error) error {
+	var emitErr error
+	err := producer(ctx, func(row T) error {
+		if emitErr = cmp.Or(emitErr, ctx.Err()); emitErr == nil {
+			emitErr = write(row)
+		}
+		return emitErr
+	})
+	return cmp.Or(err, emitErr)
 }
 
-type EndpointResult = CommandResult
-
-func (t *Transport) Command(ctx context.Context, req CommandRequest) (*CommandResult, error) {
-	p, err := t.statement(ctx, req.QueryRequest, req.Format, false, true, req.Body != nil)
+func (t *Transport) Exec(ctx context.Context, req CommandRequest) (ResponseMeta, error) {
+	p, err := t.statement(ctx, req.QueryRequest, req.Format, false, true, false)
 	if err != nil {
-		return nil, err
+		return ResponseMeta{}, err
 	}
 	p.legacyOnEOF = true
-	if req.Body != nil {
-		if err := p.dataBody(req.Body, req.ContentType); err != nil {
-			return nil, err
-		}
-	}
-	return t.readResult(ctx, p)
+	return t.drainLimited(ctx, p, maxResponseBody)
 }
 
-func (t *Transport) Endpoint(ctx context.Context, req EndpointRequest) (*EndpointResult, error) {
+func (t *Transport) Endpoint(ctx context.Context, req EndpointRequest) (ResponseMeta, error) {
 	method := cmp.Or(req.Method, http.MethodGet)
-	if method != http.MethodGet && method != http.MethodPost || method == http.MethodGet && req.Body != nil {
-		return nil, validation("invalid endpoint method or body")
+	if method != http.MethodGet && method != http.MethodPost {
+		return ResponseMeta{}, validation("invalid endpoint method")
 	}
 	path, err := endpointPath(req.Path)
 	if err != nil {
-		return nil, err
+		return ResponseMeta{}, err
 	}
 	p, err := t.prepare(ctx, req.RequestOptions, false)
 	if err != nil {
-		return nil, err
+		return ResponseMeta{}, err
 	}
 	p.method, p.path = method, path
 	if p.compression == CompressionLZ4 {
 		p.compression = CompressionNone
 	}
-	if p.requestCompression == CompressionLZ4 {
-		p.requestCompression = CompressionNone
-	}
-	if req.Body != nil {
-		if err := p.dataBody(req.Body, req.ContentType); err != nil {
-			return nil, err
-		}
-	}
-	p.applyCompression(req.Body != nil)
-	return t.readResult(ctx, p)
+	p.applyCompression(false)
+	return t.drainLimited(ctx, p, maxResponseBody)
 }
 
-func (t *Transport) Ping(ctx context.Context) error {
-	_, err := t.Endpoint(ctx, EndpointRequest{Path: "/ping"})
-	return err
-}
-
-func (t *Transport) ReplicasStatus(ctx context.Context) (*EndpointResult, error) {
-	return t.Endpoint(ctx, EndpointRequest{Path: "/replicas_status"})
-}
-
-func (t *Transport) readResult(ctx context.Context, p *requestPlan) (*CommandResult, error) {
-	body, meta, err := t.readResponse(ctx, p, maxResponseBody)
-	if err != nil {
-		return nil, err
-	}
-	return &CommandResult{Body: body, Meta: meta}, nil
-}
-
-func (t *Transport) readResponse(ctx context.Context, p *requestPlan, limit int64) ([]byte, ResponseMeta, error) {
+func (t *Transport) drainLimited(ctx context.Context, p *requestPlan, limit int64) (ResponseMeta, error) {
 	r, err := t.send(ctx, p)
 	if err != nil {
-		return nil, ResponseMeta{}, err
+		return ResponseMeta{}, err
 	}
-	body, readErr := io.ReadAll(io.LimitReader(r, limit+1))
-	if int64(len(body)) > limit {
-		message := fmt.Sprintf("response body exceeds %d bytes", limit)
-		readErr = r.meta.err(KindDecode, StateRejected, message, nil)
+	n, readErr := io.Copy(io.Discard, io.LimitReader(r, limit+1))
+	if n > limit {
+		readErr = r.meta.err(KindDecode, StateRejected, fmt.Sprintf("response body exceeds %d bytes", limit), nil)
 	}
-	if err := r.finish(readErr); err != nil {
-		return nil, r.meta, err
-	}
-	return body, r.meta, nil
+	return r.meta, r.finish(readErr)
 }

@@ -2,9 +2,9 @@
 
 ## Overview
 
-**Status** go-ckom v2 is implemented as a strict 4-layer, generics-first ClickHouse SQL builder and decoupled execution toolkit for Go 1.27+. The root module (`github.com/ecospec/go-ckom`) has zero external dependencies (`go 1.27`, zero `require` directives, `CGO_ENABLED=0` clean). Core SQL compilation layers (`cktype`, `expr`, `schema`, `query`, `cksql`, `ckadmin`) import zero networking, transport, `database/sql`, `log/slog`, or `unsafe` packages. Execution and drivers live in Layer 4 (`ckexec`, `ckexec/native`, `ckexec/ckhttp`, `ckexec/stdsql`, `ckexec/ckotel`) and independent `contrib/` submodules (`contrib/otel`, `contrib/clickhousev2`, `contrib/chgo`).
+**Status** go-ckom v2 is implemented as a strict 4-layer, generics-first ClickHouse SQL builder and decoupled execution toolkit for Go 1.27+. The root module (`github.com/ecospec/go-ckom`) has zero external dependencies (`go 1.27`, zero `require` directives, `CGO_ENABLED=0` clean). Core SQL compilation layers (`cktype`, `expr`, `schema`, `query`, `cksql`, `ckadmin`) import zero networking, transport, `database/sql`, `log/slog`, or `unsafe` packages. Execution and drivers live in Layer 4 (`ckexec`, `ckexec/native`, `ckexec/ckhttp`, `ckexec/stdsql`) and independent `contrib/` submodules (`contrib/otel`, `contrib/clickhousev2`, `contrib/chgo`).
 
-The compatibility contract covers ClickHouse 24.x–26.x with Native client revision `54460`. Individual engine, type, transaction, and serialization features depend on the server release and settings. [Quickstart](../README.md) · [Public API Reference](api.md) · [Compatibility and benchmarks](reference/20-compatibility-and-benchmarks.md)
+The compatibility contract covers ClickHouse 24.x–26.x with Native client revision `54460`. Individual engine, type, transaction, and serialization features depend on the server release and settings. [Quickstart](../README.md) · [Compatibility and benchmarks](guide/20-compatibility-and-benchmarks.md)
 
 1. [Zero-external-dependency philosophy and strict 4-layer DAG](#1-zero-external-dependency-philosophy-and-strict-4-layer-dag)
 2. [Decoupled Builder-to-Execution contract and multi-driver interop](#2-decoupled-builder-to-execution-contract-and-multi-driver-interop)
@@ -37,7 +37,6 @@ Layer 3a:  query  (depends on cktype, expr, schema, internal/{ast,chtype,sqllex}
 Layer 3b:  cksql  (depends on cktype, expr, query, internal/{ast,chtype,sqllex}; zero reflect)
 Layer 3c:  ckadmin (depends on expr, schema, query, internal/{ast,chtype,sqllex})
 Layer 4:   ckexec (depends on Layers 1-3, internal/{ast,errcodes,sqllex}; zero net/http/sql; zero unsafe under -tags=purego)
-           ├── ckexec/ckotel  (zero net/http/sql)
            ├── ckexec/native  (depends on ckexec, query, internal/{tcp,pool,nativeblock,chframe,...}; zero net/http)
            ├── ckexec/ckhttp  (depends on ckexec, query, ckadmin, internal/{httpch,nativeblock,chframe,...}; zero internal/tcp)
            └── ckexec/stdsql  (SOLE package in the repository importing database/sql and database/sql/driver)
@@ -70,12 +69,11 @@ The table lists direct repository imports in topological order as verified by `T
 | Internal | `internal/pool/` | `internal/bufpool`, `internal/chframe`, `internal/wire` | Context-aware Native socket leases, open/idle limits, health and retirement |
 | Internal | `internal/tcp/` | `internal/chframe`, `internal/chtype`, `internal/errcodes`, `internal/nativeblock`, `internal/pool`, `internal/sqllex`, `internal/wire` | Native TCP handshake, packet exchange, `ClientCancel`, and block framing |
 | Internal | `internal/httpch/` | `internal/chframe`, `internal/chtype`, `internal/errcodes`, `internal/nativeblock`, `internal/pool`, `internal/sqllex`, `internal/wire` | HTTP(S) envelopes, streaming format readers, tagged `__exception__` detection |
-| Layer 4 | `ckexec/` | `cktype`, `expr`, `schema`, `query`, `ckadmin`, `internal/ast`, `internal/errcodes`, `internal/sqllex` | Open `Executor`/`BatchExecutor`/`SessionExecutor`, 5-tier read stack, `InsertBlock`, `InsertStructs`, pinned `Session` + `Tx`, `QueryPlugin`, `NewSlogPlugin` |
-| Layer 4 | `ckexec/ckotel/` | `ckexec` | Zero-dependency W3C Trace Context and OpenTelemetry Database Semantic Conventions contracts |
+| Layer 4 | `ckexec/` | `cktype`, `expr`, `schema`, `query`, `ckadmin`, `internal/ast`, `internal/errcodes`, `internal/sqllex` | Open `Executor`/`BatchExecutor`/`SessionExecutor`, 5-tier read stack, `InsertBlock`, `InsertStructs`, pinned `Session` + `Tx`, `QueryPlugin`, `TraceContext`, `NewSlogPlugin` |
 | Layer 4 | `ckexec/native/` | `query`, `ckexec`, `ckexec/internal/{nbconv,tlsutil}`, `internal/{chframe,chtype,errcodes,nativeblock,pool,sqllex,tcp}` | Built-in zero-dependency Native TCP driver and physical-lease sessions |
 | Layer 4 | `ckexec/ckhttp/` | `query`, `ckadmin`, `ckexec`, `ckexec/internal/{nbconv,tlsutil}`, `internal/{chframe,httpch,nativeblock,sqllex}` | Built-in zero-dependency HTTP(S) driver and FIFO-queued named sessions |
 | Layer 4 | `ckexec/stdsql/` | `cktype`, `query`, `ckadmin`, `ckexec`, `internal/chtype`, `internal/sqllex` | Sole `database/sql` importer: `Compile`, `Wrap`, `OpenDB`/`NewConnector` |
-| Tools | `cmd/ckgen`, `cmd/docgen`, `e2e/proxy` | stdlib only | Optional schema codegen, documentation/API generation, and TLS/proxy E2E harness |
+| Tools | `e2e/proxy` | stdlib only | TLS/proxy E2E harness |
 
 ### In-tree source and provenance
 
@@ -185,7 +183,7 @@ Native TCP (`ckexec/native`) and HTTP(S) (`ckexec/ckhttp`) share the same canoni
 
 - **Closed error model**: `*ckexec.Error` carries a closed `ErrorKind` (`client_validation`, `session`, `internal`, `decode`, `request_failed`, `timeout`, `aborted`) and 3-state `ExecutionState` (`not_sent`, `rejected`, `unknown`). `ckexec.ClassifyError(err)` maps errors onto the closed 647 ClickHouse code + 64 HTTP status vocabulary for low-cardinality telemetry.
 - **Zero-overhead `QueryPlugin` fast path**: Plugins start in registration order and finish in reverse order exactly once, with panic isolation. When no plugins or logger are configured, `ckexec.Observe` skips event construction, fingerprinting, and hook dispatch completely.
-- **`log/slog` and OTel**: `ckexec.NewSlogPlugin(logger, opts...)` emits safe low-cardinality attributes (`op`, `transport`, `query_id`, `duration_ms`, `rows`, `bytes`, `execution_state`, `error_kind`, `ch_code`, plus `trace_id`/`span_id` when trace context is present) with zero raw SQL or credentials by default. `ckexec/ckotel` provides zero-dependency W3C propagation and OpenTelemetry Database Semantic Conventions contracts (`db.system.name=clickhouse`, `db.operation.name`, `db.namespace`, `db.query.summary`, `error.type`); `contrib/otel` bridges them to the OpenTelemetry Go SDK for both Tracing and Metrics.
+- **`log/slog` and OTel**: `ckexec.NewSlogPlugin(logger, opts...)` emits safe low-cardinality attributes (`op`, `transport`, `query_id`, `duration_ms`, `rows`, `bytes`, `execution_state`, `error_kind`, `ch_code`, plus `trace_id`/`span_id` when `ckexec.TraceContext` is present) with zero raw SQL or credentials by default. `contrib/otel` implements `ckexec.QueryPlugin` directly on the OpenTelemetry Go SDK for both Tracing and Metrics (`db.system.name=clickhouse`, `db.operation.name`, `db.namespace`, `db.query.summary`, `error.type`).
 
 ### Security and reliability invariants
 
@@ -196,7 +194,7 @@ Native TCP (`ckexec/native`) and HTTP(S) (`ckexec/ckhttp`) share the same canoni
 | `SEC-002` | A single parameter collector assigns `{ckp_N:Type}` placeholders and carries pre-formatted `HTTPText`/`NativeText` and forced settings across CTEs, subqueries, unions, and `INSERT ... SELECT`. |
 | `SEC-003` | Pinned sessions validate and register temporary table names before creation, drop them in LIFO order under an independent deadline, and preserve the callback's primary error. |
 | `SEC-004` | HTTP detects in-band exceptions via tagged framing when announced and bounded 64 KiB legacy fallback, preserving valid prefix rows before surfacing the terminal error. |
-| `SEC-005` | Default `slog` and `ckotel` telemetry emits only closed classifications and low-cardinality fields; diagnostic SQL/error export is opt-in and passes through `RedactDiagnostic` with byte caps. |
+| `SEC-005` | Default `slog` and `contrib/otel` telemetry emits only closed classifications and low-cardinality fields; diagnostic SQL/error export is opt-in and passes through `RedactDiagnostic` with byte caps. |
 | `SEC-006` | Valid DSNs extract credentials and strip userinfo from endpoints; malformed DSNs return a fixed diagnostic without echoing credentials. |
 | `REL-001` | One normalized effective session ID drives wire parameters, FIFO queueing, endpoint affinity, and telemetry. |
 | `REL-002` | Streaming uploads validate inputs before opening sinks, close resources idempotently, and preserve primary failures. |
@@ -206,18 +204,18 @@ Native TCP (`ckexec/native`) and HTTP(S) (`ckexec/ckhttp`) share the same canoni
 
 | Make target | Verification contract |
 | --- | --- |
-| `make test:unit` (`test-unit`) | `GOWORK=off go test -race ./...` and `GOWORK=off CGO_ENABLED=0 go test -tags=purego ./...` (100% offline, zero containers) — covers Layer 1–4 unit tests, compile-time negative tests, `TestRootZeroDependencyModule`, `TestStrictUnidirectionalDAG`, `TestExportedAPISnapshotAndBudgets`, and offline tests for all 18 examples. |
+| `make test:unit` (`test-unit`) | `GOWORK=off go test -race ./...` and `GOWORK=off CGO_ENABLED=0 go test -tags=purego ./...` (100% offline, zero containers) — covers Layer 1–4 unit tests, compile-time negative tests, `TestRootZeroDependencyModule`, `TestStrictUnidirectionalDAG`, `TestExportedAPISnapshotAndBudgets`, and offline tests for examples. |
 | `make test:e2e` (`test-e2e`, `e2e`) | Runs `bash ./e2e/run.sh` with `//go:build e2e` against live ClickHouse over both Native TCP and HTTP(S). |
 | `make e2e-proxy` | Runs `bash ./e2e/run-proxy.sh` for HTTPS, Native TLS, mTLS, forward CONNECT, and reverse proxy routing. |
 | `make lint` | `GOWORK=off golangci-lint run ./...` enforcing `.golangci.yml` v2 linters and `depguard` layer rules. |
 | `make check-dag` | Verifies via `go list -deps` that Layers 1–3 (`cktype`, `expr`, `schema`, `query`, `cksql`, `ckadmin`) and pure compiler internals import zero forbidden transport/SQL/logging packages. |
 | `make check-zerodep` | Verifies zero `require` directives in `go.mod`, single-module `go list -m all` with `GOWORK=off`, and `CGO_ENABLED=0 go build ./...`. |
-| `make docs-check` | Runs `cmd/docgen --check`, `cmd/docgen --check-i18n`, and `go test ./docs/...` (compiling every Go code fence in authored Markdown and verifying every relative link). |
+| `make docs-check` | Runs `go test ./docs/...` (compiling every Go code fence in authored Markdown and verifying every relative link). |
 | `make bench` | Runs the isolated five-library benchmark suite in `e2e/bench`. [Benchmark guide](../e2e/bench/README.md) |
 
 ### Documentation checks
 
-`cmd/docgen` renders `docs/api.md` (extracting exported types, functions, and Go 1.27 concrete generic methods across all layers and `contrib/` submodules), `docs/reference.md`, `docs/reference/*.md`, `docs/zh-hans/reference.md`, `docs/examples/index.md` (from `-capture-json` across all 18 runnable examples), `docs/llms.txt`, and `docs/llms-full.txt`. `docs/docs_test.go` compiles every authored Go code fence against the local root module with `GOWORK=off`, validates every relative Markdown link, and verifies zero docgen/i18n drift. [Makefile](../Makefile) · [Documentation style guide](src/STYLE.md)
+`docs/docs_test.go` compiles every authored Go code fence against the local root module with `GOWORK=off` and validates every relative Markdown link. [Makefile](../Makefile)
 
 ## 7. Relationship to ck-orm
 
@@ -232,4 +230,4 @@ go-ckom draws its ClickHouse query safety principles from ck-orm (TypeScript) wh
 | Omitted vs NULL insert inputs | Uses `undefined` vs `null`. | Separates 2-state `cktype.Nullable[T]` (for SQL `Nullable(T)`) from 3-state `cktype.Optional[T]` (`None` = `DEFAULT`, `Null` = SQL `NULL`, `Some` = value) via `col.SetOptional`. | Eliminates ambiguity between SQL NULL, Go zero values, and omitted `DEFAULT` columns. |
 | Management & transactions | Out of scope. | Pure-compile `ckadmin` package compiles mutations, partition/optimize operations, `KILL QUERY`, and explicit transaction statements without performing network I/O; `ckexec.Session` exposes `RunInTx`/`BeginTx` strictly on pinned sessions. | Gives Go services safe, auditable operational statements while keeping schema diffing/AutoMigrate out of core scope. |
 
-`TestExportedAPISnapshotAndBudgets` pins the exact public symbol inventory across all 12 root-module packages in `testdata/exported_api.txt` (1,648 symbols total; root package exports only `Version`).
+`TestExportedAPISnapshotAndBudgets` pins the exact public symbol inventory in `testdata/exported_api.txt` (root package exports only `Version`).

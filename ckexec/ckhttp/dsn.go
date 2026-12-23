@@ -9,7 +9,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/ecospec/go-ckom/ckexec"
 	"github.com/ecospec/go-ckom/internal/sqllex"
 	"github.com/ecospec/go-ckom/query"
 )
@@ -17,11 +16,10 @@ import (
 // ParseDSN parses an http:// or https:// DSN (supporting comma-separated multi-host
 // endpoints, userinfo, /database, and ?setting=val query parameters).
 func ParseDSN(dsn string) (Config, error) {
-	cfg, ok := parseDSN(dsn)
-	if !ok {
-		return Config{}, ckexec.NewError(ckexec.ErrorKindClientValidation, ckexec.ExecutionStateNotSent, "invalid ClickHouse HTTP DSN", nil)
+	if cfg, ok := parseDSN(dsn); ok {
+		return cfg, nil
 	}
-	return cfg, nil
+	return Config{}, valErr("invalid ClickHouse HTTP DSN", nil)
 }
 
 func parseDSN(dsn string) (Config, bool) {
@@ -38,19 +36,18 @@ func parseDSN(dsn string) (Config, bool) {
 	if end < 0 {
 		end = len(rest)
 	}
-	authority, tail := rest[:end], rest[end:]
-	userinfo, hosts, hasUser := strings.CutLast(authority, "@")
+	userinfo, hosts, hasUser := strings.CutLast(rest[:end], "@")
 	if !hasUser {
-		hosts = authority
+		hosts = rest[:end]
 	} else if strings.Contains(userinfo, "@") {
 		return cfg, false
 	}
+	auth := ""
+	if hasUser {
+		auth = userinfo + "@"
+	}
 	for i, host := range strings.Split(hosts, ",") {
-		auth := ""
-		if hasUser {
-			auth = userinfo + "@"
-		}
-		u, err := url.Parse(scheme + "://" + auth + host + tail)
+		u, err := url.Parse(scheme + "://" + auth + host + rest[end:])
 		if err != nil || u.Opaque != "" || !validURLHost(u) || strings.ContainsFunc(u.Path, unicode.IsControl) {
 			return Config{}, false
 		}
@@ -76,7 +73,7 @@ func parseDSN(dsn string) (Config, bool) {
 				}
 				cfg.Settings = append(cfg.Settings, query.Setting(key, vals[0]))
 			}
-			if err := query.ValidateSettings(cfg.Settings); err != nil {
+			if query.ValidateSettings(cfg.Settings) != nil {
 				return Config{}, false
 			}
 		}
@@ -88,12 +85,9 @@ func parseDSN(dsn string) (Config, bool) {
 
 func validURLHost(u *url.URL) bool {
 	host := u.Hostname()
-	if host == "" || strings.ContainsAny(host, "/\\@?#,[]") || strings.ContainsFunc(host, func(r rune) bool {
-		return unicode.IsSpace(r) || unicode.IsControl(r)
-	}) {
-		return false
-	}
-	if strings.Contains(host, ":") && !strings.HasPrefix(u.Host, "[") {
+	if host == "" || strings.ContainsAny(host, "/\\@?#,[]") ||
+		strings.ContainsFunc(host, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) ||
+		strings.Contains(host, ":") && !strings.HasPrefix(u.Host, "[") {
 		return false
 	}
 	if strings.HasPrefix(u.Host, "[") {

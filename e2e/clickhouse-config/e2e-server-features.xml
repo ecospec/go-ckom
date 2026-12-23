@@ -30,38 +30,6 @@
     <replica>replica1</replica>
   </macros>
 
-  <graphite_rollup>
-    <default>
-      <function>max</function>
-      <retention>
-        <age>0</age>
-        <precision>60</precision>
-      </retention>
-      <retention>
-        <age>3600</age>
-        <precision>300</precision>
-      </retention>
-      <retention>
-        <age>86400</age>
-        <precision>3600</precision>
-      </retention>
-    </default>
-  </graphite_rollup>
-
-  <backups>
-    <allowed_path>/var/lib/clickhouse/backups</allowed_path>
-    <allowed_path>/tmp/ckom-backups</allowed_path>
-    <remove_backup_files_after_failure>true</remove_backup_files_after_failure>
-  </backups>
-
-  <path_to_regions_hierarchy_file>/tmp/ckom-geo/regions_hierarchy.txt</path_to_regions_hierarchy_file>
-  <path_to_regions_names_files>/tmp/ckom-geo</path_to_regions_names_files>
-
-  <top_level_domains_path>/tmp/ckom-tld/</top_level_domains_path>
-  <top_level_domains_lists>
-    <custom_tld>custom_tld.dat</custom_tld>
-  </top_level_domains_lists>
-
   <openSSL>
     <server>
       <certificateFile>/tmp/ckom-certs/server.crt</certificateFile>
