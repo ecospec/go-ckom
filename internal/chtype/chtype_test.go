@@ -1,15 +1,12 @@
 package chtype_test
 
 import (
-	"bytes"
-	"net/netip"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ecospec/go-ckom/cktype"
 	"github.com/ecospec/go-ckom/internal/chtype"
-	"github.com/ecospec/go-ckom/internal/wire"
 )
 
 func TestParseAndEqual(t *testing.T) {
@@ -80,7 +77,6 @@ func TestRebindAndFormatting(t *testing.T) {
 		{"Nullable(String)", cktype.Null[string](), `\N`, "NULL"},
 		{"Date", cktype.MustParseDate("2025-01-02"), "2025-01-02", "'2025-01-02'"},
 		{"Map(String, Int64)", map[string]int64{"b": 2, "a": 1}, "{'a':1,'b':2}", "{'a':1,'b':2}"},
-		{"Point", cktype.Point{1.5, 2.5}, "(1.5,2.5)", "(1.5,2.5)"},
 	}
 	for _, tc := range cases {
 		td := chtype.MustParse(tc.typ)
@@ -96,53 +92,5 @@ func TestRebindAndFormatting(t *testing.T) {
 	}
 	if _, err := chtype.FormatHTTPParam(chtype.MustParse("Int8"), int64(200)); err == nil {
 		t.Fatal("expected Int8 overflow error")
-	}
-}
-
-func TestRowBinaryRoundTrip(t *testing.T) {
-	var buf bytes.Buffer
-	w := wire.NewWriter(&buf)
-	cols := []chtype.ColumnSchema{
-		{Name: "u64", Type: chtype.MustParse("UInt64")},
-		{Name: "str", Type: chtype.MustParse("String")},
-		{Name: "dec", Type: chtype.MustParse("Decimal(18, 4)")},
-		{Name: "ip4", Type: chtype.MustParse("IPv4")},
-		{Name: "arr", Type: chtype.MustParse("Array(UInt8)")},
-		{Name: "nul", Type: chtype.MustParse("Nullable(String)")},
-		{Name: "geo", Type: chtype.MustParse("Geometry")},
-	}
-	if err := chtype.WriteRowBinaryHeader(w, cols); err != nil {
-		t.Fatal(err)
-	}
-	geo, err := cktype.NewGeometry(cktype.Point{3, 4})
-	if err != nil {
-		t.Fatal(err)
-	}
-	vals := []any{
-		uint64(99), "hello", cktype.MustParseDecimal("12.3400"),
-		netip.MustParseAddr("127.0.0.1"), []uint8{1, 2, 3}, nil,
-		geo,
-	}
-	for i, c := range cols {
-		if err := chtype.WriteRowBinaryValue(w, c.Type, vals[i]); err != nil {
-			t.Fatalf("write %s: %v", c.Name, err)
-		}
-	}
-	if err := w.Flush(); err != nil {
-		t.Fatal(err)
-	}
-	r := wire.NewReader(&buf)
-	gotCols, err := chtype.ReadRowBinaryHeader(r)
-	if err != nil || len(gotCols) != len(cols) {
-		t.Fatalf("ReadRowBinaryHeader = (%d, %v)", len(gotCols), err)
-	}
-	for i, c := range gotCols {
-		v, err := chtype.ReadRowBinaryValue(r, c.Type)
-		if err != nil {
-			t.Fatalf("read %s: %v", c.Name, err)
-		}
-		if i == 0 && v != uint64(99) || i == 1 && v != "hello" || i == 5 && v != nil {
-			t.Fatalf("mismatch at %s: %#v", c.Name, v)
-		}
 	}
 }

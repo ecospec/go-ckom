@@ -22,75 +22,64 @@ import (
 )
 
 var (
-	boolDesc  = chtype.MustParse("Bool")
-	identDesc = chtype.MustParse("Identifier")
-	dtUTCDesc = chtype.MustParse("DateTime('UTC')")
+	boolDesc, identDesc = chtype.MustParse("Bool"), chtype.MustParse("Identifier")
+	tmplCache           sync.Map
+	tmplCacheCount      atomic.Int32
+	plainDescs          = [...]chtype.TypeDesc{
+		chtype.MustParse("String"), boolDesc, chtype.MustParse("Int8"), chtype.MustParse("Int16"), chtype.MustParse("Int32"), chtype.MustParse("Int64"),
+		chtype.MustParse("UInt8"), chtype.MustParse("UInt16"), chtype.MustParse("UInt32"), chtype.MustParse("UInt64"),
+		chtype.MustParse("Float32"), chtype.MustParse("Float64"), chtype.MustParse("BFloat16"),
+		chtype.MustParse("Int128"), chtype.MustParse("Int256"), chtype.MustParse("UInt128"), chtype.MustParse("UInt256"),
+		chtype.MustParse("UUID"), chtype.MustParse("Date"), chtype.MustParse("Date32"), chtype.MustParse("DateTime('UTC')"), chtype.MustParse("JSON"),
+		chtype.MustParse("Array(String)"), chtype.MustParse("Array(Bool)"), chtype.MustParse("Array(Int8)"), chtype.MustParse("Array(Int16)"),
+		chtype.MustParse("Array(Int32)"), chtype.MustParse("Array(Int64)"), chtype.MustParse("Array(UInt8)"), chtype.MustParse("Array(UInt16)"),
+		chtype.MustParse("Array(UInt32)"), chtype.MustParse("Array(UInt64)"), chtype.MustParse("Array(Float32)"), chtype.MustParse("Array(Float64)"),
+		chtype.MustParse("IPv4"), chtype.MustParse("IPv6"),
+	}
 )
 
 type (
-	constantSQL  string
-	constantPath string
+	constantSQL   string
+	constantPath  string
+	identArg      struct{ name string }
+	identParamArg struct{ name string }
+	Fragment      struct {
+		chunks        []ast.FragmentChunk
+		needsValidate bool
+		err           error
+	}
+	tmplPart struct {
+		raw    string
+		argPos int
+	}
+	parsedTemplate struct {
+		parts         []tmplPart
+		argCount      int
+		needsValidate bool
+		err           error
+	}
 )
 
-type identArg struct{ name string }
-type identParamArg struct{ name string }
-type typedParamArg struct {
-	desc chtype.TypeDesc
-	val  any
-	err  error
-}
-
-// Ident marks name to be interpolated as a safely backtick-quoted SQL identifier.
-func Ident(name string) any { return identArg{name: name} }
-
-// IdentParam binds name as a ClickHouse {ckp_N:Identifier} parameter.
-func IdentParam(name string) any { return identParamArg{name: name} }
-
-// Param binds val with an explicit typed ClickHouse descriptor {ckp_N:Type}.
-func Param[T any](typ cktype.Type[T], val T) any { return RawParam(typ, val) }
-
-// RawParam binds an untyped value val with an explicit ClickHouse type descriptor.
-func RawParam(typ cktype.AnyType, val any) any {
-	if typ == nil || !typ.Valid() {
-		return typedParamArg{err: errors.New("cksql.Param: empty ClickHouse type descriptor")}
+func Ident(name string) any      { return identArg{name} }
+func IdentParam(name string) any { return identParamArg{name} }
+func Param[T any](typ cktype.Type[T], v T) any {
+	if !typ.Valid() {
+		return ast.ErrNode(errors.New("cksql.Param: empty ClickHouse type"), chtype.TypeDesc{})
 	}
 	desc, err := chtype.Parse(typ.SQL())
 	if err != nil {
-		return typedParamArg{err: fmt.Errorf("cksql.Param: %w", err)}
+		return ast.ErrNode(fmt.Errorf("cksql.Param: %w", err), chtype.TypeDesc{})
 	}
-	return typedParamArg{desc: desc, val: val}
+	return ast.ParamNode(desc, v)
 }
-
-// Keyword validates kw against ClickHouse's system.keywords catalog.
-func Keyword(kw string) Fragment {
-	canonical, ok := lookupKeyword(kw)
-	if !ok {
-		return Fragment{err: fmt.Errorf("cksql.Keyword: unknown ClickHouse keyword %q", kw)}
-	}
-	return Fragment{chunks: []ast.FragmentChunk{{Raw: canonical}}}
-}
-
-// Fragment is an immutable, verified raw ClickHouse SQL fragment.
-type Fragment struct {
-	chunks        []ast.FragmentChunk
-	needsValidate bool
-	err           error
-}
-
-// SQL compiles a compile-time constant SQL template with typed placeholders (`?`).
 func SQL(tmpl constantSQL, args ...any) Fragment { return buildFragment(string(tmpl), args...) }
-
-// Embed loads a static SQL file from a compiler-sealed //go:embed embed.FS.
 func Embed(fsys embed.FS, path constantPath, args ...any) Fragment {
 	data, err := fsys.ReadFile(string(path))
 	if err != nil {
 		return Fragment{err: fmt.Errorf("cksql.Embed(%q): %w", string(path), err)}
 	}
-	content := strings.TrimSpace(strings.TrimPrefix(string(data), "\xef\xbb\xbf"))
-	return buildFragment(content, args...)
+	return buildFragment(strings.TrimSpace(strings.TrimPrefix(string(data), "\xef\xbb\xbf")), args...)
 }
-
-// Join concatenates parts using a compile-time constant SQL separator.
 func Join(parts []Fragment, sep constantSQL) Fragment {
 	var chunks []ast.FragmentChunk
 	needsVal := strings.ContainsAny(string(sep), ";\x00-")
@@ -98,9 +87,7 @@ func Join(parts []Fragment, sep constantSQL) Fragment {
 		if f.err != nil {
 			return Fragment{err: f.err}
 		}
-		if f.needsValidate {
-			needsVal = true
-		}
+		needsVal = needsVal || f.needsValidate
 		if i > 0 && sep != "" {
 			chunks = append(chunks, ast.FragmentChunk{Raw: string(sep)})
 		}
@@ -108,61 +95,65 @@ func Join(parts []Fragment, sep constantSQL) Fragment {
 	}
 	return Fragment{chunks: chunks, needsValidate: needsVal}
 }
-
 func liftAST(frag Fragment, typ cktype.AnyType) (ast.Expr, chtype.TypeDesc) {
 	if typ == nil || !typ.Valid() {
-		return ast.ErrExpr{Err: errors.New("cksql: empty ClickHouse type descriptor")}, chtype.TypeDesc{}
+		return ast.ErrNode(errors.New("cksql: empty ClickHouse type"), chtype.TypeDesc{}), chtype.TypeDesc{}
 	}
 	d, err := chtype.Parse(typ.SQL())
 	if err != nil {
-		return ast.ErrExpr{Err: err}, chtype.TypeDesc{}
+		return ast.ErrNode(err, chtype.TypeDesc{}), chtype.TypeDesc{}
 	}
 	if frag.err != nil {
-		return ast.ErrExpr{Err: frag.err, Type: d}, d
+		return ast.ErrNode(frag.err, d), d
 	}
-	return ast.FragmentExpr{Chunks: frag.chunks, Type: d}, d
+	return ast.FragmentNode(frag.chunks, d), d
 }
-
-// Expr lifts a safe Fragment into a typed expr.Expr[T].
 func Expr[T any](frag Fragment, typ cktype.Type[T]) expr.Expr[T] {
-	node, d := liftAST(frag, typ)
-	return expr.FromAST[T](node, d)
+	n, d := liftAST(frag, typ)
+	return expr.FromAST[T](n, d)
 }
-
-// Bool lifts a safe Fragment into an expr.Bool predicate.
+func WindowExpr[T any](frag Fragment, typ cktype.Type[T]) expr.Window[T] {
+	n, d := liftAST(frag, typ)
+	return expr.WindowFromAST[T](n, d)
+}
 func Bool(frag Fragment) expr.Bool {
 	if frag.err != nil {
-		return expr.BoolFromAST(ast.ErrExpr{Err: frag.err, Type: boolDesc})
+		return expr.BoolFromAST(ast.ErrNode(frag.err, boolDesc))
 	}
-	return expr.BoolFromAST(ast.FragmentExpr{Chunks: frag.chunks, Type: boolDesc})
+	return expr.BoolFromAST(ast.FragmentNode(frag.chunks, boolDesc))
 }
 
-// WindowExpr lifts a safe Fragment into a typed expr.Window[T].
-func WindowExpr[T any](frag Fragment, typ cktype.Type[T]) expr.Window[T] {
-	node, d := liftAST(frag, typ)
-	return expr.WindowFromAST[T](node, d)
-}
-
-// ToSQL compiles the Fragment into a single-statement-verified query.CompiledPlan.
 func (f Fragment) ToSQL(opts ...query.CompileOption) (query.CompiledPlan, error) {
 	if f.err != nil {
 		return query.CompiledPlan{}, f.err
 	}
 	target := query.ResolveTarget(opts)
-	rc := ast.NewRenderContext(target.ParamDialect, target.ParamPrefix)
-	var b strings.Builder
-	b.Grow(max(64, len(f.chunks)*16))
-	ast.FragmentExpr{Chunks: f.chunks}.Render(rc, &b)
-	if rc.Err != nil {
-		return query.CompiledPlan{}, rc.Err
+	rb := ast.AcquireRender(target.ParamDialect, target.ParamPrefix)
+	defer ast.ReleaseRender(rb)
+	rc, b := &rb.RC, &rb.B
+	rc.HasRawSQL = true
+	for _, ch := range f.chunks {
+		switch {
+		case ch.Err != nil:
+			rc.Fail(ch.Err)
+		case ch.Relation != nil:
+			ch.Relation.Render(rc, b)
+		case ch.Expr != nil:
+			ch.Expr.Render(rc, b)
+		case ch.Ident != "":
+			rc.WriteIdent(b, ch.Ident)
+		default:
+			b.WriteString(ch.Raw)
+		}
+		if rc.Err != nil {
+			return query.CompiledPlan{}, rc.Err
+		}
 	}
-	query.AppendInlineSettings(&b, target.SettingsMode, rc.ForcedSettings, nil)
+	query.AppendInlineSettings(b, target.SettingsMode, rc.ForcedSettings, nil)
 	sqlText := b.String()
-	hadInline := target.SettingsMode != query.SettingsWireOutOfBand && len(rc.ForcedSettings) > 0
-	if f.needsValidate || hadInline {
+	if f.needsValidate || (target.SettingsMode != query.SettingsWireOutOfBand && len(rc.ForcedSettings) > 0) {
 		var err error
-		sqlText, err = sqllex.ValidateSingleStatement(sqlText)
-		if err != nil {
+		if sqlText, err = sqllex.ValidateSingleStatement(sqlText); err != nil {
 			return query.CompiledPlan{}, err
 		}
 	} else if strings.IndexByte(sqlText, 0) >= 0 {
@@ -172,31 +163,8 @@ func (f Fragment) ToSQL(opts ...query.CompileOption) (query.CompiledPlan, error)
 	if len(rc.Params) > 0 && target.ParamDialect == query.ParamClickHouseNative {
 		caps |= query.CapNativeParams
 	}
-	return query.CompiledPlan{
-		Statement:      sqlText,
-		OrderedParams:  query.ConvertParams(rc.Params),
-		ForcedSettings: rc.ForcedSettings,
-		RequiredCaps:   caps,
-	}, nil
+	return query.CompiledPlan{Statement: sqlText, OrderedParams: query.ConvertParams(rc.Params), ForcedSettings: rc.ForcedSettings, RequiredCaps: caps}, nil
 }
-
-type tmplPart struct {
-	raw     string
-	argPos  int // >= 0 means placeholder index at byte offset
-	byteOff int
-}
-
-type parsedTemplate struct {
-	parts         []tmplPart
-	argCount      int
-	needsValidate bool
-	err           error
-}
-
-var (
-	tmplCache      sync.Map
-	tmplCacheCount atomic.Int32
-)
 
 func parseTemplate(tmpl string) *parsedTemplate {
 	if v, ok := tmplCache.Load(tmpl); ok {
@@ -214,83 +182,54 @@ func parseTemplate(tmpl string) *parsedTemplate {
 
 func scanTemplate(tmpl string) *parsedTemplate {
 	var parts []tmplPart
-	start, argCount := 0, 0
-	needsVal := false
+	start, argCount, needsVal := 0, 0, false
 	for i := 0; i < len(tmpl); {
 		s := tmpl[i:]
 		switch {
 		case s[0] == ';' || s[0] == 0:
-			needsVal = true
-			i++
+			needsVal, i = true, i+1
 		case s[0] == '?':
 			if start < i {
-				parts = append(parts, tmplPart{raw: tmpl[start:i], argPos: -1})
+				parts = append(parts, tmplPart{tmpl[start:i], -1})
 			}
 			i++
 			if len(s) > 1 && s[1] == '?' {
-				parts = append(parts, tmplPart{raw: "?", argPos: -1})
-				i++
+				parts, i = append(parts, tmplPart{"?", -1}), i+1
 			} else {
-				parts = append(parts, tmplPart{argPos: argCount, byteOff: i - 1})
-				argCount++
+				parts, argCount = append(parts, tmplPart{"", argCount}), argCount+1
 			}
 			start = i
-		case s[0] == '#' || (s[0] == '-' && len(s) > 1 && s[1] == '-'):
-			if end := strings.IndexByte(s, '\n'); end >= 0 {
-				i += end
-			} else {
-				i = len(tmpl)
-			}
-		case s[0] == '/' && len(s) > 1 && s[1] == '*':
-			end := sqllex.OpaqueToken(s)
-			if end == 0 {
-				return &parsedTemplate{err: errors.New("cksql: template has an unterminated block comment")}
-			}
-			i += end
 		case s[0] == '\'' || s[0] == '"' || s[0] == '`':
 			end := sqllex.QuotedEnd(s)
-			if end == len(s) && (end < 2 || s[end-1] != s[0] || isEscapedEnd(s)) {
-				return &parsedTemplate{err: fmt.Errorf("cksql: template has an unterminated %q quote", s[0])}
+			bs := 0
+			for j := end - 2; j >= 1 && s[j] == '\\'; j-- {
+				bs++
+			}
+			if end == len(s) && (end < 2 || s[end-1] != s[0] || bs%2 == 1) {
+				return &parsedTemplate{err: fmt.Errorf("cksql: unterminated %q quote", s[0])}
 			}
 			i += end
-		case s[0] == '$':
-			if end := sqllex.WordEnd(s, 1); end < len(s) && s[end] == '$' {
-				n := sqllex.OpaqueToken(s)
-				if n == 0 {
-					return &parsedTemplate{err: errors.New("cksql: template has an unterminated heredoc")}
-				}
-				i += n
-			} else {
-				i++
+		case s[0] == '#' || (s[0] == '-' && len(s) > 1 && s[1] == '-') || (s[0] == '/' && len(s) > 1 && s[1] == '*') || (s[0] == '$' && sqllex.WordEnd(s, 1) < len(s) && s[sqllex.WordEnd(s, 1)] == '$'):
+			n := sqllex.OpaqueToken(s)
+			if n == 0 {
+				return &parsedTemplate{err: errors.New("cksql: unterminated comment or heredoc")}
 			}
+			i += n
 		case sqllex.WordByte(s[0]):
-			i = sqllex.WordEnd(tmpl, i+1)
-			for i < len(tmpl) && tmpl[i] == '$' {
-				i++
+			for i = sqllex.WordEnd(tmpl, i+1); i < len(tmpl) && tmpl[i] == '$'; i++ {
 			}
 		default:
 			i++
 		}
 	}
 	if start < len(tmpl) {
-		parts = append(parts, tmplPart{raw: tmpl[start:], argPos: -1})
+		parts = append(parts, tmplPart{tmpl[start:], -1})
 	}
 	if !needsVal {
-		// Validate static template once (catches empty/comment-only templates or leading/trailing whitespace trimming).
 		trimmed := strings.TrimSpace(tmpl)
-		if trimmed == "" || trimmed != tmpl {
-			needsVal = true
-		}
+		needsVal = trimmed == "" || trimmed != tmpl
 	}
-	return &parsedTemplate{parts: parts, argCount: argCount, needsValidate: needsVal}
-}
-
-func isEscapedEnd(s string) bool {
-	bs := 0
-	for i := len(s) - 2; i >= 1 && s[i] == '\\'; i-- {
-		bs++
-	}
-	return bs%2 == 1
+	return &parsedTemplate{parts, argCount, needsVal, nil}
 }
 
 func buildFragment(tmpl string, args ...any) Fragment {
@@ -299,17 +238,9 @@ func buildFragment(tmpl string, args ...any) Fragment {
 		return Fragment{err: pt.err}
 	}
 	if pt.argCount != len(args) {
-		if len(args) < pt.argCount {
-			for _, p := range pt.parts {
-				if p.argPos == len(args) {
-					return Fragment{err: fmt.Errorf("cksql: template placeholder at byte %d has no matching argument", p.byteOff)}
-				}
-			}
-		}
 		return Fragment{err: fmt.Errorf("cksql: template has %d '?' placeholders, got %d arguments", pt.argCount, len(args))}
 	}
-	chunks := make([]ast.FragmentChunk, len(pt.parts))
-	needsVal := pt.needsValidate
+	chunks, needsVal := make([]ast.FragmentChunk, len(pt.parts)), pt.needsValidate
 	for i, p := range pt.parts {
 		if p.argPos < 0 {
 			chunks[i] = ast.FragmentChunk{Raw: p.raw}
@@ -319,10 +250,7 @@ func buildFragment(tmpl string, args ...any) Fragment {
 		if err != nil {
 			return Fragment{err: err}
 		}
-		if argNeedsVal {
-			needsVal = true
-		}
-		chunks[i] = ch
+		needsVal, chunks[i] = needsVal || argNeedsVal, ch
 	}
 	return Fragment{chunks: chunks, needsValidate: needsVal}
 }
@@ -333,131 +261,119 @@ func argToChunk(arg any) (ast.FragmentChunk, bool, error) {
 		if v.err != nil {
 			return ast.FragmentChunk{}, false, v.err
 		}
-		return ast.FragmentChunk{Expr: ast.FragmentExpr{Chunks: v.chunks}}, true, nil
+		return ast.FragmentChunk{Expr: ast.FragmentNode(v.chunks, chtype.TypeDesc{})}, true, nil
 	case identArg:
-		if err := sqllex.ValidateIdentifier(v.name); err != nil {
-			return ast.FragmentChunk{}, false, fmt.Errorf("cksql.Ident: %w", err)
-		}
-		return ast.FragmentChunk{Ident: v.name}, false, nil
+		return ast.FragmentChunk{Ident: v.name}, false, sqllex.ValidateIdentifier(v.name)
 	case identParamArg:
-		if err := sqllex.ValidateIdentifier(v.name); err != nil {
-			return ast.FragmentChunk{}, false, fmt.Errorf("cksql.IdentParam: %w", err)
+		return ast.FragmentChunk{Expr: ast.ParamNode(identDesc, v.name)}, false, sqllex.ValidateIdentifier(v.name)
+	case *ast.Node:
+		if v == nil || v.Kind == ast.KindErr {
+			return ast.FragmentChunk{}, false, errors.New("cksql: nil or invalid expression")
 		}
-		return ast.FragmentChunk{Expr: ast.ParamExpr{Type: identDesc, Value: v.name}}, false, nil
-	case typedParamArg:
-		if v.err != nil {
-			return ast.FragmentChunk{}, false, v.err
-		}
-		return ast.FragmentChunk{Expr: ast.ParamExpr{Type: v.desc, Value: v.val}}, false, nil
+		return ast.FragmentChunk{Expr: v}, false, nil
 	case ast.RelationSource:
-		if validatable, ok := v.(interface{ Validate() error }); ok {
-			if err := validatable.Validate(); err != nil {
+		if val, ok := v.(interface{ Validate() error }); ok {
+			if err := val.Validate(); err != nil {
 				return ast.FragmentChunk{}, false, err
 			}
 		}
 		r := v.RelationAST()
 		return ast.FragmentChunk{Relation: &r}, false, nil
 	case expr.AnyExpr:
-		node := v.ExprAST()
-		if node == nil {
-			return ast.FragmentChunk{}, false, errors.New("cksql: nil or omitted expression argument")
+		if node := v.ExprAST(); node != nil {
+			return ast.FragmentChunk{Expr: node}, false, nil
 		}
-		return ast.FragmentChunk{Expr: node}, false, nil
+		return ast.FragmentChunk{}, false, errors.New("cksql: nil or omitted expression")
 	case ast.QueryNode:
-		r := ast.Relation{Subquery: v}
-		return ast.FragmentChunk{Relation: &r}, true, nil
+		return ast.FragmentChunk{Relation: &ast.Relation{Subquery: v}}, true, nil
 	case nil:
-		return ast.FragmentChunk{}, false, errors.New("cksql: nil argument requires explicit cksql.Param(schema.Nullable(...), ...)")
+		return ast.FragmentChunk{}, false, errors.New("cksql: nil requires explicit cksql.Param")
 	default:
 		desc, err := inferPlainParamType(arg)
-		if err != nil {
-			return ast.FragmentChunk{}, false, err
-		}
-		return ast.FragmentChunk{Expr: ast.ParamExpr{Type: desc, Value: arg}}, false, nil
+		return ast.FragmentChunk{Expr: ast.ParamNode(desc, arg)}, false, err
 	}
 }
 
 func inferPlainParamType(arg any) (chtype.TypeDesc, error) {
-	var typeName string
+	idx := -1
 	switch v := arg.(type) {
 	case string:
-		typeName = "String"
+		idx = 0
 	case bool:
-		typeName = "Bool"
-	case int, int64:
-		typeName = "Int64"
+		idx = 1
 	case int8:
-		typeName = "Int8"
+		idx = 2
 	case int16:
-		typeName = "Int16"
+		idx = 3
 	case int32:
-		typeName = "Int32"
-	case uint, uint64:
-		typeName = "UInt64"
+		idx = 4
+	case int, int64:
+		idx = 5
 	case uint8:
-		typeName = "UInt8"
+		idx = 6
 	case uint16:
-		typeName = "UInt16"
+		idx = 7
 	case uint32:
-		typeName = "UInt32"
+		idx = 8
+	case uint, uint64:
+		idx = 9
 	case float32:
-		typeName = "Float32"
+		idx = 10
 	case float64:
-		typeName = "Float64"
+		idx = 11
 	case cktype.BFloat16:
-		typeName = "BFloat16"
+		idx = 12
 	case cktype.Int128:
-		typeName = "Int128"
+		idx = 13
 	case cktype.Int256:
-		typeName = "Int256"
+		idx = 14
 	case cktype.UInt128:
-		typeName = "UInt128"
+		idx = 15
 	case cktype.UInt256:
-		typeName = "UInt256"
+		idx = 16
 	case cktype.UUID:
-		typeName = "UUID"
+		idx = 17
+	case cktype.Date:
+		idx = 18
+	case cktype.Date32:
+		idx = 19
+	case time.Time:
+		idx = 20
+	case cktype.JSONDoc:
+		idx = 21
+	case []string:
+		idx = 22
+	case []bool:
+		idx = 23
+	case []int8:
+		idx = 24
+	case []int16:
+		idx = 25
+	case []int32:
+		idx = 26
+	case []int64:
+		idx = 27
+	case []uint8:
+		idx = 28
+	case []uint16:
+		idx = 29
+	case []uint32:
+		idx = 30
+	case []uint64:
+		idx = 31
+	case []float32:
+		idx = 32
+	case []float64:
+		idx = 33
 	case netip.Addr:
 		if v.Is4() {
-			typeName = "IPv4"
+			idx = 34
 		} else if v.Is6() && v.Zone() == "" {
-			typeName = "IPv6"
-		} else {
-			return chtype.TypeDesc{}, fmt.Errorf("cksql: invalid IP address %q", v)
+			idx = 35
 		}
-	case cktype.Date:
-		typeName = "Date"
-	case cktype.Date32:
-		typeName = "Date32"
-	case time.Time:
-		return dtUTCDesc, nil
-	case cktype.JSONDoc:
-		typeName = "JSON"
-	case []string:
-		typeName = "Array(String)"
-	case []bool:
-		typeName = "Array(Bool)"
-	case []int8:
-		typeName = "Array(Int8)"
-	case []int16:
-		typeName = "Array(Int16)"
-	case []int32:
-		typeName = "Array(Int32)"
-	case []int64:
-		typeName = "Array(Int64)"
-	case []uint8:
-		typeName = "Array(UInt8)"
-	case []uint16:
-		typeName = "Array(UInt16)"
-	case []uint32:
-		typeName = "Array(UInt32)"
-	case []uint64:
-		typeName = "Array(UInt64)"
-	case []float32:
-		typeName = "Array(Float32)"
-	case []float64:
-		typeName = "Array(Float64)"
-	default:
-		return chtype.TypeDesc{}, fmt.Errorf("cksql: unsupported placeholder arg %T (wrap with cksql.Param)", arg)
 	}
-	return chtype.MustParse(typeName), nil
+	if idx >= 0 {
+		return plainDescs[idx], nil
+	}
+	return chtype.TypeDesc{}, fmt.Errorf("cksql: unsupported arg %T (wrap with cksql.Param)", arg)
 }

@@ -12,397 +12,169 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unsafe"
+
+	internalast "github.com/ecospec/go-ckom/internal/ast"
 )
 
 var updateAPI = flag.Bool("update-api", false, "rewrite testdata/exported_api.txt from the current source")
 
-const exportedAPIFile = "testdata/exported_api.txt"
+const (
+	exportedAPIFile = "testdata/exported_api.txt"
+	modPath         = "github.com/ecospec/go-ckom"
+)
 
-func TestRootZeroDependencyModule(t *testing.T) {
-	goMod, err := os.ReadFile("go.mod")
-	if err != nil {
-		t.Fatalf("read go.mod: %v", err)
+func TestCoreLayersZeroExternalDeps(t *testing.T) {
+	if out, err := runGo(t, "list", "-f", `{{join .Imports "\n"}}`, "."); err != nil || strings.TrimSpace(out) != "" {
+		t.Fatalf("root package must have zero imports: out=%q err=%v", out, err)
 	}
-	for line := range strings.SplitSeq(string(goMod), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "require" || strings.HasPrefix(trimmed, "require ") || strings.HasPrefix(trimmed, "require(") {
-			t.Fatalf("root go.mod must have zero require directives, found %q", line)
+	corePkgs := []string{
+		modPath, modPath + "/cktype", modPath + "/internal/sqllex", modPath + "/internal/chtype",
+		modPath + "/internal/ast", modPath + "/internal/errcodes", modPath + "/expr", modPath + "/schema",
+		modPath + "/query", modPath + "/cksql", modPath + "/ckadmin", modPath + "/ckexec",
+		modPath + "/ckexec/internal/drvutil", modPath + "/ckexec/stdsql",
+	}
+	out, err := runGo(t, append([]string{"list", "-f", `{{.ImportPath}}|{{join .Deps ","}}`}, corePkgs...)...)
+	if err != nil {
+		t.Fatalf("go list core deps: %v\n%s", err, out)
+	}
+	for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
+		pkg, deps, _ := strings.Cut(line, "|")
+		for dep := range splitCSV(deps) {
+			if first, _, _ := strings.Cut(dep, "/"); !strings.HasPrefix(dep, modPath) && strings.Contains(first, ".") {
+				t.Fatalf("CORE ISOLATION VIOLATION: %s imports external %q", pkg, dep)
+			}
 		}
 	}
-
-	out, err := runGo(t, "", "list", "-m", "all")
-	if err != nil {
-		t.Fatalf("go list -m all: %v\n%s", err, out)
-	}
-	if got := strings.TrimSpace(out); got != "github.com/ecospec/go-ckom" {
-		t.Fatalf("go list -m all = %q, want %q", got, "github.com/ecospec/go-ckom")
-	}
-
-	rootImps, err := runGo(t, "", "list", "-f", `{{join .Imports "\n"}}`, ".")
-	if err != nil {
-		t.Fatalf("go list root imports: %v\n%s", err, rootImps)
-	}
-	if trimmed := strings.TrimSpace(rootImps); trimmed != "" {
-		t.Fatalf("root package ckom must have zero imports, got:\n%s", trimmed)
-	}
-
-	for _, obsolete := range []string{"fn", "sqlcompat", "otel", "internal/ir", "internal/irbridge"} {
-		if _, err := os.Stat(obsolete); err == nil || !os.IsNotExist(err) {
-			t.Fatalf("obsolete directory %q still exists (err=%v)", obsolete, err)
+	for _, dead := range []string{"fn", "sqlcompat", "otel", "cmd", "ckexec/native", "ckexec/ckhttp", "internal/tcp", "internal/httpch", "internal/wire", "contrib/clickhousev2", "contrib/chgo"} {
+		if _, err := os.Stat(dead); !os.IsNotExist(err) {
+			t.Fatalf("obsolete directory %q still exists", dead)
 		}
 	}
 }
 
 func TestStrictUnidirectionalDAG(t *testing.T) {
-	const mod = "github.com/ecospec/go-ckom"
-	allPkgs := []string{
-		mod,
-		mod + "/cktype",
-		mod + "/internal/bufpool",
-		mod + "/internal/sqllex",
-		mod + "/internal/chtype",
-		mod + "/internal/ast",
-		mod + "/expr",
-		mod + "/schema",
-		mod + "/query",
-		mod + "/cksql",
-		mod + "/ckadmin",
-		mod + "/ckexec",
-		mod + "/ckexec/native",
-		mod + "/ckexec/ckhttp",
-		mod + "/ckexec/stdsql",
+	allowed := map[string][]string{
+		modPath: nil, modPath + "/cktype": nil, modPath + "/internal/sqllex": nil, modPath + "/internal/errcodes": nil,
+		modPath + "/internal/chtype":         {"/cktype", "/internal/sqllex"},
+		modPath + "/internal/ast":            {"/cktype", "/internal/chtype", "/internal/sqllex"},
+		modPath + "/expr":                    {"/cktype", "/internal/ast", "/internal/chtype", "/internal/sqllex"},
+		modPath + "/schema":                  {"/cktype", "/expr", "/internal/ast", "/internal/chtype", "/internal/sqllex"},
+		modPath + "/query":                   {"/cktype", "/expr", "/schema", "/internal/ast", "/internal/chtype", "/internal/sqllex"},
+		modPath + "/cksql":                   {"/cktype", "/expr", "/query", "/internal/ast", "/internal/chtype", "/internal/sqllex"},
+		modPath + "/ckadmin":                 {"/expr", "/schema", "/query", "/internal/ast", "/internal/chtype", "/internal/sqllex"},
+		modPath + "/ckexec":                  {"/cktype", "/expr", "/schema", "/query", "/ckadmin", "/internal/ast", "/internal/chtype", "/internal/errcodes", "/internal/sqllex"},
+		modPath + "/ckexec/internal/drvutil": {"/cktype", "/query", "/ckexec", "/internal/errcodes", "/internal/sqllex"},
+		modPath + "/ckexec/clickhousev2":     {"/cktype", "/query", "/ckexec", "/ckexec/internal/drvutil", "/internal/errcodes", "/internal/sqllex"},
+		modPath + "/ckexec/chgo":             {"/cktype", "/query", "/ckexec", "/ckexec/internal/drvutil", "/internal/errcodes", "/internal/sqllex"},
+		modPath + "/ckexec/stdsql":           {"/cktype", "/query", "/ckadmin", "/ckexec", "/internal/chtype", "/internal/sqllex"},
 	}
-
-	args := append([]string{"list", "-f", `{{.ImportPath}}|{{join .Imports ","}}|{{join .Deps ","}}`}, allPkgs...)
-	out, err := runGo(t, "", args...)
+	var allPkgs []string
+	for p := range allowed {
+		allPkgs = append(allPkgs, p)
+	}
+	out, err := runGo(t, append([]string{"list", "-f", `{{.ImportPath}}|{{join .Imports ","}}|{{join .Deps ","}}`}, allPkgs...)...)
 	if err != nil {
-		t.Fatalf("go list DAG inspection: %v\n%s", err, out)
+		t.Fatalf("go list DAG: %v\n%s", err, out)
 	}
-
-	type pkgMeta struct {
-		imports map[string]bool
-		deps    map[string]bool
-	}
-	metaByPkg := make(map[string]pkgMeta, len(allPkgs))
+	type meta struct{ imports, deps map[string]bool }
+	byPkg := make(map[string]meta, len(allPkgs))
 	for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
-		if line == "" {
-			continue
-		}
-		parts := strings.SplitN(line, "|", 3)
-		if len(parts) != 3 {
-			t.Fatalf("unexpected go list output line: %q", line)
-		}
-		meta := pkgMeta{
-			imports: splitCSVSet(parts[1]),
-			deps:    splitCSVSet(parts[2]),
-		}
-		metaByPkg[parts[0]] = meta
+		p := strings.SplitN(line, "|", 3)
+		byPkg[p[0]] = meta{splitCSV(p[1]), splitCSV(p[2])}
 	}
-
-	// Only ckexec/stdsql may import database/sql or database/sql/driver.
-	for _, pkg := range allPkgs {
-		meta, ok := metaByPkg[pkg]
-		if !ok {
-			t.Fatalf("missing go list info for %s", pkg)
+	pureBad := []string{"net", "net/http", "crypto/tls", "crypto/x509", "database/sql", "database/sql/driver", "log/slog", modPath, modPath + "/ckexec", "github.com/ClickHouse/clickhouse-go/v2", "github.com/ClickHouse/ch-go"}
+	for pkg, allowSuffixes := range allowed {
+		m := byPkg[pkg]
+		if pkg != modPath+"/ckexec/stdsql" && pkg != modPath+"/ckexec/clickhousev2" && pkg != modPath+"/ckexec/chgo" && (m.deps["database/sql"] || m.deps["database/sql/driver"]) {
+			t.Fatalf("DAG VIOLATION: %s imports database/sql", pkg)
 		}
-		hasSQL := meta.deps["database/sql"] || meta.deps["database/sql/driver"]
-		if pkg == mod+"/ckexec/stdsql" {
-			if !meta.imports["database/sql"] || !meta.imports["database/sql/driver"] {
-				t.Fatalf("expected %s to import database/sql and database/sql/driver", pkg)
+		if !strings.HasPrefix(pkg, modPath+"/ckexec") && pkg != modPath {
+			for _, bad := range pureBad {
+				if m.deps[bad] {
+					t.Fatalf("DAG VIOLATION: %s imports forbidden %q", pkg, bad)
+				}
 			}
-		} else if hasSQL {
-			t.Fatalf("DAG VIOLATION: %s must not import database/sql or database/sql/driver", pkg)
-		}
-	}
-
-	// Strict lower-layer isolation (Layers 1-3 + pure compiler internals).
-	purePkgs := []string{
-		mod + "/cktype",
-		mod + "/internal/bufpool",
-		mod + "/internal/sqllex",
-		mod + "/internal/chtype",
-		mod + "/internal/ast",
-		mod + "/expr",
-		mod + "/schema",
-		mod + "/query",
-		mod + "/cksql",
-		mod + "/ckadmin",
-	}
-	forbiddenPureDeps := []string{
-		"net", "net/http", "crypto/tls", "crypto/x509",
-		"database/sql", "database/sql/driver", "log/slog",
-		mod, mod + "/ckexec",
-		mod + "/ckexec/native", mod + "/ckexec/ckhttp", mod + "/ckexec/stdsql",
-		mod + "/internal/pool", mod + "/internal/tcp", mod + "/internal/httpch",
-	}
-	for _, pkg := range purePkgs {
-		meta := metaByPkg[pkg]
-		for _, bad := range forbiddenPureDeps {
-			if meta.deps[bad] {
-				t.Fatalf("DAG VIOLATION: %s transitively imports forbidden package %q", pkg, bad)
+			if m.imports["unsafe"] {
+				t.Fatalf("DAG VIOLATION: %s imports unsafe", pkg)
 			}
 		}
-		if meta.imports["unsafe"] {
-			t.Fatalf("DAG VIOLATION: %s directly imports unsafe", pkg)
-		}
-	}
-	if metaByPkg[mod+"/cksql"].imports["reflect"] {
-		t.Fatal("DAG VIOLATION: cksql must not import reflect")
-	}
-
-	// Layer 4 ckexec must not import transport packages or database/sql.
-	for _, pkg := range []string{mod + "/ckexec"} {
-		meta := metaByPkg[pkg]
-		for _, bad := range []string{"net", "net/http", "crypto/tls", "crypto/x509"} {
-			if meta.deps[bad] {
-				t.Fatalf("DAG VIOLATION: %s must not import transport package %q", pkg, bad)
+		for imp := range m.imports {
+			if strings.HasPrefix(imp, modPath) && !slices.Contains(allowSuffixes, strings.TrimPrefix(imp, modPath)) {
+				t.Fatalf("DAG VIOLATION: %s imports disallowed %s", pkg, imp)
 			}
 		}
 	}
-	if metaByPkg[mod+"/ckexec/native"].deps["net/http"] || metaByPkg[mod+"/ckexec/native"].deps[mod+"/internal/httpch"] {
-		t.Fatal("DAG VIOLATION: ckexec/native must not depend on HTTP transport")
+	if byPkg[modPath+"/cksql"].imports["reflect"] || byPkg[modPath+"/ckexec"].deps["net"] || byPkg[modPath+"/ckexec/chgo"].deps["github.com/ClickHouse/clickhouse-go/v2"] {
+		t.Fatal("DAG VIOLATION: reflect/net/driver isolation broken")
 	}
-	if metaByPkg[mod+"/ckexec/ckhttp"].deps[mod+"/internal/tcp"] {
-		t.Fatal("DAG VIOLATION: ckexec/ckhttp must not depend on native TCP internals")
+	if pureExec, err := runGo(t, "list", "-tags=purego", "-f", `{{join .Imports ","}}`, modPath+"/ckexec"); err != nil || splitCSV(strings.TrimSpace(pureExec))["unsafe"] {
+		t.Fatalf("PUREGO VIOLATION: %q err=%v", pureExec, err)
 	}
-
-	// Allowed repo-internal direct imports enforce strict unidirectional DAG ordering.
-	allowedRepoImports := map[string]map[string]bool{
-		mod:                     {},
-		mod + "/cktype":         {},
-		mod + "/internal/sqllex": {},
-		mod + "/internal/bufpool": {
-			mod + "/internal/wire": true,
-		},
-		mod + "/internal/chtype": {
-			mod + "/cktype":          true,
-			mod + "/internal/sqllex": true,
-			mod + "/internal/wire":   true,
-		},
-		mod + "/internal/ast": {
-			mod + "/cktype":          true,
-			mod + "/internal/chtype": true,
-			mod + "/internal/sqllex": true,
-		},
-		mod + "/expr": {
-			mod + "/cktype":          true,
-			mod + "/internal/ast":    true,
-			mod + "/internal/chtype": true,
-			mod + "/internal/sqllex": true,
-		},
-		mod + "/schema": {
-			mod + "/cktype":          true,
-			mod + "/expr":            true,
-			mod + "/internal/ast":    true,
-			mod + "/internal/chtype": true,
-			mod + "/internal/sqllex": true,
-		},
-		mod + "/query": {
-			mod + "/cktype":          true,
-			mod + "/expr":            true,
-			mod + "/schema":          true,
-			mod + "/internal/ast":    true,
-			mod + "/internal/chtype": true,
-			mod + "/internal/sqllex": true,
-		},
-		mod + "/cksql": {
-			mod + "/cktype":          true,
-			mod + "/expr":            true,
-			mod + "/query":           true,
-			mod + "/internal/ast":    true,
-			mod + "/internal/chtype": true,
-			mod + "/internal/sqllex": true,
-		},
-		mod + "/ckadmin": {
-			mod + "/expr":            true,
-			mod + "/schema":          true,
-			mod + "/query":           true,
-			mod + "/internal/ast":    true,
-			mod + "/internal/chtype": true,
-			mod + "/internal/sqllex": true,
-		},
-		mod + "/ckexec": {
-			mod + "/cktype":            true,
-			mod + "/expr":              true,
-			mod + "/schema":            true,
-			mod + "/query":             true,
-			mod + "/ckadmin":           true,
-			mod + "/internal/ast":      true,
-			mod + "/internal/chtype":   true,
-			mod + "/internal/errcodes": true,
-			mod + "/internal/sqllex":   true,
-		},
-		mod + "/ckexec/native": {
-			mod + "/query":                   true,
-			mod + "/ckexec":                  true,
-			mod + "/ckexec/internal/nbconv":  true,
-			mod + "/ckexec/internal/tlsutil": true,
-			mod + "/internal/chframe":        true,
-			mod + "/internal/chtype":         true,
-			mod + "/internal/errcodes":       true,
-			mod + "/internal/nativeblock":    true,
-			mod + "/internal/pool":           true,
-			mod + "/internal/sqllex":         true,
-			mod + "/internal/tcp":            true,
-			mod + "/internal/wire":           true,
-		},
-		mod + "/ckexec/ckhttp": {
-			mod + "/query":                   true,
-			mod + "/ckadmin":                 true,
-			mod + "/ckexec":                  true,
-			mod + "/ckexec/internal/nbconv":  true,
-			mod + "/ckexec/internal/tlsutil": true,
-			mod + "/internal/chframe":        true,
-			mod + "/internal/chtype":         true,
-			mod + "/internal/httpch":         true,
-			mod + "/internal/nativeblock":    true,
-			mod + "/internal/pool":           true,
-			mod + "/internal/sqllex":         true,
-			mod + "/internal/wire":           true,
-		},
-		mod + "/ckexec/stdsql": {
-			mod + "/cktype":          true,
-			mod + "/query":           true,
-			mod + "/ckadmin":         true,
-			mod + "/ckexec":          true,
-			mod + "/internal/chtype": true,
-			mod + "/internal/sqllex": true,
-		},
-	}
-	for _, pkg := range allPkgs {
-		allowed := allowedRepoImports[pkg]
-		for imp := range metaByPkg[pkg].imports {
-			if strings.HasPrefix(imp, mod) && !allowed[imp] {
-				t.Fatalf("DAG VIOLATION: %s imports disallowed repo package %s", pkg, imp)
-			}
-		}
-	}
-
-	// Verify purego mode drops unsafe completely from ckexec.
-	pureExec, err := runGo(t, "", "list", "-tags=purego", "-f", `{{join .Imports ","}}`, mod+"/ckexec")
-	if err != nil {
-		t.Fatalf("go list -tags=purego ckexec: %v\n%s", err, pureExec)
-	}
-	if splitCSVSet(strings.TrimSpace(pureExec))["unsafe"] {
-		t.Fatal("PUREGO VIOLATION: ckexec under -tags=purego must not import unsafe")
+	if sz := unsafe.Sizeof(internalast.Node{}); sz != 64 {
+		t.Fatalf("ast.Node size = %d, want 64", sz)
 	}
 }
 
 func TestExportedAPISnapshotAndBudgets(t *testing.T) {
-	type pkgBudget struct {
+	pkgs := []struct {
 		dir    string
 		budget int
+	}{
+		{".", 1}, {"cktype", 200}, {"expr", 150}, {"schema", 160}, {"query", 110}, {"cksql", 12},
+		{"ckadmin", 45}, {"ckexec", 170}, {"ckexec/clickhousev2", 25}, {"ckexec/chgo", 25}, {"ckexec/stdsql", 15},
 	}
-	publicPackages := []pkgBudget{
-		{".", 1},
-		{"cktype", 510},
-		{"expr", 315},
-		{"schema", 210},
-		{"query", 195},
-		{"cksql", 20},
-		{"ckadmin", 58},
-		{"ckexec", 230},
-		{"ckexec/native", 65},
-		{"ckexec/ckhttp", 105},
-		{"ckexec/stdsql", 90},
-	}
-
 	var got []string
-	totalSymbols := 0
-	for _, pb := range publicPackages {
-		syms, counts := collectExportedAPI(t, pb.dir)
-		pkgTotal := len(syms)
-		totalSymbols += pkgTotal
-		t.Logf("API %-15s types=%3d funcs=%3d methods=%3d consts/vars=%3d TOTAL=%3d (budget<=%d)",
-			pb.dir, counts.types, counts.funcs, counts.methods, counts.constsVars, pkgTotal, pb.budget)
-		if pkgTotal > pb.budget {
-			t.Errorf("package %q exported symbol count %d exceeds budget %d", pb.dir, pkgTotal, pb.budget)
+	for _, pb := range pkgs {
+		syms := collectExportedAPI(t, pb.dir)
+		if len(syms) > pb.budget {
+			t.Errorf("package %q exported %d symbols > budget %d", pb.dir, len(syms), pb.budget)
 		}
-		prefix := "ckom"
-		if pb.dir != "." {
-			prefix = pb.dir
+		pre := pb.dir
+		if pre == "." {
+			pre = "ckom"
 		}
-		for _, sym := range syms {
-			got = append(got, prefix+": "+sym)
+		for _, s := range syms {
+			got = append(got, pre+": "+s)
 		}
 	}
-	t.Logf("API PUBLIC TOTAL = %d symbols across %d packages", totalSymbols, len(publicPackages))
 	slices.Sort(got)
-
 	if *updateAPI {
 		if err := os.WriteFile(exportedAPIFile, []byte(strings.Join(got, "\n")+"\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		return
 	}
-
 	data, err := os.ReadFile(exportedAPIFile)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := strings.Split(strings.TrimSpace(string(data)), "\n")
 	slices.Sort(want)
-
-	var diff []string
-	for _, name := range got {
-		if _, ok := slices.BinarySearch(want, name); !ok {
-			diff = append(diff, "+ "+name)
-		}
-	}
-	for _, name := range want {
-		if _, ok := slices.BinarySearch(got, name); !ok {
-			diff = append(diff, "- "+name)
-		}
-	}
-	if len(diff) != 0 {
-		t.Fatalf("exported API changed (%d symbols, was %d):\n%s\n\nIf intended, run:\n\tGOWORK=off go test -run TestExportedAPISnapshotAndBudgets -update-api .\nand commit %s.",
-			len(got), len(want), strings.Join(diff, "\n"), exportedAPIFile)
+	if !slices.Equal(got, want) {
+		t.Fatalf("exported API changed (%d vs %d); run: GOWORK=off go test -run TestExportedAPISnapshotAndBudgets -update-api .", len(got), len(want))
 	}
 }
 
-type apiCounts struct {
-	types      int
-	funcs      int
-	methods    int
-	constsVars int
-}
-
-func collectExportedAPI(t *testing.T, dir string) ([]string, apiCounts) {
+func collectExportedAPI(t *testing.T, dir string) []string {
 	t.Helper()
 	ctx := build.Default
 	ctx.CgoEnabled = false
 	bp, err := ctx.ImportDir(dir, 0)
 	if err != nil {
-		t.Fatalf("import dir %s: %v", dir, err)
+		t.Fatal(err)
 	}
-	fset := token.NewFileSet()
-	seen := make(map[string]struct{})
-	var syms []string
-	var counts apiCounts
-
-	addSym := func(kind, sym string) {
-		if _, dup := seen[sym]; dup {
-			return
-		}
-		seen[sym] = struct{}{}
-		syms = append(syms, sym)
-		switch kind {
-		case "type":
-			counts.types++
-		case "func":
-			counts.funcs++
-		case "method":
-			counts.methods++
-		case "val":
-			counts.constsVars++
+	fset, seen, syms := token.NewFileSet(), map[string]bool{}, []string{}
+	add := func(sym string) {
+		if !seen[sym] {
+			seen[sym] = true
+			syms = append(syms, sym)
 		}
 	}
-
 	for _, name := range bp.GoFiles {
-		path := filepath.Join(dir, name)
-		file, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+		file, err := parser.ParseFile(fset, filepath.Join(dir, name), nil, parser.SkipObjectResolution)
 		if err != nil {
-			t.Fatalf("parse %s: %v", path, err)
+			t.Fatal(err)
 		}
 		for _, decl := range file.Decls {
 			switch d := decl.(type) {
@@ -411,21 +183,21 @@ func collectExportedAPI(t *testing.T, dir string) ([]string, apiCounts) {
 					continue
 				}
 				if d.Recv == nil {
-					addSym("func", "func "+d.Name.Name)
-				} else if recv := receiverName(d.Recv.List[0].Type); ast.IsExported(recv) {
-					addSym("method", "method "+recv+"."+d.Name.Name)
+					add("func " + d.Name.Name)
+				} else if r := recvName(d.Recv.List[0].Type); ast.IsExported(r) {
+					add("method " + r + "." + d.Name.Name)
 				}
 			case *ast.GenDecl:
 				for _, spec := range d.Specs {
 					switch s := spec.(type) {
 					case *ast.TypeSpec:
 						if s.Name.IsExported() {
-							addSym("type", "type "+s.Name.Name)
+							add("type " + s.Name.Name)
 						}
 					case *ast.ValueSpec:
-						for _, ident := range s.Names {
-							if ident.IsExported() {
-								addSym("val", strings.ToLower(d.Tok.String())+" "+ident.Name)
+						for _, id := range s.Names {
+							if id.IsExported() {
+								add(strings.ToLower(d.Tok.String()) + " " + id.Name)
 							}
 						}
 					}
@@ -434,40 +206,34 @@ func collectExportedAPI(t *testing.T, dir string) ([]string, apiCounts) {
 		}
 	}
 	slices.Sort(syms)
-	return syms, counts
+	return syms
 }
 
-func receiverName(expr ast.Expr) string {
-	switch e := expr.(type) {
+func recvName(e ast.Expr) string {
+	switch x := e.(type) {
 	case *ast.StarExpr:
-		return receiverName(e.X)
+		return recvName(x.X)
 	case *ast.IndexExpr:
-		return receiverName(e.X)
+		return recvName(x.X)
 	case *ast.IndexListExpr:
-		return receiverName(e.X)
+		return recvName(x.X)
 	case *ast.Ident:
-		return e.Name
+		return x.Name
 	}
 	return ""
 }
-
-func splitCSVSet(s string) map[string]bool {
-	out := make(map[string]bool)
+func splitCSV(s string) map[string]bool {
+	out := map[string]bool{}
 	for item := range strings.SplitSeq(s, ",") {
-		item = strings.TrimSpace(item)
-		if item != "" {
+		if item = strings.TrimSpace(item); item != "" {
 			out[item] = true
 		}
 	}
 	return out
 }
-
-func runGo(t *testing.T, dir string, args ...string) (string, error) {
+func runGo(t *testing.T, args ...string) (string, error) {
 	t.Helper()
 	cmd := exec.Command("go", args...)
-	if dir != "" {
-		cmd.Dir = dir
-	}
 	cmd.Env = append(os.Environ(), "GOWORK=off", "CGO_ENABLED=0")
 	out, err := cmd.CombinedOutput()
 	return string(out), err

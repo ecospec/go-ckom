@@ -8,32 +8,43 @@ import (
 	"reflect"
 )
 
-type Binder[R any] struct {
-	rt         reflect.Type
-	addrToDesc map[fieldKey]directFieldDesc
-	seen       map[uintptr]struct{}
-	fields     []boundField
-	err        error
-}
+type (
+	fieldFastPath struct{}
+	Binder[R any] struct {
+		rt         reflect.Type
+		addrToDesc map[fieldKey]directFieldDesc
+		seen       map[uintptr]struct{}
+		fields     []boundField
+		err        error
+	}
+	pureBinding struct {
+		col     ColumnData
+		colName string
+		boundField
+	}
+)
 
+func newBoundField(sourceName, colName string, colIdx int, d directFieldDesc) boundField {
+	return boundField{sourceName: sourceName, colName: colName, colIndex: colIdx, offset: d.offset, indexPath: d.indexPath, fieldType: d.fieldType}
+}
 func (b *Binder[R]) addField(dst any, ft reflect.Type, sourceName, colName string, colIdx int) {
 	rv := reflect.ValueOf(dst)
 	if b.failIf(!rv.IsValid() || rv.IsNil(), "ckexec.Bind: nil destination field pointer") {
 		return
 	}
-	desc, ok := b.addrToDesc[fieldKey{offset: rv.Pointer(), typ: ft}]
-	if b.failIf(!ok, fmt.Sprintf("ckexec.Bind: destination pointer (%v) does not match any direct field of %v", ft, b.rt)) {
+	desc, ok := b.addrToDesc[fieldKey{rv.Pointer(), ft}]
+	if b.failIf(!ok, fmt.Sprintf("ckexec.Bind: pointer (%v) not a direct field of %v", ft, b.rt)) {
 		return
 	}
-	if _, dup := b.seen[desc.offset]; b.failIf(dup, fmt.Sprintf("ckexec.Bind: duplicate binding for field %q on %v", desc.name, b.rt)) {
+	if _, dup := b.seen[desc.offset]; b.failIf(dup, fmt.Sprintf("ckexec.Bind: duplicate field %q", desc.name)) {
 		return
 	}
 	b.seen[desc.offset] = struct{}{}
-	b.fields = append(b.fields, boundField{sourceName: sourceName, colName: colName, colIndex: colIdx, offset: desc.offset, indexPath: desc.indexPath, fieldType: desc.fieldType})
+	b.fields = append(b.fields, newBoundField(sourceName, colName, colIdx, desc))
 }
 func Bind[R any](fn func(b *Binder[R], row *R)) *RowPlan[R] {
 	if fn == nil {
-		return &RowPlan[R]{err: validationError("bind", "ckexec.Bind: nil bind callback", nil)}
+		return &RowPlan[R]{err: validationError("bind", "ckexec.Bind: nil callback", nil)}
 	}
 	rt := reflect.TypeFor[R]()
 	layout, err := tupleLayout(rt)
@@ -43,29 +54,22 @@ func Bind[R any](fn func(b *Binder[R], row *R)) *RowPlan[R] {
 	var probe R
 	pv, addrMap := reflect.ValueOf(&probe).Elem(), make(map[fieldKey]directFieldDesc, len(layout.fieldsByKey))
 	for _, d := range layout.fieldsByKey {
-		addrMap[fieldKey{offset: pv.FieldByIndex(d.indexPath).Addr().Pointer(), typ: d.fieldType}] = d
+		addrMap[fieldKey{pv.FieldByIndex(d.indexPath).Addr().Pointer(), d.fieldType}] = d
 	}
 	b := Binder[R]{rt: rt, addrToDesc: addrMap, seen: make(map[uintptr]struct{}, len(layout.ordered))}
 	fn(&b, &probe)
-	b.failIf(len(b.fields) == 0, "ckexec.Bind: callback registered zero field bindings")
+	b.failIf(len(b.fields) == 0, "ckexec.Bind: zero field bindings")
 	return &RowPlan[R]{fields: b.fields, err: b.err}
 }
-
-type pureBinding struct {
-	col     ColumnData
-	colName string
-	boundField
-}
-
 func resolvePureBindings(blk ColumnBlock, fields []boundField) ([]pureBinding, error) {
-	cols := blk.Columns()
-	byName, res := buildColumnIndexMap(cols), make([]pureBinding, len(fields))
+	cols, res := blk.Columns(), make([]pureBinding, len(fields))
+	byName := buildColumnIndexMap(cols)
 	for i, f := range fields {
 		cd, colName, err := resolveFieldCol(blk, cols, byName, f)
 		if err != nil {
 			return nil, err
 		}
-		res[i] = pureBinding{col: cd, colName: colName, boundField: f}
+		res[i] = pureBinding{cd, colName, f}
 	}
 	return res, nil
 }
@@ -123,4 +127,11 @@ func streamBlockRows[R any](blk ColumnBlock, rp *RowPlan[R], yield func(R, error
 		}
 	}
 	return true, nil
+}
+func extractStructColumn[R any](rows []R, fd directFieldDesc) any {
+	colSlice := reflect.MakeSlice(reflect.SliceOf(fd.fieldType), len(rows), len(rows))
+	for i := range rows {
+		colSlice.Index(i).Set(reflect.ValueOf(&rows[i]).Elem().FieldByIndex(fd.indexPath))
+	}
+	return colSlice.Interface()
 }

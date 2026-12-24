@@ -1,58 +1,39 @@
-.PHONY: test test\:unit test-unit test\:e2e test-e2e lint race cover vet check-zerodep check-dag e2e e2e-proxy bench docs-check
+.PHONY: test test-e2e lint vet race cover check-deps check-dag bench docs-check
 
-test: test\:unit
-
-test\:unit test-unit:
+test:
 	GOWORK=off go test -race ./...
 	GOWORK=off CGO_ENABLED=0 go test -tags=purego ./...
 
-test\:e2e test-e2e e2e:
+test-e2e:
 	bash ./e2e/run.sh
 
 lint:
 	GOWORK=off golangci-lint run ./...
 
 vet:
-	@packages=$$(go list ./...) || exit $$?; \
-	if [ -n "$$packages" ]; then \
-		go vet ./...; \
-	else \
-		printf 'Skipping go vet because the scaffold has no Go packages.\n'; \
-	fi
+	GOWORK=off go vet ./...
 
 race:
-	go test -race ./...
+	GOWORK=off go test -race ./...
 
 cover:
-	go test -covermode=atomic -coverpkg=./... -coverprofile=coverage.out ./...
+	GOWORK=off go test -covermode=atomic -coverpkg=./... -coverprofile=coverage.out ./...
 
-check-zerodep:
-	@awk '/^[[:blank:]]*require([[:space:](]|$$)/ { print "go.mod contains a require directive"; exit 1 }' go.mod
-	@modules=$$(GOWORK=off go list -m all && printf '.') || exit $$?; \
-	expected=$$(printf 'github.com/ecospec/go-ckom\n.'); \
-	if [ "$$modules" != "$$expected" ]; then \
-		printf '%s\n' 'Expected exactly one module line for github.com/ecospec/go-ckom' >&2; \
-		exit 1; \
-	fi
+check-deps:
+	@for pkg in . ./cktype ./internal/sqllex ./internal/chtype ./internal/ast ./internal/errcodes ./expr ./schema ./query ./cksql ./ckadmin ./ckexec ./ckexec/internal/drvutil ./ckexec/stdsql; do \
+		bad=$$(GOWORK=off go list -deps "$$pkg" | grep -E '^[^/]*\.' | grep -v '^github.com/ecospec/go-ckom' || true); \
+		if [ -n "$$bad" ]; then printf 'External dep violation in %s:\n%s\n' "$$pkg" "$$bad" >&2; exit 1; fi; \
+	done
 	GOWORK=off CGO_ENABLED=0 go build ./...
 
 check-dag:
-	@for pkg in ./cktype ./internal/bufpool ./internal/sqllex ./internal/ast ./expr ./schema ./query ./cksql ./ckadmin; do \
-		if [ -d "$$pkg" ]; then \
-			bad=$$(GOWORK=off go list -deps "$$pkg" | grep -E '^(net$$|net/http|crypto/tls|crypto/x509|database/sql|log/slog|github.com/ecospec/go-ckom/ckexec|github.com/ecospec/go-ckom/internal/pool)' || true); \
-			if [ -n "$$bad" ]; then \
-				printf 'DAG violation in %s:\n%s\n' "$$pkg" "$$bad" >&2; \
-				exit 1; \
-			fi; \
-		fi; \
+	@for pkg in ./cktype ./internal/sqllex ./internal/chtype ./internal/ast ./internal/errcodes ./expr ./schema ./query ./cksql ./ckadmin; do \
+		bad=$$(GOWORK=off go list -deps "$$pkg" | grep -E '^(net$$|net/http|crypto/tls|crypto/x509|database/sql|log/slog|github.com/ecospec/go-ckom/ckexec|github.com/ClickHouse/)' || true); \
+		if [ -n "$$bad" ]; then printf 'DAG violation in %s:\n%s\n' "$$pkg" "$$bad" >&2; exit 1; fi; \
 	done
-	@printf 'DAG isolation verified.\n'
-
-e2e-proxy:
-	bash ./e2e/run-proxy.sh
 
 bench:
-	bash ./e2e/bench/run.sh
+	cd e2e/bench && GOWORK=off go test -run='^$$' -bench=. -benchmem -benchtime=500ms ./...
 
 docs-check:
 	GOWORK=off go test ./docs/...

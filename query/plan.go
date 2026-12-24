@@ -15,7 +15,69 @@ import (
 	"github.com/ecospec/go-ckom/internal/sqllex"
 )
 
-type ParamDialect = ast.ParamDialect
+type (
+	ParamDialect       = ast.ParamDialect
+	SettingsMode       uint8
+	DriverCapabilities uint32
+	CompileTarget      struct {
+		ParamDialect ParamDialect
+		ParamPrefix  string
+		SettingsMode SettingsMode
+	}
+	CompileOption func(*CompileTarget)
+	BoundParam    struct {
+		Name, TypeSQL, HTTPText, NativeText string
+		Ordinal                             int
+		Type                                chtype.TypeDesc
+		Value                               any
+	}
+	ProjectionMeta struct {
+		Name, Alias, TypeSQL string
+		Type                 chtype.TypeDesc
+		Nullable             bool
+		SourceID             uint64
+	}
+	SettingKV struct {
+		Key   string
+		Value any
+	}
+	ExternalTableColumn struct {
+		Name, TypeSQL string
+		Type          chtype.TypeDesc
+		err           error
+	}
+	ExternalTableSpec struct {
+		Name, Format string
+		Columns      []ExternalTableColumn
+		Data         []byte
+		sourceID     uint64
+		err          error
+	}
+	Executable interface {
+		ToSQL(opts ...CompileOption) (CompiledPlan, error)
+	}
+	CompiledPlan struct {
+		Statement      string
+		OrderedParams  []BoundParam
+		Projections    []ProjectionMeta
+		ForcedSettings map[string]any
+		UserSettings   []SettingKV
+		RequiredCaps   DriverCapabilities
+		WithTotals     bool
+		ExternalTables []ExternalTableSpec
+	}
+	InsertColSpec struct {
+		Index         int
+		Name, TypeSQL string
+		Type          chtype.TypeDesc
+	}
+	InsertSpec struct {
+		Database, Table, Statement string
+		Columns                    []InsertColSpec
+		Settings                   []SettingKV
+		RequiredCaps               DriverCapabilities
+	}
+)
 
 const (
 	ParamClickHouseNative   = ast.ParamClickHouseNative
@@ -23,19 +85,11 @@ const (
 	ParamClickHouseNamedStd = ast.ParamClickHouseNamedStd
 	ParamPositionalQMark    = ast.ParamPositionalQMark
 	ParamInlineLiteral      = ast.ParamInlineLiteral
-)
 
-type SettingsMode uint8
-
-const (
 	SettingsWireOutOfBand SettingsMode = iota
 	SettingsInlineForced
 	SettingsInlineAll
-)
 
-type DriverCapabilities uint32
-
-const (
 	CapTotals DriverCapabilities = 1 << iota
 	CapJSON
 	CapVariant
@@ -47,26 +101,26 @@ const (
 	CapNativeParams
 )
 
-type CompileTarget struct {
-	ParamDialect ParamDialect
-	ParamPrefix  string
-	SettingsMode SettingsMode
+func DefaultTarget() CompileTarget {
+	return CompileTarget{ParamClickHouseNative, "ckp_", SettingsWireOutOfBand}
 }
-type CompileOption func(*CompileTarget)
-
-func DefaultTarget() CompileTarget { return CompileTarget{ParamDialect: ParamClickHouseNative, ParamPrefix: "ckp_", SettingsMode: SettingsWireOutOfBand} }
-func HTTPTarget() CompileTarget    { return CompileTarget{ParamDialect: ParamClickHouseHTTP, ParamPrefix: "ckp_", SettingsMode: SettingsWireOutOfBand} }
+func HTTPTarget() CompileTarget {
+	return CompileTarget{ParamClickHouseHTTP, "ckp_", SettingsWireOutOfBand}
+}
 func StdSQLTarget(positional ...bool) CompileTarget {
-	t := CompileTarget{ParamDialect: ParamClickHouseNamedStd, ParamPrefix: "ckp_", SettingsMode: SettingsInlineForced}
+	d := ParamClickHouseNamedStd
 	if len(positional) > 0 && positional[0] {
-		t.ParamDialect = ParamPositionalQMark
+		d = ParamPositionalQMark
 	}
-	return t
+	return CompileTarget{d, "ckp_", SettingsInlineForced}
 }
-func WithTarget(t CompileTarget) CompileOption      { return func(dst *CompileTarget) { *dst = t } }
-func WithParamDialect(d ParamDialect) CompileOption { return func(dst *CompileTarget) { dst.ParamDialect = d } }
-func WithParamPrefix(p string) CompileOption        { return func(dst *CompileTarget) { dst.ParamPrefix = p } }
-func WithSettingsMode(m SettingsMode) CompileOption { return func(dst *CompileTarget) { dst.SettingsMode = m } }
+func WithTarget(t CompileTarget) CompileOption { return func(dst *CompileTarget) { *dst = t } }
+func WithParamDialect(d ParamDialect) CompileOption {
+	return func(dst *CompileTarget) { dst.ParamDialect = d }
+}
+func WithSettingsMode(m SettingsMode) CompileOption {
+	return func(dst *CompileTarget) { dst.SettingsMode = m }
+}
 func ResolveTarget(opts []CompileOption) CompileTarget {
 	t := DefaultTarget()
 	for _, opt := range opts {
@@ -77,57 +131,20 @@ func ResolveTarget(opts []CompileOption) CompileTarget {
 	t.ParamDialect, t.ParamPrefix = cmp.Or(t.ParamDialect, ParamClickHouseNative), cmp.Or(t.ParamPrefix, "ckp_")
 	return t
 }
-
-type BoundParam struct {
-	Name       string
-	Ordinal    int
-	Type       chtype.TypeDesc
-	TypeSQL    string
-	Value      any
-	HTTPText   string
-	NativeText string
-}
-
 func ConvertParams(in []ast.BoundParam) []BoundParam {
 	if len(in) == 0 {
 		return nil
 	}
 	out := make([]BoundParam, len(in))
 	for i, p := range in {
-		out[i] = BoundParam{Name: p.Name, Ordinal: p.Ordinal, Type: p.Type, TypeSQL: p.Type.Format(), Value: p.Value, HTTPText: p.HTTPText, NativeText: p.NativeText}
+		out[i] = BoundParam{p.Name, p.Type.Format(), p.HTTPText, p.NativeText, p.Ordinal, p.Type, p.Value}
 	}
 	return out
 }
-
-type ProjectionMeta struct {
-	Name     string
-	Alias    string
-	Type     chtype.TypeDesc
-	TypeSQL  string
-	Nullable bool
-	SourceID uint64
+func Setting(key string, value any) SettingKV { return SettingKV{key, value} }
+func NewExternalTable(name, format string, cols []ExternalTableColumn, data []byte) ExternalTableSpec {
+	return ExternalTableSpec{name, format, slices.Clone(cols), slices.Clone(data), nextCTESourceID.Add(1) + 3_000_000, nil}
 }
-type SettingKV struct {
-	Key   string
-	Value any
-}
-type ExternalTableColumn struct {
-	Name    string
-	Type    chtype.TypeDesc
-	TypeSQL string
-	err     error
-}
-type ExternalTableSpec struct {
-	Name     string
-	Format   string
-	Columns  []ExternalTableColumn
-	Data     []byte
-	sourceID uint64
-	err      error
-}
-
-func Setting(key string, value any) SettingKV { return SettingKV{Key: key, Value: value} }
-func NewExternalTable(name, format string, cols []ExternalTableColumn, data []byte) ExternalTableSpec { return ExternalTableSpec{Name: name, Format: format, Columns: slices.Clone(cols), Data: slices.Clone(data), sourceID: nextCTESourceID.Add(1) + 3_000_000} }
 func parseTypeDesc(ctx string, typ cktype.AnyType) (chtype.TypeDesc, error) {
 	if typ == nil || !typ.Valid() {
 		return chtype.TypeDesc{}, fmt.Errorf("%s: empty ClickHouse type", ctx)
@@ -139,73 +156,39 @@ func parseTypeDesc(ctx string, typ cktype.AnyType) (chtype.TypeDesc, error) {
 	return td, nil
 }
 func ExternalCol(name string, typ cktype.AnyType) ExternalTableColumn {
-	td, err := parseTypeDesc(fmt.Sprintf("query.ExternalCol(%q)", name), typ)
-	if err != nil {
-		return ExternalTableColumn{Name: name, err: err}
-	}
-	return ExternalTableColumn{Name: name, Type: td, TypeSQL: td.Format()}
+	td, err := parseTypeDesc("query.ExternalCol("+name+")", typ)
+	return ExternalTableColumn{name, td.Format(), td, err}
 }
 func validateExternalTable(ext ExternalTableSpec) error {
-	if ext.err != nil {
-		return ext.err
-	}
-	if err := sqllex.ValidateIdentifierRole(ext.Name, "external table"); err != nil {
-		return fmt.Errorf("query.ExternalTable: %w", err)
+	if err := cmp.Or(ext.err, sqllex.ValidateIdentifierRole(ext.Name, "external table")); err != nil {
+		return err
 	}
 	if ext.Format != "" {
 		if err := sqllex.ValidateIdentifierRole(ext.Format, "format"); err != nil {
-			return fmt.Errorf("query.ExternalTable(%q): %w", ext.Name, err)
+			return err
 		}
 	}
 	if len(ext.Columns) == 0 {
-		return fmt.Errorf("query.ExternalTable(%q): at least one column is required", ext.Name)
+		return fmt.Errorf("query.ExternalTable(%q): at least one column required", ext.Name)
 	}
 	seen := make(map[string]bool, len(ext.Columns))
 	for _, c := range ext.Columns {
-		switch {
-		case c.err != nil:
-			return c.err
-		case seen[c.Name]:
-			return fmt.Errorf("query.ExternalTable(%q): duplicate column %q", ext.Name, c.Name)
+		if err := c.err; err != nil {
+			return err
 		}
-		if err := sqllex.ValidateIdentifierRole(c.Name, "column"); err != nil {
-			return fmt.Errorf("query.ExternalTable(%q): %w", ext.Name, err)
+		if seen[c.Name] || sqllex.ValidateIdentifierRole(c.Name, "column") != nil {
+			return fmt.Errorf("query.ExternalTable(%q): invalid/duplicate column %q", ext.Name, c.Name)
 		}
 		seen[c.Name] = true
 		if !c.Type.Valid() {
 			if _, err := chtype.Parse(c.TypeSQL); err != nil {
-				return fmt.Errorf("query.ExternalTable(%q): column %q: %w", ext.Name, c.Name, err)
+				return err
 			}
 		}
 	}
 	return nil
 }
-
-type CompiledPlan struct {
-	Statement      string
-	OrderedParams  []BoundParam
-	Projections    []ProjectionMeta
-	ForcedSettings map[string]any
-	UserSettings   []SettingKV
-	RequiredCaps   DriverCapabilities
-	WithTotals     bool
-	ExternalTables []ExternalTableSpec
-}
-type InsertColSpec struct {
-	Index   int
-	Name    string
-	Type    chtype.TypeDesc
-	TypeSQL string
-}
-type InsertSpec struct {
-	Database     string
-	Table        string
-	Statement    string
-	Columns      []InsertColSpec
-	Settings     []SettingKV
-	RequiredCaps DriverCapabilities
-}
-
+func (p CompiledPlan) ToSQL(...CompileOption) (CompiledPlan, error) { return p, nil }
 func (p CompiledPlan) EffectiveSettings() map[string]any {
 	out := make(map[string]any, len(p.UserSettings)+len(p.ForcedSettings))
 	for _, kv := range p.UserSettings {
@@ -214,7 +197,7 @@ func (p CompiledPlan) EffectiveSettings() map[string]any {
 	maps.Copy(out, p.ForcedSettings)
 	return out
 }
-func FormatSettingValue(val any) string {
+func formatSettingValue(val any) string {
 	switch v := val.(type) {
 	case string:
 		return sqllex.QuoteSQLString(v)
@@ -251,23 +234,20 @@ func AppendInlineSettings(b *strings.Builder, mode SettingsMode, forced map[stri
 	b.WriteString(" SETTINGS ")
 	for i, k := range slices.Sorted(maps.Keys(merged)) {
 		writeComma(b, i)
-		b.WriteString(k)
-		b.WriteString(" = ")
-		b.WriteString(FormatSettingValue(merged[k]))
+		b.WriteString(k + " = " + formatSettingValue(merged[k]))
 	}
 }
-
 func buildPlan(rc *ast.RenderContext, b *strings.Builder, target CompileTarget, p CompiledPlan, format string) (CompiledPlan, error) {
 	if rc.Err != nil {
 		return CompiledPlan{}, rc.Err
 	}
 	AppendInlineSettings(b, target.SettingsMode, rc.ForcedSettings, p.UserSettings)
 	if format != "" {
-		b.WriteString(" FORMAT ")
-		b.WriteString(format)
+		b.WriteString(" FORMAT " + format)
 	}
 	sqlText := b.String()
-	if rc.HasRawSQL || (target.SettingsMode != SettingsWireOutOfBand && (len(rc.ForcedSettings) > 0 || (target.SettingsMode == SettingsInlineAll && len(p.UserSettings) > 0))) {
+	hasInline := target.SettingsMode != SettingsWireOutOfBand && (len(rc.ForcedSettings) > 0 || (target.SettingsMode == SettingsInlineAll && len(p.UserSettings) > 0))
+	if rc.HasRawSQL || hasInline {
 		var err error
 		if sqlText, err = sqllex.ValidateSingleStatement(sqlText); err != nil {
 			return CompiledPlan{}, err
@@ -284,7 +264,6 @@ func buildPlan(rc *ast.RenderContext, b *strings.Builder, target CompileTarget, 
 	p.Statement, p.OrderedParams, p.ForcedSettings = sqlText, ConvertParams(rc.Params), rc.ForcedSettings
 	return p, nil
 }
-
 func capsFromTypeDesc(d chtype.TypeDesc) (c DriverCapabilities) {
 	switch d.Kind() {
 	case chtype.JSON:
@@ -302,12 +281,8 @@ func capsFromTypeDesc(d chtype.TypeDesc) (c DriverCapabilities) {
 		return capsFromTypeDesc(d.Elem())
 	case chtype.Map:
 		return capsFromTypeDesc(d.Key()) | capsFromTypeDesc(d.Value())
-	case chtype.Tuple, chtype.Nested:
-		fields := d.TupleFields()
-		if d.Kind() == chtype.Nested {
-			fields = d.NestedFields()
-		}
-		for _, f := range fields {
+	case chtype.Tuple:
+		for _, f := range d.TupleFields() {
 			c |= capsFromTypeDesc(f.Type)
 		}
 	}

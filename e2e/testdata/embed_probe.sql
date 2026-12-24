@@ -1,5 +1,5 @@
 SELECT id, ? AS metric
 FROM ?
-WHERE status = ? AND ts >= ?
+WHERE status = ? AND created >= ?
 ORDER BY id ASC
 LIMIT ?
