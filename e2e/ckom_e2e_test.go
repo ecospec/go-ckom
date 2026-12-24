@@ -260,4 +260,133 @@ func TestClickHouse263TypesStdSQLObservabilityAndLoad(t *testing.T) {
 			t.Fatalf("1M load = (%d, %v)", rows, err)
 		}
 	}
+
+	// Rebate-style end-to-end pattern: IfNullOpt/CoalesceOpt + Sum + InSubquery/NotInSubquery
+	// + ExternalTable propagation + HasAny/ArrayAt + 3-array Lambda3/ArrayExists + 11-col fast path
+	type recTbl struct {
+		schema.Table[recTbl, schema.CapFinalizable]
+		ID        schema.Col[uint64]
+		CreatedAt schema.Col[time.Time]
+		Audit     schema.Col[int16]
+		HoldSec   schema.Col[cktype.Nullable[int32]]
+		PayeeUID  schema.Col[cktype.Nullable[cktype.UUID]]
+		SalesUID  schema.Col[cktype.Nullable[cktype.UUID]]
+		RebateAmt schema.Col[cktype.Nullable[cktype.Decimal]]
+		RegArr    schema.Col[[]string]
+		Ancestors schema.Col[[]cktype.UUID]
+	}
+	type regDimTbl struct {
+		schema.Table[regDimTbl, schema.CapFinalizable]
+		UserUID   schema.Col[cktype.UUID]
+		RangeMins schema.Col[[]int64]
+		RangeMaxs schema.Col[[]int64]
+		RegLists  schema.Col[[][]string]
+		Version   schema.Col[uint64]
+	}
+	type recRow struct {
+		ID        uint64                          `ch:"id"`
+		CreatedAt time.Time                       `ch:"created_at"`
+		Audit     int16                           `ch:"audit_status"`
+		HoldSec   cktype.Nullable[int32]          `ch:"hold_time_seconds"`
+		PayeeUID  cktype.Nullable[cktype.UUID]    `ch:"payee_uid"`
+		SalesUID  cktype.Nullable[cktype.UUID]    `ch:"payee_sales_uid"`
+		RebateAmt cktype.Nullable[cktype.Decimal] `ch:"rebate_amount"`
+		RegArr    []string                        `ch:"regulatory_arr"`
+		Ancestors []cktype.UUID                   `ch:"ancestors"`
+	}
+	recs := schema.Define(uid("rebate_rec"), func(tb *recTbl, d *schema.Def[schema.CapFinalizable]) {
+		tb.ID, tb.CreatedAt = d.Col("id", schema.UInt64()), d.Col("created_at", schema.DateTime("UTC"))
+		tb.Audit, tb.HoldSec = d.Col("audit_status", schema.Int16()), d.Col("hold_time_seconds", schema.Nullable(schema.Int32()))
+		tb.PayeeUID, tb.SalesUID = d.Col("payee_uid", schema.Nullable(schema.UUID())), d.Col("payee_sales_uid", schema.Nullable(schema.UUID()))
+		tb.RebateAmt = d.Col("rebate_amount", schema.Nullable(schema.Decimal(38, 18)))
+		tb.RegArr, tb.Ancestors = d.Col("regulatory_arr", schema.Array(schema.String())), d.Col("ancestors", schema.Array(schema.UUID()))
+		d.Engine(schema.ReplacingMergeTree(tb.CreatedAt))
+		d.OrderBy(tb.ID)
+	})
+	regDim := schema.Define(uid("dim_reg_period"), func(tb *regDimTbl, d *schema.Def[schema.CapFinalizable]) {
+		tb.UserUID = d.Col("user_uid", schema.UUID())
+		tb.RangeMins, tb.RangeMaxs = d.Col("range_mins", schema.Array(schema.Int64())), d.Col("range_maxs", schema.Array(schema.Int64()))
+		tb.RegLists, tb.Version = d.Col("reg_lists", schema.Array(schema.Array(schema.String()))), d.Col("version", schema.UInt64())
+		d.Engine(schema.ReplacingMergeTree(tb.Version))
+		d.OrderBy(tb.UserUID)
+	})
+	createTable(t, drv, recs)
+	createTable(t, drv, regDim)
+	uPayee := cktype.MustParseUUID("11111111-1111-4111-8111-111111111111")
+	uSales := cktype.MustParseUUID("22222222-2222-4222-8222-222222222222")
+	uTop := cktype.MustParseUUID("33333333-3333-4333-8333-333333333333")
+	uZero := cktype.MustParseUUID("00000000-0000-0000-0000-000000000000")
+	tRef := time.Date(2026, 6, 15, 0, 0, 0, 0, time.UTC)
+	recSpec, _ := query.InsertInto(recs).BatchSpec()
+	if err := ckexec.InsertStructs(t.Context(), drv, recSpec, []recRow{
+		{1, tRef, 2, cktype.Some(int32(30)), cktype.Some(uPayee), cktype.Some(uSales), cktype.Some(cktype.MustParseDecimal("12.500000000000000000")), []string{"AU", "UK"}, []cktype.UUID{uTop}},
+		{2, tRef.Add(time.Hour), 3, cktype.Null[int32](), cktype.Null[cktype.UUID](), cktype.Null[cktype.UUID](), cktype.Null[cktype.Decimal](), []string{"SG"}, []cktype.UUID{}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dimSpec, _ := query.InsertInto(regDim).BatchSpec()
+	ibDim, err := ckexec.NewInsertBlock(t.Context(), drv, dimSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wU, _ := ibDim.Col(regDim.UserUID)
+	wLo, _ := ibDim.Col(regDim.RangeMins)
+	wHi, _ := ibDim.Col(regDim.RangeMaxs)
+	wRl, _ := ibDim.Col(regDim.RegLists)
+	wVer, _ := ibDim.Col(regDim.Version)
+	wU.Append(uPayee)
+	wLo.Append([]int64{tRef.Unix() - 10})
+	wHi.Append([]int64{tRef.Unix() + 10})
+	wRl.Append([][]string{{"AU"}})
+	wVer.Append(1)
+	if err := ibDim.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	_ = ibDim.Close()
+
+	extSales := query.NewExternalTable("sales_filter0", "TabSeparated", []query.ExternalTableColumn{
+		query.ExternalCol("uid", schema.UUID()),
+	}, []byte(uSales.String()+"\n"))
+	salesSub := query.FromExternalTable(extSales)
+	preSub := query.From(recs).Select(recs.ID).Where(expr.IfNullOpt(recs.SalesUID, uZero).InSubquery(salesSub))
+	createdSec := expr.Call("toInt64", schema.Int64(), recs.CreatedAt)
+	targetRegs := expr.Param(schema.Array(schema.String()), []string{"AU"})
+	regExists := expr.ArrayExists(expr.Lambda3("lo", schema.Int64(), "hi", schema.Int64(), "rg", schema.Array(schema.String()), func(lo, hi expr.Expr[int64], rg expr.Expr[[]string]) expr.Bool {
+		return createdSec.GteExpr(lo).And(createdSec.LteExpr(hi), expr.HasAny(rg, targetRegs))
+	}), regDim.RangeMins, regDim.RangeMaxs, regDim.RegLists)
+	rebateQ := query.From(schema.Final(recs)).
+		LeftJoin(schema.Final(regDim), regDim.UserUID.EqExpr(expr.IfNullOptExpr(recs.PayeeUID, expr.Lit(schema.UUID(), uZero)))).
+		Select(expr.Sum(expr.CoalesceOpt(recs.RebateAmt, expr.ToDecimal128(expr.Lit(schema.String(), "0"), 18))).As("amt")).
+		Where(
+			expr.Tuple(recs.ID).InSubquery(preSub),
+			expr.HasAny(recs.RegArr, targetRegs),
+			expr.ArrayAt(recs.Ancestors, expr.Lit(schema.Int64(), int64(1))).Eq(uTop),
+			regExists,
+		)
+	for _, d := range []*clickhousev2.Driver{openV2(t, clickhouse.Native, clickhousev2.WithBlockSize(2)), openV2(t, clickhouse.HTTP, clickhousev2.WithBlockSize(2))} {
+		sumDec, err := ckexec.Scalar[cktype.Decimal](t.Context(), d, rebateQ)
+		if err != nil || sumDec.String() != "12.500000000000000000" {
+			t.Fatalf("rebate query = (%v, %v)", sumDec, err)
+		}
+		if _, err := ckexec.ReadBlocks(t.Context(), d, query.From(schema.Final(recs)).Select(recs.Audit, recs.HoldSec, recs.PayeeUID, recs.RebateAmt, recs.RegArr, recs.Ancestors).OrderBy(recs.ID.Asc()), func(blk ckexec.ColumnBlock) error {
+			c0, _ := blk.Column(0)
+			c1, _ := blk.Column(1)
+			c2, _ := blk.Column(2)
+			c3, _ := blk.Column(3)
+			c4, _ := blk.Column(4)
+			c5, _ := blk.Column(5)
+			s0, ok0 := c0.RawSlice().([]int16)
+			s1, ok1 := c1.RawSlice().([]cktype.Nullable[int32])
+			s2, ok2 := c2.RawSlice().([]cktype.Nullable[cktype.UUID])
+			s3, ok3 := c3.RawSlice().([]cktype.Nullable[cktype.Decimal])
+			s4, ok4 := c4.RawSlice().([][]string)
+			s5, ok5 := c5.RawSlice().([][]cktype.UUID)
+			if !ok0 || !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || len(s0) != 2 || s0[0] != 2 || s1[1].Valid || s2[1].Valid || s3[1].Valid || len(s4[0]) != 2 || len(s5[0]) != 1 || s5[0][0] != uTop {
+				t.Fatalf("fast-path RawSlice mismatch: (%T,%T,%T,%T,%T,%T) rows=%d", c0.RawSlice(), c1.RawSlice(), c2.RawSlice(), c3.RawSlice(), c4.RawSlice(), c5.RawSlice(), len(s0))
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 }

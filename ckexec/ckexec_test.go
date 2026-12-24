@@ -42,6 +42,7 @@ type (
 		stats          ckexec.QueryStats
 		idx, errAt     int
 		termErr        error
+		closeErr       error
 		onClose        func()
 	}
 	mockDrv struct {
@@ -109,7 +110,7 @@ func (s *mockStream) Close() error {
 		s.onClose = nil
 		fn()
 	}
-	return nil
+	return s.closeErr
 }
 func (d *mockDrv) SessionID() string                  { return d.id }
 func (d *mockDrv) Capabilities() ckexec.DriverCap     { return d.caps }
@@ -203,6 +204,23 @@ func TestReadWriteSessionObserveAndDecode(t *testing.T) {
 		check(t, okV(ckexec.ColSlice(b, probes.ProbeID))[0] == "p1" && okV(ckexec.ColSlice(b, probes.RecordedAt))[1].Equal(t2), "ReadBlocks")
 		return nil
 	})) == nil, "ReadBlocks")
+
+	closeBoom := errors.New("stream truncated on close")
+	drv.streamFn = func(context.Context) ckexec.BlockStream {
+		return &mockStream{blocks: []ckexec.ColumnBlock{blk}, closeErr: closeBoom}
+	}
+	var streamCloseErr error
+	for _, sErr := range ckexec.StreamMapped(t.Context(), drv, q, plan) {
+		if sErr != nil {
+			streamCloseErr = sErr
+		}
+	}
+	var intoBuf []probeRow
+	check(t, errors.Is(errOf(ckexec.Scalar[string](t.Context(), drv, q)), closeBoom) &&
+		errors.Is(errOf(ckexec.QueryMapped(t.Context(), drv, q, plan)), closeBoom) &&
+		errors.Is(errOf(ckexec.ReadInto(t.Context(), drv, q, plan, &intoBuf)), closeBoom) &&
+		errors.Is(errOf(ckexec.ReadBlocks(t.Context(), drv, q, func(ckexec.ColumnBlock) error { return nil })), closeBoom) &&
+		errors.Is(streamCloseErr, closeBoom), "close error propagation across all 5 read paths")
 
 	type (
 		fullRow struct {

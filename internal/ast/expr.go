@@ -39,6 +39,10 @@ type (
 		NullBehavior, WindowName string
 		WindowSpec               *WindowSpecNode
 	}
+	InSubqueryExtra struct {
+		Subquery QueryNode
+		Arity    int
+	}
 	FragmentChunk struct {
 		Raw, Ident string
 		Expr       Expr
@@ -83,6 +87,9 @@ const (
 	KindJSONSubcol
 	KindDynamicExtract
 	KindTuple
+	KindInSubquery
+	KindLambdaParam
+	KindLambda
 	KindLiftedNull
 	KindFragment
 
@@ -91,6 +98,7 @@ const (
 	FlagColRoleOff     uint8 = 2
 	FlagUnarySuffix    uint8 = 1 << 0
 	FlagBinParens      uint8 = 1 << 0
+	FlagInNot          uint8 = 1 << 0
 	FlagFuncArgMask    uint8 = 0x03
 	FlagFuncNullBar    uint8 = 1 << 2
 	FlagFuncUseAliases uint8 = 1 << 3
@@ -205,6 +213,15 @@ func TupleNode(items []Expr) Expr {
 		td, _ = chtype.Parse("Tuple(" + strings.Join(parts, ", ") + ")")
 	}
 	return &Node{Kind: KindTuple, Type: td, Val: items}
+}
+func InSubqueryNode(target Expr, q QueryNode, not bool, arity int) Expr {
+	return &Node{Kind: KindInSubquery, Flags: flagIf(not, FlagInNot), Left: target, Type: boolTypeDesc, Val: &InSubqueryExtra{Subquery: q, Arity: arity}}
+}
+func LambdaParamNode(name string, typ chtype.TypeDesc) Expr {
+	return &Node{Kind: KindLambdaParam, Name: name, Type: typ}
+}
+func LambdaNode(params []string, body Expr) Expr {
+	return &Node{Kind: KindLambda, Left: body, Type: body.TypeDesc(), Val: params}
 }
 
 func (n *Node) TypeDesc() chtype.TypeDesc {
@@ -428,6 +445,57 @@ func (n *Node) Render(rc *RenderContext, b *strings.Builder) {
 		b.WriteByte('(')
 		RenderExprList(rc, b, ", ", n.Val.([]Expr))
 		b.WriteByte(')')
+	case KindInSubquery:
+		ex := n.Val.(*InSubqueryExtra)
+		want := max(ex.Arity, 1)
+		if ex.Subquery == nil {
+			rc.Fail(fmt.Errorf("ast: IN subquery is nil"))
+			return
+		}
+		if got := ex.Subquery.ProjectionCount(); got != want {
+			rc.Fail(fmt.Errorf("ast: IN subquery projection count %d != %d", got, want))
+			return
+		}
+		n.Left.Render(rc, b)
+		if n.Flags&FlagInNot != 0 {
+			b.WriteString(" NOT")
+		}
+		b.WriteString(" IN (")
+		prevUnqual := rc.UnqualifiedCols
+		rc.UnqualifiedCols = false
+		ex.Subquery.RenderQuery(rc, b)
+		rc.UnqualifiedCols = prevUnqual
+		b.WriteByte(')')
+	case KindLambdaParam:
+		if err := sqllex.ValidateIdentifierRole(n.Name, "lambda parameter"); err != nil {
+			rc.Fail(err)
+			return
+		}
+		b.WriteString(n.Name)
+	case KindLambda:
+		params := n.Val.([]string)
+		if len(params) == 0 || n.Left == nil {
+			rc.Fail(fmt.Errorf("ast: invalid lambda expression"))
+			return
+		}
+		if len(params) != 1 {
+			b.WriteByte('(')
+		}
+		for i, p := range params {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			if err := sqllex.ValidateIdentifierRole(p, "lambda parameter"); err != nil {
+				rc.Fail(err)
+				return
+			}
+			b.WriteString(p)
+		}
+		if len(params) != 1 {
+			b.WriteByte(')')
+		}
+		b.WriteString(" -> ")
+		n.Left.Render(rc, b)
 	case KindLiftedNull:
 		n.Left.Render(rc, b)
 	case KindFragment:
@@ -455,7 +523,7 @@ func Walk(n Expr, fn func(Expr) bool) {
 		return
 	}
 	switch n.Kind {
-	case KindAlias, KindUnary, KindCast, KindJSONSubcol, KindDynamicExtract, KindLiftedNull:
+	case KindAlias, KindUnary, KindCast, KindJSONSubcol, KindDynamicExtract, KindInSubquery, KindLambda, KindLiftedNull:
 		Walk(n.Left, fn)
 	case KindBinary, KindIndex:
 		Walk(n.Left, fn)

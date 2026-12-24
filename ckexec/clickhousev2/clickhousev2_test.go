@@ -24,6 +24,7 @@ import (
 	"github.com/ecospec/go-ckom/expr"
 	"github.com/ecospec/go-ckom/query"
 	"github.com/ecospec/go-ckom/schema"
+	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 )
 
@@ -219,6 +220,47 @@ func TestWireCallReadInsertAndErrors(t *testing.T) {
 	must(t, cmp.Or(extErr, drv.Close(), drv.Close()))
 	if conn.closeCount.Load() != 1 {
 		t.Fatalf("closeCount = %d", conn.closeCount.Load())
+	}
+
+	u1, h32, d18 := uuid.MustParse("01020304-0506-4708-890a-0b0c0d0e0f10"), int32(60), sd("12.345678901234567890")
+	fastDrv := clickhousev2.Wrap(&mockConn{rows: mockRows{
+		colTypes: []driver.ColumnType{
+			mockCol{name: "st", dbType: "Int16", scanType: reflect.TypeFor[int16]()},
+			mockCol{name: "hold", dbType: "Nullable(Int32)", scanType: reflect.TypeFor[*int32]()},
+			mockCol{name: "uid", dbType: "Nullable(UUID)", scanType: reflect.TypeFor[*uuid.UUID]()},
+			mockCol{name: "amt", dbType: "Nullable(Decimal(38, 18))", scanType: reflect.TypeFor[*decimal.Decimal]()},
+			mockCol{name: "regs", dbType: "Array(String)", scanType: reflect.TypeFor[[]string]()},
+		},
+		rows: [][]any{{int16(2), &h32, &u1, &d18, []string{"AU", "UK"}}, {int16(3), nil, nil, nil, []string{}}},
+	}})
+	type fastRow struct {
+		St   int16                           `ch:"st"`
+		Hold cktype.Nullable[int32]          `ch:"hold"`
+		UID  cktype.Nullable[cktype.UUID]    `ch:"uid"`
+		Amt  cktype.Nullable[cktype.Decimal] `ch:"amt"`
+		Regs []string                        `ch:"regs"`
+	}
+	_, fErr := ckexec.ReadBlocks(t.Context(), fastDrv, query.CompiledPlan{Statement: "SELECT 1"}, func(blk ckexec.ColumnBlock) error {
+		c0, _ := blk.Column(0)
+		c1, _ := blk.Column(1)
+		c2, _ := blk.Column(2)
+		c3, _ := blk.Column(3)
+		c4, _ := blk.Column(4)
+		_, ok0 := c0.RawSlice().([]int16)
+		_, ok1 := c1.RawSlice().([]cktype.Nullable[int32])
+		_, ok2 := c2.RawSlice().([]cktype.Nullable[cktype.UUID])
+		_, ok3 := c3.RawSlice().([]cktype.Nullable[cktype.Decimal])
+		_, ok4 := c4.RawSlice().([][]string)
+		if !ok0 || !ok1 || !ok2 || !ok3 || !ok4 {
+			t.Fatalf("expected typed fast-path slices, got %T %T %T %T %T", c0.RawSlice(), c1.RawSlice(), c2.RawSlice(), c3.RawSlice(), c4.RawSlice())
+		}
+		return nil
+	})
+	fRes, fResErr := ckexec.ScanStructs[fastRow](t.Context(), fastDrv, query.CompiledPlan{Statement: "SELECT 1"})
+	must(t, cmp.Or(fErr, fResErr))
+	if len(fRes.Rows) != 2 || fRes.Rows[0].St != 2 || fRes.Rows[0].Hold.Val != 60 || fRes.Rows[0].UID.Val != cktype.UUID(u1) ||
+		fRes.Rows[0].Amt.Val.String() != "12.345678901234567890" || len(fRes.Rows[0].Regs) != 2 || fRes.Rows[1].UID.Valid || fRes.Rows[1].Amt.Valid {
+		t.Fatalf("fastRow mismatch: %+v", fRes.Rows)
 	}
 }
 

@@ -327,6 +327,12 @@ func scalarText(d TypeDesc, val any, mode textFormat) (string, error) {
 			return fmt.Sprintf("to%s(%s)", d.Kind(), sqllex.QuoteSQLString(s)), nil
 		}
 		return quoteValue(s, mode), nil
+	case cktype.UUID:
+		s := x.String()
+		if mode == typedSQLText {
+			return fmt.Sprintf("toUUID(%s)", sqllex.QuoteSQLString(s)), nil
+		}
+		return quoteValue(s, mode), nil
 	case string:
 		return quoteValue(x, mode), nil
 	case EnumMember:

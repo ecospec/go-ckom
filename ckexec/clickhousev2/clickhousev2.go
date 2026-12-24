@@ -91,6 +91,11 @@ type (
 		buf  []O
 		conv func(R) (O, error)
 	}
+	ptrConvAccum[R, O any] struct {
+		cur  *R
+		buf  []cktype.Nullable[O]
+		conv func(R) (O, error)
+	}
 	anyAccum struct {
 		dbType  string
 		dest    any
@@ -455,6 +460,26 @@ func (a *convAccum[R, O]) push() error {
 	}
 	return err
 }
+func (a *ptrConvAccum[R, O]) reset(n int)   { a.buf = make([]cktype.Nullable[O], 0, n) }
+func (a *ptrConvAccum[R, O]) scanDest() any { return &a.cur }
+func (a *ptrConvAccum[R, O]) resetRow()     { a.cur = nil }
+func (a *ptrConvAccum[R, O]) build(i ckexec.ColumnInfo) *ckexec.MemColumn {
+	out := a.buf
+	a.buf = nil
+	return &ckexec.MemColumn{ColInfo: i, Slice: out}
+}
+func (a *ptrConvAccum[R, O]) push() error {
+	var nv cktype.Nullable[O]
+	if a.cur != nil {
+		v, err := a.conv(*a.cur)
+		if err != nil {
+			return err
+		}
+		nv = cktype.Nullable[O]{Val: v, Valid: true}
+	}
+	a.buf = append(a.buf, nv)
+	return nil
+}
 func (a *anyAccum) reset(n int)   { a.buf = make([]any, 0, n) }
 func (a *anyAccum) scanDest() any { return a.dest }
 func (a *anyAccum) resetRow()     { a.destVal.SetZero() }
@@ -472,19 +497,47 @@ func (a *anyAccum) push() error {
 }
 func primF[T any]() func() colAccum { return func() colAccum { return &primAccum[T]{} } }
 func ptrF[T any]() func() colAccum  { return func() colAccum { return &ptrAccum[T]{} } }
+func uuidToCK(u uuid.UUID) (cktype.UUID, error) {
+	return cktype.UUID(u), nil
+}
 
 var accumFactories = map[reflect.Type]func() colAccum{
-	reflect.TypeFor[string](): primF[string](), reflect.TypeFor[time.Time](): primF[time.Time](),
-	reflect.TypeFor[decimal.Decimal](): func() colAccum { return &convAccum[decimal.Decimal, cktype.Decimal]{conv: decimalFromShopspring} },
-	reflect.TypeFor[uuid.UUID](): func() colAccum {
-		return &convAccum[uuid.UUID, cktype.UUID]{conv: func(u uuid.UUID) (cktype.UUID, error) { return cktype.UUID(u), nil }}
-	},
-	reflect.TypeFor[net.IP](): func() colAccum { return &convAccum[net.IP, netip.Addr]{conv: netIPToAddr} },
-	reflect.TypeFor[bool]():   primF[bool](), reflect.TypeFor[int32](): primF[int32](), reflect.TypeFor[int64](): primF[int64](),
-	reflect.TypeFor[uint32](): primF[uint32](), reflect.TypeFor[uint64](): primF[uint64](), reflect.TypeFor[float32](): primF[float32](), reflect.TypeFor[float64](): primF[float64](),
-	reflect.TypeFor[*string](): ptrF[string](), reflect.TypeFor[*int64](): ptrF[int64](), reflect.TypeFor[*uint64](): ptrF[uint64](),
-	reflect.TypeFor[*float64](): ptrF[float64](), reflect.TypeFor[*time.Time](): ptrF[time.Time](),
-	reflect.TypeFor[[]uint8](): primF[[]uint8](), reflect.TypeFor[[]string](): primF[[]string](),
+	reflect.TypeFor[string]():           primF[string](),
+	reflect.TypeFor[time.Time]():        primF[time.Time](),
+	reflect.TypeFor[decimal.Decimal]():  func() colAccum { return &convAccum[decimal.Decimal, cktype.Decimal]{conv: decimalFromShopspring} },
+	reflect.TypeFor[*decimal.Decimal](): func() colAccum { return &ptrConvAccum[decimal.Decimal, cktype.Decimal]{conv: decimalFromShopspring} },
+	reflect.TypeFor[uuid.UUID]():        func() colAccum { return &convAccum[uuid.UUID, cktype.UUID]{conv: uuidToCK} },
+	reflect.TypeFor[*uuid.UUID]():       func() colAccum { return &ptrConvAccum[uuid.UUID, cktype.UUID]{conv: uuidToCK} },
+	reflect.TypeFor[net.IP]():           func() colAccum { return &convAccum[net.IP, netip.Addr]{conv: netIPToAddr} },
+	reflect.TypeFor[*net.IP]():          func() colAccum { return &ptrConvAccum[net.IP, netip.Addr]{conv: netIPToAddr} },
+	reflect.TypeFor[bool]():             primF[bool](),
+	reflect.TypeFor[int8]():             primF[int8](),
+	reflect.TypeFor[int16]():            primF[int16](),
+	reflect.TypeFor[int32]():            primF[int32](),
+	reflect.TypeFor[int64]():            primF[int64](),
+	reflect.TypeFor[uint8]():            primF[uint8](),
+	reflect.TypeFor[uint16]():           primF[uint16](),
+	reflect.TypeFor[uint32]():           primF[uint32](),
+	reflect.TypeFor[uint64]():           primF[uint64](),
+	reflect.TypeFor[float32]():          primF[float32](),
+	reflect.TypeFor[float64]():          primF[float64](),
+	reflect.TypeFor[*string]():          ptrF[string](),
+	reflect.TypeFor[*int32]():           ptrF[int32](),
+	reflect.TypeFor[*int64]():           ptrF[int64](),
+	reflect.TypeFor[*uint64]():          ptrF[uint64](),
+	reflect.TypeFor[*float64]():         ptrF[float64](),
+	reflect.TypeFor[*time.Time]():       ptrF[time.Time](),
+	reflect.TypeFor[[]uint8]():          primF[[]uint8](),
+	reflect.TypeFor[[]string]():         primF[[]string](),
+	reflect.TypeFor[[]uuid.UUID]():      func() colAccum { return &convAccum[[]uuid.UUID, []cktype.UUID]{conv: uuidsToCK} },
+}
+
+func uuidsToCK(src []uuid.UUID) ([]cktype.UUID, error) {
+	out := make([]cktype.UUID, len(src))
+	for i, u := range src {
+		out[i] = cktype.UUID(u)
+	}
+	return out, nil
 }
 
 func makeColAccum(scanType reflect.Type, dbType string) colAccum {
@@ -787,6 +840,14 @@ func appendStagedColumn(col driver.BatchColumn, slice any, wantBytes bool) (uint
 		return uint64(len(s)) * 16, col.Append(mapSlice(s, cktype.Decimal.String))
 	case []cktype.UUID:
 		return uint64(len(s)) * 16, col.Append(mapSlice(s, func(u cktype.UUID) uuid.UUID { return uuid.UUID(u) }))
+	case [][]cktype.UUID:
+		out := make([][]uuid.UUID, len(s))
+		var est uint64
+		for i, row := range s {
+			out[i] = mapSlice(row, func(u cktype.UUID) uuid.UUID { return uuid.UUID(u) })
+			est += uint64(len(row)) * 16
+		}
+		return est, col.Append(out)
 	}
 	rv := reflect.ValueOf(slice)
 	n, elem := rv.Len(), rv.Type().Elem()

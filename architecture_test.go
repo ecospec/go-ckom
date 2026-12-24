@@ -121,7 +121,7 @@ func TestExportedAPISnapshotAndBudgets(t *testing.T) {
 		dir    string
 		budget int
 	}{
-		{".", 1}, {"cktype", 200}, {"expr", 150}, {"schema", 160}, {"query", 110}, {"cksql", 12},
+		{".", 1}, {"cktype", 200}, {"expr", 165}, {"schema", 160}, {"query", 110}, {"cksql", 12},
 		{"ckadmin", 45}, {"ckexec", 170}, {"ckexec/clickhousev2", 25}, {"ckexec/chgo", 25}, {"ckexec/stdsql", 15},
 	}
 	var got []string

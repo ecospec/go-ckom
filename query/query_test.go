@@ -136,6 +136,16 @@ func TestSelectJoinsCTEsMVAndInsert(t *testing.T) {
 	if len(outerP.ExternalTables) != 1 || outerP.RequiredCaps&query.CapExternalTables == 0 || outerP.EffectiveSettings()["max_threads"] != 8 {
 		t.Fatalf("Subquery/Ext meta mismatch: %+v", outerP)
 	}
+	extSub := query.FromExternalTable(ext)
+	inExt := probes.ProbeID.InSubquery(extSub)
+	preSub := query.From(probes).Select(probes.ProbeID, probes.Status).Where(inExt)
+	subP := mustPlan(t, query.From(probes).Select(probes.ProbeID).Where(
+		expr.Tuple(probes.ProbeID, probes.Status).InSubquery(preSub).Or(probes.ProbeID.NotInSubquery(extSub)),
+	))
+	assertHas(t, subP.Statement, "(`probes`.`probe_id`, `probes`.`status`) IN (SELECT `probes`.`probe_id`, `probes`.`status` FROM `probes` WHERE `probes`.`probe_id` IN (SELECT * FROM `ext_p`))", "`probes`.`probe_id` NOT IN (SELECT * FROM `ext_p`)")
+	if len(subP.ExternalTables) != 1 || subP.RequiredCaps&query.CapExternalTables == 0 {
+		t.Fatalf("InSubquery ExternalTables propagation failed: %+v", subP)
+	}
 
 	rollup := schema.Define("billing_rollup", func(t *BillingRollupTable, d *schema.Def[schema.CapFinalizable]) {
 		t.TenantID, t.SumState = d.Col("tenant_id", schema.String()), d.Col("sum_state", schema.AggregateFunction[cktype.Decimal]("sum", nil, schema.Decimal(20, 5)))
@@ -158,6 +168,8 @@ func TestSelectJoinsCTEsMVAndInsert(t *testing.T) {
 		query.From(spans).InnerJoin(probes, spans.SpanID.EqExpr(probes.ProbeID), query.Using(spans.SpanID)).Select(spans.SpanID),
 		query.From(probes).Select(leaked), query.From(probes).Pipe(query.Sample, -0.5),
 		query.From(probes).Settings(query.Setting("query_id", "bad")), query.From(probes).Format("bad;fmt"), query.InsertInto(probes),
+		query.From(probes).Select(probes.ProbeID).Where(probes.ProbeID.InSubquery(nil)),
+		query.From(probes).Select(probes.ProbeID).Where(expr.Tuple(probes.ProbeID, probes.Status).InSubquery(query.From(probes).Select(probes.ProbeID))),
 	)
 }
 

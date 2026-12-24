@@ -216,8 +216,27 @@ func Now(tz ...string) Expr[time.Time] { return dtFn("now", false, 0, nil, tz) }
 func IfNull[T any](col TypedExpr[T], fallback T) Expr[T] {
 	return Expr[T]{ast.Func2("ifNull", col.ExprAST(), ast.ParamNode(col.TypeDesc(), fallback), col.TypeDesc(), ast.FlagFuncNullBar)}
 }
+func IfNullOpt[T any](opt TypedExpr[cktype.Nullable[T]], fallback T) Expr[T] {
+	if isNilExpr(opt) {
+		return errExpr[T](fmt.Errorf("expr.IfNullOpt: nil expression"), chtype.TypeDesc{})
+	}
+	d := chtype.UnwrapValueType(opt.TypeDesc())
+	return Expr[T]{ast.Func2("ifNull", opt.ExprAST(), ast.ParamNode(d, fallback), d, ast.FlagFuncNullBar)}
+}
+func IfNullOptExpr[T any](opt TypedExpr[cktype.Nullable[T]], fallback TypedExpr[T]) Expr[T] {
+	if isNilExpr(opt) || isNilExpr(fallback) {
+		return errExpr[T](fmt.Errorf("expr.IfNullOptExpr: nil expression"), chtype.TypeDesc{})
+	}
+	return Expr[T]{ast.Func2("ifNull", opt.ExprAST(), fallback.ExprAST(), fallback.TypeDesc(), ast.FlagFuncNullBar)}
+}
 func Nullable[T any](col TypedExpr[T]) Expr[cktype.Nullable[T]] {
 	return Expr[cktype.Nullable[T]]{ast.LiftedNullNode(col.ExprAST(), ast.WrapNullableDesc(col.TypeDesc()))}
+}
+func CoalesceOpt[T any](first TypedExpr[cktype.Nullable[T]], fallback TypedExpr[T]) Expr[T] {
+	if isNilExpr(first) || isNilExpr(fallback) {
+		return errExpr[T](fmt.Errorf("expr.CoalesceOpt: nil expression"), chtype.TypeDesc{})
+	}
+	return Expr[T]{ast.Func2("coalesce", first.ExprAST(), fallback.ExprAST(), fallback.TypeDesc(), ast.FlagFuncNullBar)}
 }
 func Coalesce[T any](first TypedExpr[T], more ...TypedExpr[T]) Expr[T] {
 	args := make([]ast.Expr, 1+len(more))
@@ -255,6 +274,42 @@ func MapAt[K comparable, V any](m TypedExpr[map[K]V], key K) Expr[V] {
 }
 func Has[T any](arr TypedExpr[[]T], val T) Bool {
 	return Bool{ast.Func2("has", arr.ExprAST(), ast.ParamNode(validOr(chtype.UnwrapValueType(arr.TypeDesc()).Elem(), stringDesc), val), boolDesc, 0)}
+}
+func HasAny[T any](a, b TypedExpr[[]T]) Bool {
+	if isNilExpr(a) || isNilExpr(b) {
+		return errBool(fmt.Errorf("expr.HasAny: nil expression"))
+	}
+	return Bool{ast.Func2("hasAny", a.ExprAST(), b.ExprAST(), boolDesc, 0)}
+}
+func ArrayAt[T any, I Integer](arr TypedExpr[[]T], idx TypedExpr[I]) Expr[T] {
+	if isNilExpr(arr) || isNilExpr(idx) {
+		return errExpr[T](fmt.Errorf("expr.ArrayAt: nil expression"), chtype.TypeDesc{})
+	}
+	return fn2[T]("arrayElement", chtype.UnwrapValueType(arr.TypeDesc()).Elem(), arr.ExprAST(), idx.ExprAST())
+}
+func ArrayExists(fn Lambda, arrs ...AnyExpr) Bool {
+	if fn.n == nil {
+		return errBool(fmt.Errorf("expr.ArrayExists: nil lambda"))
+	}
+	if fn.n.Kind == ast.KindErr {
+		return Bool(fn)
+	}
+	if fn.n.Kind != ast.KindLambda {
+		return errBool(fmt.Errorf("expr.ArrayExists: invalid lambda"))
+	}
+	params, _ := fn.n.Val.([]string)
+	if len(arrs) == 0 || len(arrs) != len(params) {
+		return errBool(fmt.Errorf("expr.ArrayExists: lambda takes %d array args, got %d", len(params), len(arrs)))
+	}
+	args := make([]ast.Expr, 1+len(arrs))
+	args[0] = fn.n
+	for i, a := range arrs {
+		if isNilExpr(a) {
+			return errBool(fmt.Errorf("expr.ArrayExists: array arg %d nil", i))
+		}
+		args[i+1] = a.ExprAST()
+	}
+	return Bool{ast.FuncNode("arrayExists", args, boolDesc, 0, nil)}
 }
 func CosineDistance[V Float](col TypedExpr[[]V], target []V) Expr[V] {
 	ed, ad := float64Desc, arrF64Desc

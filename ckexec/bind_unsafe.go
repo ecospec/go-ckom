@@ -5,6 +5,7 @@ package ckexec
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"reflect"
 	"runtime"
 	"time"
@@ -135,6 +136,7 @@ func ops[T any]() directOps { return directOps{copyTile[T], extractFieldSlice[T]
 
 var directTypeOps = map[reflect.Type]directOps{
 	reflect.TypeFor[string](): ops[string](), reflect.TypeFor[[]byte](): ops[[]byte](),
+	reflect.TypeFor[[]string](): ops[[]string](), reflect.TypeFor[[]cktype.UUID](): ops[[]cktype.UUID](),
 	reflect.TypeFor[int8](): ops[int8](), reflect.TypeFor[int16](): ops[int16](),
 	reflect.TypeFor[int32](): ops[int32](), reflect.TypeFor[int64](): ops[int64](),
 	reflect.TypeFor[uint8](): ops[uint8](), reflect.TypeFor[uint16](): ops[uint16](),
@@ -145,13 +147,16 @@ var directTypeOps = map[reflect.Type]directOps{
 	reflect.TypeFor[cktype.Ticks64]():    {copyTicks64Tile, extractFieldSlice[cktype.Ticks64]},
 	reflect.TypeFor[cktype.DateTime64](): ops[cktype.DateTime64](), reflect.TypeFor[cktype.Decimal](): ops[cktype.Decimal](),
 	reflect.TypeFor[cktype.Date](): ops[cktype.Date](), reflect.TypeFor[cktype.Date32](): ops[cktype.Date32](),
-	reflect.TypeFor[cktype.UUID](): ops[cktype.UUID](), reflect.TypeFor[cktype.BFloat16](): ops[cktype.BFloat16](),
-	reflect.TypeFor[cktype.Int128](): ops[cktype.Int128](), reflect.TypeFor[cktype.UInt128](): ops[cktype.UInt128](),
+	reflect.TypeFor[cktype.UUID](): ops[cktype.UUID](), reflect.TypeFor[netip.Addr](): ops[netip.Addr](),
+	reflect.TypeFor[cktype.BFloat16](): ops[cktype.BFloat16](),
+	reflect.TypeFor[cktype.Int128]():   ops[cktype.Int128](), reflect.TypeFor[cktype.UInt128](): ops[cktype.UInt128](),
 	reflect.TypeFor[cktype.Int256](): ops[cktype.Int256](), reflect.TypeFor[cktype.UInt256](): ops[cktype.UInt256](),
 	reflect.TypeFor[cktype.Nullable[string]](): ops[cktype.Nullable[string]](), reflect.TypeFor[cktype.Nullable[int64]](): ops[cktype.Nullable[int64]](),
 	reflect.TypeFor[cktype.Nullable[uint64]](): ops[cktype.Nullable[uint64]](), reflect.TypeFor[cktype.Nullable[int32]](): ops[cktype.Nullable[int32]](),
 	reflect.TypeFor[cktype.Nullable[float64]](): ops[cktype.Nullable[float64]](), reflect.TypeFor[cktype.Nullable[time.Time]](): ops[cktype.Nullable[time.Time]](),
 	reflect.TypeFor[cktype.Nullable[cktype.Decimal]](): ops[cktype.Nullable[cktype.Decimal]](),
+	reflect.TypeFor[cktype.Nullable[cktype.UUID]]():    ops[cktype.Nullable[cktype.UUID]](),
+	reflect.TypeFor[cktype.Nullable[netip.Addr]]():     ops[cktype.Nullable[netip.Addr]](),
 }
 
 func extractStructColumn[R any](rows []R, fd directFieldDesc) any {

@@ -76,6 +76,7 @@ type (
 	Filter      = Bool
 	Expr[T any] struct{ n *ast.Node }
 	Bool        struct{ n *ast.Node }
+	Lambda      struct{ n *ast.Node }
 	Order       struct{ node ast.OrderNode }
 )
 
@@ -152,12 +153,26 @@ func (e Expr[T]) inValues(op string, empty Bool, vals []T) Bool {
 	}
 	return binaryBool(e.n, op, ast.ParamNode(arrDesc, vals))
 }
-func (e Expr[T]) In(vals ...T) Bool    { return e.inValues("IN", False(), vals) }
-func (e Expr[T]) NotIn(vals ...T) Bool { return e.inValues("NOT IN", True(), vals) }
-func (e Expr[T]) IsNull() Bool         { return Bool{ast.UnaryNode("IS NULL", e.n, true, boolDesc)} }
-func (e Expr[T]) IsNotNull() Bool      { return Bool{ast.UnaryNode("IS NOT NULL", e.n, true, boolDesc)} }
-func (e Expr[T]) Asc() Order           { return Order{ast.OrderNode{Expr: e.n}} }
-func (e Expr[T]) Desc() Order          { return Order{ast.OrderNode{Expr: e.n, Desc: true}} }
+func (e Expr[T]) inSub(q ast.QueryNode, not bool) Bool {
+	if e.n == nil {
+		return errBool(fmt.Errorf("expr.InSubquery: nil target expression"))
+	}
+	arity := 1
+	if e.n.Kind == ast.KindTuple {
+		if items, ok := e.n.Val.([]ast.Expr); ok && len(items) > 0 {
+			arity = len(items)
+		}
+	}
+	return Bool{ast.InSubqueryNode(e.n, q, not, arity)}
+}
+func (e Expr[T]) In(vals ...T) Bool                  { return e.inValues("IN", False(), vals) }
+func (e Expr[T]) NotIn(vals ...T) Bool               { return e.inValues("NOT IN", True(), vals) }
+func (e Expr[T]) InSubquery(q ast.QueryNode) Bool    { return e.inSub(q, false) }
+func (e Expr[T]) NotInSubquery(q ast.QueryNode) Bool { return e.inSub(q, true) }
+func (e Expr[T]) IsNull() Bool                       { return Bool{ast.UnaryNode("IS NULL", e.n, true, boolDesc)} }
+func (e Expr[T]) IsNotNull() Bool                    { return Bool{ast.UnaryNode("IS NOT NULL", e.n, true, boolDesc)} }
+func (e Expr[T]) Asc() Order                         { return Order{ast.OrderNode{Expr: e.n}} }
+func (e Expr[T]) Desc() Order                        { return Order{ast.OrderNode{Expr: e.n, Desc: true}} }
 func (e Expr[T]) Cast[U any](typ cktype.Type[U]) Expr[U] {
 	d, err := parseTypeDesc(typ)
 	if err != nil {
@@ -280,15 +295,93 @@ func Call[T any](name string, retType cktype.Type[T], args ...AnyExpr) Expr[T] {
 	if err != nil {
 		return errExpr[T](err, d)
 	}
-	if err := sqllex.ValidateIdentifierRole(name, "function"); err != nil {
+	nodes, err := validateCallArgs(name, args)
+	if err != nil {
 		return errExpr[T](err, d)
+	}
+	return Expr[T]{ast.FuncNode(name, nodes, d, 0, nil)}
+}
+func CallBool(name string, args ...AnyExpr) Bool {
+	nodes, err := validateCallArgs(name, args)
+	if err != nil {
+		return errBool(err)
+	}
+	return Bool{ast.FuncNode(name, nodes, boolDesc, 0, nil)}
+}
+func validateCallArgs(name string, args []AnyExpr) ([]ast.Expr, error) {
+	if err := sqllex.ValidateIdentifierRole(name, "function"); err != nil {
+		return nil, err
 	}
 	nodes := make([]ast.Expr, len(args))
 	for i, a := range args {
 		if a == nil || a.ExprAST() == nil {
-			return errExpr[T](fmt.Errorf("expr.Call(%q): arg %d nil", name, i), d)
+			return nil, fmt.Errorf("expr.Call(%q): arg %d nil", name, i)
 		}
 		nodes[i] = a.ExprAST()
 	}
-	return Expr[T]{ast.FuncNode(name, nodes, d, 0, nil)}
+	return nodes, nil
+}
+func (l Lambda) ExprAST() ast.Expr         { return l.n }
+func (l Lambda) TypeDesc() chtype.TypeDesc { return l.n.TypeDesc() }
+func (l Lambda) AliasName() string         { return "" }
+func buildLambda(params []string, body AnyExpr, err error) Lambda {
+	if err != nil {
+		return Lambda{ast.ErrNode(err, chtype.TypeDesc{})}
+	}
+	for i, p := range params {
+		if e := sqllex.ValidateIdentifierRole(p, "lambda parameter"); e != nil {
+			return Lambda{ast.ErrNode(e, chtype.TypeDesc{})}
+		}
+		if slices.Contains(params[:i], p) {
+			return Lambda{ast.ErrNode(fmt.Errorf("expr.Lambda: duplicate parameter %q", p), chtype.TypeDesc{})}
+		}
+	}
+	if body == nil || body.ExprAST() == nil {
+		return Lambda{ast.ErrNode(fmt.Errorf("expr.Lambda: empty body"), chtype.TypeDesc{})}
+	}
+	return Lambda{ast.LambdaNode(params, body.ExprAST())}
+}
+func Lambda1[A any, R AnyExpr](p1 string, t1 cktype.Type[A], fn func(Expr[A]) R) Lambda {
+	d1, err := parseTypeDesc(t1)
+	if err != nil || fn == nil {
+		if err == nil {
+			err = fmt.Errorf("expr.Lambda1: nil callback")
+		}
+		return buildLambda(nil, nil, err)
+	}
+	return buildLambda([]string{p1}, fn(Expr[A]{ast.LambdaParamNode(p1, d1)}), nil)
+}
+func Lambda2[A, B any, R AnyExpr](p1 string, t1 cktype.Type[A], p2 string, t2 cktype.Type[B], fn func(Expr[A], Expr[B]) R) Lambda {
+	d1, e1 := parseTypeDesc(t1)
+	d2, e2 := parseTypeDesc(t2)
+	if e1 != nil || e2 != nil || fn == nil {
+		err := e1
+		if err == nil {
+			err = e2
+		}
+		if err == nil {
+			err = fmt.Errorf("expr.Lambda2: nil callback")
+		}
+		return buildLambda(nil, nil, err)
+	}
+	return buildLambda([]string{p1, p2}, fn(Expr[A]{ast.LambdaParamNode(p1, d1)}, Expr[B]{ast.LambdaParamNode(p2, d2)}), nil)
+}
+func Lambda3[A, B, C any, R AnyExpr](p1 string, t1 cktype.Type[A], p2 string, t2 cktype.Type[B], p3 string, t3 cktype.Type[C], fn func(Expr[A], Expr[B], Expr[C]) R) Lambda {
+	d1, e1 := parseTypeDesc(t1)
+	d2, e2 := parseTypeDesc(t2)
+	d3, e3 := parseTypeDesc(t3)
+	if e1 != nil || e2 != nil || e3 != nil || fn == nil {
+		err := e1
+		if err == nil {
+			err = e2
+		}
+		if err == nil {
+			err = e3
+		}
+		if err == nil {
+			err = fmt.Errorf("expr.Lambda3: nil callback")
+		}
+		return buildLambda(nil, nil, err)
+	}
+	return buildLambda([]string{p1, p2, p3}, fn(Expr[A]{ast.LambdaParamNode(p1, d1)}, Expr[B]{ast.LambdaParamNode(p2, d2)}, Expr[C]{ast.LambdaParamNode(p3, d3)}), nil)
 }

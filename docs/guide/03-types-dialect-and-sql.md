@@ -3,13 +3,13 @@
 ## ClickHouse 26.3 Types & Dialect
 
 - Exact numerics & temporals: `cktype.Decimal` (pointer-free `[4]uint64` representation), `Int128/256`, `UInt128/256`, `BFloat16`, `Date`, `Date32`, `DateTime64`, `Ticks64`, `UUID`, `Nullable[T]`, `Optional[T]`.
-- Semi-structured & vectors: `cktype.JSONDoc` with `expr.JSONPath[T]` / `expr.JSONSubObject`, `Variant`, `Dynamic`, `QBit[E]`.
-- ClickHouse SQL: `FINAL` (restricted to `CapFinalizable`), `SAMPLE`, `PREWHERE`, `GLOBAL IN`, `ARRAY JOIN`, `WITH FILL`, `LIMIT BY`, `WITH TOTALS`, `WINDOW` (`ROWS` & `RANGE`), `MaterializedView`.
+- Semi-structured & vectors: `cktype.JSONDoc` with `expr.JSONPath[T]`, `Variant`, `Dynamic`, `QBit[E]`.
+- ClickHouse SQL: `FINAL` (restricted to `CapFinalizable`), `SAMPLE`, `PREWHERE`, `IN`/`NOT IN` subqueries (including tuple arity checks & external-table propagation), `IfNullOpt`/`CoalesceOpt`, `HasAny`/`ArrayAt`/`Lambda1..3`/`ArrayExists`, `WITH TOTALS`, `WINDOW` (`ROWS`), `QUALIFY`.
 
 ## Safe Raw SQL (`cksql`), Admin (`ckadmin`), and Plugins
 
 - `cksql.SQL` requires a compile-time string constant (`SQLText`) and binds typed expressions, identifiers (`cksql.Ident`), tables, and parameters (`cksql.Param`). Use `cksql.Embed` for embedded `.sql` templates.
-- `ckadmin` compiles `LightweightDelete`, `AlterTable`, `Optimize`, `AttachPartition`/`DetachPartition`, `DropView`, `KillQuery`, and transaction statements.
+- `ckadmin` compiles `LightweightDelete`, `Optimize`, `KillQuery`, and transaction statements.
 - `ckexec.NewSlogPlugin` and `contrib/otel` implement `ckexec.QueryPlugin` with W3C `traceparent` propagation and diagnostic redaction.
 
 ```go

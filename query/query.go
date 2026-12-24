@@ -308,7 +308,15 @@ func (q Query[C]) Settings(kvs ...SettingKV) Query[C] {
 	return q
 }
 func (q Query[C]) Format(fmtName string) Query[C] { q.core.format = fmtName; return q }
-func (q Query[C]) ProjectionCount() int           { return len(q.core.projections) }
+func (q Query[C]) ProjectionCount() int {
+	if len(q.core.projections) > 0 {
+		return len(q.core.projections)
+	}
+	if len(q.core.externalTables) == 1 && q.core.from.Name == q.core.externalTables[0].Name && len(q.core.steps) == 0 {
+		return len(q.core.externalTables[0].Columns)
+	}
+	return 0
+}
 func (q Query[C]) selectItems() []expr.SelectItem { return q.core.projections }
 func (q Query[C]) RenderQuery(rc *ast.RenderContext, b *strings.Builder) {
 	if q.core.err != nil {

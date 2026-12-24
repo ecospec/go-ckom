@@ -34,6 +34,14 @@ func TestExprCoreFunctionsAggsAndWindows(t *testing.T) {
 	numOpt, strOpt, lcStrOpt := col("no", schema.Nullable(schema.Int64())), col("so", schema.Nullable(schema.String())), col("lcso", schema.LowCardinality(schema.Nullable(schema.String())))
 	payload, dyn, s, m := col("payload", schema.JSON()), col("dyn", schema.Dynamic()), col("s", schema.String()), col("m", schema.Map(schema.String(), schema.Int64()))
 	arrI64, vec32 := col("ai", schema.Array(schema.Int64())), col("v32", schema.Array(schema.Float32()))
+	decOpt, uidOpt := col("do", schema.Nullable(schema.Decimal(38, 18))), col("uo", schema.Nullable(schema.UUID()))
+	arrStr, arrRegLists := col("regs", schema.Array(schema.String())), col("reg_lists", schema.Array(schema.Array(schema.String())))
+	zeroUID := cktype.MustParseUUID("00000000-0000-0000-0000-000000000000")
+	regParam := expr.Param(schema.Array(schema.String()), []string{"AU"})
+	createdSec := expr.Call("toInt64", schema.Int64(), dt)
+	lam3 := expr.Lambda3("lo", schema.Int64(), "hi", schema.Int64(), "rg", schema.Array(schema.String()), func(lo, hi expr.Expr[int64], rg expr.Expr[[]string]) expr.Bool {
+		return createdSec.GteExpr(lo).And(createdSec.LteExpr(hi), expr.HasAny(rg, regParam))
+	})
 
 	for _, tc := range []struct {
 		e    expr.AnyExpr
@@ -53,6 +61,14 @@ func TestExprCoreFunctionsAggsAndWindows(t *testing.T) {
 		{expr.ExtractType(dyn, schema.Array(schema.Int64())), "`t`.`dyn`.`Array(Int64)`"},
 		{expr.AddInterval(ts, cktype.MustNewInterval(5, cktype.Minute)), "(`t`.`ts` + INTERVAL 5 Minute)"},
 		{expr.IfNull(s, "x"), "ifNull(`t`.`s`, {ckp_1:String})"},
+		{expr.IfNullOpt(uidOpt, zeroUID), "ifNull(`t`.`uo`, {ckp_1:UUID})"},
+		{expr.IfNullOptExpr(uidOpt, expr.Lit(schema.UUID(), zeroUID)), "ifNull(`t`.`uo`, toUUID('00000000-0000-0000-0000-000000000000'))"},
+		{expr.Sum(expr.CoalesceOpt(decOpt, expr.ToDecimal128(expr.Lit(schema.String(), "0"), 18))), "sum(coalesce(`t`.`do`, toDecimal128('0', 18)))"},
+		{expr.HasAny(arrStr, regParam), "hasAny(`t`.`regs`, {ckp_1:Array(String)})"},
+		{expr.ArrayAt(arrStr, expr.Lit(schema.Int64(), int64(1))), "arrayElement(`t`.`regs`, 1)"},
+		{expr.CallBool("hasAll", arrStr, regParam), "hasAll(`t`.`regs`, {ckp_1:Array(String)})"},
+		{expr.ArrayExists(expr.Lambda1("x", schema.Int64(), func(x expr.Expr[int64]) expr.Bool { return x.Gt(0) }), arrI64), "arrayExists(x -> x > {ckp_1:Int64}, `t`.`ai`)"},
+		{expr.ArrayExists(lam3, arrI64, arrI64, arrRegLists), "arrayExists((lo, hi, rg) -> (toInt64(`t`.`dt`) >= lo AND toInt64(`t`.`dt`) <= hi AND hasAny(rg, {ckp_1:Array(String)})), `t`.`ai`, `t`.`ai`, `t`.`reg_lists`)"},
 		{expr.Like(s, "%a%"), "`t`.`s` LIKE {ckp_1:String}"}, {expr.ILike(strOpt, "%a%"), "`t`.`so` ILIKE {ckp_1:String}"},
 		{expr.Upper(s), "upper(`t`.`s`)"}, {expr.Lower(strOpt), "lower(`t`.`so`)"}, {expr.Contains(s, "e"), "position(`t`.`s`, {ckp_1:String}) > 0"},
 		{expr.MapAt(m, "k"), "`t`.`m`[{ckp_1:String}]"}, {expr.CosineDistance(vec32, []float32{1, 2}), "cosineDistance(`t`.`v32`, {ckp_1:Array(Float32)})"},
@@ -83,6 +99,11 @@ func TestExprCoreFunctionsAggsAndWindows(t *testing.T) {
 		expr.SumMerge(expr.Sum(price).If(a.Gt(0)).State()), a.Cast(badTyp), expr.Call("bad!", schema.Int64()),
 		expr.ToString(numOpt), expr.ToString(dyn), expr.ToString(nil), expr.If[int64](expr.Omitted(), a, a),
 		expr.Round(f, 1, 2), expr.Empty(nil), expr.AddDecimal(price, qty, 1, 2), expr.MultiplyDecimal(price, qty, 77), expr.ToDateTime64(ts, 10),
+		expr.IfNullOpt[string](nil, "x"), expr.IfNullOptExpr[string](nil, s), expr.CoalesceOpt[string](nil, s),
+		expr.HasAny[string](nil, arrStr), expr.ArrayAt[string, int64](nil, a), expr.CallBool("bad!", s), expr.CallBool("has", nil),
+		expr.ArrayExists(lam3, arrI64, arrI64),
+		expr.ArrayExists(expr.Lambda2("x", schema.Int64(), "x", schema.Int64(), func(x, y expr.Expr[int64]) expr.Bool { return x.EqExpr(y) }), arrI64, arrI64),
+		expr.ArrayExists(expr.Lambda1("bad!", schema.Int64(), func(x expr.Expr[int64]) expr.Bool { return x.Gt(0) }), arrI64),
 	} {
 		if _, err := renderRaw(bad, ast.AliasEmitInner); err == nil {
 			t.Fatalf("expected error for %T", bad)

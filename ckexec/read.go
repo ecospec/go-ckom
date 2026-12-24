@@ -25,9 +25,16 @@ type (
 	}
 )
 
-func closeStream(stream BlockStream) {
-	if stream != nil {
-		_ = stream.Close()
+func joinCloseErr(dst *error, stream BlockStream) {
+	if stream == nil {
+		return
+	}
+	if cErr := stream.Close(); cErr != nil {
+		if *dst == nil {
+			*dst = cErr
+		} else {
+			*dst = errors.Join(*dst, cErr)
+		}
 	}
 }
 func compileForDriver(drv Executor, op string, q query.Executable) (query.CompiledPlan, error) {
@@ -73,7 +80,7 @@ func Scalar[T any](ctx context.Context, drv Executor, q query.Executable, opts .
 	if err != nil {
 		return out, err
 	}
-	defer closeStream(stream)
+	defer joinCloseErr(&err, stream)
 	for {
 		blk, nErr := stream.NextBlock(ctx)
 		if errors.Is(nErr, io.EOF) {
@@ -116,7 +123,7 @@ func QueryMapped[R any](ctx context.Context, drv Executor, q query.Executable, r
 	if err != nil {
 		return Result[R]{}, err
 	}
-	defer closeStream(stream)
+	defer joinCloseErr(&err, stream)
 	if res.Rows, err = hydrateStream(ctx, stream, rp, nil); err != nil {
 		return Result[R]{}, err
 	}
@@ -128,8 +135,8 @@ func QueryMapped[R any](ctx context.Context, drv Executor, q query.Executable, r
 	}
 	return res, nil
 }
-func ReadInto[R any](ctx context.Context, drv Executor, q query.Executable, rp *RowPlan[R], dst *[]R, opts ...ExecOption) (QueryStats, error) {
-	if err := rp.Err(); err != nil {
+func ReadInto[R any](ctx context.Context, drv Executor, q query.Executable, rp *RowPlan[R], dst *[]R, opts ...ExecOption) (stats QueryStats, err error) {
+	if err = rp.Err(); err != nil {
 		return QueryStats{}, err
 	}
 	if dst == nil {
@@ -139,7 +146,7 @@ func ReadInto[R any](ctx context.Context, drv Executor, q query.Executable, rp *
 	if err != nil {
 		return QueryStats{}, err
 	}
-	defer closeStream(stream)
+	defer joinCloseErr(&err, stream)
 	rows, err := hydrateStream(ctx, stream, rp, (*dst)[:0])
 	if err != nil {
 		return QueryStats{}, err
@@ -165,27 +172,38 @@ func StreamMapped[R any](ctx context.Context, drv Executor, q query.Executable, 
 			yield(zero, err)
 			return
 		}
-		finish := func() {
-			if stream != nil {
-				closeStream(stream)
-				stream = nil
-				cancel()
+		finish := func() error {
+			if stream == nil {
+				return nil
 			}
+			cErr := stream.Close()
+			stream = nil
+			cancel()
+			return cErr
 		}
-		defer finish()
+		defer func() { _ = finish() }()
 		for {
 			blk, err := stream.NextBlock(streamCtx)
 			if err != nil {
-				if !errors.Is(err, io.EOF) {
-					finish()
-					yield(zero, err)
+				if errors.Is(err, io.EOF) {
+					if cErr := finish(); cErr != nil {
+						yield(zero, cErr)
+					}
+					return
 				}
+				if cErr := finish(); cErr != nil {
+					err = errors.Join(err, cErr)
+				}
+				yield(zero, err)
 				return
 			}
 			if blk != nil && blk.Rows() > 0 {
 				if cont, decErr := streamBlockRows(blk, rp, yield); !cont {
-					finish()
+					cErr := finish()
 					if decErr != nil {
+						if cErr != nil {
+							decErr = errors.Join(decErr, cErr)
+						}
 						yield(zero, decErr)
 					}
 					return
@@ -194,7 +212,7 @@ func StreamMapped[R any](ctx context.Context, drv Executor, q query.Executable, 
 		}
 	}
 }
-func ReadBlocks(ctx context.Context, drv Executor, q query.Executable, fn func(ColumnBlock) error, opts ...ExecOption) (QueryStats, error) {
+func ReadBlocks(ctx context.Context, drv Executor, q query.Executable, fn func(ColumnBlock) error, opts ...ExecOption) (stats QueryStats, err error) {
 	if fn == nil {
 		return QueryStats{}, validationError("read_blocks", "ckexec.ReadBlocks: nil callback", nil)
 	}
@@ -202,7 +220,7 @@ func ReadBlocks(ctx context.Context, drv Executor, q query.Executable, fn func(C
 	if err != nil {
 		return QueryStats{}, err
 	}
-	defer closeStream(stream)
+	defer joinCloseErr(&err, stream)
 	for {
 		blk, nErr := stream.NextBlock(ctx)
 		if errors.Is(nErr, io.EOF) {
