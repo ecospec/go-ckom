@@ -3,7 +3,7 @@ module github.com/ecospec/go-ckom/contrib/otel
 go 1.27
 
 require (
-	github.com/ecospec/go-ckom v0.0.0
+	github.com/ecospec/go-ckom v0.0.4
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/metric v1.47.0
 	go.opentelemetry.io/otel/sdk v1.47.0
@@ -20,5 +20,3 @@ require (
 	go.opentelemetry.io/otel/log v1.47.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 )
-
-replace github.com/ecospec/go-ckom => ../..
