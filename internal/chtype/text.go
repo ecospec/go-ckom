@@ -227,6 +227,14 @@ func appendText(out *strings.Builder, d TypeDesc, val any, mode textFormat) erro
 		if err != nil {
 			return err
 		}
+		if mode == typedSQLText {
+			out.WriteString("CAST(")
+			if err := appendText(out, member, payload, typedSQLText); err != nil {
+				return err
+			}
+			out.WriteString(" AS " + d.Format() + ")")
+			return nil
+		}
 		return appendText(out, member, payload, mode)
 	case Map:
 		rv := reflect.ValueOf(v)

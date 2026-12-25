@@ -158,9 +158,10 @@ func TestAllDriversDialectTypesAndSessions(t *testing.T) {
 			}
 
 			// External table (TSV + LowCardinality(Nullable(String)))
-			ext := query.NewExternalTable("ext_e2e", "TabSeparated", []query.ExternalTableColumn{
-				{Name: "k", TypeSQL: "Int64"}, {Name: "s", TypeSQL: "LowCardinality(Nullable(String))"},
-			}, []byte("1\t\\N\n2\thello\n"))
+			ext := query.NewExternalTable("ext_e2e", "TabSeparated", []byte("1\t\\N\n2\thello\n"),
+				query.ExternalCol("k", schema.Int64()),
+				query.ExternalCol("s", schema.LowCardinality(schema.Nullable(schema.String()))),
+			)
 			if cnt, err := ckexec.Scalar[uint64](t.Context(), drv, query.FromExternalTable(ext).Select(expr.Count())); err != nil || cnt != 2 {
 				t.Fatalf("external table count = (%d, %v)", cnt, err)
 			}
@@ -206,20 +207,44 @@ func TestClickHouse263TypesStdSQLObservabilityAndLoad(t *testing.T) {
 		t.Fatalf("slog/trace = (%d, %v, %s)", v, err, logBuf.String())
 	}
 
-	// JSON + QBit DDL + roundtrip on ClickHouse 26.3
+	// JSON + Variant + Dynamic + QBit + Ticks64 + ckadmin DDL + InsertBlock reuse on ClickHouse 26.3
 	type modernTbl struct {
 		schema.Table[modernTbl, schema.CapMergeTree]
-		ID  schema.Col[uint64]
-		Doc schema.Col[cktype.JSONDoc]
-		Vec schema.Col[cktype.QBit[float32]]
+		ID   schema.Col[uint64]
+		TsNs schema.Col[cktype.Ticks64]
+		Doc  schema.Col[cktype.JSONDoc]
+		Var  schema.Col[cktype.Variant]
+		Dyn  schema.Col[cktype.Dynamic]
+		Vec  schema.Col[cktype.QBit[float32]]
 	}
 	modern := schema.Define(uid("modern263"), func(tb *modernTbl, d *schema.Def[schema.CapMergeTree]) {
-		tb.ID, tb.Doc, tb.Vec = d.Col("id", schema.UInt64()), d.Col("doc", schema.JSON()), d.Col("vec", schema.QBit(schema.Float32(), 2))
+		tb.ID = d.Col("id", schema.UInt64())
+		tb.TsNs = d.Col("ts_ns", schema.Ticks64(9, "UTC"))
+		tb.Doc = d.Col("doc", schema.JSON())
+		tb.Var = d.Col("var", schema.Variant(schema.Int64(), schema.String()))
+		tb.Dyn = d.Col("dyn", schema.Dynamic())
+		tb.Vec = d.Col("vec", schema.QBit(schema.Float32(), 2))
 		d.Engine(schema.MergeTree())
 		d.OrderBy(tb.ID)
 	})
-	createTable(t, drv, modern)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, _ = ckexec.Run(ctx, drv, ckadmin.DropTable(modern, true).Sync())
+	})
+	if _, err := ckexec.Run(t.Context(), drv, ckadmin.CreateTable(modern, true)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ckexec.Run(t.Context(), drv, ckadmin.AddColumn(modern, "extra_tag", schema.String(), schema.Default(expr.Lit(schema.String(), "v1"))).Sync()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ckexec.Run(t.Context(), drv, ckadmin.DropColumn(modern, "extra_tag", true).Sync()); err != nil {
+		t.Fatal(err)
+	}
+	tk0, _ := cktype.Ticks64FromTime(time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC), 9, "UTC")
 	doc, _ := cktype.ParseJSONDoc([]byte(`{"env":"prod","code":200}`))
+	vInt, _ := cktype.NewVariant("Int64", int64(42))
+	dInt, _ := cktype.NewDynamic("Int64", int64(99))
 	vec, _ := cktype.NewQBit([]float32{1.5, -2.5})
 	spec, _ := query.InsertInto(modern).BatchSpec()
 	ib, err := ckexec.NewInsertBlock(t.Context(), drv, spec)
@@ -227,17 +252,85 @@ func TestClickHouse263TypesStdSQLObservabilityAndLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	wID, _ := ib.Col(modern.ID)
+	wTs, _ := ib.Col(modern.TsNs)
 	wDoc, _ := ib.Col(modern.Doc)
+	wVar, _ := ib.Col(modern.Var)
+	wDyn, _ := ib.Col(modern.Dyn)
 	wVec, _ := ib.Col(modern.Vec)
 	wID.Append(1)
+	wTs.Append(tk0)
 	wDoc.Append(doc)
+	wVar.Append(vInt)
+	wDyn.Append(dInt)
+	wVec.Append(vec)
+	if err := ib.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// Verify Commit -> Reset -> Append -> Commit reuse on InsertBlock
+	ib.Reset()
+	wID.Append(2)
+	wTs.Append(tk0)
+	wDoc.Append(doc)
+	wVar.Append(vInt)
+	wDyn.Append(dInt)
 	wVec.Append(vec)
 	if err := ib.Commit(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	_ = ib.Close()
-	if code, err := ckexec.Scalar[cktype.Nullable[int64]](t.Context(), drv, query.From(modern).Select(expr.JSONPath[int64](modern.Doc, schema.Int64(), "code"))); err != nil || !code.Valid || code.Val != 200 {
-		t.Fatalf("JSON path = (%+v, %v)", code, err)
+	if _, err := ckexec.Run(t.Context(), drv, query.InsertInto(modern).Row(
+		modern.ID.Set(3), modern.TsNs.Set(tk0), modern.Doc.Set(doc), modern.Var.Set(vInt), modern.Dyn.Set(dInt), modern.Vec.Set(vec),
+	)); err != nil {
+		t.Fatal(err)
+	}
+	type modernRow struct {
+		ID   uint64               `ch:"id"`
+		TsNs cktype.Ticks64       `ch:"ts_ns"`
+		Doc  cktype.JSONDoc       `ch:"doc"`
+		Var  cktype.Variant       `ch:"var"`
+		Dyn  cktype.Dynamic       `ch:"dyn"`
+		Vec  cktype.QBit[float32] `ch:"vec"`
+	}
+	mRes, err := ckexec.ScanStructs[modernRow](t.Context(), drv, query.From(modern).Select(modern.ID, modern.TsNs, modern.Doc, modern.Var, modern.Dyn, modern.Vec).OrderBy(modern.ID.Asc()))
+	if err != nil || len(mRes.Rows) != 3 || mRes.Rows[0].TsNs.Precision != 9 || mRes.Rows[0].TsNs.TZ != "UTC" ||
+		mRes.Rows[0].Var.Type() != "Int64" || mRes.Rows[2].Dyn.Type() != "Int64" || mRes.Rows[2].Dyn.Value() != int64(99) || !strings.Contains(mRes.Rows[0].Doc.String(), `"code":200`) {
+		t.Fatalf("modern263 ScanStructs = (%+v, %v)", mRes.Rows, err)
+	}
+	avgCode, err := ckexec.Scalar[cktype.Nullable[float64]](t.Context(), drv, query.From(modern).Select(expr.AvgOpt(expr.JSONPath[int64](modern.Doc, schema.Int64(), "code"))))
+	if err != nil || !avgCode.Valid || avgCode.Val != 200 {
+		t.Fatalf("AvgOpt(JSONPath) = (%+v, %v)", avgCode, err)
+	}
+	qDist, err := ckexec.Scalar[float64](t.Context(), drv, query.From(modern).Select(expr.CosineDistanceQBit(modern.Vec, []float32{1.5, -2.5}, 32)).Where(modern.ID.Eq(1)))
+	if err != nil || qDist > 1e-5 {
+		t.Fatalf("CosineDistanceQBit = (%v, %v)", qDist, err)
+	}
+
+	// Verify chgo JSONDoc native read/write round-trip
+	chDrvJSON := openChGo(t)
+	type chJSONTbl struct {
+		schema.Table[chJSONTbl, schema.CapMergeTree]
+		ID  schema.Col[uint64]
+		Doc schema.Col[cktype.JSONDoc]
+	}
+	chJT := schema.Define(uid("chgo_json263"), func(tb *chJSONTbl, d *schema.Def[schema.CapMergeTree]) {
+		tb.ID, tb.Doc = d.Col("id", schema.UInt64()), d.Col("doc", schema.JSON())
+		d.Engine(schema.MergeTree())
+		d.OrderBy(tb.ID)
+	})
+	createTable(t, chDrvJSON, chJT)
+	chSpec, _ := query.InsertInto(chJT).BatchSpec()
+	if err := ckexec.InsertStructs(t.Context(), chDrvJSON, chSpec, []struct {
+		ID  uint64         `ch:"id"`
+		Doc cktype.JSONDoc `ch:"doc"`
+	}{{1, doc}}); err != nil {
+		t.Fatalf("chgo JSONDoc InsertStructs: %v", err)
+	}
+	chRows, err := ckexec.ScanStructs[struct {
+		ID  uint64         `ch:"id"`
+		Doc cktype.JSONDoc `ch:"doc"`
+	}](t.Context(), chDrvJSON, query.From(chJT).Select(chJT.ID, chJT.Doc))
+	if err != nil || len(chRows.Rows) != 1 || !strings.Contains(chRows.Rows[0].Doc.String(), `"code":200`) {
+		t.Fatalf("chgo JSONDoc ScanStructs = (%+v, %v)", chRows.Rows, err)
 	}
 
 	// stdsql.Wrap over clickhouse.OpenDB
@@ -247,6 +340,12 @@ func TestClickHouse263TypesStdSQLObservabilityAndLoad(t *testing.T) {
 	w := stdsql.Wrap(db, stdsql.WithPositional())
 	if got, err := ckexec.Scalar[uint8](t.Context(), w, query.CompiledPlan{Statement: "SELECT 1"}); err != nil || got != 1 {
 		t.Fatalf("stdsql.Wrap = (%d, %v)", got, err)
+	}
+	if _, err := ckexec.Run(t.Context(), w,
+		query.InsertInto(chJT).Row(chJT.ID.Set(2), chJT.Doc.Set(doc)).Settings(query.Setting("max_insert_block_size", 1024)),
+		ckexec.WithSettings(query.Setting("async_insert", 0)),
+	); err != nil {
+		t.Fatalf("stdsql positional INSERT ... SETTINGS ... VALUES failed: %v", err)
 	}
 
 	// Optional 1M-row load test
@@ -344,9 +443,9 @@ func TestClickHouse263TypesStdSQLObservabilityAndLoad(t *testing.T) {
 	}
 	_ = ibDim.Close()
 
-	extSales := query.NewExternalTable("sales_filter0", "TabSeparated", []query.ExternalTableColumn{
+	extSales := query.NewExternalTable("sales_filter0", "TabSeparated", []byte(uSales.String()+"\n"),
 		query.ExternalCol("uid", schema.UUID()),
-	}, []byte(uSales.String()+"\n"))
+	)
 	salesSub := query.FromExternalTable(extSales)
 	preSub := query.From(recs).Select(recs.ID).Where(expr.IfNullOpt(recs.SalesUID, uZero).InSubquery(salesSub))
 	createdSec := expr.Call("toInt64", schema.Int64(), recs.CreatedAt)

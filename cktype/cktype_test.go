@@ -63,4 +63,26 @@ func TestDecimalTemporalWideAndComposites(t *testing.T) {
 		string(doc.Bytes()) != `{"a":1,"b":"x"}` || v.Type() != "Int64" || dyn.Type() != "String" || qb.Dim() != 4 {
 		t.Fatalf("composites failed: %v %v %v %v", e1, e2, e3, e4)
 	}
+	var sDoc cktype.JSONDoc
+	var sVar cktype.Variant
+	var sDyn cktype.Dynamic
+	if err := sDoc.Scan(map[string]any{"k": "v"}); err != nil || sDoc.String() != `{"k":"v"}` {
+		t.Fatalf("JSONDoc.Scan map: %v %s", err, sDoc)
+	}
+	if err := sVar.Scan(mockDriverVariant{typ: "Int64", val: int64(99)}); err != nil || sVar.Type() != "Int64" || sVar.Value() != int64(99) {
+		t.Fatalf("Variant.Scan: %v %+v", err, sVar)
+	}
+	if err := sDyn.Scan(mockDriverVariant{nilVal: true}); err != nil || !sDyn.IsNull() {
+		t.Fatalf("Dynamic.Scan nil: %v %+v", err, sDyn)
+	}
 }
+
+type mockDriverVariant struct {
+	typ    string
+	val    any
+	nilVal bool
+}
+
+func (m mockDriverVariant) Nil() bool    { return m.nilVal }
+func (m mockDriverVariant) Type() string { return m.typ }
+func (m mockDriverVariant) Any() any     { return m.val }

@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -46,11 +47,18 @@ type (
 		Type          chtype.TypeDesc
 		err           error
 	}
+	ExternalColDef interface {
+		externalColMeta() ExternalTableColumn
+	}
+	ExternalColRef[T any] struct {
+		col ExternalTableColumn
+	}
 	ExternalTableSpec struct {
 		Name, Format string
 		Columns      []ExternalTableColumn
 		Data         []byte
 		sourceID     uint64
+		colSrc       *ast.ColSource
 		err          error
 	}
 	Executable interface {
@@ -65,6 +73,8 @@ type (
 		RequiredCaps   DriverCapabilities
 		WithTotals     bool
 		ExternalTables []ExternalTableSpec
+		target         CompileTarget
+		rerender       func(CompileTarget, []SettingKV) (CompiledPlan, error)
 	}
 	InsertColSpec struct {
 		Index         int
@@ -112,7 +122,7 @@ func StdSQLTarget(positional ...bool) CompileTarget {
 	if len(positional) > 0 && positional[0] {
 		d = ParamPositionalQMark
 	}
-	return CompileTarget{d, "ckp_", SettingsInlineForced}
+	return CompileTarget{d, "ckp_", SettingsInlineAll}
 }
 func WithTarget(t CompileTarget) CompileOption { return func(dst *CompileTarget) { *dst = t } }
 func WithParamDialect(d ParamDialect) CompileOption {
@@ -141,9 +151,29 @@ func ConvertParams(in []ast.BoundParam) []BoundParam {
 	}
 	return out
 }
-func Setting(key string, value any) SettingKV { return SettingKV{key, value} }
-func NewExternalTable(name, format string, cols []ExternalTableColumn, data []byte) ExternalTableSpec {
-	return ExternalTableSpec{name, format, slices.Clone(cols), slices.Clone(data), nextCTESourceID.Add(1) + 3_000_000, nil}
+func Setting(key string, value any) SettingKV                      { return SettingKV{key, value} }
+func (c ExternalTableColumn) externalColMeta() ExternalTableColumn { return c }
+func (c ExternalColRef[T]) externalColMeta() ExternalTableColumn   { return c.col }
+
+// NewExternalTable constructs an immutable external table specification for
+// ClickHouse external data joins and IN subqueries.
+func NewExternalTable(name, format string, data []byte, cols ...ExternalColDef) ExternalTableSpec {
+	id := nextCTESourceID.Add(1) + 3_000_000
+	colSlice := make([]ExternalTableColumn, len(cols))
+	for i, c := range cols {
+		if c == nil {
+			return ExternalTableSpec{Name: name, Format: format, err: fmt.Errorf("query.NewExternalTable(%q): nil column %d", name, i)}
+		}
+		colSlice[i] = c.externalColMeta()
+	}
+	return ExternalTableSpec{
+		Name:     name,
+		Format:   format,
+		Columns:  colSlice,
+		Data:     slices.Clone(data),
+		sourceID: id,
+		colSrc:   &ast.ColSource{ID: id, Name: name},
+	}
 }
 func parseTypeDesc(ctx string, typ cktype.AnyType) (chtype.TypeDesc, error) {
 	if typ == nil || !typ.Valid() {
@@ -155,9 +185,12 @@ func parseTypeDesc(ctx string, typ cktype.AnyType) (chtype.TypeDesc, error) {
 	}
 	return td, nil
 }
-func ExternalCol(name string, typ cktype.AnyType) ExternalTableColumn {
+
+// ExternalCol declares a strongly typed external table column definition
+// usable with NewExternalTable and ExternalTableSpec.Col.
+func ExternalCol[T any](name string, typ cktype.Type[T]) ExternalColRef[T] {
 	td, err := parseTypeDesc("query.ExternalCol("+name+")", typ)
-	return ExternalTableColumn{name, td.Format(), td, err}
+	return ExternalColRef[T]{ExternalTableColumn{name, td.Format(), td, err}}
 }
 func validateExternalTable(ext ExternalTableSpec) error {
 	if err := cmp.Or(ext.err, sqllex.ValidateIdentifierRole(ext.Name, "external table")); err != nil {
@@ -188,7 +221,320 @@ func validateExternalTable(ext ExternalTableSpec) error {
 	}
 	return nil
 }
-func (p CompiledPlan) ToSQL(...CompileOption) (CompiledPlan, error) { return p, nil }
+
+// WithCompiler attaches target metadata and an AST rerender closure to p so the
+// plan can be re-compiled losslessly for other CompileTargets or inline settings.
+func (p CompiledPlan) WithCompiler(target CompileTarget, rerender func(CompileTarget, []SettingKV) (CompiledPlan, error)) CompiledPlan {
+	p.target, p.rerender = target, rerender
+	return p
+}
+
+// ToSQL adapts a CompiledPlan to the requested CompileTarget (defaulting to p's
+// existing target when opts is empty, or DefaultTarget for literal plans).
+func (p CompiledPlan) ToSQL(opts ...CompileOption) (CompiledPlan, error) {
+	if len(opts) == 0 && p.rerender != nil {
+		return p, nil
+	}
+	target := p.target
+	if target.ParamDialect == 0 {
+		target = DefaultTarget()
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&target)
+		}
+	}
+	target.ParamDialect, target.ParamPrefix = cmp.Or(target.ParamDialect, ParamClickHouseNative), cmp.Or(target.ParamPrefix, "ckp_")
+	return p.compileTo(target, nil)
+}
+
+// CompileForTarget compiles q for target, merging any runtime extraSettings into
+// UserSettings (and rendering them inline into SQL when target.SettingsMode == SettingsInlineAll).
+func CompileForTarget(q Executable, target CompileTarget, extraSettings ...SettingKV) (CompiledPlan, error) {
+	if q == nil {
+		return CompiledPlan{}, fmt.Errorf("query: nil Executable")
+	}
+	target.ParamDialect, target.ParamPrefix = cmp.Or(target.ParamDialect, ParamClickHouseNative), cmp.Or(target.ParamPrefix, "ckp_")
+	if err := ValidateSettings(extraSettings); err != nil {
+		return CompiledPlan{}, err
+	}
+	if p, ok := q.(CompiledPlan); ok {
+		return p.compileTo(target, extraSettings)
+	}
+	plan, err := q.ToSQL(WithTarget(target))
+	if err != nil || len(extraSettings) == 0 {
+		return plan, err
+	}
+	return plan.compileTo(target, extraSettings)
+}
+
+func mergeSettingKVs(base, extra []SettingKV) []SettingKV {
+	if len(extra) == 0 {
+		return slices.Clone(base)
+	}
+	out := make([]SettingKV, 0, len(base)+len(extra))
+	idxByKey := make(map[string]int, len(base)+len(extra))
+	for _, kv := range base {
+		idxByKey[kv.Key] = len(out)
+		out = append(out, kv)
+	}
+	for _, kv := range extra {
+		if idx, ok := idxByKey[kv.Key]; ok {
+			out[idx].Value = kv.Value
+		} else {
+			idxByKey[kv.Key] = len(out)
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+func formatSettingsPairs(mode SettingsMode, forced map[string]any, user []SettingKV) []string {
+	if mode == SettingsWireOutOfBand || (len(forced) == 0 && (mode == SettingsInlineForced || len(user) == 0)) {
+		return nil
+	}
+	merged := make(map[string]any, len(forced)+len(user))
+	if mode == SettingsInlineAll {
+		for _, kv := range user {
+			merged[kv.Key] = kv.Value
+		}
+	}
+	maps.Copy(merged, forced)
+	if len(merged) == 0 {
+		return nil
+	}
+	pairs := make([]string, 0, len(merged))
+	for _, k := range slices.Sorted(maps.Keys(merged)) {
+		pairs = append(pairs, k+" = "+formatSettingValue(merged[k]))
+	}
+	return pairs
+}
+
+func (p CompiledPlan) compileTo(target CompileTarget, extra []SettingKV) (CompiledPlan, error) {
+	if p.target == target && len(extra) == 0 && p.rerender != nil {
+		return p, nil
+	}
+	if p.rerender != nil {
+		return p.rerender(target, extra)
+	}
+	clean, err := sqllex.ValidateSingleStatement(p.Statement)
+	if err != nil {
+		return CompiledPlan{}, err
+	}
+	out := p
+	out.Statement = clean
+	out.UserSettings = mergeSettingKVs(p.UserSettings, extra)
+	if err := ValidateSettings(out.UserSettings); err != nil {
+		return CompiledPlan{}, err
+	}
+	if target.ParamDialect == ParamPositionalQMark && len(out.OrderedParams) > 0 {
+		byName := make(map[string]BoundParam, len(out.OrderedParams))
+		for _, bp := range out.OrderedParams {
+			if bp.Name != "" {
+				byName[bp.Name] = bp
+			}
+		}
+		rw, names, changed, err := sqllex.RewriteNamedSlotsToQMark(out.Statement, func(n string) bool {
+			_, ok := byName[n]
+			return ok
+		})
+		if err != nil {
+			return CompiledPlan{}, err
+		}
+		if changed {
+			reordered := make([]BoundParam, len(names))
+			for i, nm := range names {
+				bp := byName[nm]
+				bp.Ordinal = i + 1
+				reordered[i] = bp
+			}
+			out.Statement = rw
+			out.OrderedParams = reordered
+			out.RequiredCaps &^= CapNativeParams
+		}
+	}
+	if pairs := formatSettingsPairs(target.SettingsMode, out.ForcedSettings, out.UserSettings); len(pairs) > 0 {
+		if out.Statement, err = sqllex.MergeSettingsClause(out.Statement, pairs); err != nil {
+			return CompiledPlan{}, err
+		}
+	}
+	out.target = target
+	return out, nil
+}
+
+// SQLDriverValue lowers a compiled BoundParam to a Go value ready for standard
+// database/sql parameter binding without leaking ClickHouse type descriptors to transport adapters.
+func (p BoundParam) SQLDriverValue(positional bool) (any, error) {
+	v := p.Value
+	if av, ok := v.(interface{ AnyValue() (any, bool) }); ok {
+		if inner, valid := av.AnyValue(); !valid {
+			v = nil
+		} else {
+			v = inner
+		}
+	}
+	if positional && v != nil && p.HTTPText != "" && p.Type.Valid() {
+		if chtype.UnwrapValueType(p.Type).Kind() == chtype.DateTime64 {
+			return p.HTTPText, nil
+		}
+	}
+	return lowerSQLDriverValue(v)
+}
+
+func lowerSQLDriverValue(v any) (any, error) {
+	if v == nil {
+		return nil, nil
+	}
+	if av, ok := v.(interface{ AnyValue() (any, bool) }); ok {
+		inner, valid := av.AnyValue()
+		if !valid {
+			return nil, nil
+		}
+		return lowerSQLDriverValue(inner)
+	}
+	if sv, ok := v.(interface{ SQLValue() (any, error) }); ok {
+		return sv.SQLValue()
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Slice:
+		if rv.Type().Elem().Kind() == reflect.Uint8 {
+			return v, nil
+		}
+		if !needsCompositeSQLLower(rv.Type().Elem()) {
+			return v, nil
+		}
+		out := make([]any, rv.Len())
+		for i := range rv.Len() {
+			elem, err := lowerSQLDriverValue(rv.Index(i).Interface())
+			if err != nil {
+				return nil, err
+			}
+			out[i] = elem
+		}
+		return out, nil
+	case reflect.Map:
+		if !needsCompositeSQLLower(rv.Type().Key()) && !needsCompositeSQLLower(rv.Type().Elem()) {
+			return v, nil
+		}
+		out := make(map[any]any, rv.Len())
+		for it := rv.MapRange(); it.Next(); {
+			k, err := lowerSQLDriverValue(it.Key().Interface())
+			if err != nil {
+				return nil, err
+			}
+			val, err := lowerSQLDriverValue(it.Value().Interface())
+			if err != nil {
+				return nil, err
+			}
+			out[k] = val
+		}
+		return out, nil
+	}
+	return v, nil
+}
+
+var (
+	anyValuerReflectType = reflect.TypeFor[interface{ AnyValue() (any, bool) }]()
+	sqlValuerReflectType = reflect.TypeFor[interface{ SQLValue() (any, error) }]()
+)
+
+func needsCompositeSQLLower(t reflect.Type) bool {
+	if t.Implements(anyValuerReflectType) || t.Implements(sqlValuerReflectType) {
+		return true
+	}
+	switch t.Kind() {
+	case reflect.Slice, reflect.Array, reflect.Pointer:
+		return needsCompositeSQLLower(t.Elem())
+	case reflect.Map:
+		return needsCompositeSQLLower(t.Key()) || needsCompositeSQLLower(t.Elem())
+	}
+	return false
+}
+
+// WireParams validates p.Statement as a single SQL statement and extracts
+// deduplicated wire-protocol parameter key/value slices (unescaped for
+// HTTP/clickhouse-go, or FieldDump-quoted for ch-go Native TCP).
+func (p CompiledPlan) WireParams(unescapeNative bool) (string, []string, []string, error) {
+	stmt, err := sqllex.ValidateSingleStatement(p.Statement)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	if len(p.OrderedParams) == 0 {
+		return stmt, nil, nil, nil
+	}
+	seen := make(map[string]string, len(p.OrderedParams))
+	keys := make([]string, 0, len(p.OrderedParams))
+	vals := make([]string, 0, len(p.OrderedParams))
+	for _, bp := range p.OrderedParams {
+		if !sqllex.ValidKeyName(bp.Name) {
+			return "", nil, nil, fmt.Errorf("invalid param %q", bp.Name)
+		}
+		var val string
+		switch {
+		case strings.EqualFold(bp.TypeSQL, "Identifier"):
+			val = cmp.Or(bp.HTTPText, strings.TrimSuffix(strings.TrimPrefix(bp.NativeText, "'"), "'"))
+			if err = sqllex.ValidateIdentifier(val); err != nil {
+				return "", nil, nil, fmt.Errorf("param %q: %w", bp.Name, err)
+			}
+			if !unescapeNative {
+				val = "'" + val + "'"
+			}
+		case bp.NativeText != "":
+			val, err = sqllex.ValidateNativeFieldDump(bp.NativeText, unescapeNative)
+		case bp.HTTPText != "":
+			if strings.ContainsAny(bp.HTTPText, "\x00\n\r\t") {
+				err = fmt.Errorf("raw control characters in HTTPText")
+			} else if unescapeNative {
+				val = bp.HTTPText
+			} else {
+				val = sqllex.QuoteNativeFieldDump(bp.HTTPText)
+			}
+		case bp.Value == "":
+			if !unescapeNative {
+				val = "''"
+			}
+		default:
+			err = fmt.Errorf("missing encoded param text")
+		}
+		if err != nil {
+			return "", nil, nil, fmt.Errorf("param %q: %w", bp.Name, err)
+		}
+		if prev, dup := seen[bp.Name]; dup {
+			if prev != val {
+				return "", nil, nil, fmt.Errorf("conflicting duplicate param %q", bp.Name)
+			}
+			continue
+		}
+		seen[bp.Name] = val
+		keys = append(keys, bp.Name)
+		vals = append(vals, val)
+	}
+	return stmt, keys, vals, nil
+}
+
+// ValidateName validates ClickHouse protocol tokens ("query_id", "session_id",
+// "identifier", or "key") using the SQL compiler's lexical rules.
+func ValidateName(role, value string) error {
+	switch role {
+	case "query_id":
+		return sqllex.ValidateQueryID(value)
+	case "session_id":
+		return sqllex.ValidateSessionID(value)
+	case "key":
+		if sqllex.ValidKeyName(value) {
+			return nil
+		}
+		return fmt.Errorf("invalid setting %q", value)
+	default:
+		return sqllex.ValidateIdentifier(value)
+	}
+}
+
+// MergeSettingsSQL merges inline SETTINGS pairs into a validated ClickHouse SQL statement.
+func MergeSettingsSQL(stmt string, mode SettingsMode, forced map[string]any, user []SettingKV) (string, error) {
+	return sqllex.MergeSettingsClause(stmt, formatSettingsPairs(mode, forced, user))
+}
 func (p CompiledPlan) EffectiveSettings() map[string]any {
 	out := make(map[string]any, len(p.UserSettings)+len(p.ForcedSettings))
 	for _, kv := range p.UserSettings {
@@ -237,11 +583,13 @@ func AppendInlineSettings(b *strings.Builder, mode SettingsMode, forced map[stri
 		b.WriteString(k + " = " + formatSettingValue(merged[k]))
 	}
 }
-func buildPlan(rc *ast.RenderContext, b *strings.Builder, target CompileTarget, p CompiledPlan, format string) (CompiledPlan, error) {
+func finalizeRenderedPlan(rc *ast.RenderContext, b *strings.Builder, target CompileTarget, p CompiledPlan, appendTrailingSettings bool, format string) (CompiledPlan, error) {
 	if rc.Err != nil {
 		return CompiledPlan{}, rc.Err
 	}
-	AppendInlineSettings(b, target.SettingsMode, rc.ForcedSettings, p.UserSettings)
+	if appendTrailingSettings {
+		AppendInlineSettings(b, target.SettingsMode, rc.ForcedSettings, p.UserSettings)
+	}
 	if format != "" {
 		b.WriteString(" FORMAT " + format)
 	}
@@ -261,8 +609,11 @@ func buildPlan(rc *ast.RenderContext, b *strings.Builder, target CompileTarget, 
 	if len(rc.Params) > 0 && target.ParamDialect == ParamClickHouseNative {
 		p.RequiredCaps |= CapNativeParams
 	}
-	p.Statement, p.OrderedParams, p.ForcedSettings = sqlText, ConvertParams(rc.Params), rc.ForcedSettings
+	p.Statement, p.OrderedParams, p.ForcedSettings, p.target = sqlText, ConvertParams(rc.Params), rc.ForcedSettings, target
 	return p, nil
+}
+func buildPlan(rc *ast.RenderContext, b *strings.Builder, target CompileTarget, p CompiledPlan, format string) (CompiledPlan, error) {
+	return finalizeRenderedPlan(rc, b, target, p, true, format)
 }
 func capsFromTypeDesc(d chtype.TypeDesc) (c DriverCapabilities) {
 	switch d.Kind() {
@@ -277,7 +628,7 @@ func capsFromTypeDesc(d chtype.TypeDesc) (c DriverCapabilities) {
 		for _, v := range d.Variants() {
 			c |= capsFromTypeDesc(v)
 		}
-	case chtype.Array, chtype.Nullable, chtype.LowCardinality:
+	case chtype.Array, chtype.Nullable, chtype.LowCardinality, chtype.SimpleAggregateFunction:
 		return capsFromTypeDesc(d.Elem())
 	case chtype.Map:
 		return capsFromTypeDesc(d.Key()) | capsFromTypeDesc(d.Value())

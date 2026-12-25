@@ -130,8 +130,9 @@ func TestSelectJoinsCTEsMVAndInsert(t *testing.T) {
 	assertHas(t, mustPlan(t, query.From(probes).Select(probes.ProbeID, c2)).Statement, "WITH 10 AS `c1`, (`c1` + 20) AS `c2`")
 	tCTE := query.CTE("m", query.From(probes).Select(probes.ProbeID))
 	assertHas(t, mustPlan(t, query.FromCTE(tCTE).Select(tCTE.Col(probes.ProbeID))).Statement, "WITH `m` AS (SELECT")
-	ext := query.NewExternalTable("ext_p", "TabSeparated", []query.ExternalTableColumn{query.ExternalCol("probe_id", schema.String())}, []byte("p1\n"))
-	sub := query.Subquery("s", query.From(probes).InnerJoin(ext, probes.ProbeID.EqExpr(ext.Col(probes.ProbeID))).Select(probes.ProbeID).Settings(query.Setting("max_threads", 2)))
+	extProbeID := query.ExternalCol("probe_id", schema.String())
+	ext := query.NewExternalTable("ext_p", "TabSeparated", []byte("p1\n"), extProbeID)
+	sub := query.Subquery("s", query.From(probes).InnerJoin(ext, probes.ProbeID.EqExpr(ext.Col(extProbeID))).Select(probes.ProbeID).Settings(query.Setting("max_threads", 2)))
 	outerP := mustPlan(t, query.FromSubquery(sub).Distinct().Select(sub.Col(probes.ProbeID)).Settings(query.Setting("max_threads", 8)).Format("JSONEachRow"))
 	if len(outerP.ExternalTables) != 1 || outerP.RequiredCaps&query.CapExternalTables == 0 || outerP.EffectiveSettings()["max_threads"] != 8 {
 		t.Fatalf("Subquery/Ext meta mismatch: %+v", outerP)
@@ -160,6 +161,12 @@ func TestSelectJoinsCTEsMVAndInsert(t *testing.T) {
 	if spec, err := query.InsertInto(probes).Columns(probes.ProbeID, probes.Signal).BatchSpec(); err != nil || spec.Statement != "INSERT INTO `probes` (`probe_id`, `signal`) FORMAT Native" {
 		t.Fatalf("BatchSpec: %v %+v", err, spec)
 	}
+	if defSpec, err := query.InsertInto(probes).BatchSpec(); err != nil || strings.Contains(defSpec.Statement, "raw_payload") || strings.Contains(defSpec.Statement, "`day`") {
+		t.Fatalf("default BatchSpec must exclude EPHEMERAL and MATERIALIZED columns: err=%v stmt=%s", err, defSpec.Statement)
+	}
+	if ephSpec, err := query.InsertInto(probes).Columns(probes.ProbeID, probes.RawPayload).BatchSpec(); err != nil || !strings.Contains(ephSpec.Statement, "`raw_payload`") {
+		t.Fatalf("explicit Columns BatchSpec must allow EPHEMERAL column: err=%v stmt=%s", err, ephSpec.Statement)
+	}
 
 	expectErrs(t, "Code 43", query.InsertInto(rollup).Columns(rollup.TenantID, rollup.SumState).FromSelect(query.From(probes).Select(probes.ProbeID, expr.Sum(probes.Signal).If(cond).State()).GroupBy(probes.ProbeID)))
 	expectErrs(t, "",
@@ -171,6 +178,49 @@ func TestSelectJoinsCTEsMVAndInsert(t *testing.T) {
 		query.From(probes).Select(probes.ProbeID).Where(probes.ProbeID.InSubquery(nil)),
 		query.From(probes).Select(probes.ProbeID).Where(expr.Tuple(probes.ProbeID, probes.Status).InSubquery(query.From(probes).Select(probes.ProbeID))),
 	)
+
+	devEvents := schema.DefineIn("db_dev", "events", func(t *ProbesTable, d *schema.Def[schema.CapFinalizable]) {
+		t.ProbeID = d.Col("probe_id", schema.String())
+		t.RecordedAt = d.Col("recorded_at", schema.DateTime64(3, "UTC"))
+		d.Engine(schema.ReplacingMergeTree(t.RecordedAt))
+		d.OrderBy(t.ProbeID)
+	})
+	userEvents := schema.DefineIn("db_user", "events", func(t *ProbesTable, d *schema.Def[schema.CapFinalizable]) {
+		t.ProbeID = d.Col("probe_id", schema.String())
+		t.RecordedAt = d.Col("recorded_at", schema.DateTime64(3, "UTC"))
+		d.Engine(schema.ReplacingMergeTree(t.RecordedAt))
+		d.OrderBy(t.ProbeID)
+	})
+	expectErrs(t, "disambiguate with .As",
+		query.From(devEvents).InnerJoin(userEvents, devEvents.ProbeID.EqExpr(userEvents.ProbeID)).Select(devEvents.ProbeID),
+		query.From(devEvents.As("e")).InnerJoin(userEvents.As("e"), devEvents.As("e").ProbeID.EqExpr(userEvents.As("e").ProbeID)).Select(devEvents.As("e").ProbeID),
+		query.From(devEvents).Select(userEvents.ProbeID),
+		query.From(devEvents).Select(devEvents.ProbeID).Where(devEvents.ProbeID.InSubquery(
+			query.From(userEvents).Select(userEvents.ProbeID).Where(userEvents.ProbeID.EqExpr(devEvents.ProbeID)),
+		)),
+	)
+	expectErrs(t, "self-join",
+		query.From(spans).InnerJoin(spans, spans.SpanID.EqExpr(spans.ParentID)).Select(spans.SpanID),
+	)
+	de, ue := devEvents.As("de"), userEvents.As("ue")
+	crossPlan := mustPlan(t, query.From(de).InnerJoin(ue, de.ProbeID.EqExpr(ue.ProbeID)).Select(de.ProbeID, ue.ProbeID.As("u_pid")))
+	assertHas(t, crossPlan.Statement, "FROM `db_dev`.`events` AS `de` INNER JOIN `db_user`.`events` AS `ue` ON `de`.`probe_id` = `ue`.`probe_id`")
+
+	wildSpans := mustPlan(t, query.From(spans))
+	if wildSpans.RequiredCaps&query.CapJSON == 0 {
+		t.Fatalf("SELECT * on table with JSON column must require CapJSON, got 0x%x", wildSpans.RequiredCaps)
+	}
+
+	// Verify compiler-owned INSERT ... SETTINGS ... VALUES placement and cross-dialect re-compilation.
+	insPre := mustPlan(t, query.InsertInto(probes).Columns(probes.ProbeID, probes.RecordedAt).Row(probes.ProbeID.Set("p1"), probes.RecordedAt.Set(time.Date(2026, 3, 10, 14, 20, 30, 456_000_000, time.UTC))).Settings(query.Setting("max_insert_block_size", 1024)))
+	insPos, err := query.CompileForTarget(insPre, query.StdSQLTarget(true), query.Setting("async_insert", 0))
+	if err != nil {
+		t.Fatalf("CompileForTarget INSERT VALUES: %v", err)
+	}
+	assertHas(t, insPos.Statement, "INSERT INTO `probes` (`probe_id`, `recorded_at`) SETTINGS async_insert = 0, max_insert_block_size = 1024 VALUES (?, ?)")
+	if v1, err := insPos.OrderedParams[1].SQLDriverValue(true); err != nil || v1 != "2026-03-10 14:20:30.456" {
+		t.Fatalf("SQLDriverValue DateTime64 positional = (%v, %v)", v1, err)
+	}
 }
 
 func TestCompileFailProofs(t *testing.T) {

@@ -62,12 +62,12 @@ func TestStrictUnidirectionalDAG(t *testing.T) {
 		modPath + "/schema":                  {"/cktype", "/expr", "/internal/ast", "/internal/chtype", "/internal/sqllex"},
 		modPath + "/query":                   {"/cktype", "/expr", "/schema", "/internal/ast", "/internal/chtype", "/internal/sqllex"},
 		modPath + "/cksql":                   {"/cktype", "/expr", "/query", "/internal/ast", "/internal/chtype", "/internal/sqllex"},
-		modPath + "/ckadmin":                 {"/expr", "/schema", "/query", "/internal/ast", "/internal/chtype", "/internal/sqllex"},
-		modPath + "/ckexec":                  {"/cktype", "/expr", "/schema", "/query", "/ckadmin", "/internal/ast", "/internal/chtype", "/internal/errcodes", "/internal/sqllex"},
-		modPath + "/ckexec/internal/drvutil": {"/cktype", "/query", "/ckexec", "/internal/errcodes", "/internal/sqllex"},
-		modPath + "/ckexec/clickhousev2":     {"/cktype", "/query", "/ckexec", "/ckexec/internal/drvutil", "/internal/errcodes", "/internal/sqllex"},
-		modPath + "/ckexec/chgo":             {"/cktype", "/query", "/ckexec", "/ckexec/internal/drvutil", "/internal/errcodes", "/internal/sqllex"},
-		modPath + "/ckexec/stdsql":           {"/cktype", "/query", "/ckadmin", "/ckexec", "/internal/chtype", "/internal/sqllex"},
+		modPath + "/ckadmin":                 {"/cktype", "/expr", "/schema", "/query", "/internal/ast", "/internal/chtype", "/internal/sqllex"},
+		modPath + "/ckexec":                  {"/cktype", "/expr", "/schema", "/query", "/ckadmin", "/internal/errcodes"},
+		modPath + "/ckexec/internal/drvutil": {"/cktype", "/query", "/ckexec", "/internal/errcodes"},
+		modPath + "/ckexec/clickhousev2":     {"/cktype", "/query", "/ckexec", "/ckexec/internal/drvutil"},
+		modPath + "/ckexec/chgo":             {"/cktype", "/query", "/ckexec", "/ckexec/internal/drvutil"},
+		modPath + "/ckexec/stdsql":           {"/cktype", "/query", "/ckexec", "/ckexec/internal/drvutil"},
 	}
 	var allPkgs []string
 	for p := range allowed {
@@ -121,8 +121,8 @@ func TestExportedAPISnapshotAndBudgets(t *testing.T) {
 		dir    string
 		budget int
 	}{
-		{".", 1}, {"cktype", 200}, {"expr", 165}, {"schema", 160}, {"query", 110}, {"cksql", 12},
-		{"ckadmin", 45}, {"ckexec", 170}, {"ckexec/clickhousev2", 25}, {"ckexec/chgo", 25}, {"ckexec/stdsql", 15},
+		{".", 1}, {"cktype", 200}, {"expr", 190}, {"schema", 180}, {"query", 140}, {"cksql", 12},
+		{"ckadmin", 60}, {"ckexec", 170}, {"ckexec/clickhousev2", 25}, {"ckexec/chgo", 25}, {"ckexec/stdsql", 20},
 	}
 	var got []string
 	for _, pb := range pkgs {

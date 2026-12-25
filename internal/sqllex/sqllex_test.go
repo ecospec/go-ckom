@@ -46,4 +46,29 @@ func TestSQLLexCore(t *testing.T) {
 	if _, err := sqllex.QuoteBacktick("bad\x00"); err == nil {
 		t.Fatal("expected control byte error")
 	}
+
+	for _, tc := range []struct {
+		in    string
+		pairs []string
+		want  string
+	}{
+		{"SELECT 1", []string{"max_threads = 1"}, "SELECT 1 SETTINGS max_threads = 1"},
+		{"SELECT 1 -- trailing", []string{"max_threads = 1"}, "SELECT 1 SETTINGS max_threads = 1 -- trailing"},
+		{"SELECT 1 SETTINGS a = 1", []string{"b = 2"}, "SELECT 1 SETTINGS a = 1, b = 2"},
+		{"INSERT INTO `t` (`id`) VALUES (1)", []string{"async_insert = 0"}, "INSERT INTO `t` (`id`) SETTINGS async_insert = 0 VALUES (1)"},
+		{"INSERT INTO `t` (`id`) SETTINGS a = 1 VALUES (1)", []string{"async_insert = 0"}, "INSERT INTO `t` (`id`) SETTINGS a = 1, async_insert = 0 VALUES (1)"},
+		{"SELECT 1 FORMAT TabSeparated", []string{"max_threads = 1"}, "SELECT 1 SETTINGS max_threads = 1 FORMAT TabSeparated"},
+		{"BEGIN TRANSACTION", []string{"async_insert = 0"}, "BEGIN TRANSACTION"},
+	} {
+		if got, err := sqllex.MergeSettingsClause(tc.in, tc.pairs); err != nil || got != tc.want {
+			t.Fatalf("MergeSettingsClause(%q) = (%q, %v), want %q", tc.in, got, err, tc.want)
+		}
+	}
+
+	rw, names, ok, err := sqllex.RewriteNamedSlotsToQMark("SELECT '{ckp_1:String}', $h${ckp_1:String}$h$, {ckp_2:Int64}, {ckp_1:String}", func(n string) bool {
+		return n == "ckp_1" || n == "ckp_2"
+	})
+	if err != nil || !ok || rw != "SELECT '{ckp_1:String}', $h${ckp_1:String}$h$, ?, ?" || len(names) != 2 || names[0] != "ckp_2" || names[1] != "ckp_1" {
+		t.Fatalf("RewriteNamedSlotsToQMark = (%q, %v, %v, %v)", rw, names, ok, err)
+	}
 }

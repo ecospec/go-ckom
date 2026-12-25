@@ -177,7 +177,17 @@ func fillBindings(blk ColumnBlock, fields []boundField, dst []resolvedBinding) e
 		if err != nil {
 			return err
 		}
-		dst[i] = resolvedBinding{f.copyFn, f.offset, cd, colName, cd.RawSlice(), f.fieldType}
+		raw := cd.RawSlice()
+		if f.fieldType == ticks64Type {
+			if _, isTime := raw.([]time.Time); isTime {
+				if sm, ok := cd.(sliceMaterializer); ok {
+					if mat, ok := sm.MaterializeSlice(ticks64SliceType); ok {
+						raw = mat
+					}
+				}
+			}
+		}
+		dst[i] = resolvedBinding{f.copyFn, f.offset, cd, colName, raw, f.fieldType}
 	}
 	return nil
 }
@@ -186,10 +196,11 @@ func (b *resolvedBinding) copyRange(tileBase unsafe.Pointer, elemSz uintptr, s, 
 	if b.copyFn != nil && b.raw != nil && b.copyFn(dst, elemSz, b.raw, s, e) {
 		return nil
 	}
+	colType := b.col.Info().Type
 	for i := s; i < e; i++ {
 		v, err := b.col.Cell(i)
 		if err == nil {
-			err = assignCellValue(reflect.NewAt(b.fieldType, unsafe.Add(dst, uintptr(i-s)*elemSz)).Elem(), v, b.fieldType)
+			err = assignColCellValue(reflect.NewAt(b.fieldType, unsafe.Add(dst, uintptr(i-s)*elemSz)).Elem(), v, b.fieldType, colType)
 		}
 		if err != nil {
 			return NewDecodeError("", b.colName, b.fieldType.String(), i, v, err)

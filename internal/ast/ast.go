@@ -27,6 +27,14 @@ type (
 		Type                       chtype.TypeDesc
 		Value                      any
 	}
+	BoundRelation struct {
+		SourceID       uint64
+		Database, Name string
+		Ref            string
+	}
+	RelationScope struct {
+		start, end int
+	}
 	RenderContext struct {
 		Dialect                    ParamDialect
 		ParamPrefix                string
@@ -37,7 +45,8 @@ type (
 		Extra                      any
 		Err                        error
 		activeCTEs, aliases        []string
-		aliasStart                 int
+		boundRels                  []BoundRelation
+		aliasStart, relStart       int
 	}
 	RenderBuf struct {
 		RC RenderContext
@@ -55,6 +64,7 @@ type (
 		HasOffset                 bool
 		SampleRatio, SampleOffset float64
 		Subquery                  QueryNode
+		ColTypes                  []chtype.TypeDesc
 	}
 )
 
@@ -98,8 +108,9 @@ func ReleaseRender(rb *RenderBuf) {
 	clear(rc.Params)
 	clear(rc.aliases)
 	clear(rc.activeCTEs)
-	rc.Params, rc.aliases, rc.activeCTEs = rc.Params[:0], rc.aliases[:0], rc.activeCTEs[:0]
-	rc.ForcedSettings, rc.AliasMode, rc.aliasStart = nil, AliasEmitInner, 0
+	clear(rc.boundRels)
+	rc.Params, rc.aliases, rc.activeCTEs, rc.boundRels = rc.Params[:0], rc.aliases[:0], rc.activeCTEs[:0], rc.boundRels[:0]
+	rc.ForcedSettings, rc.AliasMode, rc.aliasStart, rc.relStart = nil, AliasEmitInner, 0, 0
 	rc.UnqualifiedCols, rc.HasRawSQL, rc.Extra, rc.Err = false, false, nil, nil
 	rb.B.Reset()
 	renderPool.Put(rb)
@@ -137,6 +148,54 @@ func (rc *RenderContext) HasActiveCTE(n string) bool { return slices.Contains(rc
 func (rc *RenderContext) PushActiveCTE(n string)     { rc.activeCTEs = append(rc.activeCTEs, n) }
 func (rc *RenderContext) PopActiveCTEs(mark int)     { rc.activeCTEs = rc.activeCTEs[:mark] }
 func (rc *RenderContext) ActiveCTEMark() int         { return len(rc.activeCTEs) }
+func (rc *RenderContext) PushRelationScope() RelationScope {
+	sc := RelationScope{rc.relStart, len(rc.boundRels)}
+	rc.relStart = len(rc.boundRels)
+	return sc
+}
+func (rc *RenderContext) PopRelationScope(sc RelationScope) {
+	rc.relStart, rc.boundRels = sc.start, rc.boundRels[:sc.end]
+}
+func (rc *RenderContext) BindRelation(r Relation) {
+	ref := r.RefName()
+	if ref == "" {
+		return
+	}
+	for _, prev := range rc.boundRels[rc.relStart:] {
+		if prev.Ref == ref {
+			if r.SourceID != 0 && prev.SourceID == r.SourceID {
+				rc.Fail(fmt.Errorf("query: self-join on %q reuses the same table handle; call .As(...) to create a distinct alias", ref))
+			} else if prev.Database != "" || r.Database != "" {
+				rc.Fail(fmt.Errorf("query: duplicate relation reference %q in FROM/JOIN (%s vs %s); disambiguate with .As(...)", ref, formatRelDesc(prev.Database, prev.Name), formatRelDesc(r.Database, r.Name)))
+			} else {
+				rc.Fail(fmt.Errorf("query: duplicate relation alias or table name %q in FROM/JOIN; disambiguate with .As(...)", ref))
+			}
+			return
+		}
+	}
+	rc.boundRels = append(rc.boundRels, BoundRelation{SourceID: r.SourceID, Database: r.Database, Name: r.Name, Ref: ref})
+}
+func (rc *RenderContext) CheckColumnBinding(srcID uint64, srcName, colName string) {
+	if srcID == 0 || srcName == "" || rc.UnqualifiedCols {
+		return
+	}
+	// Search innermost relation scope outward; first matching Ref determines what SQL resolves srcName to.
+	for i := len(rc.boundRels) - 1; i >= 0; i-- {
+		rel := rc.boundRels[i]
+		if rel.Ref == srcName {
+			if rel.SourceID != 0 && rel.SourceID != srcID {
+				rc.Fail(fmt.Errorf("query: column %q.%q belongs to a different table definition than active relation %s; disambiguate with .As(...)", srcName, colName, formatRelDesc(rel.Database, cmp.Or(rel.Name, rel.Ref))))
+			}
+			return
+		}
+	}
+}
+func formatRelDesc(db, name string) string {
+	if db != "" {
+		return fmt.Sprintf("%q.%q", db, name)
+	}
+	return fmt.Sprintf("%q", name)
+}
 func (rc *RenderContext) WriteIdent(b *strings.Builder, name string) {
 	if err := sqllex.WriteQuotedIdentifier(b, name); err != nil {
 		rc.Fail(err)
@@ -153,6 +212,22 @@ func RenderExprList(rc *RenderContext, b *strings.Builder, sep string, exprs []E
 	}
 }
 func (rc *RenderContext) WriteParam(b *strings.Builder, desc chtype.TypeDesc, val any) {
+	if ud := chtype.UnwrapValueType(desc); ud.Kind() == chtype.Dynamic || ud.Kind() == chtype.Variant {
+		member, payload, isNull, err := chtype.ResolveTaggedParam(desc, val)
+		if err != nil {
+			rc.Fail(err)
+			b.WriteString("NULL")
+			return
+		}
+		if isNull {
+			b.WriteString("CAST(NULL AS " + desc.Format() + ")")
+			return
+		}
+		b.WriteString("CAST(")
+		rc.WriteParam(b, member, payload)
+		b.WriteString(" AS " + desc.Format() + ")")
+		return
+	}
 	if desc.Kind() != chtype.Identifier {
 		var err error
 		if desc, err = chtype.RebindParameterType(desc, val); err != nil {
@@ -161,7 +236,7 @@ func (rc *RenderContext) WriteParam(b *strings.Builder, desc chtype.TypeDesc, va
 			return
 		}
 	}
-	if rc.Dialect == ParamInlineLiteral {
+	if rc.Dialect == ParamInlineLiteral || (rc.Dialect == ParamPositionalQMark && desc.Kind() == chtype.Identifier) {
 		if desc.Kind() == chtype.Identifier {
 			if s, err := chtype.FormatHTTPParam(desc, val); err != nil {
 				rc.Fail(err)

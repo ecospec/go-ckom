@@ -8,8 +8,8 @@
 
 - **零外部依赖 SQL 编译器（`cktype`、`expr`、`schema`、`query`、`cksql`、`ckadmin`）**：严格单向依赖 DAG、不可变 AST、编译期列与表引擎能力校验，完整覆盖 ClickHouse 26.3 类型与方言（`Decimal`、`DateTime64`/`Ticks64`、`Int128/256`、`BFloat16`、`JSON`、`Variant`、`Dynamic`、`QBit`、`UUID`、`Geo`）。
 - **官方驱动执行层（`ckexec`）**：统一 `Executor` / `BatchExecutor` / `SessionExecutor` 契约：
-  - [`ckexec/clickhousev2`](docs/guide/02-drivers-and-sessions.md) — `clickhouse-go/v2` 原生 TCP 与 HTTP、会话、外部表、`WITH TOTALS`。
-  - [`ckexec/chgo`](docs/guide/02-drivers-and-sessions.md) — `ch-go` 列式原生 TCP 适配器与 FieldDump 参数编码（`ch-go#1198`）。
+  - [`ckexec/clickhousev2`](docs/guide/02-drivers-and-sessions.md) — `clickhouse-go/v2` 原生 TCP 与 HTTP、会话、外部表、`WITH TOTALS`（原生 TCP）、`JSON`/`Variant`/`Dynamic`/`QBit`。
+  - [`ckexec/chgo`](docs/guide/02-drivers-and-sessions.md) — `ch-go` 列式原生 TCP 适配器与 FieldDump 参数编码（`ch-go#1198`），支持 `JSON` 与 `QBit`。
   - [`ckexec/stdsql`](docs/guide/02-drivers-and-sessions.md) — 适配存量 `database/sql` 的 `*sql.DB` / `*sql.Tx`。
 - **五层读栈与零拷贝列式写入**：`Scalar`、`ScanStructs`、`QueryMapped`、`ReadInto`、`StreamMapped`、`ReadBlocks`、`QueryDynamic`，以及可复用列式 `InsertBlock` 与 `InsertStructs`。
 - **可选 OpenTelemetry 子模块**：`contrib/otel`。

@@ -6,6 +6,7 @@ import (
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 )
@@ -90,6 +91,82 @@ func NewDynamic(typeName string, value any) (Dynamic, error) {
 	v, err := newTagged(typeName, value)
 	return Dynamic{v}, err
 }
+func normalizeScannedTaggedInner(val any) any {
+	if val == nil {
+		return nil
+	}
+	rv := reflect.ValueOf(val)
+	if rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return nil
+		}
+		return normalizeScannedTaggedInner(rv.Elem().Interface())
+	}
+	if rv.Kind() == reflect.Array && rv.Len() == 16 && rv.Type().Elem().Kind() == reflect.Uint8 {
+		var u UUID
+		for i := range 16 {
+			u[i] = uint8(rv.Index(i).Uint())
+		}
+		return u
+	}
+	return val
+}
+func (v *taggedValue) scanTagged(src any) error {
+	if src == nil {
+		*v = taggedValue{}
+		return nil
+	}
+	switch x := src.(type) {
+	case Variant:
+		*v = x.taggedValue
+		return nil
+	case *Variant:
+		if x == nil {
+			*v = taggedValue{}
+			return nil
+		}
+		*v = x.taggedValue
+		return nil
+	case Dynamic:
+		*v = x.taggedValue
+		return nil
+	case *Dynamic:
+		if x == nil {
+			*v = taggedValue{}
+			return nil
+		}
+		*v = x.taggedValue
+		return nil
+	case string:
+		return v.UnmarshalJSON([]byte(x))
+	case []byte:
+		return v.UnmarshalJSON(x)
+	}
+	if isNilPointer(src) {
+		*v = taggedValue{}
+		return nil
+	}
+	if dv, ok := src.(interface {
+		Nil() bool
+		Type() string
+		Any() any
+	}); ok {
+		if dv.Nil() || strings.TrimSpace(dv.Type()) == "" {
+			*v = taggedValue{}
+			return nil
+		}
+		inner := normalizeScannedTaggedInner(dv.Any())
+		if inner == nil {
+			*v = taggedValue{}
+			return nil
+		}
+		out, err := newTagged(strings.TrimSpace(dv.Type()), inner)
+		return setDecoded(v, out, err)
+	}
+	return fmt.Errorf("cktype: cannot scan %T into tagged value", src)
+}
+func (v *Variant) Scan(src any) error { return v.scanTagged(src) }
+func (d *Dynamic) Scan(src any) error { return d.scanTagged(src) }
 func (a AggState[T]) Payload() []byte { return bytes.Clone(a.payload) }
 func (a AggState[T]) String() string {
 	return fmt.Sprintf("%s (%d bytes)", a.signature, len(a.payload))
@@ -123,6 +200,19 @@ func (q *QBit[T]) Scan(src any) error {
 	if x, ok := src.([]T); ok {
 		v, err := NewQBit(x)
 		return setDecoded(q, v, err)
+	}
+	if _, isBF16 := any((*T)(nil)).(*BFloat16); isBF16 {
+		if x, ok := src.([]float32); ok {
+			if len(x) == 0 {
+				return fmt.Errorf("cktype: empty QBit")
+			}
+			out := make([]BFloat16, len(x))
+			for i, f := range x {
+				out[i] = BFloat16FromFloat32(f)
+			}
+			q.values = any(out).([]T)
+			return nil
+		}
 	}
 	return scanWith(q, src, func(s string) error { return q.UnmarshalJSON([]byte(s)) }, q.UnmarshalJSON)
 }

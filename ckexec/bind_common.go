@@ -14,8 +14,6 @@ import (
 
 	"github.com/ecospec/go-ckom/cktype"
 	"github.com/ecospec/go-ckom/expr"
-	"github.com/ecospec/go-ckom/internal/ast"
-	"github.com/ecospec/go-ckom/internal/chtype"
 )
 
 type (
@@ -56,6 +54,8 @@ var (
 	structLayoutCache sync.Map
 	scanPlanCache     sync.Map
 	timeType          = reflect.TypeFor[time.Time]()
+	ticks64Type       = reflect.TypeFor[cktype.Ticks64]()
+	ticks64SliceType  = reflect.TypeFor[[]cktype.Ticks64]()
 	addrType          = reflect.TypeFor[netip.Addr]()
 	bytesType         = reflect.TypeFor[[]byte]()
 	cktypePkgPath     = reflect.TypeFor[cktype.Decimal]().PkgPath()
@@ -145,6 +145,9 @@ func growRows[R any](dst []R, n int, fullCover bool) ([]R, int) {
 	}
 	return dst, start
 }
+
+// ScanPlan builds and caches a reusable RowPlan[R] mapping columns by `ch` tag,
+// `db` tag, or snake_case exported struct field name (`ch:"-"` skips a field).
 func ScanPlan[R any]() (*RowPlan[R], error) {
 	rt := reflect.TypeFor[R]()
 	if v, ok := scanPlanCache.Load(rt); ok {
@@ -164,29 +167,7 @@ func ScanPlan[R any]() (*RowPlan[R], error) {
 	}
 	return rp, err
 }
-func exprBindInfo(col expr.AnyExpr) (string, string) {
-	if col == nil {
-		return "", ""
-	}
-	if a := col.AliasName(); a != "" {
-		return "", a
-	}
-	if n := col.ExprAST(); n != nil {
-		switch n.Kind {
-		case ast.KindCol:
-			return n.ColSourceName(), n.Name
-		case ast.KindScalarCTE, ast.KindAliasRef, ast.KindAlias:
-			return "", n.Name
-		}
-	}
-	if rn, ok := col.(interface{ ResultName() string }); ok {
-		return "", rn.ResultName()
-	}
-	if cn, ok := col.(interface{ ColumnName() string }); ok {
-		return "", cn.ColumnName()
-	}
-	return "", ""
-}
+func exprBindInfo(col expr.AnyExpr) (string, string) { return expr.BindInfo(col) }
 func buildColumnIndexMap(cols []ColumnInfo) map[string]int {
 	if len(cols) <= 16 {
 		return nil
@@ -265,10 +246,73 @@ func toSnake(s string) string {
 }
 func dateTime64ToTicks64(v cktype.DateTime64) cktype.Ticks64 {
 	tz := ""
-	if loc := v.Location(); loc != nil && loc != time.UTC {
+	if loc := v.Location(); loc != nil {
 		tz = loc.String()
 	}
 	return cktype.Ticks64{Ticks: v.Ticks(), Precision: v.Precision(), TZ: tz}
+}
+func parseColDateTime64Meta(colType string) (uint8, string, bool) {
+	s := strings.TrimSpace(colType)
+	for {
+		if inner, ok := strings.CutPrefix(s, "LowCardinality("); ok && strings.HasSuffix(inner, ")") {
+			s = strings.TrimSpace(inner[:len(inner)-1])
+			continue
+		}
+		if inner, ok := strings.CutPrefix(s, "Nullable("); ok && strings.HasSuffix(inner, ")") {
+			s = strings.TrimSpace(inner[:len(inner)-1])
+			continue
+		}
+		break
+	}
+	body, ok := strings.CutPrefix(s, "DateTime64(")
+	if !ok || !strings.HasSuffix(body, ")") {
+		return 0, "", false
+	}
+	body = body[:len(body)-1]
+	precPart, tzPart, hasTZ := strings.Cut(body, ",")
+	p, err := strconv.ParseUint(strings.TrimSpace(precPart), 10, 8)
+	if err != nil || p > 9 {
+		return 0, "", false
+	}
+	var tz string
+	if hasTZ {
+		tz = strings.Trim(strings.TrimSpace(tzPart), "'")
+	}
+	return uint8(p), tz, true
+}
+func parseSpecialFloat(text string) (float64, bool) {
+	switch strings.ToLower(text) {
+	case "-nan":
+		return math.Copysign(math.NaN(), -1), true
+	case "+nan", "nan":
+		return math.NaN(), true
+	case "inf", "+inf", "infinity", "+infinity":
+		return math.Inf(1), true
+	case "-inf", "-infinity":
+		return math.Inf(-1), true
+	}
+	return 0, false
+}
+func ticks64FromTimeMeta(tm time.Time, prec uint8, tz string) (cktype.Ticks64, error) {
+	if tz == "" && tm.Location() != nil {
+		tz = tm.Location().String()
+	}
+	return cktype.Ticks64FromTime(tm, prec, tz)
+}
+func assignColCellValue(dv reflect.Value, val any, ft reflect.Type, colType string) error {
+	if colType != "" && val != nil {
+		if tm, ok := val.(time.Time); ok && (ft == ticks64Type || (ft.Kind() == reflect.Pointer && ft.Elem() == ticks64Type) ||
+			(ft.Kind() == reflect.Struct && ft.PkgPath() == cktypePkgPath && ft.NumField() == 2 && ft.Field(0).Type == ticks64Type)) {
+			if prec, tz, ok := parseColDateTime64Meta(colType); ok {
+				tk, err := ticks64FromTimeMeta(tm, prec, tz)
+				if err != nil {
+					return err
+				}
+				val = tk
+			}
+		}
+	}
+	return assignCellValue(dv, val, ft)
 }
 func scanIntoValue(dv reflect.Value, val any, ft reflect.Type) (bool, error) {
 	if !reflect.PointerTo(ft).Implements(cellScannerType) {
@@ -286,12 +330,21 @@ func scanIntoValue(dv reflect.Value, val any, ft reflect.Type) (bool, error) {
 }
 
 func assignCellValue(dv reflect.Value, val any, ft reflect.Type) error {
+	if val != nil {
+		if rv := reflect.ValueOf(val); rv.Kind() == reflect.Pointer && rv.IsNil() {
+			val = nil
+		}
+	}
 	if val == nil {
+		switch ft.Kind() {
+		case reflect.Pointer, reflect.Interface, reflect.Slice, reflect.Map:
+			dv.SetZero()
+			return nil
+		}
 		if ok, err := scanIntoValue(dv, nil, ft); ok {
 			return err
 		}
-		dv.SetZero()
-		return nil
+		return fmt.Errorf("ckexec: cannot scan NULL into non-nullable %v (use cktype.Nullable[%v], *%v, expr.IfNull, or .JoinUseDefaults())", ft, ft, ft)
 	}
 	if rv := reflect.ValueOf(val); rv.Type().AssignableTo(ft) {
 		dv.Set(rv)
@@ -329,7 +382,21 @@ func assignCellValue(dv reflect.Value, val any, ft reflect.Type) error {
 		return err
 	}
 	if ok, err := scanIntoValue(dv, val, ft); ok {
+		if err == nil {
+			return nil
+		}
+		if rv.Kind() == reflect.Pointer && !rv.IsNil() {
+			if err2 := assignCellValue(dv, rv.Elem().Interface(), ft); err2 == nil {
+				return nil
+			}
+		}
 		return err
+	}
+	if rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return assignCellValue(dv, nil, ft)
+		}
+		return assignCellValue(dv, rv.Elem().Interface(), ft)
 	}
 	rk, fk := rv.Kind(), ft.Kind()
 	switch {
@@ -370,6 +437,43 @@ func assignCellValue(dv reflect.Value, val any, ft reflect.Type) error {
 			}
 		}
 		return nil
+	case fk == reflect.Struct && (val != nil):
+		if m, ok := val.(map[string]any); ok {
+			layout, err := tupleLayout(ft)
+			if err != nil {
+				return err
+			}
+			dv.SetZero()
+			for _, d := range layout.ordered {
+				mv, exists := m[fieldColName(d)]
+				if !exists {
+					mv, exists = m[d.name]
+				}
+				if !exists {
+					continue
+				}
+				if err := assignCellValue(dv.FieldByIndex(d.indexPath), mv, d.fieldType); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		if s, ok := val.([]any); ok {
+			layout, err := tupleLayout(ft)
+			if err != nil {
+				return err
+			}
+			if len(s) != len(layout.ordered) {
+				return fmt.Errorf("ckexec: tuple length %d != struct %v field count %d", len(s), ft, len(layout.ordered))
+			}
+			dv.SetZero()
+			for i, d := range layout.ordered {
+				if err := assignCellValue(dv.FieldByIndex(d.indexPath), s[i], d.fieldType); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
 	case (rk == fk || (fk == reflect.String && rv.Type() == bytesType) || (ft == bytesType && rv.Type() == reflect.TypeFor[string]())) && rv.Type().ConvertibleTo(ft):
 		dv.Set(rv.Convert(ft))
 		return nil
@@ -377,7 +481,7 @@ func assignCellValue(dv reflect.Value, val any, ft reflect.Type) error {
 	return fmt.Errorf("ckexec: cannot assign %T into %v", val, ft)
 }
 func assignSpecialType(dv reflect.Value, val any, ft reflect.Type) (bool, error) {
-	if b, ok := val.([]byte); ok && (ft == timeType || ft == addrType) {
+	if b, ok := val.([]byte); ok && ft == timeType {
 		val = string(b)
 	}
 	var out any
@@ -404,6 +508,20 @@ func assignSpecialType(dv reflect.Value, val any, ft reflect.Type) (bool, error)
 			out = netip.AddrFrom16(av)
 		case string:
 			out, err = netip.ParseAddr(av)
+		case []byte:
+			if a, pErr := netip.ParseAddr(string(av)); pErr == nil {
+				out = a
+			} else if a, ok := netip.AddrFromSlice(av); ok {
+				out = a.Unmap()
+			} else {
+				err = pErr
+			}
+		default:
+			if rv := reflect.ValueOf(val); rv.IsValid() && rv.Kind() == reflect.Slice && rv.Type().Elem().Kind() == reflect.Uint8 {
+				if a, ok := netip.AddrFromSlice(rv.Bytes()); ok {
+					out = a.Unmap()
+				}
+			}
 		}
 	case reflect.TypeFor[cktype.UUID]():
 		if raw, ok := val.([16]byte); ok {
@@ -456,7 +574,7 @@ func assignNumeric(dv, rv reflect.Value, ft reflect.Type) bool {
 			b, e := strconv.ParseBool(s)
 			return e == nil && set(0, 0, 0, false, false, true, b)
 		case dv.CanFloat():
-			f, ok := chtype.ParseSpecialFloat(s)
+			f, ok := parseSpecialFloat(s)
 			if !ok {
 				var e error
 				if f, e = strconv.ParseFloat(s, bits); e != nil {

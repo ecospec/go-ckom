@@ -3,6 +3,7 @@ package expr
 import (
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ecospec/go-ckom/cktype"
@@ -153,7 +154,17 @@ func JSONPath[U any](doc TypedExpr[cktype.JSONDoc], typ cktype.Type[U], segments
 	if err != nil {
 		return errExpr[cktype.Nullable[U]](err, chtype.TypeDesc{})
 	}
-	return Expr[cktype.Nullable[U]]{ast.JSONSubcolNode(doc.ExprAST(), append([]string(nil), segments...), td)}
+	staticHint := false
+	if doc != nil && len(segments) > 0 {
+		path := strings.Join(segments, ".")
+		if hintType, ok := chtype.UnwrapValueType(doc.TypeDesc()).JSONHint(path); ok {
+			if !chtype.UnwrapValueType(hintType).Equal(chtype.UnwrapValueType(td)) {
+				return errExpr[cktype.Nullable[U]](fmt.Errorf("expr.JSONPath: path %q is declared as %s in JSON schema, cannot extract as %s", path, hintType.Format(), td.Format()), chtype.TypeDesc{})
+			}
+			staticHint = true
+		}
+	}
+	return Expr[cktype.Nullable[U]]{ast.JSONSubcolNode(doc.ExprAST(), append([]string(nil), segments...), td, staticHint)}
 }
 func ExtractType[D DynamicLike, U any](col TypedExpr[D], typ cktype.Type[U]) Expr[cktype.Nullable[U]] {
 	td, err := parseTypeDesc(typ)
@@ -171,6 +182,11 @@ func AddInterval[T Temporal](ts TypedExpr[T], iv cktype.Interval) Expr[T] {
 }
 func ToDate[T Temporal](ts TypedExpr[T]) Expr[cktype.Date] {
 	return fn1[cktype.Date]("toDate", dateDesc, ts)
+}
+
+// ToYYYYMM compiles ClickHouse's canonical toYYYYMM(ts) partitioning function.
+func ToYYYYMM[T Temporal](ts TypedExpr[T]) Expr[uint32] {
+	return fn1[uint32]("toYYYYMM", uint32Desc, ts)
 }
 func dtFn(name string, hasPrec bool, prec uint8, ts AnyExpr, tz []string) Expr[time.Time] {
 	if len(tz) > 1 || (hasPrec && prec > 9) {
@@ -317,4 +333,25 @@ func CosineDistance[V Float](col TypedExpr[[]V], target []V) Expr[V] {
 		ed, ad = float32Desc, arrF32Desc
 	}
 	return fn2[V]("cosineDistance", ed, col.ExprAST(), ast.ParamNode(ad, target))
+}
+
+// CosineDistanceQBit compiles ClickHouse 26.1+ cosineDistanceTransposed(qbit_col, target, precision)
+// over a bit-sliced QBit vector column. The reference vector target may use any floating-point element
+// type (float32, float64, or cktype.BFloat16) independently of the QBit storage element E.
+func CosineDistanceQBit[E, R cktype.QBitElement](col TypedExpr[cktype.QBit[E]], target []R, precision uint8) Expr[float64] {
+	if isNilExpr(col) || len(target) == 0 || precision == 0 || precision > 64 {
+		return errExpr[float64](fmt.Errorf("expr.CosineDistanceQBit: non-empty target and precision in [1..64] required"), float64Desc)
+	}
+	elemSQL := "Float64"
+	switch any(target[0]).(type) {
+	case float32:
+		elemSQL = "Float32"
+	case cktype.BFloat16:
+		elemSQL = "BFloat16"
+	}
+	arrDesc, err := chtype.Parse("Array(" + elemSQL + ")")
+	if err != nil {
+		return errExpr[float64](err, float64Desc)
+	}
+	return fnExpr[float64]("cosineDistanceTransposed", float64Desc, col.ExprAST(), ast.ParamNode(arrDesc, target), ast.LitNode(uint8Desc, precision))
 }

@@ -72,6 +72,15 @@ func parseWideInteger[T wideInteger](s string, signed bool) (T, error) {
 	return wideFromBigInt[T](v, signed)
 }
 func scanInteger[T any](dst *T, src any, parse func(string) (T, error), raw func([]byte) error) error {
+	switch v := src.(type) {
+	case *big.Int:
+		if v == nil {
+			return fmt.Errorf("cktype: nil integer")
+		}
+		return parseInto(dst, v.String(), parse)
+	case big.Int:
+		return parseInto(dst, v.String(), parse)
+	}
 	if s, ok := integerText(src); ok {
 		return parseInto(dst, s, parse)
 	}

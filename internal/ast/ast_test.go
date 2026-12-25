@@ -20,7 +20,7 @@ func TestASTCoreAndWindowRendering(t *testing.T) {
 	i64, strT := chtype.MustParse("Int64"), chtype.MustParse("String")
 	tSrc, sSrc := &ast.ColSource{Name: "t"}, &ast.ColSource{Name: "spans"}
 	valCol, grpCol := ast.ColNode(tSrc, "val", i64, 0), ast.ColNode(tSrc, "grp", strT, 0)
-	aliased := ast.AliasNode(ast.JSONSubcolNode(ast.ColNode(sSrc, "payload", chtype.MustParse("JSON"), 0), []string{"attributes", "http.response.status_code"}, chtype.MustParse("Array(Int64)")), "status_codes")
+	aliased := ast.AliasNode(ast.JSONSubcolNode(ast.ColNode(sSrc, "payload", chtype.MustParse("JSON"), 0), []string{"attributes", "http.response.status_code"}, chtype.MustParse("Array(Int64)"), false), "status_codes")
 	rc := ast.NewRenderContext(ast.ParamClickHouseNative, "ckp_")
 	rc.AliasMode = ast.AliasEmitDefinition
 	rc.DeclareAlias("status_codes")
@@ -65,5 +65,18 @@ func TestASTCoreAndWindowRendering(t *testing.T) {
 	rcBad := ast.NewRenderContext(ast.ParamClickHouseNative, "ckp_")
 	if renderSQL(rcBad, ast.ParamNode(chtype.MustParse("DateTime64(3, 'UTC')"), time.Time{})); rcBad.Err == nil {
 		t.Fatal("expected error for zero DateTime64")
+	}
+
+	dynInt, _ := cktype.NewDynamic("Int64", int64(42))
+	varStr, _ := cktype.NewVariant("String", "123")
+	rcDyn := ast.NewRenderContext(ast.ParamClickHouseNative, "ckp_")
+	if got := addParam(rcDyn, chtype.MustParse("Dynamic"), dynInt); rcDyn.Err != nil || got != "CAST({ckp_1:Int64} AS Dynamic)" || rcDyn.Params[0].HTTPText != "42" {
+		t.Fatalf("Dynamic param got %q err=%v params=%+v", got, rcDyn.Err, rcDyn.Params)
+	}
+	if got := addParam(rcDyn, chtype.MustParse("Dynamic"), cktype.Dynamic{}); rcDyn.Err != nil || got != "CAST(NULL AS Dynamic)" {
+		t.Fatalf("null Dynamic param got %q err=%v", got, rcDyn.Err)
+	}
+	if got := addParam(rcDyn, chtype.MustParse("Variant(Int64, String)"), varStr); rcDyn.Err != nil || got != "CAST({ckp_2:String} AS Variant(Int64, String))" || rcDyn.Params[1].HTTPText != "123" {
+		t.Fatalf("Variant param got %q err=%v params=%+v", got, rcDyn.Err, rcDyn.Params)
 	}
 }

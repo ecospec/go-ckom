@@ -150,11 +150,22 @@ func (u *UUID) Scan(src any) error {
 	case uuid.UUID:
 		*u = UUID(v)
 		return nil
+	case [16]byte:
+		*u = UUID(v)
+		return nil
 	case []byte:
 		if len(v) == 16 {
 			*u = UUID(v)
 			return nil
 		}
+	}
+	if rv := reflect.ValueOf(src); rv.IsValid() && rv.Kind() == reflect.Array && rv.Len() == 16 && rv.Type().Elem().Kind() == reflect.Uint8 {
+		var raw [16]byte
+		for i := range 16 {
+			raw[i] = uint8(rv.Index(i).Uint())
+		}
+		*u = UUID(raw)
+		return nil
 	}
 	return scanWith(u, src, func(s string) error { return parseInto(u, s, ParseUUID) }, nil)
 }
@@ -227,5 +238,36 @@ func (d *JSONDoc) UnmarshalJSON(raw []byte) error {
 	return setDecoded(d, out, err)
 }
 func (d *JSONDoc) Scan(src any) error {
+	if src == nil {
+		*d = JSONDoc{}
+		return nil
+	}
+	switch v := src.(type) {
+	case JSONDoc:
+		*d = v
+		return nil
+	case *JSONDoc:
+		if v == nil {
+			*d = JSONDoc{}
+			return nil
+		}
+		*d = *v
+		return nil
+	case map[string]any:
+		raw, err := jsonv2.Marshal(v)
+		if err != nil {
+			return err
+		}
+		return d.UnmarshalJSON(raw)
+	}
+	if !isNilPointer(src) {
+		if m, ok := src.(interface{ MarshalJSON() ([]byte, error) }); ok {
+			raw, err := m.MarshalJSON()
+			if err != nil {
+				return err
+			}
+			return d.UnmarshalJSON(raw)
+		}
+	}
 	return scanWith(d, src, func(s string) error { return d.UnmarshalJSON([]byte(s)) }, d.UnmarshalJSON)
 }

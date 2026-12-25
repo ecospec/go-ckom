@@ -34,7 +34,7 @@ var (
 		chtype.MustParse("Array(String)"), chtype.MustParse("Array(Bool)"), chtype.MustParse("Array(Int8)"), chtype.MustParse("Array(Int16)"),
 		chtype.MustParse("Array(Int32)"), chtype.MustParse("Array(Int64)"), chtype.MustParse("Array(UInt8)"), chtype.MustParse("Array(UInt16)"),
 		chtype.MustParse("Array(UInt32)"), chtype.MustParse("Array(UInt64)"), chtype.MustParse("Array(Float32)"), chtype.MustParse("Array(Float64)"),
-		chtype.MustParse("IPv4"), chtype.MustParse("IPv6"),
+		chtype.MustParse("IPv4"), chtype.MustParse("IPv6"), chtype.MustParse("Dynamic"),
 	}
 )
 
@@ -124,10 +124,16 @@ func Bool(frag Fragment) expr.Bool {
 }
 
 func (f Fragment) ToSQL(opts ...query.CompileOption) (query.CompiledPlan, error) {
+	return f.compile(query.ResolveTarget(opts), nil)
+}
+
+func (f Fragment) compile(target query.CompileTarget, extra []query.SettingKV) (query.CompiledPlan, error) {
 	if f.err != nil {
 		return query.CompiledPlan{}, f.err
 	}
-	target := query.ResolveTarget(opts)
+	if err := query.ValidateSettings(extra); err != nil {
+		return query.CompiledPlan{}, err
+	}
 	rb := ast.AcquireRender(target.ParamDialect, target.ParamPrefix)
 	defer ast.ReleaseRender(rb)
 	rc, b := &rb.RC, &rb.B
@@ -149,9 +155,14 @@ func (f Fragment) ToSQL(opts ...query.CompileOption) (query.CompiledPlan, error)
 			return query.CompiledPlan{}, rc.Err
 		}
 	}
-	query.AppendInlineSettings(b, target.SettingsMode, rc.ForcedSettings, nil)
 	sqlText := b.String()
-	if f.needsValidate || (target.SettingsMode != query.SettingsWireOutOfBand && len(rc.ForcedSettings) > 0) {
+	hasInline := target.SettingsMode != query.SettingsWireOutOfBand && (len(rc.ForcedSettings) > 0 || (target.SettingsMode == query.SettingsInlineAll && len(extra) > 0))
+	if hasInline {
+		var err error
+		if sqlText, err = query.MergeSettingsSQL(sqlText, target.SettingsMode, rc.ForcedSettings, extra); err != nil {
+			return query.CompiledPlan{}, err
+		}
+	} else if f.needsValidate {
 		var err error
 		if sqlText, err = sqllex.ValidateSingleStatement(sqlText); err != nil {
 			return query.CompiledPlan{}, err
@@ -163,7 +174,12 @@ func (f Fragment) ToSQL(opts ...query.CompileOption) (query.CompiledPlan, error)
 	if len(rc.Params) > 0 && target.ParamDialect == query.ParamClickHouseNative {
 		caps |= query.CapNativeParams
 	}
-	return query.CompiledPlan{Statement: sqlText, OrderedParams: query.ConvertParams(rc.Params), ForcedSettings: rc.ForcedSettings, RequiredCaps: caps}, nil
+	plan := query.CompiledPlan{
+		Statement: sqlText, OrderedParams: query.ConvertParams(rc.Params),
+		ForcedSettings: rc.ForcedSettings, UserSettings: append([]query.SettingKV(nil), extra...),
+		RequiredCaps: caps,
+	}
+	return plan.WithCompiler(target, f.compile), nil
 }
 
 func parseTemplate(tmpl string) *parsedTemplate {
@@ -371,6 +387,8 @@ func inferPlainParamType(arg any) (chtype.TypeDesc, error) {
 		} else if v.Is6() && v.Zone() == "" {
 			idx = 35
 		}
+	case cktype.Dynamic:
+		idx = 36
 	}
 	if idx >= 0 {
 		return plainDescs[idx], nil

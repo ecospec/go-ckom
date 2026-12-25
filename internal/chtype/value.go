@@ -58,6 +58,39 @@ func resolveTaggedMember(d TypeDesc, typeName string, val any) (TypeDesc, any, e
 	}
 	return member, val, err
 }
+func ResolveTaggedParam(d TypeDesc, val any) (TypeDesc, any, bool, error) {
+	ud := UnwrapValueType(d)
+	if ud.Kind() != Dynamic && ud.Kind() != Variant {
+		return TypeDesc{}, nil, false, valueError(d, val)
+	}
+	v, err := unwrapValue(val)
+	if err != nil {
+		return TypeDesc{}, nil, false, err
+	}
+	if v == nil || isNullTagged(ud.Kind(), v) {
+		return TypeDesc{}, nil, true, nil
+	}
+	var typeName string
+	var inner any
+	switch x := v.(type) {
+	case cktype.Dynamic:
+		if ud.Kind() == Dynamic {
+			typeName, inner = x.Type(), x.Value()
+		}
+	case cktype.Variant:
+		if ud.Kind() == Variant {
+			typeName, inner = x.Type(), x.Value()
+		}
+	}
+	if typeName == "" {
+		return TypeDesc{}, nil, false, valueError(d, val)
+	}
+	member, payload, err := resolveTaggedMember(ud, typeName, inner)
+	if err != nil {
+		return TypeDesc{}, nil, false, err
+	}
+	return member, payload, false, nil
+}
 func unwrapValue(val any) (any, error) {
 	if isPlainValue(val) {
 		return val, nil
@@ -111,6 +144,22 @@ func sequence(d TypeDesc, val any) (reflect.Value, error) {
 			val = v.Values()
 		}
 	}
+	if d.Kind() == Tuple && len(d.fields) > 0 {
+		if rv := reflect.ValueOf(val); rv.IsValid() && rv.Kind() == reflect.Map && rv.Type().Key().Kind() == reflect.String {
+			items := make([]any, len(d.fields))
+			for i, f := range d.fields {
+				if f.Name == "" {
+					return reflect.Value{}, valueError(d, val)
+				}
+				mv := rv.MapIndex(reflect.ValueOf(f.Name).Convert(rv.Type().Key()))
+				if !mv.IsValid() {
+					return reflect.Value{}, fmt.Errorf("chtype: named Tuple missing field %q", f.Name)
+				}
+				items[i] = mv.Interface()
+			}
+			return reflect.ValueOf(items), nil
+		}
+	}
 	v := reflect.ValueOf(val)
 	if (v.Kind() != reflect.Array && v.Kind() != reflect.Slice) || v.Len() > maxCollectionItems ||
 		(d.Kind() == Tuple && v.Len() != len(d.fields)) || (d.Kind() == QBit && v.Len() != d.number) {
@@ -119,7 +168,7 @@ func sequence(d TypeDesc, val any) (reflect.Value, error) {
 	return v, nil
 }
 func storageCore(d TypeDesc) TypeDesc {
-	for d.Kind() == LowCardinality {
+	for d.Kind() == LowCardinality || d.Kind() == SimpleAggregateFunction {
 		d = d.Elem()
 	}
 	return d
@@ -167,7 +216,7 @@ func rebindInstantUTC(d TypeDesc, hasFrac bool) TypeDesc {
 }
 func needsRebind(d TypeDesc) bool {
 	switch d.Kind() {
-	case Invalid, LowCardinality, DateTime, DateTime64:
+	case Invalid, LowCardinality, SimpleAggregateFunction, DateTime, DateTime64:
 		return true
 	case Nullable, Array:
 		return needsRebind(d.Elem())

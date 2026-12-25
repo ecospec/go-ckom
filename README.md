@@ -8,8 +8,8 @@ A layered, generics-first ClickHouse SQL builder and modular execution toolkit f
 
 - **Zero-external-dep SQL compiler (`cktype`, `expr`, `schema`, `query`, `cksql`, `ckadmin`)**: strict unidirectional DAG, immutable AST, compile-time column/engine capability checks, and full ClickHouse 26.3 type & dialect coverage (`Decimal`, `DateTime64`/`Ticks64`, `Int128/256`, `BFloat16`, `JSON`, `Variant`, `Dynamic`, `QBit`, `UUID`, `Geo`).
 - **Official-driver execution (`ckexec`)**: open `Executor` / `BatchExecutor` / `SessionExecutor` contracts backed by:
-  - [`ckexec/clickhousev2`](docs/guide/02-drivers-and-sessions.md) — `clickhouse-go/v2` Native TCP and HTTP, sessions, external tables, `WITH TOTALS`.
-  - [`ckexec/chgo`](docs/guide/02-drivers-and-sessions.md) — `ch-go` low-level columnar Native TCP with FieldDump query parameters (`ch-go#1198`).
+  - [`ckexec/clickhousev2`](docs/guide/02-drivers-and-sessions.md) — `clickhouse-go/v2` Native TCP and HTTP, sessions, external tables, `WITH TOTALS` (Native TCP), `JSON`/`Variant`/`Dynamic`/`QBit`.
+  - [`ckexec/chgo`](docs/guide/02-drivers-and-sessions.md) — `ch-go` low-level columnar Native TCP with FieldDump query parameters (`ch-go#1198`), `JSON`, and `QBit`.
   - [`ckexec/stdsql`](docs/guide/02-drivers-and-sessions.md) — `database/sql` wrapper for existing `*sql.DB` / `*sql.Tx` integrations.
 - **5-tier read path & zero-copy columnar writes**: `Scalar`, `ScanStructs`, `QueryMapped`, `ReadInto`, `StreamMapped`, `ReadBlocks`, `QueryDynamic`, plus reusable `InsertBlock` and `InsertStructs`.
 - **Optional OpenTelemetry SDK submodule**: `contrib/otel`.

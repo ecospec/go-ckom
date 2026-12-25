@@ -361,6 +361,17 @@ func (p *parser) arguments(n *typeNode, name string, aliasPrec, depth int) {
 		p.json(n, depth)
 	case AggregateFunction:
 		p.aggregate(n, depth)
+	case SimpleAggregateFunction:
+		fn := p.take(atomToken, "aggregate")
+		if p.err != nil {
+			return
+		}
+		p.setErr(sqllex.ValidateIdentifierRole(fn, "aggregate function"))
+		n.agg = fn
+		p.take(',', ",")
+		if p.err == nil {
+			n.args = []TypeDesc{p.parseType(depth)}
+		}
 	default:
 		p.fail(name + " does not take arguments")
 	}

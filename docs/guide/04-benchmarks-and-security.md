@@ -3,7 +3,7 @@
 ## Security Invariants
 
 - **SEC-001 (Single Statement)**: `sqllex.ValidateSingleStatement` rejects multi-statement smuggling, NUL bytes, invalid UTF-8, and unterminated quotes/comments/heredocs before execution.
-- **SEC-002 (Parameterized Queries)**: user values are always transmitted as typed query parameters (`{ckp_1:Type}`) or validated FieldDump literals (`ch-go#1198`); SQL templates require compile-time constants (`cksql.SQLText`) or `embed.FS`.
+- **SEC-002 (Parameterized Queries)**: user values are always transmitted as typed query parameters (`{ckp_1:Type}`) or validated FieldDump literals (`ch-go#1198`); `cksql.SQL` enforces compile-time string literal templates (or `cksql.Embed` for `embed.FS`).
 - **SEC-005 (Sanitized Errors & Logs)**: `ckexec.Error.Error()` never leaks raw ClickHouse server messages or SQL literals by default (server details remain accessible via `ce.Exception`); `ckexec.RedactDiagnostic` scrubs credentials, bearer tokens, and passwords in plugins.
 
 ## Verification & Benchmarks

@@ -103,6 +103,9 @@ func NewDecodeError(path, column, expectedType string, rowIndex int, value any, 
 		base = *ce
 		base.Kind, base.ExecutionState = ErrorKindDecode, cmp.Or(base.ExecutionState, ExecutionStateRejected)
 	}
+	if base.Message == "" {
+		base.Message = fmt.Sprintf("decode %s (row %d, want %s): %v", cmp.Or(path, column), rowIndex, expectedType, cause)
+	}
 	return &DecodeError{decodeBase: base, Path: path, Column: column, ExpectedType: expectedType, RowIndex: rowIndex, CauseValue: value}
 }
 func validationError(op, msg string, cause error) *Error {

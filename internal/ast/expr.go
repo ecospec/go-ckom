@@ -49,10 +49,14 @@ type (
 		Relation   *Relation
 		Err        error
 	}
+	FillSpec struct {
+		From, To, Step Expr
+	}
 	OrderNode struct {
 		Expr           Expr
 		Desc           bool
 		Nulls, Collate string
+		Fill           *FillSpec
 	}
 	WindowBoundNode struct {
 		Kind   string
@@ -88,9 +92,12 @@ const (
 	KindDynamicExtract
 	KindTuple
 	KindInSubquery
+	KindExists
+	KindScalarSubquery
 	KindLambdaParam
 	KindLambda
 	KindLiftedNull
+	KindStarExcept
 	KindFragment
 
 	FlagColVirtual     uint8 = 1 << 0
@@ -99,6 +106,8 @@ const (
 	FlagUnarySuffix    uint8 = 1 << 0
 	FlagBinParens      uint8 = 1 << 0
 	FlagInNot          uint8 = 1 << 0
+	FlagInGlobal       uint8 = 1 << 1
+	FlagJSONStaticHint uint8 = 1 << 0
 	FlagFuncArgMask    uint8 = 0x03
 	FlagFuncNullBar    uint8 = 1 << 2
 	FlagFuncUseAliases uint8 = 1 << 3
@@ -153,14 +162,17 @@ func CastNode(inner Expr, target chtype.TypeDesc) Expr {
 func IndexNode(target, key Expr, typ chtype.TypeDesc) Expr {
 	return &Node{Kind: KindIndex, Left: target, Right: key, Type: typ}
 }
-func JSONSubcolNode(target Expr, segs []string, targetType chtype.TypeDesc) Expr {
-	return &Node{Kind: KindJSONSubcol, Left: target, Type: targetType, Val: segs}
+func JSONSubcolNode(target Expr, segs []string, targetType chtype.TypeDesc, staticHint bool) Expr {
+	return &Node{Kind: KindJSONSubcol, Flags: flagIf(staticHint, FlagJSONStaticHint), Left: target, Type: targetType, Val: segs}
 }
 func DynamicExtractNode(target Expr, targetType chtype.TypeDesc) Expr {
 	return &Node{Kind: KindDynamicExtract, Left: target, Type: targetType}
 }
 func LiftedNullNode(inner Expr, typ chtype.TypeDesc) Expr {
 	return &Node{Kind: KindLiftedNull, Left: inner, Type: typ}
+}
+func StarExceptNode(names []string) Expr {
+	return &Node{Kind: KindStarExcept, Val: names}
 }
 func FragmentNode(chunks []FragmentChunk, typ chtype.TypeDesc) Expr {
 	return &Node{Kind: KindFragment, Type: typ, Val: chunks}
@@ -214,8 +226,15 @@ func TupleNode(items []Expr) Expr {
 	}
 	return &Node{Kind: KindTuple, Type: td, Val: items}
 }
-func InSubqueryNode(target Expr, q QueryNode, not bool, arity int) Expr {
-	return &Node{Kind: KindInSubquery, Flags: flagIf(not, FlagInNot), Left: target, Type: boolTypeDesc, Val: &InSubqueryExtra{Subquery: q, Arity: arity}}
+func InSubqueryNode(target Expr, q QueryNode, not, global bool, arity int) Expr {
+	fl := flagIf(not, FlagInNot) | flagIf(global, FlagInGlobal)
+	return &Node{Kind: KindInSubquery, Flags: fl, Left: target, Type: boolTypeDesc, Val: &InSubqueryExtra{Subquery: q, Arity: arity}}
+}
+func ExistsNode(q QueryNode, not bool) Expr {
+	return &Node{Kind: KindExists, Flags: flagIf(not, FlagInNot), Type: boolTypeDesc, Val: q}
+}
+func ScalarSubqueryNode(q QueryNode, typ chtype.TypeDesc) Expr {
+	return &Node{Kind: KindScalarSubquery, Type: typ, Val: q}
 }
 func LambdaParamNode(name string, typ chtype.TypeDesc) Expr {
 	return &Node{Kind: KindLambdaParam, Name: name, Type: typ}
@@ -305,6 +324,7 @@ func (n *Node) Render(rc *RenderContext, b *strings.Builder) {
 		}
 		if !rc.UnqualifiedCols {
 			if src := n.ColSourceName(); src != "" {
+				rc.CheckColumnBinding(n.ColSourceID(), src, n.Name)
 				rc.WriteIdent(b, src)
 				b.WriteByte('.')
 			}
@@ -395,10 +415,13 @@ func (n *Node) Render(rc *RenderContext, b *strings.Builder) {
 		}
 		ex := n.Val.(*FuncExtra)
 		if len(ex.Params) > 0 {
+			prevDialect := rc.Dialect
 			rc.AliasMode = prev
+			rc.Dialect = ParamInlineLiteral
 			b.WriteByte('(')
 			RenderExprList(rc, b, ", ", ex.Params)
 			b.WriteByte(')')
+			rc.Dialect = prevDialect
 			if n.Flags&FlagFuncUseAliases != 0 {
 				rc.AliasMode = AliasEmitRefIfDeclared
 			}
@@ -433,7 +456,7 @@ func (n *Node) Render(rc *RenderContext, b *strings.Builder) {
 		}
 		n.Left.Render(rc, b)
 		b.WriteString("." + formatted)
-		if n.Type.Valid() {
+		if n.Type.Valid() && n.Flags&FlagJSONStaticHint == 0 {
 			b.WriteString(".:")
 			writeDynamicCastType(rc, b, n.Type)
 		}
@@ -457,6 +480,9 @@ func (n *Node) Render(rc *RenderContext, b *strings.Builder) {
 			return
 		}
 		n.Left.Render(rc, b)
+		if n.Flags&FlagInGlobal != 0 {
+			b.WriteString(" GLOBAL")
+		}
 		if n.Flags&FlagInNot != 0 {
 			b.WriteString(" NOT")
 		}
@@ -464,6 +490,37 @@ func (n *Node) Render(rc *RenderContext, b *strings.Builder) {
 		prevUnqual := rc.UnqualifiedCols
 		rc.UnqualifiedCols = false
 		ex.Subquery.RenderQuery(rc, b)
+		rc.UnqualifiedCols = prevUnqual
+		b.WriteByte(')')
+	case KindExists:
+		q, _ := n.Val.(QueryNode)
+		if q == nil {
+			rc.Fail(fmt.Errorf("ast: EXISTS subquery is nil"))
+			return
+		}
+		if n.Flags&FlagInNot != 0 {
+			b.WriteString("NOT ")
+		}
+		b.WriteString("EXISTS (")
+		prevUnqual := rc.UnqualifiedCols
+		rc.UnqualifiedCols = false
+		q.RenderQuery(rc, b)
+		rc.UnqualifiedCols = prevUnqual
+		b.WriteByte(')')
+	case KindScalarSubquery:
+		q, _ := n.Val.(QueryNode)
+		if q == nil {
+			rc.Fail(fmt.Errorf("ast: scalar subquery is nil"))
+			return
+		}
+		if got := q.ProjectionCount(); got != 1 {
+			rc.Fail(fmt.Errorf("ast: scalar subquery must select exactly 1 column, got %d", got))
+			return
+		}
+		b.WriteByte('(')
+		prevUnqual := rc.UnqualifiedCols
+		rc.UnqualifiedCols = false
+		q.RenderQuery(rc, b)
 		rc.UnqualifiedCols = prevUnqual
 		b.WriteByte(')')
 	case KindLambdaParam:
@@ -498,6 +555,20 @@ func (n *Node) Render(rc *RenderContext, b *strings.Builder) {
 		n.Left.Render(rc, b)
 	case KindLiftedNull:
 		n.Left.Render(rc, b)
+	case KindStarExcept:
+		names := n.Val.([]string)
+		if len(names) == 0 {
+			rc.Fail(fmt.Errorf("ast: EXCEPT requires at least one column name"))
+			return
+		}
+		b.WriteString("* EXCEPT (")
+		for i, nm := range names {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			rc.WriteIdent(b, nm)
+		}
+		b.WriteByte(')')
 	case KindFragment:
 		rc.HasRawSQL = true
 		for _, ch := range n.Val.([]FragmentChunk) {
@@ -576,6 +647,21 @@ func (o OrderNode) Render(rc *RenderContext, b *strings.Builder) {
 	if o.Collate != "" {
 		b.WriteString(" COLLATE " + sqllex.QuoteSQLString(o.Collate))
 	}
+	if o.Fill != nil {
+		b.WriteString(" WITH FILL")
+		if o.Fill.From != nil {
+			b.WriteString(" FROM ")
+			o.Fill.From.Render(rc, b)
+		}
+		if o.Fill.To != nil {
+			b.WriteString(" TO ")
+			o.Fill.To.Render(rc, b)
+		}
+		if o.Fill.Step != nil {
+			b.WriteString(" STEP ")
+			o.Fill.Step.Render(rc, b)
+		}
+	}
 }
 
 func (w WindowSpecNode) Render(rc *RenderContext, b *strings.Builder) {
@@ -631,7 +717,10 @@ func (w *WindowSpecNode) Walk(fn func(Expr) bool) {
 }
 func renderBound(rc *RenderContext, b *strings.Builder, bound *WindowBoundNode) {
 	if bound.Offset != nil {
+		prevDialect := rc.Dialect
+		rc.Dialect = ParamInlineLiteral
 		bound.Offset.Render(rc, b)
+		rc.Dialect = prevDialect
 		b.WriteByte(' ')
 	}
 	b.WriteString(bound.Kind)

@@ -31,6 +31,10 @@ check-dag:
 		bad=$$(GOWORK=off go list -deps "$$pkg" | grep -E '^(net$$|net/http|crypto/tls|crypto/x509|database/sql|log/slog|github.com/ecospec/go-ckom/ckexec|github.com/ClickHouse/)' || true); \
 		if [ -n "$$bad" ]; then printf 'DAG violation in %s:\n%s\n' "$$pkg" "$$bad" >&2; exit 1; fi; \
 	done
+	@for pkg in ./ckexec ./ckexec/internal/drvutil ./ckexec/clickhousev2 ./ckexec/chgo ./ckexec/stdsql; do \
+		bad=$$(GOWORK=off go list -f '{{join .Imports "\n"}}' "$$pkg" | grep -E '^github\.com/ecospec/go-ckom/internal/(ast|chtype|sqllex)$$' || true); \
+		if [ -n "$$bad" ]; then printf 'Compiler-transport firewall violation in %s:\n%s\n' "$$pkg" "$$bad" >&2; exit 1; fi; \
+	done
 
 bench:
 	cd e2e/bench && GOWORK=off go test -run='^$$' -bench=. -benchmem -benchtime=500ms ./...

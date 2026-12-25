@@ -49,6 +49,7 @@ type (
 		id                         string
 		caps                       ckexec.DriverCap
 		log                        []string
+		lastSettings               map[string]any
 		errs                       map[string]error
 		flushes                    int
 		retired, committed, closed bool
@@ -122,8 +123,9 @@ func (d *mockDrv) Reset()                             {}
 func (d *mockDrv) Commit(context.Context) error       { d.committed = true; return nil }
 func (d *mockDrv) Abort(context.Context) error        { return nil }
 func (d *mockDrv) Close() error                       { d.closed = true; return nil }
-func (d *mockDrv) OpenInsert(context.Context, query.InsertSpec, ...ckexec.ExecOption) (ckexec.ColumnSliceSink, error) {
+func (d *mockDrv) OpenInsert(_ context.Context, _ query.InsertSpec, opts ...ckexec.ExecOption) (ckexec.ColumnSliceSink, error) {
 	d.flushes, d.committed, d.closed = 0, false, false
+	d.lastSettings = ckexec.ResolveExecOptions(opts...).Settings
 	return d, nil
 }
 func (d *mockDrv) OpenSession(_ context.Context, c ckexec.SessionConfig) (ckexec.SessionHandle, error) {
@@ -133,8 +135,9 @@ func (d *mockDrv) OpenSession(_ context.Context, c ckexec.SessionConfig) (ckexec
 func (d *mockDrv) QueryBlocks(ctx context.Context, _ query.CompiledPlan, _ ...ckexec.ExecOption) (ckexec.BlockStream, error) {
 	return d.streamFn(ctx), nil
 }
-func (d *mockDrv) ExecPlan(_ context.Context, p query.CompiledPlan, _ ...ckexec.ExecOption) (ckexec.ExecSummary, error) {
+func (d *mockDrv) ExecPlan(_ context.Context, p query.CompiledPlan, opts ...ckexec.ExecOption) (ckexec.ExecSummary, error) {
 	d.log = append(d.log, p.Statement)
+	d.lastSettings = ckexec.ResolveExecOptions(opts...).Settings
 	return ckexec.ExecSummary{QueryID: "q1", WrittenRows: 1}, d.errs[p.Statement]
 }
 func blockDrv(blk ckexec.ColumnBlock) *mockDrv {
@@ -247,6 +250,12 @@ func TestReadWriteSessionObserveAndDecode(t *testing.T) {
 	assertDecodeErr[uint8](t, "neg_u8", []int64{-1})
 	assertDecodeErr[int64](t, "frac_i64", []float64{1.5})
 	assertDecodeErr[[2]float64](t, "tuple_arity", [][]any{{1.0}})
+	assertDecodeErr[string](t, "null_into_string", []any{nil})
+	assertDecodeErr[uint32](t, "null_into_uint32", []cktype.Nullable[uint32]{{Valid: false}})
+	ptrRows := must(ckexec.ScanStructs[struct {
+		S *string `ch:"v"`
+	}](t.Context(), blockDrv(&ckexec.MemBlock{RowCount: 2, Cols: []*ckexec.MemColumn{mc("v", "Nullable(String)", []cktype.Nullable[string]{cktype.Some("ok"), cktype.Null[string]()})}}), query.CompiledPlan{Statement: "SELECT 1"})).Rows
+	check(t, len(ptrRows) == 2 && ptrRows[0].S != nil && *ptrRows[0].S == "ok" && ptrRows[1].S == nil, "pointer NULL scan")
 	check(t, errors.Is(errOf(ckexec.ScanPlan[badPtr]()), ckexec.ErrEmbeddedPointerField) && errOf(ckexec.ScanPlan[int64]()) != nil, "ScanPlan guards")
 
 	spec, wDrv := must(query.InsertInto(probes).Columns(probes.ProbeID, probes.RecordedAt, probes.Score).BatchSpec()), &mockDrv{caps: ckexec.CapNativeParams | ckexec.CapColumnarBatch}
@@ -258,6 +267,30 @@ func TestReadWriteSessionObserveAndDecode(t *testing.T) {
 	scW.AppendSlice([]int64{10, 20})
 	check(t, sum.QueryID == "q1" && ib.Flush(t.Context()) == nil && ib.Commit(t.Context()) == nil && ib.Close() == nil && wDrv.flushes == 1 && wDrv.committed &&
 		ckexec.InsertStructs(t.Context(), wDrv, spec, []probeRow{{embeddedMeta: embeddedMeta{42}, ID: "x", RecordedAt: t1}}) == nil, "write path")
+
+	// Multi-batch Commit -> Reset -> AppendSlice -> Commit reuse + unbound column client validation
+	reuseDrv := &mockDrv{caps: ckexec.CapNativeParams | ckexec.CapColumnarBatch}
+	ibReuse := must(ckexec.NewInsertBlock(t.Context(), reuseDrv, spec))
+	rID, rTS, rSC := must(ibReuse.Col(probes.ProbeID)), must(ibReuse.Col(probes.RecordedAt)), must(ibReuse.Col(probes.Score))
+	rID.AppendSlice([]string{"b1"})
+	rTS.AppendSlice([]time.Time{t1})
+	rSC.AppendSlice([]int64{1})
+	check(t, ibReuse.Commit(t.Context()) == nil && reuseDrv.committed, "first batch commit")
+	reuseDrv.committed = false
+	ibReuse.Reset()
+	rID.AppendSlice([]string{"b2"})
+	rTS.AppendSlice([]time.Time{t2})
+	rSC.AppendSlice([]int64{2})
+	check(t, ibReuse.Commit(t.Context()) == nil && reuseDrv.committed && ibReuse.Close() == nil, "second batch commit after Reset")
+
+	partialDrv := &mockDrv{caps: ckexec.CapNativeParams | ckexec.CapColumnarBatch}
+	ibPartial := must(ckexec.NewInsertBlock(t.Context(), partialDrv, spec))
+	pID := must(ibPartial.Col(probes.ProbeID))
+	pID.AppendSlice([]string{"only_one_col"})
+	pErr := ibPartial.Commit(t.Context())
+	pCE, pOK := ckexec.AsClickHouseError(pErr)
+	check(t, pOK && pCE.Kind == ckexec.ErrorKindClientValidation && pCE.ExecutionState == ckexec.ExecutionStateNotSent && !partialDrv.committed, "unbound column must fail client validation before network")
+	_ = ibPartial.Close()
 
 	mkTmp := func(name string) tmpTbl {
 		return schema.DefineTemporary(name, func(t *tmpTbl, d *schema.Def[schema.CapPlain]) {
@@ -276,8 +309,14 @@ func TestReadWriteSessionObserveAndDecode(t *testing.T) {
 	}, ckexec.WithSessionID("sess_parent"))
 	check(t, errors.Is(err, primaryErr) && strings.HasSuffix(strings.Join(sDrv.lastSess.log, ";"), "DROP TEMPORARY TABLE IF EXISTS `tmp_second`;DROP TEMPORARY TABLE IF EXISTS `tmp_stage`"), "LIFO cleanup")
 	check(t, runSess(func(ctx context.Context, s *ckexec.Session) error {
-		return s.RunInTx(ctx, func(context.Context, *ckexec.Tx) error { return nil })
-	}) == nil && strings.Join(sDrv.lastSess.log, ";") == "BEGIN TRANSACTION;COMMIT", "RunInTx")
+		return s.RunInTx(ctx, func(txCtx context.Context, tx *ckexec.Tx) error {
+			_, e1 := tx.ExecPlan(txCtx, query.CompiledPlan{Statement: "INSERT INTO t VALUES (1)"})
+			check(t, e1 == nil && sDrv.lastSess.lastSettings["async_insert"] == 0, "tx ExecPlan disables async_insert")
+			_, e2 := tx.OpenInsert(txCtx, query.InsertSpec{Table: "t", Statement: "INSERT INTO t FORMAT Native"})
+			check(t, e2 == nil && sDrv.lastSess.lastSettings["async_insert"] == 0, "tx OpenInsert disables async_insert")
+			return nil
+		})
+	}) == nil && strings.Join(sDrv.lastSess.log, ";") == "BEGIN TRANSACTION;INSERT INTO t VALUES (1);COMMIT", "RunInTx")
 
 	var logBuf bytes.Buffer
 	parentTC := must(ckexec.ParseTraceparent("00-0102030405060708090a0b0c0d0e0f10-aaaaaaaaaaaaaaaa-01", "vendor=1"))
@@ -289,4 +328,28 @@ func TestReadWriteSessionObserveAndDecode(t *testing.T) {
 	})
 	obs.Finish(0, 0, true, ckexec.QueryStats{}, chErr)
 	check(t, parentTC.IsSampled() && !strings.Contains(logBuf.String(), "supersecret") && !strings.Contains(ckexec.RedactDiagnostic("https://alice:mysecret@host/ password=pw", 120), "mysecret") && ckexec.ClassifyError(chErr).ErrorType == "UNKNOWN_TABLE", "observe/redact")
+
+	capErr := ckexec.CheckCapabilities(query.CapTotals, ckexec.CapHTTPParams)
+	capCE, capOK := ckexec.AsClickHouseError(capErr)
+	check(t, errors.Is(capErr, ckexec.ErrMissingCapability) && capOK && strings.Contains(capCE.Error(), "CapTotals"), "symbolic capability error")
+	decErr := ckexec.NewDecodeError("", "col_x", "uint32", 0, nil, errors.New("bad"))
+	decCE, decOK := ckexec.AsClickHouseError(decErr)
+	check(t, decOK && decCE.Message != "", "DecodeError AsClickHouseError non-empty Message")
+
+	type ticksTable struct {
+		schema.Table[ticksTable, schema.CapPlain]
+		TS schema.Col[cktype.Ticks64]
+	}
+	tTbl := schema.Define("t_ticks", func(t *ticksTable, d *schema.Def[schema.CapPlain]) {
+		t.TS = d.Col("ts_ns", schema.Ticks64(9, "UTC"))
+	})
+	exactSec := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	ticksBlk := &ckexec.MemBlock{RowCount: 1, Cols: []*ckexec.MemColumn{mc("ts_ns", "DateTime64(9, 'UTC')", []time.Time{exactSec})}}
+	ticksSlice := okV(ckexec.ColSlice[cktype.Ticks64](ticksBlk, tTbl.TS))
+	check(t, len(ticksSlice) == 1 && ticksSlice[0].Precision == 9 && ticksSlice[0].TZ == "UTC", "ColSlice Ticks64 preserves Precision=9 and TZ=UTC")
+	type ticksRow struct {
+		TS cktype.Ticks64 `ch:"ts_ns"`
+	}
+	ticksRes := must(ckexec.ScanStructs[ticksRow](t.Context(), blockDrv(ticksBlk), query.From(tTbl).Select(tTbl.TS)))
+	check(t, len(ticksRes.Rows) == 1 && ticksRes.Rows[0].TS.Precision == 9 && ticksRes.Rows[0].TS.TZ == "UTC", "ScanStructs Ticks64 preserves Precision=9 and TZ=UTC")
 }

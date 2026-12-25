@@ -13,7 +13,6 @@ import (
 	"uuid"
 
 	"github.com/ecospec/go-ckom/ckadmin"
-	"github.com/ecospec/go-ckom/internal/sqllex"
 	"github.com/ecospec/go-ckom/query"
 	"github.com/ecospec/go-ckom/schema"
 )
@@ -31,6 +30,10 @@ type (
 		TableMetaInfo() schema.TableInfo
 		CreateTemporaryDDL(ifNotExists ...bool) (string, error)
 	}
+	tempTableEntry struct {
+		name     string
+		dropPlan query.CompiledPlan
+	}
 	Session struct {
 		id              string
 		parent          *Session
@@ -39,7 +42,7 @@ type (
 		mu              sync.Mutex
 		closed, retired bool
 		activeTx        *Tx
-		tables          []string
+		tables          []tempTableEntry
 	}
 	Tx struct {
 		sess   *Session
@@ -103,25 +106,21 @@ func (s *Session) CreateTemporaryTable(ctx context.Context, tbl TempTableDDLSour
 	if ctx == nil || tbl == nil {
 		return validationError("create_temporary_table", "missing context or table", nil)
 	}
-	info := tbl.TableMetaInfo()
-	ddl, err := tbl.CreateTemporaryDDL()
-	if err = cmp.Or(info.Err, err); err != nil {
+	createPlan, dropPlan, err := ckadmin.CompileTempTablePlans(tbl)
+	if err != nil {
 		return validationError("create_temporary_table", err.Error(), err)
 	}
-	stmt, err := sqllex.ValidateSingleStatement(ddl)
-	if err != nil || sqllex.ValidateIdentifier(info.Name) != nil {
-		return validationError("create_temporary_table", "invalid temporary table DDL or name", err)
-	}
+	name := tbl.TableMetaInfo().Name
 	s.mu.Lock()
 	closed := s.closed || s.retired
-	if !closed && !slices.Contains(s.tables, info.Name) {
-		s.tables = append(s.tables, info.Name)
+	if !closed && !slices.ContainsFunc(s.tables, func(e tempTableEntry) bool { return e.name == name }) {
+		s.tables = append(s.tables, tempTableEntry{name: name, dropPlan: dropPlan})
 	}
 	s.mu.Unlock()
 	if closed {
 		return sessionError("session is closed", nil)
 	}
-	_, err = s.ExecPlan(ctx, query.CompiledPlan{Statement: stmt}, opts...)
+	_, err = s.ExecPlan(ctx, createPlan, opts...)
 	return err
 }
 func (s *Session) cleanup() (errs []error) {
@@ -136,9 +135,7 @@ func (s *Session) cleanup() (errs []error) {
 		cleanupCtx, cancel := context.WithTimeout(context.WithValue(context.Background(), cleanupContextKey{}, s), 30*time.Second)
 		defer cancel()
 		for i := len(tables) - 1; i >= 0; i-- {
-			if q, err := sqllex.QuoteBacktick(tables[i]); err != nil {
-				errs = append(errs, err)
-			} else if _, err = s.handle.ExecPlan(cleanupCtx, query.CompiledPlan{Statement: "DROP TEMPORARY TABLE IF EXISTS " + q}); err != nil {
+			if _, err := s.handle.ExecPlan(cleanupCtx, tables[i].dropPlan); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -150,6 +147,10 @@ func (s *Session) cleanup() (errs []error) {
 	}
 	return errs
 }
+
+// RunInSession pins a dedicated session/connection on a SessionExecutor
+// (ckexec/chgo or ckexec/clickhousev2), executes fn, and drops any temporary
+// tables created via Session.CreateTemporaryTable in LIFO order on exit.
 func RunInSession[T any](ctx context.Context, drv Executor, fn func(ctx context.Context, s *Session) (T, error), opts ...SessionOption) (result T, err error) {
 	if ctx == nil || drv == nil || fn == nil {
 		return result, validationError("session", "missing context, driver, or callback", nil)
@@ -171,8 +172,9 @@ func RunInSession[T any](ctx context.Context, drv Executor, fn func(ctx context.
 	}
 	var cfg SessionConfig
 	applyOpts(&cfg, opts)
-	if cfg.ID = cmp.Or(cfg.ID, CreateSessionID()); sqllex.ValidateSessionID(cfg.ID) != nil {
-		return result, sessionError("invalid session ID", sqllex.ValidateSessionID(cfg.ID))
+	cfg.ID = cmp.Or(cfg.ID, CreateSessionID())
+	if err := query.ValidateName("session_id", cfg.ID); err != nil {
+		return result, sessionError("invalid session ID", err)
 	}
 	for p := parent; p != nil; p = p.parent {
 		if cfg.ID == p.id {
@@ -275,16 +277,25 @@ func txCall[T any](ctx context.Context, tx *Tx, fn func() (T, error)) (zero T, e
 	v, err := fn()
 	return v, tx.sess.maybeRetireOnUncertainError(ctx, err)
 }
+
+// txWriteOpts disables ClickHouse 26+ server-default async_insert on transactional
+// writes so statements neither fail with NOT_IMPLEMENTED (Code 48) nor escape
+// ROLLBACK via background AsyncInsertFlush queues.
+func txWriteOpts(opts []ExecOption) []ExecOption {
+	out := make([]ExecOption, 0, 1+len(opts))
+	out = append(out, WithSettings(query.Setting("async_insert", 0)))
+	return append(out, opts...)
+}
 func (tx *Tx) Capabilities() DriverCap            { return tx.sess.Capabilities() }
 func (tx *Tx) CompileTarget() query.CompileTarget { return tx.sess.CompileTarget() }
 func (tx *Tx) QueryBlocks(ctx context.Context, plan query.CompiledPlan, opts ...ExecOption) (BlockStream, error) {
 	return txCall(ctx, tx, func() (BlockStream, error) { return tx.sess.handle.QueryBlocks(ctx, plan, opts...) })
 }
 func (tx *Tx) ExecPlan(ctx context.Context, plan query.CompiledPlan, opts ...ExecOption) (ExecSummary, error) {
-	return txCall(ctx, tx, func() (ExecSummary, error) { return tx.sess.handle.ExecPlan(ctx, plan, opts...) })
+	return txCall(ctx, tx, func() (ExecSummary, error) { return tx.sess.handle.ExecPlan(ctx, plan, txWriteOpts(opts)...) })
 }
 func (tx *Tx) OpenInsert(ctx context.Context, spec query.InsertSpec, opts ...ExecOption) (ColumnSliceSink, error) {
-	return txCall(ctx, tx, func() (ColumnSliceSink, error) { return tx.sess.OpenInsert(ctx, spec, opts...) })
+	return txCall(ctx, tx, func() (ColumnSliceSink, error) { return tx.sess.OpenInsert(ctx, spec, txWriteOpts(opts)...) })
 }
 func (tx *Tx) Commit(ctx context.Context) error   { return tx.finish(ctx, true) }
 func (tx *Tx) Rollback(ctx context.Context) error { return tx.finish(ctx, false) }

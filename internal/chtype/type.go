@@ -99,6 +99,7 @@ const (
 	JSON
 	QBit
 	AggregateFunction
+	SimpleAggregateFunction
 	IntervalNanosecond
 	IntervalMicrosecond
 	IntervalMillisecond
@@ -140,7 +141,8 @@ var (
 		Map: {"Map", 0, requiresArgs | noNullable | noLowCardinality, false}, Variant: {"Variant", 0, requiresArgs | noNullable | noLowCardinality | acceptsNull, false},
 		Dynamic: {"Dynamic", 0, noNullable | noLowCardinality | acceptsNull, false}, JSON: {"JSON", 0, noLowCardinality, false},
 		QBit: {"QBit", 0, requiresArgs, false}, AggregateFunction: {"AggregateFunction", 0, requiresArgs, false},
-		Identifier: {"Identifier", 0, noNullable | noLowCardinality, false},
+		SimpleAggregateFunction: {"SimpleAggregateFunction", 0, requiresArgs | noNullable | noLowCardinality, false},
+		Identifier:              {"Identifier", 0, noNullable | noLowCardinality, false},
 	}
 	primitiveKinds = [...]Kind{
 		reflect.Bool: Bool, reflect.String: String,
@@ -220,7 +222,7 @@ func (d TypeDesc) Value() TypeDesc {
 	return TypeDesc{}
 }
 func (d TypeDesc) Elem() TypeDesc {
-	if k := d.Kind(); k == Array || k == Nullable || k == LowCardinality || k == QBit {
+	if k := d.Kind(); k == Array || k == Nullable || k == LowCardinality || k == QBit || k == SimpleAggregateFunction {
 		return d.args[0]
 	}
 	return TypeDesc{}
@@ -228,6 +230,14 @@ func (d TypeDesc) Elem() TypeDesc {
 func (d TypeDesc) TupleFields() []Field { return slices.Clone(d.node().fields) }
 func (d TypeDesc) Variants() []TypeDesc { return slices.Clone(d.node().args) }
 func (d TypeDesc) AggArgs() []TypeDesc  { return slices.Clone(d.node().args) }
+func (d TypeDesc) JSONHint(path string) (TypeDesc, bool) {
+	for _, h := range d.node().hints {
+		if h.Path == path {
+			return h.Type, true
+		}
+	}
+	return TypeDesc{}, false
+}
 func (d TypeDesc) DecimalSpec() cktype.DecimalSpec {
 	return cktype.DecimalSpec{Precision: d.Precision(), Scale: d.Scale()}
 }
@@ -341,7 +351,7 @@ func (d TypeDesc) format(out *strings.Builder, canonical bool) {
 			arg()
 			out.WriteString("SKIP REGEXP " + QuoteTypeLiteral(pattern))
 		}
-	case Array, Nullable, LowCardinality, Map, Variant, QBit, AggregateFunction:
+	case Array, Nullable, LowCardinality, Map, Variant, QBit, AggregateFunction, SimpleAggregateFunction:
 		if d.agg != "" {
 			arg()
 			out.WriteString(d.agg)

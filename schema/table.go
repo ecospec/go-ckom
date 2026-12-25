@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/ecospec/go-ckom/cktype"
@@ -44,7 +45,29 @@ type (
 		Role        ColumnRole
 		DefaultExpr ast.Expr
 		Codecs      []CodecSpec
+		TTLExpr     ast.Expr
 		HasDefault  bool
+	}
+	IndexMeta struct {
+		Name        string
+		Expr        ast.Expr
+		TypeSQL     string
+		Granularity uint64
+	}
+	ProjectionSpec struct {
+		Select  []expr.SelectItem
+		GroupBy []expr.AnyExpr
+		OrderBy []expr.AnyExpr
+	}
+	ProjectionMeta struct {
+		Name    string
+		Select  []ast.Expr
+		GroupBy []ast.Expr
+		OrderBy []ast.Expr
+	}
+	TTLMeta struct {
+		Expr   ast.Expr
+		Action string
 	}
 	Assignment struct {
 		Column  string
@@ -62,6 +85,13 @@ type (
 		Key   string
 		Value any
 	}
+	// DDLOptions configures structured CREATE TABLE and DROP TABLE rendering.
+	DDLOptions struct {
+		Temporary   bool
+		Conditional bool
+		OnCluster   string
+		Sync        bool
+	}
 	TableSource[C Cap] interface {
 		ast.RelationSource
 		TableMetaInfo() TableInfo
@@ -73,6 +103,10 @@ type (
 		Temporary             bool
 		EngineSQL             string
 		Columns               []ColumnMeta
+		ColTypes              []chtype.TypeDesc
+		Indexes               []IndexMeta
+		Projections           []ProjectionMeta
+		TTLs                  []TTLMeta
 		OrderBy, PrimaryKey   []ast.Expr
 		PartitionBy, SampleBy ast.Expr
 		Settings              []SettingKV
@@ -98,6 +132,9 @@ type (
 		engine           Engine[C]
 		cols             []ColumnMeta
 		colNames         map[string]struct{}
+		indexes          []IndexMeta
+		projections      []ProjectionMeta
+		ttls             []TTLMeta
 		orderBy, pk      []ast.Expr
 		partBy, sampleBy ast.Expr
 		settings         []SettingKV
@@ -123,6 +160,12 @@ func (c Col[T]) insertColMarker()       {}
 func (c Col[T]) insertColTypeMarker(T)  {}
 func (c Col[T]) Set(v T) Assignment {
 	return Assignment{Column: c.ColumnName(), Type: c.TypeDesc(), Value: v}
+}
+func (c Col[T]) SetExpr(ex expr.TypedExpr[T]) Assignment {
+	if ex == nil {
+		return Assignment{Column: c.ColumnName(), Type: c.TypeDesc(), Expr: ast.ErrNode(errors.New("schema.SetExpr: nil expression"), c.TypeDesc())}
+	}
+	return Assignment{Column: c.ColumnName(), Type: c.TypeDesc(), Expr: ex.ExprAST()}
 }
 func (c Col[T]) SetDefault() Assignment {
 	return Assignment{Column: c.ColumnName(), Type: c.TypeDesc(), Default: true}
@@ -163,6 +206,13 @@ func Default(ex expr.AnyExpr) ColOption {
 func Codec(codecs ...CodecSpec) ColOption {
 	return func(m *ColumnMeta) { m.Codecs = append(m.Codecs, codecs...) }
 }
+func ColTTL(ex expr.AnyExpr) ColOption {
+	return func(m *ColumnMeta) {
+		if ex != nil {
+			m.TTLExpr = ex.ExprAST()
+		}
+	}
+}
 func Setting(key string, value any) SettingKV {
 	return SettingKV{key, value}
 }
@@ -202,9 +252,9 @@ func (t Table[Self, C]) Temporary() bool       { return t.info.Temporary }
 func (t Table[Self, C]) SourceID() uint64      { return t.info.SourceID }
 func (t Table[Self, C]) Columns() []ColumnMeta { return append([]ColumnMeta(nil), t.info.Columns...) }
 func (t Table[Self, C]) Validate() error       { return t.info.Err }
-func (t Table[Self, C]) As(alias string) Self  { return t.rebind(nextSourceID.Add(1), alias) }
+func (t Table[Self, C]) As(alias string) Self  { return t.rebind(0, alias) }
 func (t Table[Self, C]) RelationAST() ast.Relation {
-	return ast.Relation{SourceID: t.info.SourceID, Database: t.info.Database, Name: t.info.Name, Alias: t.info.Alias}
+	return ast.Relation{SourceID: t.info.SourceID, Database: t.info.Database, Name: t.info.Name, Alias: t.info.Alias, ColTypes: t.info.ColTypes}
 }
 func (t Table[Self, C]) CreateDDL(ifNotExists ...bool) (string, error) {
 	return t.createDDL(false, ifNotExists)
@@ -219,16 +269,19 @@ func (t Table[Self, C]) createDDL(temp bool, ifNotExists []bool) (string, error)
 	if temp && t.info.Database != "" {
 		return "", fmt.Errorf("schema.CreateTemporaryDDL: temporary table %q cannot specify database %q", t.info.Name, t.info.Database)
 	}
-	return renderCreateTable(*t.info, temp || t.info.Temporary, len(ifNotExists) > 0 && ifNotExists[0])
+	return RenderCreateTableDDL(*t.info, DDLOptions{
+		Temporary:   temp || t.info.Temporary,
+		Conditional: len(ifNotExists) > 0 && ifNotExists[0],
+	})
 }
 func (t Table[Self, C]) DropDDL(ifExists ...bool) (string, error) {
 	if t.info.Err != nil {
 		return "", t.info.Err
 	}
-	rb := ast.AcquireRender(ast.ParamInlineLiteral, "")
-	defer ast.ReleaseRender(rb)
-	writeTableHeader(&rb.B, &rb.RC, "DROP", "IF EXISTS ", *t.info, t.info.Temporary, len(ifExists) > 0 && ifExists[0])
-	return rb.B.String(), rb.RC.Err
+	return RenderDropTableDDL(*t.info, DDLOptions{
+		Temporary:   t.info.Temporary,
+		Conditional: len(ifExists) > 0 && ifExists[0],
+	})
 }
 
 func (m ModifiedTable[C]) capTypeMarker(C)           {}
@@ -251,8 +304,20 @@ func DefineTemporary[Self any, C Cap, P tableBinder[Self, C]](name string, initF
 	return defineTable[Self, C, P]("", name, true, initFn)
 }
 func defineTable[Self any, C Cap, P tableBinder[Self, C]](db, name string, temporary bool, initFn func(*Self, *Def[C])) Self {
+	originID := nextSourceID.Add(1)
+	var aliasIDs sync.Map
 	var rebind func(uint64, string) Self
 	rebind = func(sourceID uint64, alias string) Self {
+		if sourceID == 0 {
+			if alias == "" {
+				sourceID = originID
+			} else if v, ok := aliasIDs.Load(alias); ok {
+				sourceID = v.(uint64)
+			} else {
+				actual, _ := aliasIDs.LoadOrStore(alias, nextSourceID.Add(1))
+				sourceID = actual.(uint64)
+			}
+		}
 		d := Def[C]{
 			sourceID: sourceID, colSrc: &ast.ColSource{ID: sourceID, Name: cmp.Or(alias, name)},
 			db: db, name: name, alias: alias, temporary: temporary, cols: make([]ColumnMeta, 0, 8),
@@ -264,7 +329,7 @@ func defineTable[Self any, C Cap, P tableBinder[Self, C]](db, name string, tempo
 		P(&tbl).bindTable(d.build(rebind))
 		return tbl
 	}
-	return rebind(nextSourceID.Add(1), "")
+	return rebind(originID, "")
 }
 
 func (d *Def[C]) failf(format string, args ...any) {
@@ -355,6 +420,95 @@ func (d *Def[C]) Settings(kv ...SettingKV)        { d.settings = append(d.settin
 func (d *Def[C]) OrderBy(cols ...expr.AnyExpr)    { d.orderBy = appendASTExprs(d.orderBy, cols) }
 func (d *Def[C]) PrimaryKey(cols ...expr.AnyExpr) { d.pk = appendASTExprs(d.pk, cols) }
 
+// Index declares a MergeTree data skipping index inside CREATE TABLE.
+func (d *Def[C]) Index(name string, ex expr.AnyExpr, indexType string, granularity uint64) {
+	if err := sqllex.ValidateIdentifierRole(name, "index"); err != nil {
+		d.failf("schema.Index: %w", err)
+		return
+	}
+	if ex == nil || ex.ExprAST() == nil {
+		d.failf("schema.Index(%q): expression is required", name)
+		return
+	}
+	cleanType, err := validateDDLClause(indexType, "index type")
+	if err != nil {
+		d.failf("schema.Index(%q): %w", name, err)
+		return
+	}
+	if granularity == 0 {
+		d.failf("schema.Index(%q): granularity must be > 0", name)
+		return
+	}
+	d.indexes = append(d.indexes, IndexMeta{Name: name, Expr: ex.ExprAST(), TypeSQL: cleanType, Granularity: granularity})
+}
+
+// Projection declares a MergeTree PROJECTION inside CREATE TABLE.
+func (d *Def[C]) Projection(name string, spec ProjectionSpec) {
+	if err := sqllex.ValidateIdentifierRole(name, "projection"); err != nil {
+		d.failf("schema.Projection: %w", err)
+		return
+	}
+	if len(spec.Select) == 0 {
+		d.failf("schema.Projection(%q): at least one SELECT item is required", name)
+		return
+	}
+	sel := make([]ast.Expr, len(spec.Select))
+	for i, s := range spec.Select {
+		if s == nil || s.ExprAST() == nil {
+			d.failf("schema.Projection(%q): nil select item %d", name, i)
+			return
+		}
+		sel[i] = s.ExprAST()
+	}
+	gb := make([]ast.Expr, len(spec.GroupBy))
+	for i, g := range spec.GroupBy {
+		if g == nil || g.ExprAST() == nil {
+			d.failf("schema.Projection(%q): nil group by item %d", name, i)
+			return
+		}
+		gb[i] = g.ExprAST()
+	}
+	ob := make([]ast.Expr, len(spec.OrderBy))
+	for i, o := range spec.OrderBy {
+		if o == nil || o.ExprAST() == nil {
+			d.failf("schema.Projection(%q): nil order by item %d", name, i)
+			return
+		}
+		ob[i] = o.ExprAST()
+	}
+	d.projections = append(d.projections, ProjectionMeta{Name: name, Select: sel, GroupBy: gb, OrderBy: ob})
+}
+
+// TTL appends a table-level TTL rule (e.g. DELETE, TO VOLUME 'cold', TO DISK 's3').
+// When action is omitted, ClickHouse defaults to DELETE.
+func (d *Def[C]) TTL(ex expr.AnyExpr, action ...string) {
+	if ex == nil || ex.ExprAST() == nil {
+		d.failf("schema.TTL: expression is required")
+		return
+	}
+	if len(action) > 1 {
+		d.failf("schema.TTL: at most one action string allowed")
+		return
+	}
+	var act string
+	if len(action) == 1 && strings.TrimSpace(action[0]) != "" {
+		var err error
+		if act, err = validateDDLClause(action[0], "TTL action"); err != nil {
+			d.failf("schema.TTL: %w", err)
+			return
+		}
+	}
+	d.ttls = append(d.ttls, TTLMeta{Expr: ex.ExprAST(), Action: act})
+}
+
+func validateDDLClause(clause, role string) (string, error) {
+	clean, err := sqllex.ValidateSingleStatement(clause)
+	if err != nil {
+		return "", fmt.Errorf("invalid %s: %w", role, err)
+	}
+	return clean, nil
+}
+
 func (d *Def[C]) build[Self any](rebind func(uint64, string) Self) Table[Self, C] {
 	if err := sqllex.ValidateBacktick(d.name); err != nil {
 		d.failf("schema: invalid table %q: %w", d.name, err)
@@ -375,27 +529,38 @@ func (d *Def[C]) build[Self any](rebind func(uint64, string) Self) Table[Self, C
 			d.failf("schema: engine column %q does not belong to table %q", ref.ColumnName(), d.name)
 		}
 	}
+	colTypes := make([]chtype.TypeDesc, 0, len(d.cols))
+	for _, c := range d.cols {
+		if c.Role != RoleEphemeral && c.Type.Valid() {
+			colTypes = append(colTypes, c.Type)
+		}
+	}
 	return Table[Self, C]{&TableInfo{
 		SourceID: d.sourceID, Database: d.db, Name: d.name, Alias: d.alias, Temporary: d.temporary,
-		EngineSQL: d.engine.sql, Columns: d.cols, OrderBy: d.orderBy, PartitionBy: d.partBy,
+		EngineSQL: d.engine.sql, Columns: d.cols, ColTypes: colTypes, Indexes: d.indexes,
+		Projections: d.projections, TTLs: d.ttls, OrderBy: d.orderBy, PartitionBy: d.partBy,
 		PrimaryKey: d.pk, SampleBy: d.sampleBy, Settings: d.settings, Err: errors.Join(d.errs...),
 	}, rebind}
 }
 
-func writeTableHeader(b *strings.Builder, rc *ast.RenderContext, verb, cond string, info TableInfo, temporary, withCond bool) {
+func writeTableHeader(b *strings.Builder, rc *ast.RenderContext, verb, cond string, info TableInfo, opts DDLOptions) {
 	b.WriteString(verb)
-	if temporary {
+	if opts.Temporary {
 		b.WriteString(" TEMPORARY")
 	}
 	b.WriteString(" TABLE ")
-	if withCond {
+	if opts.Conditional {
 		b.WriteString(cond)
 	}
-	if info.Database != "" && !temporary {
+	if info.Database != "" && !opts.Temporary {
 		rc.WriteIdent(b, info.Database)
 		b.WriteByte('.')
 	}
 	rc.WriteIdent(b, info.Name)
+	if opts.OnCluster != "" {
+		b.WriteString(" ON CLUSTER ")
+		rc.WriteIdent(b, opts.OnCluster)
+	}
 }
 func writeListClause(rc *ast.RenderContext, b *strings.Builder, kw string, exprs []ast.Expr) {
 	if len(exprs) == 0 {
@@ -411,18 +576,47 @@ func writeListClause(rc *ast.RenderContext, b *strings.Builder, kw string, exprs
 	ast.RenderExprList(rc, b, ", ", exprs)
 }
 
-func renderCreateTable(info TableInfo, temporary, ifNotExists bool) (string, error) {
+// RenderDropTableDDL renders a structured DROP [TEMPORARY] TABLE statement.
+func RenderDropTableDDL(info TableInfo, opts DDLOptions) (string, error) {
+	if info.Err != nil {
+		return "", info.Err
+	}
+	opts.Temporary = opts.Temporary || info.Temporary
+	if opts.Temporary && opts.OnCluster != "" {
+		return "", errors.New("schema: temporary table DDL cannot use ON CLUSTER")
+	}
+	if info.Name == "" {
+		return "", errors.New("schema: table name must not be empty")
+	}
+	rb := ast.AcquireRender(ast.ParamInlineLiteral, "")
+	defer ast.ReleaseRender(rb)
+	writeTableHeader(&rb.B, &rb.RC, "DROP", "IF EXISTS ", info, opts)
+	if opts.Sync {
+		rb.B.WriteString(" SYNC")
+	}
+	return rb.B.String(), rb.RC.Err
+}
+
+// RenderCreateTableDDL renders a structured CREATE [TEMPORARY] TABLE statement.
+func RenderCreateTableDDL(info TableInfo, opts DDLOptions) (string, error) {
+	if info.Err != nil {
+		return "", info.Err
+	}
+	opts.Temporary = opts.Temporary || info.Temporary
+	if opts.Temporary && opts.OnCluster != "" {
+		return "", errors.New("schema: temporary table DDL cannot use ON CLUSTER")
+	}
 	if len(info.Columns) == 0 {
 		return "", fmt.Errorf("schema: table %q must declare at least one column", info.Name)
 	}
-	if !temporary && info.EngineSQL == "" {
+	if !opts.Temporary && info.EngineSQL == "" {
 		return "", fmt.Errorf("schema: table %q requires an ENGINE", info.Name)
 	}
 	rb := ast.AcquireRender(ast.ParamInlineLiteral, "")
 	defer ast.ReleaseRender(rb)
 	rc, b := &rb.RC, &rb.B
 	rc.UnqualifiedCols = true
-	writeTableHeader(b, rc, "CREATE", "IF NOT EXISTS ", info, temporary, ifNotExists)
+	writeTableHeader(b, rc, "CREATE", "IF NOT EXISTS ", info, opts)
 	b.WriteString(" (\n")
 	for i, c := range info.Columns {
 		if i > 0 {
@@ -447,6 +641,35 @@ func renderCreateTable(info TableInfo, temporary, ifNotExists bool) (string, err
 			}
 			b.WriteByte(')')
 		}
+		if c.TTLExpr != nil {
+			b.WriteString(" TTL ")
+			c.TTLExpr.Render(rc, b)
+		}
+	}
+	for _, idx := range info.Indexes {
+		b.WriteString(",\n    INDEX ")
+		rc.WriteIdent(b, idx.Name)
+		b.WriteByte(' ')
+		idx.Expr.Render(rc, b)
+		b.WriteString(" TYPE " + idx.TypeSQL + " GRANULARITY " + strconv.FormatUint(idx.Granularity, 10))
+	}
+	for _, proj := range info.Projections {
+		b.WriteString(",\n    PROJECTION ")
+		rc.WriteIdent(b, proj.Name)
+		b.WriteString(" (SELECT ")
+		prevMode := rc.AliasMode
+		rc.AliasMode = ast.AliasEmitDefinition
+		ast.RenderExprList(rc, b, ", ", proj.Select)
+		rc.AliasMode = prevMode
+		if len(proj.GroupBy) > 0 {
+			b.WriteString(" GROUP BY ")
+			ast.RenderExprList(rc, b, ", ", proj.GroupBy)
+		}
+		if len(proj.OrderBy) > 0 {
+			b.WriteString(" ORDER BY ")
+			ast.RenderExprList(rc, b, ", ", proj.OrderBy)
+		}
+		b.WriteByte(')')
 	}
 	b.WriteString("\n)")
 	if info.EngineSQL != "" {
@@ -461,6 +684,19 @@ func renderCreateTable(info TableInfo, temporary, ifNotExists bool) (string, err
 	if info.SampleBy != nil {
 		b.WriteString("\nSAMPLE BY ")
 		info.SampleBy.Render(rc, b)
+	}
+	if len(info.TTLs) > 0 {
+		b.WriteString("\nTTL ")
+		for i, t := range info.TTLs {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			t.Expr.Render(rc, b)
+			if t.Action != "" {
+				b.WriteByte(' ')
+				b.WriteString(t.Action)
+			}
+		}
 	}
 	if len(info.Settings) > 0 {
 		var num [24]byte

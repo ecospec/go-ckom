@@ -9,6 +9,7 @@ import (
 	"os"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
+	"github.com/ecospec/go-ckom/ckadmin"
 	"github.com/ecospec/go-ckom/ckexec"
 	"github.com/ecospec/go-ckom/ckexec/clickhousev2"
 	"github.com/ecospec/go-ckom/cktype"
@@ -42,11 +43,7 @@ func run(ctx context.Context, drv interface {
 	ckexec.Executor
 	ckexec.BatchExecutor
 }) ([]summaryRow, error) {
-	ddl, err := ledger.CreateDDL(true)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := ckexec.Run(ctx, drv, query.CompiledPlan{Statement: ddl}); err != nil {
+	if _, err := ckexec.Run(ctx, drv, ckadmin.CreateTable(ledger, true)); err != nil {
 		return nil, err
 	}
 	spec, _ := query.InsertInto(ledger).BatchSpec()

@@ -262,17 +262,24 @@ func (t *Ticks64) Scan(src any) error {
 		*t = v
 		return checkPrecision(v.Precision)
 	case DateTime64:
-		*t = Ticks64{v.ticks, v.precision, ""}
+		tz := ""
+		if v.loc != nil {
+			tz = v.loc.String()
+		}
+		*t = Ticks64{v.ticks, v.precision, tz}
 		return nil
 	case time.Time:
-		p := t.Precision
+		p, tz := t.Precision, t.TZ
 		if *t == (Ticks64{}) {
 			p = 6
 			if v.Nanosecond()%1000 != 0 {
 				p = 9
 			}
 		}
-		out, err := Ticks64FromTime(v, p, t.TZ)
+		if tz == "" && v.Location() != nil {
+			tz = v.Location().String()
+		}
+		out, err := Ticks64FromTime(v, p, tz)
 		return setDecoded(t, out, err)
 	case string, []byte:
 		s, ok := v.(string)

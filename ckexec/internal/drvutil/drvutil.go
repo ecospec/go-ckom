@@ -12,6 +12,7 @@ import (
 	"maps"
 	"net"
 	"net/netip"
+	"os"
 	"reflect"
 	"strconv"
 	"strings"
@@ -21,7 +22,6 @@ import (
 	"github.com/ecospec/go-ckom/ckexec"
 	"github.com/ecospec/go-ckom/cktype"
 	"github.com/ecospec/go-ckom/internal/errcodes"
-	"github.com/ecospec/go-ckom/internal/sqllex"
 	"github.com/ecospec/go-ckom/query"
 )
 
@@ -32,10 +32,7 @@ const (
 	SinkClosed
 )
 
-var (
-	decimalPrecs     = map[string]uint8{"Decimal32": 9, "Decimal64": 18, "Decimal128": 38, "Decimal256": 76}
-	fieldDumpEscaper = strings.NewReplacer(`\`, `\\`, `'`, `\'`, "\n", `\n`, "\r", `\r`, "\t", `\t`, "\x00", `\0`)
-)
+var decimalPrecs = map[string]uint8{"Decimal32": 9, "Decimal64": 18, "Decimal128": 38, "Decimal256": 76}
 
 type (
 	CommonCfg struct {
@@ -53,7 +50,6 @@ type (
 		Obs     *ckexec.Observation
 		Tracker *StatsTracker
 	}
-	ParamKV  struct{ Key, Value string }
 	SinkCore struct {
 		Drv, QueryID        string
 		Cols                []query.InsertColSpec
@@ -118,92 +114,12 @@ func (c *CommonCfg) AddPlugins(plugins []ckexec.QueryPlugin) {
 	}
 }
 
-func ExtractParams(drv, op string, plan query.CompiledPlan, unescapeNative bool) ([]ParamKV, error) {
-	if strings.TrimSpace(plan.Statement) == "" {
-		return nil, ValidationErr(op, drv+": empty statement", nil)
+func ExtractParams(drv, op string, plan query.CompiledPlan, unescapeNative bool) (string, []string, []string, error) {
+	stmt, keys, vals, err := plan.WireParams(unescapeNative)
+	if err != nil {
+		return "", nil, nil, ValidationErr(op, fmt.Sprintf("%s: %v", drv, err), err)
 	}
-	seen, out := make(map[string]string, len(plan.OrderedParams)), make([]ParamKV, 0, len(plan.OrderedParams))
-	for _, p := range plan.OrderedParams {
-		if !ValidKeyName(p.Name) {
-			return nil, ValidationErr(op, fmt.Sprintf("%s: invalid param %q", drv, p.Name), nil)
-		}
-		var val string
-		var err error
-		switch {
-		case strings.EqualFold(p.TypeSQL, "Identifier"):
-			val = cmp.Or(p.HTTPText, strings.TrimSuffix(strings.TrimPrefix(p.NativeText, "'"), "'"))
-			if val == "" || strings.ContainsAny(val, "\x00\n\r\t'`\";\\") {
-				err = fmt.Errorf("invalid Identifier %q", val)
-			} else if !unescapeNative {
-				val = "'" + val + "'"
-			}
-		case p.NativeText != "":
-			val, err = validateNativeText(p.NativeText, unescapeNative)
-		case p.HTTPText != "":
-			if strings.ContainsAny(p.HTTPText, "\x00\n\r\t") {
-				err = errors.New("raw control characters in HTTPText")
-			} else if unescapeNative {
-				val = p.HTTPText
-			} else {
-				val = "'" + fieldDumpEscaper.Replace(p.HTTPText) + "'"
-			}
-		case p.Value == "":
-			if !unescapeNative {
-				val = "''"
-			}
-		default:
-			err = errors.New("missing encoded param text")
-		}
-		if err != nil {
-			return nil, ValidationErr(op, fmt.Sprintf("%s: param %q: %v", drv, p.Name, err), err)
-		}
-		if prev, dup := seen[p.Name]; dup {
-			if prev != val {
-				return nil, ValidationErr(op, fmt.Sprintf("%s: conflicting duplicate param %q", drv, p.Name), nil)
-			}
-			continue
-		}
-		seen[p.Name] = val
-		out = append(out, ParamKV{p.Name, val})
-	}
-	return out, nil
-}
-
-func validateNativeText(s string, unescape bool) (string, error) {
-	if len(s) < 2 || s[0] != '\'' || s[len(s)-1] != '\'' {
-		return "", fmt.Errorf("malformed native param %q", s)
-	}
-	var b strings.Builder
-	if unescape {
-		b.Grow(len(s) - 2)
-	}
-	const keys, vals = `\'nrt0`, "\\'\n\r\t\x00"
-	for i := 1; i < len(s)-1; i++ {
-		switch c := s[i]; c {
-		case '\'', 0, '\n', '\r', '\t':
-			return "", fmt.Errorf("unescaped byte 0x%02x", c)
-		case '\\':
-			i++
-			idx := -1
-			if i < len(s)-1 {
-				idx = strings.IndexByte(keys, s[i])
-			}
-			if idx < 0 {
-				return "", errors.New("invalid escape in native param")
-			}
-			if unescape {
-				b.WriteByte(vals[idx])
-			}
-		default:
-			if unescape {
-				b.WriteByte(c)
-			}
-		}
-	}
-	if unescape {
-		return b.String(), nil
-	}
-	return s, nil
+	return stmt, keys, vals, nil
 }
 
 func MergeSettings(drv, op string, base, spec []query.SettingKV, mapsIn ...map[string]any) (map[string]any, error) {
@@ -236,7 +152,7 @@ func PrepareOp(ctx context.Context, cfg CommonCfg, caps ckexec.DriverCap, transp
 	}
 	execCfg := ckexec.ResolveExecOptions(opts...)
 	if execCfg.QueryID != "" {
-		if err := sqllex.ValidateQueryID(execCfg.QueryID); err != nil {
+		if err := query.ValidateName("query_id", execCfg.QueryID); err != nil {
 			return nil, ValidationErr(mode, err.Error(), err)
 		}
 	}
@@ -260,7 +176,8 @@ func (s *SinkCore) AppendColumnSlice(colIdx int, slice any) error {
 	return nil
 }
 func (s *SinkCore) ValidateRows(estimateBytes bool) (int, uint64, error) {
-	rowCount, bytesEst := -1, uint64(0)
+	rowCount, bytesEst := 0, uint64(0)
+	colRows := make([]int, len(s.Staged))
 	for i, st := range s.Staged {
 		if st == nil {
 			continue
@@ -268,20 +185,26 @@ func (s *SinkCore) ValidateRows(estimateBytes bool) (int, uint64, error) {
 		if estimateBytes {
 			bytesEst += EstimateBytes(st)
 		}
-		if n := reflect.ValueOf(st).Len(); n > 0 {
-			if rowCount >= 0 && n != rowCount {
-				return 0, 0, ValidationErr("insert", fmt.Sprintf("%s: column %q row count %d != %d", s.Drv, s.Cols[i].Name, n, rowCount), nil)
-			}
+		n := reflect.ValueOf(st).Len()
+		colRows[i] = n
+		if n > rowCount {
 			rowCount = n
 		}
 	}
-	return max(rowCount, 0), bytesEst, nil
+	if rowCount > 0 {
+		for i, n := range colRows {
+			if n != rowCount {
+				colName := strconv.Itoa(i)
+				if i < len(s.Cols) && s.Cols[i].Name != "" {
+					colName = s.Cols[i].Name
+				}
+				return 0, 0, ValidationErr("insert", fmt.Sprintf("%s: column %q row count %d != %d", s.Drv, colName, n, rowCount), nil)
+			}
+		}
+	}
+	return rowCount, bytesEst, nil
 }
-func ValidKeyName(k string) bool {
-	return k != "" && !strings.ContainsFunc(k, func(r rune) bool {
-		return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '_' && r != '.'
-	})
-}
+func ValidKeyName(k string) bool { return query.ValidateName("key", k) == nil }
 func UnwrapTypeSQL(s string) string {
 	s = strings.TrimSpace(s)
 	for _, p := range [...]string{"LowCardinality(", "Nullable("} {
@@ -290,6 +213,25 @@ func UnwrapTypeSQL(s string) string {
 		}
 	}
 	return s
+}
+
+// HasQBitFloat64 reports whether typeSQL contains a QBit(Float64, N) type
+// anywhere in its definition.
+func HasQBitFloat64(typeSQL string) bool {
+	s := typeSQL
+	for {
+		idx := strings.Index(s, "QBit(")
+		if idx < 0 {
+			return false
+		}
+		rest := strings.TrimSpace(s[idx+len("QBit("):])
+		if arg, ok := strings.CutPrefix(rest, "Float64"); ok {
+			if strings.HasPrefix(strings.TrimSpace(arg), ",") {
+				return true
+			}
+		}
+		s = s[idx+len("QBit("):]
+	}
 }
 func ParseDecimalMeta(typeSQL string, defPrec, defScale uint8) (uint8, uint8) {
 	inner, ok := strings.CutSuffix(UnwrapTypeSQL(typeSQL), ")")
@@ -314,8 +256,10 @@ func ValidationErr(op, msg string, cause error) *ckexec.Error {
 	return &ckexec.Error{Kind: ckexec.ErrorKindClientValidation, ExecutionState: ckexec.ExecutionStateNotSent, Operation: op, Message: msg, Cause: cause}
 }
 func SanitizeException(op, queryID string, code int, name, serverMsg, stack string, cause error) *ckexec.Error {
-	if name == "" {
-		name, _ = errcodes.LookupClickHouseError(code)
+	if name == "" || strings.HasPrefix(name, "DB::") {
+		if sym, ok := errcodes.LookupClickHouseError(code); ok {
+			name = sym
+		}
 	}
 	kind, state := ckexec.ErrorKindRequestFailed, ckexec.ExecutionStateRejected
 	if code == 159 || strings.EqualFold(name, "TIMEOUT_EXCEEDED") {
@@ -330,17 +274,35 @@ func SanitizeException(op, queryID string, code int, name, serverMsg, stack stri
 		Message: msg, Exception: &ckexec.ServerException{Code: code, Name: name, Message: serverMsg, Stack: stack}, Cause: cause,
 	}
 }
+
+type timeoutError interface {
+	error
+	Timeout() bool
+}
+
+// IsTimeoutErr reports whether err represents a context deadline or I/O timeout
+// (including net.Error and os.ErrDeadlineExceeded) without requiring package net.
+func IsTimeoutErr(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	if te, ok := errors.AsType[timeoutError](err); ok && te.Timeout() {
+		return true
+	}
+	return false
+}
+
 func MapCommonErr(op, queryID string, defaultState ckexec.ExecutionState, err error) error {
 	if err == nil || ckexec.IsClickHouseError(err) || ckexec.IsDecodeError(err) {
 		return err
 	}
-	kind := ckexec.ErrorKindRequestFailed
-	if errors.Is(err, context.DeadlineExceeded) {
-		kind = ckexec.ErrorKindTimeout
+	kind, msg := ckexec.ErrorKindRequestFailed, err.Error()
+	if IsTimeoutErr(err) {
+		kind, msg = ckexec.ErrorKindTimeout, "request timed out"
 	} else if errors.Is(err, context.Canceled) {
-		kind = ckexec.ErrorKindAborted
+		kind, msg = ckexec.ErrorKindAborted, "request canceled"
 	}
-	return &ckexec.Error{Kind: kind, ExecutionState: defaultState, Operation: op, QueryID: queryID, Message: err.Error(), Cause: err}
+	return &ckexec.Error{Kind: kind, ExecutionState: defaultState, Operation: op, QueryID: queryID, Message: msg, Cause: err}
 }
 func OpTimeoutCtx(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	if timeout > 0 {
@@ -501,7 +463,7 @@ func (s *queuedSink) Commit(c context.Context) error {
 
 func ParseExternalTable(ext query.ExternalTableSpec, onSchema func([]ExtCol) error, onRow func([]any) error) error {
 	fmtName := cmp.Or(ext.Format, "TabSeparated")
-	if sqllex.ValidateIdentifier(ext.Name) != nil || len(ext.Columns) == 0 || (!strings.EqualFold(fmtName, "TabSeparated") && !strings.EqualFold(fmtName, "TSV")) {
+	if query.ValidateName("identifier", ext.Name) != nil || len(ext.Columns) == 0 || (!strings.EqualFold(fmtName, "TabSeparated") && !strings.EqualFold(fmtName, "TSV")) {
 		return fmt.Errorf("invalid external table %q (%q)", ext.Name, ext.Format)
 	}
 	cols, seen := make([]ExtCol, len(ext.Columns)), make(map[string]bool, len(ext.Columns))
@@ -510,7 +472,7 @@ func ParseExternalTable(ext query.ExternalTableSpec, onSchema func([]ExtCol) err
 		if ts == "" && c.Type.Valid() {
 			ts = c.Type.Format()
 		}
-		if sqllex.ValidateIdentifier(c.Name) != nil || seen[c.Name] || strings.TrimSpace(ts) == "" {
+		if query.ValidateName("identifier", c.Name) != nil || seen[c.Name] || strings.TrimSpace(ts) == "" {
 			return fmt.Errorf("external table %q: invalid col %q", ext.Name, c.Name)
 		}
 		seen[c.Name] = true

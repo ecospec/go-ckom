@@ -135,6 +135,47 @@ func ReservedSettingKey(key string) bool {
 }
 func ValidateQueryID(id string) error   { return validateID(id, "query_id") }
 func ValidateSessionID(id string) error { return validateID(id, "session_id") }
+func ValidKeyName(k string) bool {
+	return k != "" && !strings.ContainsFunc(k, func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '_' && r != '.'
+	})
+}
+func ValidateNativeFieldDump(s string, unescape bool) (string, error) {
+	if len(s) < 2 || s[0] != '\'' || s[len(s)-1] != '\'' {
+		return "", fmt.Errorf("malformed native param %q", s)
+	}
+	var b strings.Builder
+	if unescape {
+		b.Grow(len(s) - 2)
+	}
+	const keys, vals = `\'nrt0`, "\\'\n\r\t\x00"
+	for i := 1; i < len(s)-1; i++ {
+		switch c := s[i]; c {
+		case '\'', 0, '\n', '\r', '\t':
+			return "", fmt.Errorf("unescaped byte 0x%02x", c)
+		case '\\':
+			i++
+			idx := -1
+			if i < len(s)-1 {
+				idx = strings.IndexByte(keys, s[i])
+			}
+			if idx < 0 {
+				return "", errors.New("invalid escape in native param")
+			}
+			if unescape {
+				b.WriteByte(vals[idx])
+			}
+		default:
+			if unescape {
+				b.WriteByte(c)
+			}
+		}
+	}
+	if unescape {
+		return b.String(), nil
+	}
+	return s, nil
+}
 func validateID(id, label string) error {
 	if len(id) < 1 || len(id) > 100 {
 		return fmt.Errorf("invalid %s %q", label, id)

@@ -1,7 +1,8 @@
-// Package ckadmin provides compile-only builders for ClickHouse mutations,
-// lightweight deletes, OPTIMIZE, partition maintenance, KILL QUERY, and
-// explicit transaction statements returning query.CompiledPlan.
+// Package ckadmin provides compile-only builders for ClickHouse table DDL
+// (CREATE TABLE, DROP TABLE, ALTER TABLE ADD/DROP COLUMN), partition
+// maintenance (DROP/DETACH/ATTACH PARTITION), lightweight deletes, OPTIMIZE,
+// KILL QUERY, and explicit transaction statements returning query.CompiledPlan.
 //
-// DELETE and UPDATE statements enforce mandatory non-empty, non-omitted,
-// non-tainted WHERE predicates and never execute network I/O directly.
+// DELETE statements enforce mandatory non-empty, non-omitted, non-tainted WHERE
+// predicates and never execute network I/O directly.
 package ckadmin

@@ -72,7 +72,19 @@ func (a Agg[T]) stateExpr(suffix string, cond *Bool) Expr[cktype.AggState[T]] {
 		return errExpr[cktype.AggState[T]](a.n.ErrVal(), chtype.TypeDesc{})
 	}
 	ex := a.n.FuncExtraCopy()
-	parts := append(make([]string, 0, 1+len(ex.Args)), a.n.Name)
+	aggHead := a.n.Name
+	if len(ex.Params) > 0 {
+		rb := ast.AcquireRender(ast.ParamInlineLiteral, "")
+		rb.RC.UnqualifiedCols = true
+		ast.RenderExprList(&rb.RC, &rb.B, ", ", ex.Params)
+		pErr, pSQL := rb.RC.Err, rb.B.String()
+		ast.ReleaseRender(rb)
+		if pErr != nil {
+			return errExpr[cktype.AggState[T]](pErr, chtype.TypeDesc{})
+		}
+		aggHead = a.n.Name + "(" + pSQL + ")"
+	}
+	parts := append(make([]string, 0, 1+len(ex.Args)), aggHead)
 	isIf := strings.HasSuffix(a.n.Name, "If")
 	for i, arg := range ex.Args {
 		at := arg.TypeDesc()
@@ -113,13 +125,19 @@ func widenSumDecimalDesc(d chtype.TypeDesc) chtype.TypeDesc {
 	}
 	return d
 }
-func Sum[T Summable](ex TypedExpr[T]) Agg[T] {
+func Sum[T summableInput](ex TypedExpr[T]) Agg[T] {
 	return uAgg[T]("sum", ex, widenSumDecimalDesc(ex.TypeDesc()))
 }
 func Count() Agg[uint64]                         { return Agg[uint64]{Expr[uint64]{ast.Func0("count", uint64Desc, 0)}} }
 func Avg[T Number](ex TypedExpr[T]) Agg[float64] { return uAgg[float64]("avg", ex, float64Desc) }
-func Min[T Ordered](ex TypedExpr[T]) Agg[T]      { return uAgg[T]("min", ex, ex.TypeDesc()) }
-func Max[T Ordered](ex TypedExpr[T]) Agg[T]      { return uAgg[T]("max", ex, ex.TypeDesc()) }
+
+// AvgOpt compiles avg(x) over a Nullable numeric expression (such as expr.JSONPath),
+// preserving ClickHouse's unbiased NULL-skipping Nullable(Float64) result type.
+func AvgOpt[T Number](ex TypedExpr[cktype.Nullable[T]]) Agg[cktype.Nullable[float64]] {
+	return uAgg[cktype.Nullable[float64]]("avg", ex, ast.WrapNullableDesc(float64Desc))
+}
+func Min[T orderedInput](ex TypedExpr[T]) Agg[T] { return uAgg[T]("min", ex, ex.TypeDesc()) }
+func Max[T orderedInput](ex TypedExpr[T]) Agg[T] { return uAgg[T]("max", ex, ex.TypeDesc()) }
 func ArgMax[T any, V Ordered](val TypedExpr[T], by TypedExpr[V]) Agg[T] {
 	return Agg[T]{Expr[T]{ast.Func2("argMax", val.ExprAST(), by.ExprAST(), val.TypeDesc(), 0)}}
 }
@@ -128,6 +146,42 @@ func ArgMin[T any, V Ordered](val TypedExpr[T], by TypedExpr[V]) Agg[T] {
 }
 func UniqExact(ex AnyExpr) Agg[uint64]    { return uAgg[uint64]("uniqExact", ex, uint64Desc) }
 func UniqCombined(ex AnyExpr) Agg[uint64] { return uAgg[uint64]("uniqCombined", ex, uint64Desc) }
+
+// AggCall constructs a typed aggregate function call (such as retention,
+// groupArray, or stddevPop) supporting ClickHouse combinators (.If, .State, .Over).
+func AggCall[T any](name string, retType cktype.Type[T], args ...AnyExpr) Agg[T] {
+	d, err := parseTypeDesc(retType)
+	if err != nil {
+		return Agg[T]{errExpr[T](err, d)}
+	}
+	nodes, err := validateCallArgs(name, args)
+	if err != nil {
+		return Agg[T]{errExpr[T](err, d)}
+	}
+	return Agg[T]{Expr[T]{ast.FuncNode(name, nodes, d, 0, nil)}}
+}
+
+// AggParam constructs a ClickHouse parametric aggregate function call
+// name(params...)(args...) such as windowFunnel, sequenceMatch, quantileExact,
+// or topK, supporting ClickHouse combinators (.If, .State, .Over).
+func AggParam[T any](name string, retType cktype.Type[T], params []AnyExpr, args ...AnyExpr) Agg[T] {
+	d, err := parseTypeDesc(retType)
+	if err != nil {
+		return Agg[T]{errExpr[T](err, d)}
+	}
+	if len(params) == 0 {
+		return Agg[T]{errExpr[T](fmt.Errorf("expr.AggParam(%q): at least one parameter required", name), d)}
+	}
+	pNodes, err := validateCallArgs(name, params)
+	if err != nil {
+		return Agg[T]{errExpr[T](err, d)}
+	}
+	aNodes, err := validateCallArgs(name, args)
+	if err != nil {
+		return Agg[T]{errExpr[T](err, d)}
+	}
+	return Agg[T]{Expr[T]{ast.FuncNode(name, nil, d, 0, &ast.FuncExtra{Params: pNodes, Args: aNodes})}}
+}
 
 func mSt[T any](st TypedExpr[cktype.AggState[T]], expectedFunc string) Expr[T] {
 	sd := st.TypeDesc()
@@ -208,6 +262,14 @@ func (w WindowSpec) OrderBy(orders ...Order) WindowSpec {
 func (w WindowSpec) RowsBetween(start, end WindowBound) WindowSpec {
 	s, e := start.node, end.node
 	w.node.FrameUnits, w.node.FrameStart, w.node.FrameEnd = "ROWS", &s, &e
+	return w
+}
+
+// RangeBetween sets a logical RANGE BETWEEN start AND end window frame
+// (ClickHouse accepts non-negative integer offsets such as expr.Preceding(3600)).
+func (w WindowSpec) RangeBetween(start, end WindowBound) WindowSpec {
+	s, e := start.node, end.node
+	w.node.FrameUnits, w.node.FrameStart, w.node.FrameEnd = "RANGE", &s, &e
 	return w
 }
 

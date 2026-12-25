@@ -11,8 +11,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 	"uuid"
-
-	"github.com/ecospec/go-ckom/internal/sqllex"
 )
 
 type (
@@ -63,7 +61,9 @@ type (
 	slogPlugin struct{ logger *slog.Logger }
 )
 
-func CompactStatement(sql string) string { return sqllex.CompactStatement(sql) }
+func CompactStatement(sql string) string {
+	return strings.Join(strings.FieldsFunc(sql, func(r rune) bool { return r == '\uFEFF' || (r != '\u0085' && unicode.IsSpace(r)) }), " ")
+}
 
 func (c observerContext) Value(key any) any {
 	if v := c.values.Value(key); v != nil {

@@ -41,10 +41,7 @@ func compileForDriver(drv Executor, op string, q query.Executable) (query.Compil
 	if drv == nil || q == nil {
 		return query.CompiledPlan{}, validationError(op, "ckexec: nil Executor or query", nil)
 	}
-	if p, ok := q.(query.CompiledPlan); ok {
-		return p, CheckCapabilities(p.RequiredCaps, drv.Capabilities())
-	}
-	plan, err := q.ToSQL(query.WithTarget(drv.CompileTarget()))
+	plan, err := query.CompileForTarget(q, drv.CompileTarget())
 	if err != nil {
 		return query.CompiledPlan{}, validationError(op, err.Error(), err)
 	}
@@ -97,9 +94,10 @@ func Scalar[T any](ctx context.Context, drv Executor, q query.Executable, opts .
 		var v any
 		cd, cErr := blk.Column(0)
 		if cErr == nil {
-			colName = cd.Info().Name
+			info := cd.Info()
+			colName = info.Name
 			if v, cErr = cd.Cell(0); cErr == nil {
-				cErr = assignCellValue(reflect.ValueOf(&out).Elem(), v, ft)
+				cErr = assignColCellValue(reflect.ValueOf(&out).Elem(), v, ft, info.Type)
 			}
 		}
 		if cErr != nil {
@@ -111,6 +109,10 @@ func Scalar[T any](ctx context.Context, drv Executor, q query.Executable, opts .
 		return out, nil
 	}
 }
+
+// ScanStructs executes q against drv and maps all result blocks (and any Native
+// TCP WITH TOTALS block) into structs of type R using `ch` or `db` struct tags
+// (defaulting to snake_case field names).
 func ScanStructs[R any](ctx context.Context, drv Executor, q query.Executable, opts ...ExecOption) (Result[R], error) {
 	rp, _ := ScanPlan[R]()
 	return QueryMapped(ctx, drv, q, rp, opts...)

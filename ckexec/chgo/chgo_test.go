@@ -157,12 +157,14 @@ func TestProtoQueryReadInsertExtAndSecurity(t *testing.T) {
 	}
 
 	u, d, d32, ip4, ip6, bf := cktype.MustParseUUID("01020304-0506-4708-890a-0b0c0d0e0f10"), cktype.MustParseDate("2026-12-01"), cktype.MustParseDate32("2026-12-01"), netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("2001:db8::1"), cktype.BFloat16FromFloat32(1.5)
+	jdoc, _ := cktype.ParseJSONDoc([]byte(`{"ok":true}`))
 	wide := [][2]any{
 		{"Int8", []int8{-1, 2}}, {"Bool", []bool{true, false}}, {"Date", []cktype.Date{d, d}}, {"Date32", []cktype.Date32{d32, d32}},
 		{"DateTime", []time.Time{tm1, tm1}}, {"UUID", []cktype.UUID{u, u}}, {"BFloat16", []cktype.BFloat16{bf, bf}},
 		{"IPv4", []netip.Addr{ip4, ip4}}, {"IPv6", []netip.Addr{ip6, ip6}}, {"Array(UInt8)", [][]uint8{{1, 2}, {3}}},
 		{"Decimal(8, 2)", []cktype.Decimal{dec("1.23"), dec("2.34")}}, {"Decimal(12, 2)", []cktype.Decimal{dec("4.56"), dec("5.67")}},
 		{"Decimal(40, 2)", []cktype.Decimal{dec("7.89"), dec("8.90")}}, {"Nullable(Decimal(12, 2))", []cktype.Nullable[cktype.Decimal]{cktype.Null[cktype.Decimal](), cktype.Some(dec("12.34"))}},
+		{"JSON", []cktype.JSONDoc{jdoc, jdoc}},
 	}
 	wCols := make([]query.InsertColSpec, len(wide))
 	for i, c := range wide {
@@ -232,5 +234,16 @@ func TestProtoQueryReadInsertExtAndSecurity(t *testing.T) {
 	must(t, cmp.Or(drv.Close(), drv.Close()))
 	if doer.closeCount.Load() != 1 {
 		t.Fatalf("closeCount = %d", doer.closeCount.Load())
+	}
+
+	// ExecPlan must drain status/result blocks returned by admin commands such as KILL QUERY SYNC.
+	killDrv := chgo.Wrap(&mockDoer{onDo: func(ctx context.Context, q ch.Query) error {
+		st, qid := proto.ColStr{}, proto.ColStr{}
+		st.Append("waiting")
+		qid.Append("victim_1")
+		return feedRaw(ctx, q, encodeRaw(t, proto.Input{{Name: "kill_status", Data: &st}, {Name: "query_id", Data: &qid}}))
+	}})
+	if _, err := ckexec.Run(t.Context(), killDrv, ckadmin.KillQuery("victim_1").Sync()); err != nil {
+		t.Fatalf("ExecPlan failed to drain KILL QUERY status block: %v", err)
 	}
 }

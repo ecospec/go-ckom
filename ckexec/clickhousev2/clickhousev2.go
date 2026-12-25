@@ -25,7 +25,6 @@ import (
 	"github.com/ecospec/go-ckom/ckexec"
 	"github.com/ecospec/go-ckom/ckexec/internal/drvutil"
 	"github.com/ecospec/go-ckom/cktype"
-	"github.com/ecospec/go-ckom/internal/sqllex"
 	"github.com/ecospec/go-ckom/query"
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
@@ -41,7 +40,6 @@ const (
 var (
 	cktypePkgPath = reflect.TypeFor[cktype.Decimal]().PkgPath()
 	netipAddrType = reflect.TypeFor[netip.Addr]()
-	anyValuerType = reflect.TypeFor[interface{ AnyValue() (any, bool) }]()
 	bigTen        = big.NewInt(10)
 )
 
@@ -134,19 +132,19 @@ var (
 )
 
 func BuildWireCall(plan query.CompiledPlan) (WireCall, error) {
-	kvs, err := drvutil.ExtractParams("clickhousev2", "build_wire_call", plan, true)
+	stmt, keys, vals, err := drvutil.ExtractParams("clickhousev2", "build_wire_call", plan, true)
 	if err != nil {
 		return WireCall{}, err
 	}
 	var params clickhouse.Parameters
-	if len(kvs) > 0 {
-		params = make(clickhouse.Parameters, len(kvs))
-		for _, kv := range kvs {
-			params[kv.Key] = kv.Value
+	if len(keys) > 0 {
+		params = make(clickhouse.Parameters, len(keys))
+		for i, k := range keys {
+			params[k] = vals[i]
 		}
 	}
 	settings, err := drvutil.MergeSettings("clickhousev2", "build_wire_call", nil, nil, plan.EffectiveSettings())
-	return WireCall{plan.Statement, params, clickhouse.Settings(settings)}, err
+	return WireCall{stmt, params, clickhouse.Settings(settings)}, err
 }
 
 func WithDatabase(db string) Option { return func(c *config) { c.Database = db } }
@@ -179,6 +177,11 @@ func WithLogger(l *slog.Logger) Option {
 func Open(opt *clickhouse.Options, opts ...Option) (*Driver, error) {
 	if opt == nil {
 		return nil, drvutil.ValidationErr("open", "clickhousev2.Open: nil Options", nil)
+	}
+	for _, addr := range opt.Addr {
+		if strings.Contains(addr, "://") {
+			return nil, drvutil.ValidationErr("open", fmt.Sprintf("clickhousev2.Open: Options.Addr %q must be host:port without URL scheme; set Protocol: clickhouse.HTTP with host:port or use clickhousev2.OpenDSN(%q)", addr, addr), nil)
+		}
 	}
 	base := cloneOptions(opt)
 	conn, err := clickhouse.Open(cloneOptions(base))
@@ -316,9 +319,6 @@ func (d *Driver) startOp(ctx context.Context, mode, db, table, format, stmt stri
 	var extTables []*ext.Table
 	op := "INSERT"
 	if plan != nil {
-		if _, err := sqllex.ValidateSingleStatement(plan.Statement); err != nil {
-			return nil, drvutil.ValidationErr(mode, err.Error(), err)
-		}
 		var err error
 		if call, err = BuildWireCall(*plan); err != nil {
 			return nil, err
@@ -407,6 +407,11 @@ func (d *Driver) ExecPlan(ctx context.Context, plan query.CompiledPlan, opts ...
 func (d *Driver) OpenInsert(ctx context.Context, spec query.InsertSpec, opts ...ckexec.ExecOption) (ckexec.ColumnSliceSink, error) {
 	if strings.TrimSpace(spec.Statement) == "" {
 		return nil, drvutil.ValidationErr("insert", "clickhousev2.OpenInsert: empty statement", nil)
+	}
+	for _, c := range spec.Columns {
+		if drvutil.HasQBitFloat64(c.TypeSQL) {
+			return nil, drvutil.ValidationErr("insert", fmt.Sprintf("%s: clickhousev2 cannot write %s without float32 truncation (upstream ch-go#1313); use ckexec/chgo for lossless QBit(Float64, N)", ckexec.ErrMissingCapability, c.TypeSQL), ckexec.ErrMissingCapability)
+		}
 	}
 	st, err := d.startOp(ctx, "insert", cmp.Or(spec.Database, d.cfg.Database), spec.Table, "Native", spec.Statement, spec.RequiredCaps, nil, spec.Settings, opts)
 	if err != nil {
@@ -530,6 +535,22 @@ var accumFactories = map[reflect.Type]func() colAccum{
 	reflect.TypeFor[[]uint8]():          primF[[]uint8](),
 	reflect.TypeFor[[]string]():         primF[[]string](),
 	reflect.TypeFor[[]uuid.UUID]():      func() colAccum { return &convAccum[[]uuid.UUID, []cktype.UUID]{conv: uuidsToCK} },
+	reflect.TypeFor[clickhouse.JSON]():  func() colAccum { return &convAccum[clickhouse.JSON, cktype.JSONDoc]{conv: jsonDocFromCH} },
+	reflect.TypeFor[*clickhouse.JSON](): func() colAccum { return &convAccum[*clickhouse.JSON, cktype.JSONDoc]{conv: jsonDocFromCHPtr} },
+}
+
+func jsonDocFromCH(j clickhouse.JSON) (cktype.JSONDoc, error) {
+	raw, err := j.MarshalJSON()
+	if err != nil {
+		return cktype.JSONDoc{}, err
+	}
+	return cktype.ParseJSONDoc(raw)
+}
+func jsonDocFromCHPtr(j *clickhouse.JSON) (cktype.JSONDoc, error) {
+	if j == nil {
+		return cktype.JSONDoc{}, nil
+	}
+	return jsonDocFromCH(*j)
 }
 
 func uuidsToCK(src []uuid.UUID) ([]cktype.UUID, error) {
@@ -557,9 +578,9 @@ func (s *rowsBlockStream) fail(op string, state ckexec.ExecutionState, err error
 }
 func (s *rowsBlockStream) Totals() (ckexec.ColumnBlock, bool) { return s.totals, s.totals != nil }
 func (s *rowsBlockStream) Stats() ckexec.QueryStats           { return s.tracker.Snapshot() }
-func (s *rowsBlockStream) initSchema() {
+func (s *rowsBlockStream) initSchema() error {
 	if len(s.colInfo) > 0 {
-		return
+		return nil
 	}
 	colTypes, colNames := s.rows.ColumnTypes(), s.rows.Columns()
 	n := max(len(colNames), len(colTypes))
@@ -575,6 +596,9 @@ func (s *rowsBlockStream) initSchema() {
 		} else if i < len(s.projections) {
 			dbType = s.projections[i].TypeSQL
 		}
+		if drvutil.HasQBitFloat64(dbType) {
+			return s.fail("query", ckexec.ExecutionStateRejected, fmt.Errorf("%w: clickhousev2 cannot read %s without float32 truncation (upstream ch-go#1313); use ckexec/chgo for lossless QBit(Float64, N)", ckexec.ErrMissingCapability, dbType))
+		}
 		s.colInfo[i] = ckexec.ColumnInfo{Name: name, Type: dbType}
 		acc := makeColAccum(scanType, dbType)
 		s.accums[i], s.dests[i] = acc, acc.scanDest()
@@ -582,6 +606,7 @@ func (s *rowsBlockStream) initSchema() {
 			s.resetters = append(s.resetters, rr)
 		}
 	}
+	return nil
 }
 func (s *rowsBlockStream) NextBlock(ctx context.Context) (ckexec.ColumnBlock, error) {
 	if s.eof {
@@ -600,7 +625,9 @@ func (s *rowsBlockStream) NextBlock(ctx context.Context) (ckexec.ColumnBlock, er
 			break
 		}
 		if rowCount == 0 {
-			s.initSchema()
+			if err := s.initSchema(); err != nil {
+				return nil, err
+			}
 			capHint := min(max(s.prevRows, min(s.blockSize, 1024)), s.blockSize)
 			for _, acc := range s.accums {
 				acc.reset(capHint)
@@ -644,7 +671,9 @@ func (s *rowsBlockStream) NextBlock(ctx context.Context) (ckexec.ColumnBlock, er
 	return blk, nil
 }
 func (s *rowsBlockStream) captureTotals() error {
-	s.initSchema()
+	if err := s.initSchema(); err != nil {
+		return err
+	}
 	if s.totals != nil || len(s.colInfo) == 0 {
 		return nil
 	}
@@ -695,6 +724,25 @@ func normalizeScannedCell(v any, dbType string) (any, error) {
 		v = rv.Elem().Interface()
 	}
 	switch x := v.(type) {
+	case clickhouse.JSON:
+		return jsonDocFromCH(x)
+	case clickhouse.Variant:
+		base := drvutil.UnwrapTypeSQL(dbType)
+		isDyn := strings.HasPrefix(base, "Dynamic")
+		if x.Nil() || !x.HasType() {
+			if isDyn {
+				return cktype.Dynamic{}, nil
+			}
+			return cktype.Variant{}, nil
+		}
+		inner, err := normalizeScannedCell(x.Any(), x.Type())
+		if err != nil {
+			return nil, err
+		}
+		if isDyn {
+			return cktype.NewDynamic(x.Type(), inner)
+		}
+		return cktype.NewVariant(x.Type(), inner)
 	case decimal.Decimal:
 		return decimalFromShopspring(x)
 	case uuid.UUID:
@@ -713,6 +761,26 @@ func normalizeScannedCell(v any, dbType string) (any, error) {
 			return cktype.UInt256FromBigInt(&x)
 		}
 		return new(big.Int).Set(&x), nil
+	case []any:
+		out := make([]any, len(x))
+		for i, elem := range x {
+			nv, err := normalizeScannedCell(elem, "")
+			if err != nil {
+				return nil, err
+			}
+			out[i] = nv
+		}
+		return out, nil
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, elem := range x {
+			nv, err := normalizeScannedCell(elem, "")
+			if err != nil {
+				return nil, err
+			}
+			out[k] = nv
+		}
+		return out, nil
 	}
 	return v, nil
 }
@@ -832,6 +900,65 @@ func mapSlice[In, Out any](in []In, fn func(In) Out) []Out {
 	}
 	return out
 }
+func canonicalTaggedType(typeName string) (string, error) {
+	s := canonicalExtType(typeName)
+	if s == "" {
+		return "", errors.New("clickhousev2: empty tagged type name")
+	}
+	return s, nil
+}
+func toCHDriverScalar(v any) (any, error) {
+	if a, ok := v.(interface{ AnyValue() (any, bool) }); ok {
+		var valid bool
+		v, valid = a.AnyValue()
+		if !valid {
+			return nil, nil
+		}
+	}
+	switch x := v.(type) {
+	case nil:
+		return nil, nil
+	case cktype.Decimal:
+		return decimal.NewFromString(x.String())
+	case cktype.JSONDoc, netip.Addr:
+		return x.(fmt.Stringer).String(), nil
+	case cktype.UUID:
+		return uuid.UUID(x), nil
+	case cktype.BFloat16:
+		return x.Float32(), nil
+	case cktype.QBit[cktype.BFloat16]:
+		return mapSlice(x.Values(), cktype.BFloat16.Float32), nil
+	case cktype.QBit[float32]:
+		return x.Values(), nil
+	case cktype.QBit[float64]:
+		return nil, fmt.Errorf("%w: clickhousev2 cannot write QBit(Float64, N) without float32 truncation (upstream ch-go#1313); use ckexec/chgo", ckexec.ErrMissingCapability)
+	case cktype.Ticks64:
+		return x.Time()
+	case interface{ Time() time.Time }:
+		return x.Time(), nil
+	case interface{ BigInt() *big.Int }:
+		return x.BigInt(), nil
+	}
+	return v, nil
+}
+func toCHVariant(typeName string, val any, isNull bool) (clickhouse.Variant, error) {
+	if isNull {
+		return clickhouse.NewVariant(nil), nil
+	}
+	canon, err := canonicalTaggedType(typeName)
+	if err != nil {
+		return clickhouse.Variant{}, err
+	}
+	dv, err := toCHDriverScalar(val)
+	if err != nil {
+		return clickhouse.Variant{}, err
+	}
+	if dv == nil {
+		return clickhouse.NewVariant(nil), nil
+	}
+	return clickhouse.NewVariantWithType(dv, canon), nil
+}
+
 func appendStagedColumn(col driver.BatchColumn, slice any, wantBytes bool) (uint64, error) {
 	switch s := slice.(type) {
 	case nil:
@@ -848,64 +975,286 @@ func appendStagedColumn(col driver.BatchColumn, slice any, wantBytes bool) (uint
 			est += uint64(len(row)) * 16
 		}
 		return est, col.Append(out)
+	case []cktype.Variant:
+		out := make([]clickhouse.Variant, len(s))
+		for i, item := range s {
+			vt, err := toCHVariant(item.Type(), item.Value(), item.IsNull())
+			if err != nil {
+				return 0, err
+			}
+			out[i] = vt
+		}
+		return uint64(len(s)) * 16, col.Append(out)
+	case []cktype.Dynamic:
+		out := make([]clickhouse.Dynamic, len(s))
+		for i, item := range s {
+			vt, err := toCHVariant(item.Type(), item.Value(), item.IsNull())
+			if err != nil {
+				return 0, err
+			}
+			out[i] = vt
+		}
+		return uint64(len(s)) * 16, col.Append(out)
 	}
 	rv := reflect.ValueOf(slice)
 	n, elem := rv.Len(), rv.Type().Elem()
-	rowByRow := elem.Implements(anyValuerType) || elem.Kind() == reflect.Interface
-	if !rowByRow && (n == 0 || (elem.PkgPath() != cktypePkgPath && elem != netipAddrType)) {
+	if elem.Kind() == reflect.Interface {
+		var est uint64
+		for i := range n {
+			v, err := convertRowScalar(rv.Index(i).Interface())
+			if err != nil {
+				return 0, err
+			}
+			if err := col.AppendRow(v); err != nil {
+				return 0, err
+			}
+			est += 8
+		}
+		return est, nil
+	}
+	dstElem, changed := driverGoType(elem)
+	if !changed {
 		var est uint64
 		if wantBytes {
 			est = drvutil.EstimateBytes(slice)
 		}
 		return est, col.Append(slice)
 	}
-	var out reflect.Value
-	var est uint64
+	out := reflect.MakeSlice(reflect.SliceOf(dstElem), n, n)
 	for i := range n {
-		v := rv.Index(i).Interface()
-		if a, ok := v.(interface{ AnyValue() (any, bool) }); ok {
-			v, _ = a.AnyValue()
-		}
-		var err error
-		switch x := v.(type) {
-		case cktype.Decimal, cktype.JSONDoc, netip.Addr:
-			v = x.(fmt.Stringer).String()
-		case cktype.UUID:
-			v = uuid.UUID(x)
-		case cktype.BFloat16:
-			v = x.Float32()
-		case cktype.QBit[cktype.BFloat16]:
-			v = mapSlice(x.Values(), cktype.BFloat16.Float32)
-		case cktype.QBit[float32]:
-			v = x.Values()
-		case cktype.QBit[float64]:
-			v = x.Values()
-		case cktype.Ticks64:
-			v, err = x.Time()
-		case interface{ Time() time.Time }:
-			v = x.Time()
-		case interface{ BigInt() *big.Int }:
-			v = x.BigInt()
-		}
+		cv, err := convertToDriverValue(rv.Index(i), dstElem)
 		if err != nil {
 			return 0, err
 		}
-		if rowByRow {
-			if err := col.AppendRow(v); err != nil {
-				return 0, err
-			}
-			est += 8
-			continue
-		}
-		if !out.IsValid() {
-			out = reflect.MakeSlice(reflect.SliceOf(reflect.TypeOf(v)), n, n)
-		}
-		out.Index(i).Set(reflect.ValueOf(v))
+		out.Index(i).Set(cv)
 	}
-	if rowByRow {
-		return est, nil
+	var est uint64
+	if wantBytes {
+		est = drvutil.EstimateBytes(out.Interface())
 	}
 	return est, col.Append(out.Interface())
+}
+
+var (
+	shopDecimalType  = reflect.TypeFor[decimal.Decimal]()
+	googleUUIDType   = reflect.TypeFor[uuid.UUID]()
+	netIPType        = reflect.TypeFor[net.IP]()
+	stringType       = reflect.TypeFor[string]()
+	float32Type      = reflect.TypeFor[float32]()
+	float32SlType    = reflect.TypeFor[[]float32]()
+	float64SlType    = reflect.TypeFor[[]float64]()
+	timeType         = reflect.TypeFor[time.Time]()
+	bigIntPtrType    = reflect.TypeFor[*big.Int]()
+	chVariantType    = reflect.TypeFor[clickhouse.Variant]()
+	chDynamicType    = reflect.TypeFor[clickhouse.Dynamic]()
+	anyType          = reflect.TypeFor[any]()
+	anySliceType     = reflect.TypeFor[[]any]()
+	mapStringAnyType = reflect.TypeFor[map[string]any]()
+)
+
+func isCKNullableType(t reflect.Type) bool {
+	return t.Kind() == reflect.Struct && t.PkgPath() == cktypePkgPath && t.NumField() == 2 && strings.HasPrefix(t.Name(), "Nullable[")
+}
+
+func driverGoType(t reflect.Type) (reflect.Type, bool) {
+	if isCKNullableType(t) {
+		inner, _ := driverGoType(t.Field(0).Type)
+		if inner.Kind() == reflect.Pointer {
+			return inner, true
+		}
+		return reflect.PointerTo(inner), true
+	}
+	switch t {
+	case reflect.TypeFor[cktype.Decimal]():
+		return shopDecimalType, true
+	case reflect.TypeFor[cktype.UUID]():
+		return googleUUIDType, true
+	case reflect.TypeFor[cktype.JSONDoc]():
+		return stringType, true
+	case netipAddrType:
+		return netIPType, true
+	case reflect.TypeFor[cktype.BFloat16]():
+		return float32Type, true
+	case reflect.TypeFor[cktype.QBit[cktype.BFloat16]](), reflect.TypeFor[cktype.QBit[float32]]():
+		return float32SlType, true
+	case reflect.TypeFor[cktype.QBit[float64]]():
+		return float64SlType, true
+	case reflect.TypeFor[cktype.Date](), reflect.TypeFor[cktype.Date32](), reflect.TypeFor[cktype.DateTime64](), reflect.TypeFor[cktype.Ticks64]():
+		return timeType, true
+	case reflect.TypeFor[cktype.Int128](), reflect.TypeFor[cktype.UInt128](), reflect.TypeFor[cktype.Int256](), reflect.TypeFor[cktype.UInt256]():
+		return bigIntPtrType, true
+	case reflect.TypeFor[cktype.Variant]():
+		return chVariantType, true
+	case reflect.TypeFor[cktype.Dynamic]():
+		return chDynamicType, true
+	case anySliceType, mapStringAnyType:
+		return t, true
+	}
+	switch t.Kind() {
+	case reflect.Slice:
+		if et, ok := driverGoType(t.Elem()); ok {
+			return reflect.SliceOf(et), true
+		}
+	case reflect.Map:
+		kt, kOk := driverGoType(t.Key())
+		vt, vOk := driverGoType(t.Elem())
+		if kOk || vOk {
+			return reflect.MapOf(kt, vt), true
+		}
+	case reflect.Pointer:
+		if et, ok := driverGoType(t.Elem()); ok {
+			if et.Kind() == reflect.Pointer {
+				return et, true
+			}
+			return reflect.PointerTo(et), true
+		}
+	}
+	return t, false
+}
+
+func convertRowScalar(v any) (any, error) {
+	if a, ok := v.(interface{ AnyValue() (any, bool) }); ok {
+		var valid bool
+		v, valid = a.AnyValue()
+		if !valid {
+			return nil, nil
+		}
+	}
+	switch x := v.(type) {
+	case nil:
+		return nil, nil
+	case cktype.Decimal:
+		return decimal.NewFromString(x.String())
+	case cktype.JSONDoc:
+		return x.String(), nil
+	case netip.Addr:
+		return net.IP(x.AsSlice()), nil
+	case cktype.Variant:
+		return toCHVariant(x.Type(), x.Value(), x.IsNull())
+	case cktype.Dynamic:
+		return toCHVariant(x.Type(), x.Value(), x.IsNull())
+	case cktype.UUID:
+		return uuid.UUID(x), nil
+	case cktype.BFloat16:
+		return x.Float32(), nil
+	case cktype.QBit[cktype.BFloat16]:
+		return mapSlice(x.Values(), cktype.BFloat16.Float32), nil
+	case cktype.QBit[float32]:
+		return x.Values(), nil
+	case cktype.QBit[float64]:
+		return nil, fmt.Errorf("%w: clickhousev2 cannot write QBit(Float64, N) without float32 truncation (upstream ch-go#1313); use ckexec/chgo", ckexec.ErrMissingCapability)
+	case cktype.Ticks64:
+		return x.Time()
+	case interface{ Time() time.Time }:
+		return x.Time(), nil
+	case interface{ BigInt() *big.Int }:
+		return x.BigInt(), nil
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			cv, err := convertRowScalar(item)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = cv
+		}
+		return out, nil
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, item := range x {
+			cv, err := convertRowScalar(item)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = cv
+		}
+		return out, nil
+	}
+	return v, nil
+}
+
+func convertToDriverValue(src reflect.Value, dstType reflect.Type) (reflect.Value, error) {
+	srcType := src.Type()
+	if srcType == dstType && dstType != anySliceType && dstType != mapStringAnyType && dstType != anyType {
+		return src, nil
+	}
+	if isCKNullableType(srcType) {
+		if !src.Field(1).Bool() {
+			return reflect.Zero(dstType), nil
+		}
+		innerSrc := src.Field(0)
+		if dstType.Kind() == reflect.Pointer && dstType != bigIntPtrType {
+			elem, err := convertToDriverValue(innerSrc, dstType.Elem())
+			if err != nil {
+				return reflect.Value{}, err
+			}
+			ptr := reflect.New(dstType.Elem())
+			ptr.Elem().Set(elem)
+			return ptr, nil
+		}
+		return convertToDriverValue(innerSrc, dstType)
+	}
+	switch srcType.Kind() {
+	case reflect.Slice:
+		if src.IsNil() {
+			return reflect.Zero(dstType), nil
+		}
+		n := src.Len()
+		out := reflect.MakeSlice(dstType, n, n)
+		et := dstType.Elem()
+		for i := range n {
+			cv, err := convertToDriverValue(src.Index(i), et)
+			if err != nil {
+				return reflect.Value{}, err
+			}
+			out.Index(i).Set(cv)
+		}
+		return out, nil
+	case reflect.Map:
+		if src.IsNil() {
+			return reflect.Zero(dstType), nil
+		}
+		out := reflect.MakeMapWithSize(dstType, src.Len())
+		kt, vt := dstType.Key(), dstType.Elem()
+		for it := src.MapRange(); it.Next(); {
+			ck, err := convertToDriverValue(it.Key(), kt)
+			if err != nil {
+				return reflect.Value{}, err
+			}
+			cv, err := convertToDriverValue(it.Value(), vt)
+			if err != nil {
+				return reflect.Value{}, err
+			}
+			out.SetMapIndex(ck, cv)
+		}
+		return out, nil
+	case reflect.Pointer:
+		if src.IsNil() {
+			return reflect.Zero(dstType), nil
+		}
+		if dstType == bigIntPtrType {
+			return convertToDriverValue(src.Elem(), dstType)
+		}
+		elem, err := convertToDriverValue(src.Elem(), dstType.Elem())
+		if err != nil {
+			return reflect.Value{}, err
+		}
+		ptr := reflect.New(dstType.Elem())
+		ptr.Elem().Set(elem)
+		return ptr, nil
+	}
+	v, err := convertRowScalar(src.Interface())
+	if err != nil {
+		return reflect.Value{}, err
+	}
+	if v == nil {
+		return reflect.Zero(dstType), nil
+	}
+	rv := reflect.ValueOf(v)
+	if rv.Type().AssignableTo(dstType) {
+		return rv, nil
+	}
+	return reflect.Value{}, fmt.Errorf("clickhousev2: cannot convert %T to %v", v, dstType)
 }
 func mapDriverError(op, queryID string, defaultState ckexec.ExecutionState, err error) error {
 	if ex, ok := errors.AsType[*clickhouse.Exception](err); ok && ex != nil {

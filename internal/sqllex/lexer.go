@@ -213,3 +213,141 @@ func ValidateSingleStatement(stmt string) (string, error) {
 func CompactStatement(stmt string) string {
 	return strings.Join(strings.FieldsFunc(stmt, isSpace), " ")
 }
+
+func peekCodeToken(l lexer) (token, lexer) {
+	for {
+		t := l.next()
+		if t.kind == space || t.kind == lineComment || t.kind == blockComment {
+			continue
+		}
+		return t, l
+	}
+}
+
+// MergeSettingsClause merges pre-formatted "key = val" pairs into a validated
+// single ClickHouse SQL statement at its grammatically valid SETTINGS position:
+// extending an existing top-level SETTINGS list when present, placing SETTINGS
+// before top-level VALUES (on INSERT) or FORMAT, and skipping transaction
+// control statements (BEGIN / COMMIT / ROLLBACK).
+func MergeSettingsClause(stmt string, pairs []string) (string, error) {
+	clean, err := ValidateSingleStatement(stmt)
+	if err != nil || len(pairs) == 0 {
+		return clean, err
+	}
+	var (
+		scan        = lexer{sql: clean}
+		parenDepth  int
+		firstWord   string
+		prevKind    tokenKind
+		prevWord    string
+		hasSettings bool
+		lastCodeEnd int
+	)
+loop:
+	for {
+		t := scan.next()
+		switch t.kind {
+		case endOfSQL:
+			break loop
+		case space, lineComment, blockComment:
+			continue
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case word:
+			if parenDepth == 0 {
+				uw := strings.ToUpper(t.text)
+				if firstWord == "" {
+					firstWord = uw
+					if uw == "BEGIN" || uw == "COMMIT" || uw == "ROLLBACK" {
+						return clean, nil
+					}
+				}
+				switch {
+				case uw == "SETTINGS":
+					if t1, l1 := peekCodeToken(scan); t1.kind == word {
+						if t2, _ := peekCodeToken(l1); t2.kind == '=' {
+							hasSettings = true
+						}
+					}
+				case uw == "VALUES" && firstWord == "INSERT" && prevKind != ',' && prevWord != "AS":
+					break loop
+				case uw == "FORMAT" && prevKind != ',' && prevWord != "SELECT" && prevWord != "AS":
+					if t1, l1 := peekCodeToken(scan); t1.kind == word {
+						if t2, _ := peekCodeToken(l1); t2.kind == endOfSQL {
+							break loop
+						}
+					}
+				}
+				prevWord = uw
+			}
+		}
+		if t.kind != word {
+			prevWord = ""
+		}
+		prevKind = t.kind
+		lastCodeEnd = scan.pos
+	}
+	if lastCodeEnd == 0 {
+		return clean, nil
+	}
+	prefix := " SETTINGS "
+	if hasSettings {
+		prefix = ", "
+	}
+	merged := clean[:lastCodeEnd] + prefix + strings.Join(pairs, ", ") + clean[lastCodeEnd:]
+	return ValidateSingleStatement(merged)
+}
+
+// RewriteNamedSlotsToQMark replaces unquoted ClickHouse {name:Type} parameter
+// placeholders matched by hasParam with '?' positional markers in lexical order.
+func RewriteNamedSlotsToQMark(stmt string, hasParam func(name string) bool) (string, []string, bool, error) {
+	clean, err := ValidateSingleStatement(stmt)
+	if err != nil {
+		return "", nil, false, err
+	}
+	var (
+		b         strings.Builder
+		slotNames []string
+		scan      = lexer{sql: clean}
+		last      int
+		changed   bool
+	)
+	for {
+		start := scan.pos
+		t := scan.next()
+		if t.kind == endOfSQL {
+			break
+		}
+		if t.kind != '{' {
+			continue
+		}
+		end := strings.IndexByte(clean[start+1:], '}')
+		if end <= 0 {
+			continue
+		}
+		slot := clean[start+1 : start+1+end]
+		name, _, hasColon := strings.Cut(slot, ":")
+		if !hasColon {
+			continue
+		}
+		name = strings.TrimSpace(name)
+		if hasParam == nil || !hasParam(name) {
+			continue
+		}
+		b.WriteString(clean[last:start])
+		b.WriteByte('?')
+		slotNames = append(slotNames, name)
+		scan.pos = start + 1 + end + 1
+		last = scan.pos
+		changed = true
+	}
+	if !changed {
+		return clean, nil, false, nil
+	}
+	b.WriteString(clean[last:])
+	return b.String(), slotNames, true, nil
+}

@@ -77,7 +77,7 @@ func hydrateRowPure(rv reflect.Value, bindings []pureBinding, rowIdx int) error 
 	for _, b := range bindings {
 		v, err := b.col.Cell(rowIdx)
 		if err == nil {
-			err = assignCellValue(rv.FieldByIndex(b.indexPath), v, b.fieldType)
+			err = assignColCellValue(rv.FieldByIndex(b.indexPath), v, b.fieldType, b.col.Info().Type)
 		}
 		if err != nil {
 			return NewDecodeError("", b.colName, b.fieldType.String(), rowIdx, v, err)

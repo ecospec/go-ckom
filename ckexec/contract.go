@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strings"
 	"time"
 
+	"github.com/ecospec/go-ckom/cktype"
 	"github.com/ecospec/go-ckom/query"
 )
 
@@ -38,6 +40,38 @@ var queryCapPairs = [...]struct {
 	{query.CapBatch, CapColumnarBatch}, {query.CapExternalTables, CapExternalTables},
 }
 
+var driverCapNames = [...]struct {
+	bit  DriverCap
+	name string
+}{
+	{CapNativeParams, "CapNativeParams"},
+	{CapHTTPParams, "CapHTTPParams"},
+	{CapTotals, "CapTotals"},
+	{CapProgress, "CapProgress"},
+	{CapExternalTables, "CapExternalTables"},
+	{CapSessions, "CapSessions"},
+	{CapTransactions, "CapTransactions"},
+	{CapColumnarBatch, "CapColumnarBatch"},
+	{CapJSON, "CapJSON"},
+	{CapVariant, "CapVariant"},
+	{CapDynamic, "CapDynamic"},
+	{CapQBit, "CapQBit"},
+	{CapStreaming, "CapStreaming"},
+}
+
+func formatDriverCaps(mask DriverCap) string {
+	var names []string
+	for _, entry := range driverCapNames {
+		if mask.Has(entry.bit) {
+			names = append(names, entry.name)
+		}
+	}
+	if len(names) == 0 {
+		return fmt.Sprintf("0x%x", uint64(mask))
+	}
+	return strings.Join(names, "|")
+}
+
 func CheckCapabilities(required query.DriverCapabilities, supported DriverCap) error {
 	var missing DriverCap
 	for _, p := range queryCapPairs {
@@ -49,7 +83,14 @@ func CheckCapabilities(required query.DriverCapabilities, supported DriverCap) e
 		missing |= CapNativeParams
 	}
 	if missing != 0 {
-		return fmt.Errorf("%w: missing capability bits 0x%x", ErrMissingCapability, uint64(missing))
+		msg := fmt.Sprintf("%s: missing %s (0x%x)", ErrMissingCapability.Error(), formatDriverCaps(missing), uint64(missing))
+		return &Error{
+			Kind:           ErrorKindClientValidation,
+			ExecutionState: ExecutionStateNotSent,
+			Operation:      "capability_check",
+			Message:        msg,
+			Cause:          ErrMissingCapability,
+		}
 	}
 	return nil
 }
@@ -202,6 +243,21 @@ func (c *MemColumn) MaterializeSlice(targetType reflect.Type) (any, bool) {
 	rv := reflect.ValueOf(c.Slice)
 	if rv.Type() == targetType {
 		return c.Slice, true
+	}
+	if targetType == reflect.TypeFor[[]cktype.Ticks64]() {
+		if tms, ok := c.Slice.([]time.Time); ok {
+			if prec, tz, ok := parseColDateTime64Meta(c.ColInfo.Type); ok {
+				out := make([]cktype.Ticks64, len(tms))
+				for i, tm := range tms {
+					tk, tErr := ticks64FromTimeMeta(tm, prec, tz)
+					if tErr != nil {
+						return nil, false
+					}
+					out[i] = tk
+				}
+				return out, true
+			}
+		}
 	}
 	out := reflect.MakeSlice(targetType, rv.Len(), rv.Len())
 	for i := range rv.Len() {

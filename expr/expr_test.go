@@ -34,6 +34,7 @@ func TestExprCoreFunctionsAggsAndWindows(t *testing.T) {
 	numOpt, strOpt, lcStrOpt := col("no", schema.Nullable(schema.Int64())), col("so", schema.Nullable(schema.String())), col("lcso", schema.LowCardinality(schema.Nullable(schema.String())))
 	payload, dyn, s, m := col("payload", schema.JSON()), col("dyn", schema.Dynamic()), col("s", schema.String()), col("m", schema.Map(schema.String(), schema.Int64()))
 	arrI64, vec32 := col("ai", schema.Array(schema.Int64())), col("v32", schema.Array(schema.Float32()))
+	qbitCol := col("qb", schema.QBit(schema.BFloat16(), 3))
 	decOpt, uidOpt := col("do", schema.Nullable(schema.Decimal(38, 18))), col("uo", schema.Nullable(schema.UUID()))
 	arrStr, arrRegLists := col("regs", schema.Array(schema.String())), col("reg_lists", schema.Array(schema.Array(schema.String())))
 	zeroUID := cktype.MustParseUUID("00000000-0000-0000-0000-000000000000")
@@ -60,6 +61,12 @@ func TestExprCoreFunctionsAggsAndWindows(t *testing.T) {
 		{expr.JSONPath(payload, schema.Int64(), "attrs", "http.status"), "`t`.`payload`.`attrs`.`http.status`.:Int64"},
 		{expr.ExtractType(dyn, schema.Array(schema.Int64())), "`t`.`dyn`.`Array(Int64)`"},
 		{expr.AddInterval(ts, cktype.MustNewInterval(5, cktype.Minute)), "(`t`.`ts` + INTERVAL 5 Minute)"},
+		{expr.ToYYYYMM(ts), "toYYYYMM(`t`.`ts`)"},
+		{expr.AvgOpt(expr.JSONPath(payload, schema.Int64(), "latency_ms")), "avg(`t`.`payload`.`latency_ms`.:Int64)"},
+		{expr.Sum(numOpt), "sum(`t`.`no`)"},
+		{expr.Min(strOpt), "min(`t`.`so`)"},
+		{expr.Max(numOpt), "max(`t`.`no`)"},
+		{expr.CosineDistanceQBit(qbitCol, []float32{1, 0, -1}, 16), "cosineDistanceTransposed(`t`.`qb`, {ckp_1:Array(Float32)}, 16)"},
 		{expr.IfNull(s, "x"), "ifNull(`t`.`s`, {ckp_1:String})"},
 		{expr.IfNullOpt(uidOpt, zeroUID), "ifNull(`t`.`uo`, {ckp_1:UUID})"},
 		{expr.IfNullOptExpr(uidOpt, expr.Lit(schema.UUID(), zeroUID)), "ifNull(`t`.`uo`, toUUID('00000000-0000-0000-0000-000000000000'))"},

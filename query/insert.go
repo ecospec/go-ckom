@@ -35,6 +35,9 @@ func (ib InsertBuilder[C]) Columns(cols ...schema.InsertColumn) InsertBuilder[C]
 	ib.cols = cols
 	return ib
 }
+
+// Row appends one row of column assignments (e.g. col.Set(v) or col.SetDefault())
+// to a parameterized INSERT INTO ... VALUES statement executable on any ckexec.Executor.
 func (ib InsertBuilder[C]) Row(assigns ...schema.Assignment) InsertBuilder[C] {
 	ib.rows = append(slices.Clip(ib.rows), assigns)
 	return ib
@@ -67,7 +70,7 @@ func (ib InsertBuilder[C]) targetColSpecs() []InsertColSpec {
 	}
 	var out []InsertColSpec
 	for _, c := range ib.info.Columns {
-		if c.Role != schema.RoleMaterialized && c.Role != schema.RoleAlias {
+		if c.Role == schema.RoleWritable {
 			out = append(out, InsertColSpec{len(out), c.Name, c.Type.Format(), c.Type})
 		}
 	}
@@ -127,10 +130,16 @@ func (ib InsertBuilder[C]) BatchSpec() (InsertSpec, error) {
 }
 
 func (ib InsertBuilder[C]) ToSQL(opts ...CompileOption) (CompiledPlan, error) {
+	return ib.compile(ResolveTarget(opts), nil)
+}
+
+func (ib InsertBuilder[C]) compile(target CompileTarget, extra []SettingKV) (CompiledPlan, error) {
 	if err := ib.validateCommon(); err != nil {
 		return CompiledPlan{}, err
 	}
-	target := ResolveTarget(opts)
+	if err := ValidateSettings(extra); err != nil {
+		return CompiledPlan{}, err
+	}
 	rb := ast.AcquireRender(target.ParamDialect, target.ParamPrefix)
 	defer ast.ReleaseRender(rb)
 	rc, b := &rb.RC, &rb.B
@@ -139,7 +148,11 @@ func (ib InsertBuilder[C]) ToSQL(opts ...CompileOption) (CompiledPlan, error) {
 		return CompiledPlan{}, err
 	}
 	if ib.fromSel != nil {
-		return ib.renderFromSelect(rc, b, target)
+		plan, err := ib.renderFromSelect(rc, b, target, extra)
+		if err != nil {
+			return CompiledPlan{}, err
+		}
+		return plan.WithCompiler(target, ib.compile), nil
 	}
 	if len(ib.rows) == 0 {
 		return CompiledPlan{}, errors.New("query.InsertInto: requires Row() or FromSelect()")
@@ -192,12 +205,15 @@ func (ib InsertBuilder[C]) ToSQL(opts ...CompileOption) (CompiledPlan, error) {
 			colHasDefault[i] = colHasDefault[i] || !ok || a.Default
 		}
 	}
+	userSettings := mergeSettingKVs(ib.settings, extra)
 	b.WriteString(" (")
 	for i, nm := range colNames {
 		writeComma(b, i)
 		rc.WriteIdent(b, nm)
 	}
-	b.WriteString(") VALUES ")
+	b.WriteByte(')')
+	AppendInlineSettings(b, target.SettingsMode, rc.ForcedSettings, userSettings)
+	b.WriteString(" VALUES ")
 	if want := len(ib.rows) * len(colNames); want > cap(rc.Params) {
 		rc.Params = make([]ast.BoundParam, 0, want)
 	}
@@ -242,10 +258,14 @@ func (ib InsertBuilder[C]) ToSQL(opts ...CompileOption) (CompiledPlan, error) {
 		}
 		b.WriteByte(')')
 	}
-	return buildPlan(rc, b, target, CompiledPlan{UserSettings: slices.Clone(ib.settings)}, "")
+	plan, err := finalizeRenderedPlan(rc, b, target, CompiledPlan{UserSettings: userSettings}, false, "")
+	if err != nil {
+		return CompiledPlan{}, err
+	}
+	return plan.WithCompiler(target, ib.compile), nil
 }
 
-func (ib InsertBuilder[C]) renderFromSelect(rc *ast.RenderContext, b *strings.Builder, target CompileTarget) (CompiledPlan, error) {
+func (ib InsertBuilder[C]) renderFromSelect(rc *ast.RenderContext, b *strings.Builder, target CompileTarget, extra []SettingKV) (CompiledPlan, error) {
 	if len(ib.rows) > 0 {
 		return CompiledPlan{}, errors.New("query.InsertInto: cannot combine Row() and FromSelect()")
 	}
@@ -281,6 +301,9 @@ func (ib InsertBuilder[C]) renderFromSelect(rc *ast.RenderContext, b *strings.Bu
 		return CompiledPlan{}, rc.Err
 	}
 	if err := meta.addSettings(ib.settings); err != nil {
+		return CompiledPlan{}, err
+	}
+	if err := meta.addSettings(extra); err != nil {
 		return CompiledPlan{}, err
 	}
 	return buildPlan(rc, b, target, CompiledPlan{UserSettings: meta.userSettings, RequiredCaps: meta.requiredCaps, ExternalTables: meta.externalTables}, "")

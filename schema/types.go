@@ -9,6 +9,7 @@ import (
 
 	"github.com/ecospec/go-ckom/cktype"
 	"github.com/ecospec/go-ckom/internal/chtype"
+	"github.com/ecospec/go-ckom/internal/sqllex"
 )
 
 var (
@@ -118,6 +119,12 @@ func DateTime64(p uint8, tz ...string) cktype.Type[time.Time] {
 	return cktype.NewType[time.Time](formatDateTimeSQL("DateTime64", int(p), tz))
 }
 
+// Ticks64 declares a ClickHouse DateTime64(p [, tz]) column bound to exact
+// integer tick representation cktype.Ticks64 instead of time.Time.
+func Ticks64(p uint8, tz ...string) cktype.Type[cktype.Ticks64] {
+	return cktype.NewType[cktype.Ticks64](formatDateTimeSQL("DateTime64", int(p), tz))
+}
+
 type EnumMember struct {
 	Name  string
 	Value int16
@@ -195,4 +202,57 @@ func AggregateFunction[T any](fn string, params []any, argTypes ...cktype.AnyTyp
 	}
 	b.WriteByte(')')
 	return cktype.NewType[cktype.AggState[T]](b.String())
+}
+
+// SimpleAggregateFunction declares a ClickHouse SimpleAggregateFunction(fn, T)
+// column whose stored, inserted, and queried value has Go type T directly.
+func SimpleAggregateFunction[T any](fn string, typ cktype.Type[T]) cktype.Type[T] {
+	return wrapT[T]("SimpleAggregateFunction", fn+", "+typ.SQL())
+}
+
+// TupleField describes one named element in a ClickHouse named Tuple column.
+type TupleField struct {
+	Name string
+	Type cktype.AnyType
+}
+
+// Tuple declares an unnamed ClickHouse Tuple(T1, T2, ...) column represented as []any.
+func Tuple(types ...cktype.AnyType) cktype.Type[[]any] {
+	var b strings.Builder
+	b.WriteString("Tuple(")
+	for i, t := range types {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		if t != nil {
+			b.WriteString(t.SQL())
+		}
+	}
+	b.WriteByte(')')
+	return cktype.NewType[[]any](b.String())
+}
+
+// NamedTuple declares a named ClickHouse Tuple(name1 T1, name2 T2, ...) column
+// represented as map[string]any (or scannable into a matching Go struct).
+func NamedTuple(fields ...TupleField) cktype.Type[map[string]any] {
+	var b strings.Builder
+	b.WriteString("Tuple(")
+	for i, f := range fields {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		if f.Name != "" {
+			if sqllex.ValidateIdentifier(f.Name) == nil {
+				b.WriteString(f.Name)
+			} else {
+				_ = sqllex.WriteQuotedBacktick(&b, f.Name)
+			}
+			b.WriteByte(' ')
+		}
+		if f.Type != nil {
+			b.WriteString(f.Type.SQL())
+		}
+	}
+	b.WriteByte(')')
+	return cktype.NewType[map[string]any](b.String())
 }

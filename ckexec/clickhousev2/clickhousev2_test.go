@@ -215,7 +215,7 @@ func TestWireCallReadInsertAndErrors(t *testing.T) {
 		t.Fatalf("error checks failed: %+v %+v %v", ce, ce159, bErr)
 	}
 	_, extErr := drv.ExecPlan(t.Context(), query.CompiledPlan{Statement: "SELECT 1", RequiredCaps: query.CapExternalTables, ExternalTables: []query.ExternalTableSpec{
-		query.NewExternalTable("ext_tsv", "TSV", []query.ExternalTableColumn{query.ExternalCol("id", schema.Int64()), query.ExternalCol("opt", schema.Nullable(schema.String())), {Name: "d64", TypeSQL: "Decimal64(4)"}}, []byte("42\t\\N\t12.3400\n")),
+		query.NewExternalTable("ext_tsv", "TSV", []byte("42\t\\N\t12.3400\n"), query.ExternalCol("id", schema.Int64()), query.ExternalCol("opt", schema.Nullable(schema.String())), query.ExternalTableColumn{Name: "d64", TypeSQL: "Decimal64(4)"}),
 	}})
 	must(t, cmp.Or(extErr, drv.Close(), drv.Close()))
 	if conn.closeCount.Load() != 1 {
@@ -261,6 +261,39 @@ func TestWireCallReadInsertAndErrors(t *testing.T) {
 	if len(fRes.Rows) != 2 || fRes.Rows[0].St != 2 || fRes.Rows[0].Hold.Val != 60 || fRes.Rows[0].UID.Val != cktype.UUID(u1) ||
 		fRes.Rows[0].Amt.Val.String() != "12.345678901234567890" || len(fRes.Rows[0].Regs) != 2 || fRes.Rows[1].UID.Valid || fRes.Rows[1].Amt.Valid {
 		t.Fatalf("fastRow mismatch: %+v", fRes.Rows)
+	}
+
+	chJ := clickhouse.NewJSON()
+	chJ.SetValueAtPath("a.b", int64(7))
+	chV := clickhouse.NewVariantWithType(int64(42), "Int64")
+	chD := clickhouse.NewDynamicWithType("hello", "String")
+	semiDrv := clickhousev2.Wrap(&mockConn{rows: mockRows{
+		colTypes: []driver.ColumnType{
+			mockCol{name: "doc", dbType: "JSON", scanType: reflect.TypeFor[*clickhouse.JSON]()},
+			mockCol{name: "v", dbType: "Variant(Int64, String)", scanType: reflect.TypeFor[clickhouse.Variant]()},
+			mockCol{name: "d", dbType: "Dynamic", scanType: reflect.TypeFor[clickhouse.Dynamic]()},
+		},
+		rows: [][]any{{chJ, chV, chD}},
+	}})
+	type semiRow struct {
+		Doc cktype.JSONDoc `ch:"doc"`
+		V   cktype.Variant `ch:"v"`
+		D   cktype.Dynamic `ch:"d"`
+	}
+	sRes, sErr := ckexec.ScanStructs[semiRow](t.Context(), semiDrv, query.CompiledPlan{Statement: "SELECT doc, v, d"})
+	if sErr != nil || len(sRes.Rows) != 1 || sRes.Rows[0].Doc.String() != `{"a":{"b":7}}` || sRes.Rows[0].V.Type() != "Int64" || sRes.Rows[0].D.Type() != "String" {
+		t.Fatalf("semiRow mismatch: rows=%+v err=%v", sRes.Rows, sErr)
+	}
+	ckV, _ := cktype.NewVariant("Int64", int64(42))
+	ckD, _ := cktype.NewDynamic("String", "hello")
+	semiSink, errSS := drv.OpenInsert(t.Context(), query.InsertSpec{Table: "semi", Statement: "INSERT INTO semi VALUES", Columns: []query.InsertColSpec{
+		{Index: 0, Name: "v", TypeSQL: "Variant(Int64, String)"}, {Index: 1, Name: "d", TypeSQL: "Dynamic"},
+	}})
+	must(t, cmp.Or(errSS, semiSink.AppendColumnSlice(0, []cktype.Variant{ckV}), semiSink.AppendColumnSlice(1, []cktype.Dynamic{ckD}), semiSink.Commit(t.Context()), semiSink.Close()))
+
+	_, urlAddrErr := clickhousev2.Open(&clickhouse.Options{Addr: []string{"http://ck-server:8123"}})
+	if ce, ok := ckexec.AsClickHouseError(urlAddrErr); !ok || ce.Kind != ckexec.ErrorKindClientValidation || !strings.Contains(ce.Message, "URL scheme") {
+		t.Fatalf("expected ErrorKindClientValidation for URL scheme in Options.Addr, got %v", urlAddrErr)
 	}
 }
 

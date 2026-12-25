@@ -340,7 +340,33 @@ func (d *Decimal) UnmarshalText(data []byte) error {
 	return parseInto(d, string(data), ParseDecimal)
 }
 func (d Decimal) SQLValue() (any, error) { return d.String(), nil }
-func (d *Decimal) Scan(src any) error    { return scanInteger(d, src, ParseDecimal, d.UnmarshalText) }
+func (d *Decimal) Scan(src any) error {
+	if !isNilPointer(src) {
+		if dsrc, ok := src.(interface {
+			Coefficient() *big.Int
+			Exponent() int32
+		}); ok {
+			exp := dsrc.Exponent()
+			if exp > MaxDecimalDigits || exp < -MaxDecimalScale {
+				return ErrDecimalBudget
+			}
+			coef := dsrc.Coefficient()
+			if exp > 0 {
+				coef = new(big.Int).Mul(coef, pow10(exp))
+				exp = 0
+			}
+			out, err := DecimalFromBigInt(coef, -exp)
+			return setDecoded(d, out, err)
+		}
+	}
+	if err := scanInteger(d, src, ParseDecimal, d.UnmarshalText); err == nil {
+		return nil
+	} else if s, ok := src.(fmt.Stringer); ok && !isNilPointer(src) {
+		return parseInto(d, s.String(), ParseDecimal)
+	} else {
+		return err
+	}
+}
 func (d Decimal) MarshalJSON() ([]byte, error) {
 	var buf [32]byte
 	buf[0] = '"'

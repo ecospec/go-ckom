@@ -7,7 +7,7 @@
 | Layer | Packages | Dependencies | Role |
 | --- | --- | --- | --- |
 | Root | `.` (`ckom`) | None | Version anchor |
-| Layer 1 | `cktype` | stdlib | Exact ClickHouse Go types (`Decimal`, `DateTime64`/`Ticks64`, `Int128/256`, `BFloat16`, `JSONDoc`, `Variant`, `Dynamic`, `QBit`, `UUID`, `Nullable`, `Optional`) |
+| Layer 1 | `cktype` | stdlib | Exact ClickHouse Go types (`Decimal`, `DateTime64`/`Ticks64`, `Int128/256`, `BFloat16`, `JSONDoc`, `Variant`, `Dynamic`, `QBit`, `UUID`, `Nullable`) |
 | Internals | `internal/{sqllex,chtype,ast,errcodes}` | stdlib + `cktype` | SQL lexer/validator, ClickHouse type parser/formatter, 64-byte AST IR + pooled renderer, ClickHouse error codes |
 | Layer 2 | `expr`, `schema` | Layer 1 + internals | Typed SQL expressions/functions/windows; pointer-promoted tables, 3-tier engine caps (`CapPlain`, `CapMergeTree`, `CapFinalizable`), DDL compilers |
 | Layer 3 | `query`, `cksql`, `ckadmin` | Layer 1–2 + internals | Immutable `Query[C]`, CTEs, `InsertInto`/`BatchSpec`, `CompiledPlan`; compile-time SQL & `embed.FS`; DDL/mutations/admin |
@@ -23,4 +23,5 @@ Verified automatically by `architecture_test.go`, `make check-deps`, and `make c
 2. Layers 1–3 never import `net`, `net/http`, `database/sql`, `log/slog`, `unsafe`, or `ckexec`.
 3. `ckexec` builds with zero `unsafe` under `CGO_ENABLED=0 go test -tags=purego ./...`.
 4. `ckexec/chgo` never depends on `clickhouse-go/v2`.
-5. Exported APIs are locked by `testdata/exported_api.txt`.
+5. Execution and transport packages (`ckexec`, `ckexec/internal/drvutil`, `ckexec/clickhousev2`, `ckexec/chgo`, `ckexec/stdsql`) never import SQL compiler internals (`internal/ast`, `internal/chtype`, `internal/sqllex`); all SQL generation and dialect lowering remain strictly inside Layers 1–3.
+6. Exported APIs are locked by `testdata/exported_api.txt`.

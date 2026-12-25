@@ -16,6 +16,7 @@ import (
 	"net/netip"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,14 +28,13 @@ import (
 	"github.com/ecospec/go-ckom/ckexec"
 	"github.com/ecospec/go-ckom/ckexec/internal/drvutil"
 	"github.com/ecospec/go-ckom/cktype"
-	"github.com/ecospec/go-ckom/internal/sqllex"
 	"github.com/ecospec/go-ckom/query"
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/trace"
 )
 
 const baseCapabilities = ckexec.CapNativeParams | ckexec.CapProgress | ckexec.CapStreaming | ckexec.CapColumnarBatch |
-	ckexec.CapJSON | ckexec.CapVariant | ckexec.CapDynamic | ckexec.CapQBit | ckexec.CapExternalTables
+	ckexec.CapJSON | ckexec.CapQBit | ckexec.CapExternalTables
 
 type (
 	Doer interface {
@@ -72,19 +72,19 @@ var (
 )
 
 func BuildProtoQuery(plan query.CompiledPlan) (ProtoQuery, error) {
-	kvs, err := drvutil.ExtractParams("chgo", "build_proto_query", plan, false)
+	stmt, keys, vals, err := drvutil.ExtractParams("chgo", "build_proto_query", plan, false)
 	if err != nil {
 		return ProtoQuery{}, err
 	}
-	params := make([]proto.Parameter, len(kvs))
-	for i, kv := range kvs {
-		params[i] = proto.Parameter{Key: kv.Key, Value: kv.Value}
+	params := make([]proto.Parameter, len(keys))
+	for i, k := range keys {
+		params[i] = proto.Parameter{Key: k, Value: vals[i]}
 	}
 	if len(params) == 0 {
 		params = nil
 	}
 	settings, err := buildProtoSettings(nil, plan.EffectiveSettings(), nil, nil)
-	return ProtoQuery{plan.Statement, params, settings}, err
+	return ProtoQuery{stmt, params, settings}, err
 }
 
 func buildProtoSettings(base []query.SettingKV, plan map[string]any, spec []query.SettingKV, exec map[string]any) ([]ch.Setting, error) {
@@ -275,9 +275,6 @@ func (d *Driver) startOp(ctx context.Context, mode, db, table, format string, re
 	op := "INSERT"
 	var planSettings map[string]any
 	if plan != nil {
-		if _, err := sqllex.ValidateSingleStatement(plan.Statement); err != nil {
-			return nil, drvutil.ValidationErr(mode, err.Error(), err)
-		}
 		pq, err := BuildProtoQuery(*plan)
 		if err != nil {
 			return nil, err
@@ -294,7 +291,17 @@ func (d *Driver) startOp(ctx context.Context, mode, db, table, format string, re
 	if err != nil {
 		return nil, err
 	}
-	if q.Settings, err = buildProtoSettings(d.cfg.Settings, planSettings, specSettings, base.ExecCfg.Settings); err != nil {
+	baseSettings := d.cfg.Settings
+	if reqCaps&query.CapJSON != 0 {
+		baseSettings = slices.Clone(baseSettings)
+		if mode == "query" {
+			baseSettings = append([]query.SettingKV{{Key: "output_format_native_write_json_as_string", Value: 1}}, baseSettings...)
+		}
+		if mode == "insert" || (plan != nil && len(plan.ExternalTables) > 0) {
+			baseSettings = append([]query.SettingKV{{Key: "input_format_binary_read_json_as_string", Value: 1}}, baseSettings...)
+		}
+	}
+	if q.Settings, err = buildProtoSettings(baseSettings, planSettings, specSettings, base.ExecCfg.Settings); err != nil {
 		base.Cancel()
 		return nil, err
 	}
@@ -361,6 +368,17 @@ func (d *Driver) ExecPlan(ctx context.Context, plan query.CompiledPlan, opts ...
 		return ckexec.ExecSummary{}, err
 	}
 	defer st.Cancel()
+	// Drain any status/result blocks returned by admin statements (e.g. KILL QUERY SYNC, CHECK TABLE).
+	var discard capturingResult
+	st.query.Result = &discard
+	st.query.OnResult = func(context.Context, proto.Block) error {
+		for i := range discard.cols {
+			if discard.cols[i].data != nil {
+				discard.cols[i].data.Reset()
+			}
+		}
+		return nil
+	}
 	err = mapDriverError("exec", st.ExecCfg.QueryID, ckexec.ExecutionStateUnknown, d.runner.Do(st.ObsCtx, st.query))
 	stats := st.Tracker.Snapshot()
 	st.Obs.Finish(0, 0, false, stats, err)
@@ -530,6 +548,9 @@ func takeProto[T any, S ~[]T](p *S, n int) []T {
 	return out
 }
 func extractProtoColumn(info ckexec.ColumnInfo, col proto.Column, rows int) (*ckexec.MemColumn, error) {
+	if tc, ok := col.(*typedProtoCol); ok {
+		col = tc.Column
+	}
 	var sl any
 	switch c := col.(type) {
 	case *proto.ColUInt64:
@@ -547,6 +568,16 @@ func extractProtoColumn(info ckexec.ColumnInfo, col proto.Column, rows int) (*ck
 		vals := make([]string, rows)
 		for i, p := range c.Pos[:rows] {
 			vals[i] = all[p.Start:p.End]
+		}
+		sl = vals
+	case *proto.ColJSONStr:
+		vals := make([]cktype.JSONDoc, rows)
+		for i := range rows {
+			doc, err := cktype.ParseJSONDoc(c.RowBytes(i))
+			if err != nil {
+				return nil, ckexec.NewDecodeError("", info.Name, info.Type, i, c.Row(i), err)
+			}
+			vals[i] = doc
 		}
 		sl = vals
 	case *proto.ColLowCardinality[string]:
@@ -580,6 +611,18 @@ func extractProtoColumn(info ckexec.ColumnInfo, col proto.Column, rows int) (*ck
 			sl = mapRows(rows, c.Row)
 		}
 	case *colLowCardinalityNullable:
+		return c.extract(info, rows)
+	case *colDynNull:
+		return c.extract(info, rows)
+	case *colDynArr:
+		return c.extract(info, rows)
+	case *colDynMap:
+		return c.extract(info, rows)
+	case *colDynTuple:
+		return c.extract(info, rows)
+	case *colQBit:
+		return c.extract(info, rows)
+	case *colDynEnum:
 		return c.extract(info, rows)
 	case *proto.ColNothing:
 		sl = make([]any, rows)
@@ -806,6 +849,12 @@ func wrapTypedInput(col proto.Column, t proto.ColumnType) proto.Column {
 	return &typedProtoCol{col, t}
 }
 func (c *typedProtoCol) Type() proto.ColumnType { return c.typ }
+func (c *typedProtoCol) DecodeState(r *proto.Reader) error {
+	if sd, ok := c.Column.(proto.StateDecoder); ok {
+		return sd.DecodeState(r)
+	}
+	return nil
+}
 func (c *typedProtoCol) EncodeState(b *proto.Buffer) {
 	if se, ok := c.Column.(proto.StateEncoder); ok {
 		se.EncodeState(b)
@@ -818,7 +867,12 @@ func (c *typedProtoCol) Prepare() error {
 	return nil
 }
 
+func isJSONProtoType(t proto.ColumnType) bool {
+	return t == proto.ColumnTypeJSON || strings.HasPrefix(string(t), "JSON(")
+}
+
 func inferProtoColumn(t proto.ColumnType) (proto.Column, error) {
+	t = proto.ColumnType(strings.TrimSpace(string(t)))
 	if t.Base() == proto.ColumnTypeLowCardinality && t.Elem().Base() == proto.ColumnTypeNullable {
 		inner := t.Elem().Elem()
 		idxCol, e1 := inferProtoColumn(inner)
@@ -828,13 +882,87 @@ func inferProtoColumn(t proto.ColumnType) (proto.Column, error) {
 		}
 		return &colLowCardinalityNullable{ColLowCardinalityRaw: proto.ColLowCardinalityRaw{Index: idxCol}, staged: stgCol, innerSQL: string(inner)}, nil
 	}
+	if isJSONProtoType(t) {
+		return new(proto.ColJSONStr), nil
+	}
+	switch t.Base() {
+	case "SimpleAggregateFunction":
+		parts := splitTopLevelTypeArgs(string(t.Elem()))
+		if len(parts) != 2 {
+			return nil, fmt.Errorf("chgo: invalid SimpleAggregateFunction type %q", t)
+		}
+		inner, err := inferProtoColumn(proto.ColumnType(parts[1]))
+		if err != nil {
+			return nil, err
+		}
+		return wrapTypedInput(inner, t), nil
+	case proto.ColumnTypeQBit:
+		return newColQBit(t)
+	case proto.ColumnTypeEnum8, proto.ColumnTypeEnum16:
+		return newColDynEnum(t)
+	case proto.ColumnTypeFixedString:
+		n, err := strconv.Atoi(strings.TrimSpace(string(t.Elem())))
+		if err != nil || n <= 0 {
+			return nil, fmt.Errorf("chgo: invalid FixedString size in %q", t)
+		}
+		return &proto.ColFixedStr{Size: n}, nil
+	case proto.ColumnTypeNullable:
+		innerSQL := strings.TrimSpace(string(t.Elem()))
+		inner, err := inferProtoColumn(proto.ColumnType(innerSQL))
+		if err != nil {
+			return nil, err
+		}
+		return &colDynNull{values: inner, innerSQL: innerSQL, rawType: t}, nil
+	case proto.ColumnTypeArray:
+		if t == "Array(UInt8)" {
+			var auto proto.ColAuto
+			return auto.Data, auto.Infer(t)
+		}
+		elemSQL := strings.TrimSpace(string(t.Elem()))
+		elem, err := inferProtoColumn(proto.ColumnType(elemSQL))
+		if err != nil {
+			return nil, err
+		}
+		return &colDynArr{data: elem, elemSQL: elemSQL, rawType: t}, nil
+	case proto.ColumnTypeMap:
+		parts := splitTopLevelTypeArgs(string(t.Elem()))
+		if len(parts) != 2 {
+			return nil, fmt.Errorf("chgo: invalid Map type %q", t)
+		}
+		kCol, err := inferProtoColumn(proto.ColumnType(parts[0]))
+		if err != nil {
+			return nil, err
+		}
+		vCol, err := inferProtoColumn(proto.ColumnType(parts[1]))
+		if err != nil {
+			return nil, err
+		}
+		return &colDynMap{keys: kCol, values: vCol, keySQL: parts[0], valSQL: parts[1], rawType: t}, nil
+	case proto.ColumnTypeTuple:
+		parts := splitTopLevelTypeArgs(string(t.Elem()))
+		if len(parts) == 0 {
+			return nil, fmt.Errorf("chgo: empty Tuple type %q", t)
+		}
+		cols := make([]proto.Column, len(parts))
+		sqls := make([]string, len(parts))
+		names := make([]string, len(parts))
+		isNamed := true
+		for i, p := range parts {
+			names[i], sqls[i] = parseTupleField(p)
+			if names[i] == "" {
+				isNamed = false
+			}
+			col, err := inferProtoColumn(proto.ColumnType(sqls[i]))
+			if err != nil {
+				return nil, err
+			}
+			cols[i] = col
+		}
+		return &colDynTuple{cols: cols, colSQLs: sqls, fieldNames: names, isNamed: isNamed, rawType: t}, nil
+	}
 	switch t {
 	case proto.ColumnTypeBFloat16:
 		return new(proto.ColBFloat16), nil
-	case proto.ColumnTypeNullable.Sub(proto.ColumnTypeBFloat16):
-		return new(proto.ColBFloat16).Nullable(), nil
-	case proto.ColumnTypeArray.Sub(proto.ColumnTypeBFloat16):
-		return new(proto.ColBFloat16).Array(), nil
 	case proto.ColumnTypeLowCardinality.Sub(proto.ColumnTypeBFloat16):
 		return new(proto.ColBFloat16).LowCardinality(), nil
 	}
@@ -887,6 +1015,17 @@ func appendProtoInputCol(col proto.ColInput, typeSQL string, slice any, borrow b
 				c.Buf = append(c.Buf, s...)
 				c.Pos[base+i] = proto.Position{Start: start, End: len(c.Buf)}
 			}
+			return nil
+		}
+	case *proto.ColJSONStr:
+		switch v := slice.(type) {
+		case []cktype.JSONDoc:
+			for _, d := range v {
+				c.Append(d.String())
+			}
+			return nil
+		case []string:
+			c.AppendArr(v)
 			return nil
 		}
 	case *proto.ColDateTime:
@@ -946,6 +1085,9 @@ func appendProtoInputCol(col proto.ColInput, typeSQL string, slice any, borrow b
 func unwrapNullableInput(col proto.ColInput, typeSQL string) (*proto.ColUInt8, proto.ColInput, string) {
 	if tc, ok := col.(*typedProtoCol); ok {
 		col = tc.Column
+	}
+	if cn, ok := col.(*colDynNull); ok {
+		return &cn.nulls, cn.values, cn.innerSQL
 	}
 	if lc, ok := col.(*colLowCardinalityNullable); ok {
 		return &lc.nulls, lc.staged, lc.innerSQL
@@ -1065,9 +1207,17 @@ func (c *colLowCardinalityNullable) extract(info ckexec.ColumnInfo, rows int) (*
 }
 
 func appendProtoRow(col proto.ColInput, typeSQL string, v any) error {
+	if tc, ok := col.(*typedProtoCol); ok {
+		col = tc.Column
+	}
+	if handled, err := appendCompositeProtoRow(col, v); handled {
+		return err
+	}
 	switch x := v.(type) {
 	case nil:
 		switch c := col.(type) {
+		case *proto.ColJSONStr:
+			v = "{}"
 		case *proto.ColDateTime:
 			v = time.Unix(0, 0).UTC()
 		case *proto.ColDateTime64:
@@ -1081,6 +1231,8 @@ func appendProtoRow(col proto.ColInput, typeSQL string, v any) error {
 			copy(b, x)
 			v = b
 		}
+	case cktype.JSONDoc:
+		v = x.String()
 	case cktype.BFloat16:
 		v = x.Bits()
 	case cktype.UUID:
