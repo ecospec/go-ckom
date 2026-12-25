@@ -51,7 +51,11 @@ func TestOTelSpansMetricsRedactionAndPropagation(t *testing.T) {
 	})
 	obs.Finish(2, 64, true, ckexec.QueryStats{Elapsed: 5 * time.Millisecond, ReadRows: 5, BlocksRead: 1, HasRowsBeforeLimit: true, RowsBeforeLimitAtLeast: 9}, nil)
 	_, obsErr := ckexec.Observe(t.Context(), all, "SELECT 'secret'", func() ckexec.QueryStartEvent { return ckexec.QueryStartEvent{Operation: "SELECT", Mode: "query"} })
-	obsErr.Finish(0, 0, false, ckexec.QueryStats{}, &ckexec.Error{Kind: ckexec.ErrorKindRequestFailed, ExecutionState: ckexec.ExecutionStateRejected, ClickHouseCode: 60, Message: "https://u:secret@ch/ password=pwd " + strings.Repeat("雪", 50)})
+	obsErr.Finish(0, 0, false, ckexec.QueryStats{}, &ckexec.Error{
+		Kind: ckexec.ErrorKindRequestFailed, ExecutionState: ckexec.ExecutionStateRejected, ClickHouseCode: 497, ClickHouseName: "ACCESS_DENIED",
+		Message:   "ClickHouse exception 497 (ACCESS_DENIED)",
+		Exception: &ckexec.ServerException{Code: 497, Name: "ACCESS_DENIED", Message: "dev_worker: Not enough privileges https://u:secret@ch/ password=pwd " + strings.Repeat("雪", 50)},
+	})
 
 	ended := spans.Ended()
 	set0 := attribute.NewSet(ended[0].Attributes()...)
@@ -60,7 +64,7 @@ func TestOTelSpansMetricsRedactionAndPropagation(t *testing.T) {
 	_, leak2 := set0.Value("inf")
 	msg := ended[1].Status().Description
 	if len(ended) != 2 || !okV || v.AsString() != "int" || leak1 || leak2 || !strings.Contains(logBuf.String(), "trace_id="+ended[0].SpanContext().TraceID().String()) ||
-		!trace.SpanContextFromContext(ctx).IsSampled() || ended[1].Status().Code != codes.Error || len(msg) > 85 || !utf8.ValidString(msg) || strings.Contains(msg, "secret") {
+		!trace.SpanContextFromContext(ctx).IsSampled() || ended[1].Status().Code != codes.Error || len(msg) > 85 || !utf8.ValidString(msg) || strings.Contains(msg, "secret") || !strings.Contains(msg, "Not enough privileges") {
 		t.Fatalf("span/log/redact mismatch: %+v %s", ended[1].Status(), logBuf.String())
 	}
 
@@ -70,6 +74,9 @@ func TestOTelSpansMetricsRedactionAndPropagation(t *testing.T) {
 	}
 	var names []string
 	for _, m := range rm.ScopeMetrics[0].Metrics {
+		if m.Description == "" {
+			t.Fatalf("metric %q has empty Description", m.Name)
+		}
 		names = append(names, m.Name)
 	}
 	slices.Sort(names)

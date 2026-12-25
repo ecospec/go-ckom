@@ -106,17 +106,23 @@ func NewMetricsPlugin(meter metric.Meter, opts ...Option) (ckexec.QueryPlugin, e
 	}
 	p := &metricsPlugin{cfg: resolveConfig(opts)}
 	var err error
-	if p.duration, err = meter.Float64Histogram("db.client.operation.duration", metric.WithUnit("s")); err != nil {
+	if p.duration, err = meter.Float64Histogram(
+		"db.client.operation.duration",
+		metric.WithUnit("s"),
+		metric.WithDescription("Duration of ClickHouse client operations."),
+	); err != nil {
 		return nil, err
 	}
 	for _, c := range [4]struct {
-		dst     *metric.Int64Counter
-		name, u string
+		dst          *metric.Int64Counter
+		name, u, dsc string
 	}{
-		{&p.count, "ckom.client.operation.count", "{operation}"}, {&p.rows, "ckom.client.operation.rows", "{row}"},
-		{&p.bytes, "ckom.client.operation.bytes", "By"}, {&p.errors, "ckom.client.error.count", "{error}"},
+		{&p.count, "ckom.client.operation.count", "{operation}", "Total number of ClickHouse client operations executed."},
+		{&p.rows, "ckom.client.operation.rows", "{row}", "Total number of rows returned or written by ClickHouse client operations."},
+		{&p.bytes, "ckom.client.operation.bytes", "By", "Total number of payload bytes processed by ClickHouse client operations."},
+		{&p.errors, "ckom.client.error.count", "{error}", "Total number of failed ClickHouse client operations."},
 	} {
-		if *c.dst, err = meter.Int64Counter(c.name, metric.WithUnit(c.u)); err != nil {
+		if *c.dst, err = meter.Int64Counter(c.name, metric.WithUnit(c.u), metric.WithDescription(c.dsc)); err != nil {
 			return nil, err
 		}
 	}
@@ -192,7 +198,11 @@ func (p *tracingPlugin) Start(ctx context.Context, ev ckexec.QueryStartEvent) ck
 				span.SetAttributes(endAttrs...)
 				var msg string
 				if p.cfg.includeErrorDiag && fe.UnsafeErr != nil {
-					msg = ckexec.RedactDiagnostic(fe.UnsafeErr.Error(), p.cfg.maxDiagBytes)
+					raw := fe.UnsafeErr.Error()
+					if ce, ok := ckexec.AsClickHouseError(fe.UnsafeErr); ok && ce.Exception != nil && ce.Exception.Message != "" {
+						raw = ce.Exception.Message
+					}
+					msg = ckexec.RedactDiagnostic(raw, p.cfg.maxDiagBytes)
 				}
 				excAttrs := []attribute.KeyValue{attribute.String("exception.type", fe.Error.ErrorType)}
 				addStr(&excAttrs, "exception.message", msg)
